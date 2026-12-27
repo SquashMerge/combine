@@ -562,7 +562,7 @@ it('uses the destination approval sheet without undoing selection when review is
   fireEvent.click(review);
   expect(owner.port.manifestSends).toEqual([expect.objectContaining({ space: PATH, panel: '@detail/3/0' })]);
   expect(app.panels.manifestSends).toEqual([]);
-  const cancel = within(screen.getByRole('dialog', { name: 'Approve panel' })).getByRole('button', { name: 'Cancel' });
+  const cancel = within(screen.getByRole('dialog', { name: /^Approve / })).getByRole('button', { name: 'Cancel' });
   expect(document.activeElement).toBe(cancel);
   fireEvent.click(cancel);
   expect(document.activeElement).toBe(review);

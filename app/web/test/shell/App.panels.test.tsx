@@ -1094,8 +1094,9 @@ describe('App records modal and approval', () => {
     emitList(panelPort, [untrusted]);
     expect(screen.queryByRole('dialog')).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: 'Review and approve' }));
-    expect(screen.getByText('Reading the execution manifest…')).toBeTruthy();
+    expect(screen.getByText('Reading what this panel would run…')).toBeTruthy();
     expect(panelPort.manifestSends.map((m) => [m.hostId, m.space, m.panel])).toEqual([[HOST_A, PATH, 'plug']]);
+    expect(screen.getByRole('heading', { name: 'Approve “Findings plug”?' })).toBeTruthy();
     const hash = 'ef'.repeat(32);
     act(() =>
       panelPort.manifestSends[0]?.resolve({
@@ -1123,6 +1124,6 @@ describe('App records modal and approval', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
     expect(panelPort.actions.map((a) => [a.kind, a.panel, a.manifestHash])).toEqual([['approve', 'plug', hash]]);
     await act(async () => panelPort.actions[0]?.resolve());
-    await waitFor(() => expect(screen.queryByText('Approve panel')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull());
   });
 });

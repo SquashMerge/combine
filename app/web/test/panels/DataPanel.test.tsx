@@ -229,8 +229,8 @@ describe('DataPanel', () => {
     const onReviewApprove = vi.fn();
     const { section } = mount(pluginEntry(null, { state: 'untrusted' }), { onReviewApprove });
     expect(state(section())).toBe('untrusted');
-    expect(section().textContent).toContain('Untrusted');
-    expect(section().textContent).toContain("This panel's loader isn't approved on this host.");
+    expect(section().textContent).toContain('Needs your approval');
+    expect(section().textContent).toContain("This panel won't run until you approve it.");
     fireEvent.click(screen.getByRole('button', { name: 'Review and approve' }));
     expect(onReviewApprove).toHaveBeenCalledWith('p');
   });

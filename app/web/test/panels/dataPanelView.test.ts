@@ -167,8 +167,8 @@ describe('dataView', () => {
 
   it('untrusted: a bang, the copy and the review button', () => {
     const v = view(initialState(), pluginEntry(null, { state: 'untrusted' }));
-    expect([v.state, v.glyph, v.word, v.reviewable]).toEqual(['untrusted', 'bang', 'Untrusted', true]);
-    expect(text(v.lines)).toEqual(["This panel's loader isn't approved on this host."]);
+    expect([v.state, v.glyph, v.word, v.reviewable]).toEqual(['untrusted', 'bang', 'Needs your approval', true]);
+    expect(text(v.lines)).toEqual(["This panel won't run until you approve it."]);
   });
 
   it.each(['plugin_missing', 'plugin_wrong_major', 'unknown_panel_type'])('missing plugin: %s', (code) => {

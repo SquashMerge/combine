@@ -38,7 +38,7 @@ const rowOf = (element: Element | null): HTMLElement | null => element?.closest<
 const indexOf = (row: HTMLElement): number => row.matches('.records-log-line') ? [...row.parentElement!.children].indexOf(row) : Number(/^\/(\d+)(?:\/|$)/.exec(row.dataset['viewAt'] ?? '')?.[1] ?? Number.NaN);
 
 /** No dialog is over a panel or a popup, for a key that nothing with the focus gets. */
-const isOnTop = (scope: Element): boolean => {
+export const isOnTop = (scope: Element): boolean => {
   const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
   return (dialogs[dialogs.length - 1] ?? scope) === scope;
 };

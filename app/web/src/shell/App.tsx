@@ -112,6 +112,7 @@ import {
   moveTargets,
 } from '../model/tileDrop';
 import { AddTerminalMenu } from './AddTerminalMenu';
+import type { ApprovalNames } from './ApprovalSummary';
 import { ApproveSheet } from './ApproveSheet';
 import { busyKey, busyPanelsOf } from './busyPanels';
 import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
@@ -1380,6 +1381,20 @@ export function App({
   // The controls are disabled in both cases too; this check doesn't rely on them.
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
+  /** A panel by its own title, else its type's, for the approval sheet. */
+  const approvalNames = (hostId: HostId): ApprovalNames => {
+    const type = (reference: string | undefined) =>
+      layout.plugins?.plugins.flatMap((plugin) => plugin.types).find((listed) => listed.reference === reference)?.title ?? null;
+    return {
+      host: findHostName(snapshot, hostId),
+      panel: (id) => {
+        const summary = panelList?.panels.find((panel) => panel.id === id);
+        return summary?.title || type(summary?.plugin?.reference);
+      },
+      type,
+      spaces: snapshot?.hosts.find((host) => host.hostId === hostId)?.spaces.map((space) => space.key.path) ?? [],
+    };
+  };
 
   // A change of the shown layout tab ends every earlier choice: none takes input or the focus
   // after it, and a popup still pending never opens.
@@ -3587,6 +3602,7 @@ export function App({
           hostId={approveTarget.space.hostId}
           space={approveTarget.space.path}
           panel={approveTarget.panel}
+          names={approvalNames(approveTarget.space.hostId)}
           port={panelPort}
           onClose={() => setApproveTarget(null)}
         />
@@ -3632,7 +3648,7 @@ export function App({
     )}
     {shownDetail !== null && (
       <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
-        placement={popupPlacements.detail}
+        placement={popupPlacements.detail} names={approvalNames(shownDetail.scope.hostId)}
         claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
         ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
         relatedNotice={shownDetail.claimed ? relatedMessage : null} comments={detailComments}

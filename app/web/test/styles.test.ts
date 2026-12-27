@@ -579,6 +579,22 @@ describe('the data panel header', () => {
   });
 });
 
+describe('approval sheet', () => {
+  it('keeps its text readable and its buttons on screen, whatever the title and the error are', () => {
+    expect(declarations('.approve-sheet')).toMatchObject({
+      display: 'flex', 'max-height': 'calc(85vh - 16px)', overflow: 'auto', 'overflow-wrap': 'anywhere',
+      width: 'min(620px, calc(100vw - 24px))',
+    });
+    expect(declarations('.approve-sheet-body')).toMatchObject({ flex: '0 1000 auto', overflow: 'auto', 'min-height': 'min(120px, 25vh)' });
+    // A percentage of a sheet without a height of its own has no effect.
+    expect(declarations('.approve-sheet > h2')).toMatchObject({ flex: '0 1 auto', 'max-height': '78px', overflow: 'auto' });
+    expect(declarations('.approve-sheet-state')).toMatchObject({ flex: '0 100 auto', 'max-height': '25vh', overflow: 'auto' });
+    expect(declarations('.approve-sheet .confirm-actions')).toEqual({ flex: 'none' });
+    expect(declarations('.approve-sheet-data').background).toBeDefined();
+    expect(declarations('.approve-sheet-data')['white-space']).toBe('break-spaces');
+  });
+});
+
 describe('plugins screen', () => {
   it('holds one height and wraps what a host sends, so its buttons stay on screen', () => {
     expect(declarations('.plugins')).toMatchObject({

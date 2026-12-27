@@ -1377,9 +1377,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .detail-approval-backdrop .approve-sheet {
-  box-sizing: border-box;
   max-height: 100%;
-  overflow: auto;
 }
 
 .records-modal h2 {
@@ -1453,18 +1451,128 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--danger);
 }
 
+/*
+ * The text scrolls, so the buttons stay in sight. It gives way first but always keeps enough height
+ * to read, then a long error does, then the title. In a window too small even for that, the whole
+ * sheet scrolls. The frame is top-aligned at 15vh.
+ */
 .approve-sheet {
-  width: min(720px, 90vw);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 24px));
+  max-height: calc(85vh - 16px);
+  padding: min(20px, 4vh) 20px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+/* Three lines at most. */
+.approve-sheet > h2 {
+  flex: 0 1 auto;
+  min-height: 26px;
+  margin-bottom: min(12px, 3vh);
+  max-height: 78px;
+  overflow: auto;
+}
+
+.approve-sheet-body {
+  flex: 0 1000 auto;
+  min-height: min(120px, 25vh);
+  margin-bottom: min(12px, 3vh);
+  overflow: auto;
+}
+
+.approve-sheet-state {
+  flex: 0 100 auto;
+  max-height: 25vh;
+  overflow: auto;
+}
+
+.approve-sheet-state:not(:empty) {
+  min-height: 22px;
+}
+
+.approve-sheet .confirm-actions {
+  flex: none;
+}
+
+.approve-sheet-body :is(p, ul, dl, dd) {
+  margin: 0;
+}
+
+.approve-sheet .approve-sheet-body > * + * {
+  margin-top: 12px;
+}
+
+.approve-sheet-body ul {
+  padding: 0;
+  list-style: none;
+}
+
+.approve-sheet-body summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.approve-sheet-body dl {
+  display: grid;
+  gap: 10px;
+}
+
+.approve-sheet-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.approve-sheet-row dt {
+  flex: 0 0 104px;
+}
+
+.approve-sheet-row dt,
+.approve-sheet-source {
+  color: var(--text-muted);
+}
+
+/* In a narrow window it goes below its label. */
+.approve-sheet-row dd {
+  display: grid;
+  flex: 1 1 260px;
+  min-width: 0;
+  gap: 4px;
+}
+
+/* A plugin's, a project's or a host's text, set apart from Combine's own words. */
+.approve-sheet-data {
+  padding: 0 4px;
+  background: var(--raised);
+  border-radius: 4px;
+  /* A run of spaces stays one. */
+  white-space: break-spaces;
+}
+
+.approve-sheet-attention {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+}
+
+.approve-sheet-attention h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
 }
 
 .approve-sheet-lines {
-  max-height: 50vh;
-  margin: 0 0 16px;
+  margin: 8px 0 0;
   padding: 8px 12px;
-  overflow: auto;
   background: var(--ink);
   border-radius: 8px;
   font-family: var(--font-mono);
+  font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

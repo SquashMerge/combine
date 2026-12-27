@@ -1,0 +1,282 @@
+import { type ReactNode, useId } from 'react';
+import { type ExactValue, type ParsedManifest, jsonText } from '../model/approval';
+import {
+  type ApprovalSummary, type Difference, type SummaryValue, type ValueSource, approvalSummary, folderName, nameInWords,
+  titleNamesType,
+} from '../model/approvalSummary';
+import { REVIEWS_PANEL } from '../model/builtInPanels';
+import type { ExecutionManifest } from '../model/panels';
+import { type QuotedText, quoted, shownStart, visible, written } from '../model/visibleText';
+
+/** What the app calls the things the approval names; each name is someone else's text. */
+export interface ApprovalNames {
+  host: string;
+  /** A panel's title, or null when it has none. */
+  panel(id: string): string | null;
+  /** What a panel type's plugin calls it, or null when the app doesn't know. */
+  type(reference: string): string | null;
+  /** The folders of the host's spaces. */
+  spaces: readonly string[];
+}
+
+const NAME_MAX = 80;
+const VALUE_MAX = 160;
+/** A list of panels longer than this is folded behind its count. */
+const LISTED_MAX = 4;
+/** Up to this many commands and tools are named beside their count. */
+const NAMED_MAX = 2;
+const ROWS_MAX = 6;
+
+/** Text of a plugin, a project or a host: set apart from Combine's own words, and closed in itself. */
+export function Data({ value, max = NAME_MAX, always = false }: { value: string; max?: number; always?: boolean }) {
+  return <Shown {...quoted(value, max, always)} />;
+}
+
+function Shown({ text, cutFrom }: QuotedText) {
+  return (
+    <>
+      <bdi className="approve-sheet-data">{text}</bdi>
+      {cutFrom !== null && ` (the start of ${cutFrom.toLocaleString('en-US')} characters)`}
+    </>
+  );
+}
+
+/** A panel by its title, in quotes; the one Combine makes itself by its name in Combine. */
+export function panelName(id: string, title: string | null): ReactNode | null {
+  if (id === REVIEWS_PANEL) return 'Reviews in Local changes';
+  return title === null || title.trim() === '' ? null : <Data value={title} always />;
+}
+
+function joined(items: readonly ReactNode[]): ReactNode {
+  return items.map((item, index) => (
+    <span key={index}>{index > 0 && (index === items.length - 1 ? ' and ' : ', ')}{item}</span>
+  ));
+}
+
+function Listed({ count, items }: { count: string; items: readonly ReactNode[] }) {
+  if (items.length <= LISTED_MAX) return <p>{count}: {joined(items)}</p>;
+  return (
+    <details>
+      <summary>{count}</summary>
+      <ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+    </details>
+  );
+}
+
+const counted = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+
+function Name({ name }: { name: string }) {
+  return nameInWords(name) ?? <Data value={name} />;
+}
+
+function Value({ value }: { value: ExactValue }) {
+  if (value === '') return 'empty';
+  return <Shown {...(typeof value === 'string' ? quoted(value, VALUE_MAX) : written(jsonText(value), VALUE_MAX))} />;
+}
+
+function Source({ source }: { source: ValueSource }) {
+  if (source.from === 'panel') return "set in this panel's file";
+  if (source.from === 'unknown') return "Combine can't tell where this was set";
+  return <span>from the space setting <Data value={source.key} /></span>;
+}
+
+function ValueRow({ row: { names, value, source } }: { row: SummaryValue }) {
+  return (
+    <li>
+      {names.length > 0
+        ? <>{joined(names.map((name) => <Name key={name} name={name} />))}: <Value value={value} /></>
+        : <Value value={value} />}
+      <span className="approve-sheet-source">
+        {' · '}
+        <Source source={source} />
+      </span>
+    </li>
+  );
+}
+
+function Values({ rows }: { rows: readonly SummaryValue[] }) {
+  const row = (value: SummaryValue, index: number) => <ValueRow key={index} row={value} />;
+  return (
+    <>
+      <ul>{rows.slice(0, ROWS_MAX).map(row)}</ul>
+      {rows.length > ROWS_MAX && (
+        <details>
+          <summary>{rows.length - ROWS_MAX} more</summary>
+          <ul>{rows.slice(ROWS_MAX).map(row)}</ul>
+        </details>
+      )}
+    </>
+  );
+}
+
+function Uses({ manifest, host }: { manifest: ParsedManifest; host: ReactNode }) {
+  const { capabilities, mcp } = manifest;
+  const all = [...capabilities, ...mcp];
+  if (all.length === 0) return <p>No commands and no MCP tools</p>;
+  const count = [
+    ...(capabilities.length > 0 ? [counted(capabilities.length, 'command')] : []),
+    ...(mcp.length > 0 ? [counted(mcp.length, 'MCP tool')] : []),
+  ].join(' and ');
+  const names = all.map((value, index) => <Data key={index} value={value} />);
+  return (
+    <details>
+      <summary>{count}{all.length <= NAMED_MAX && <> ({joined(names)})</>} on {host}</summary>
+      <ul>{names.map((name, index) => <li key={index}>{name}</li>)}</ul>
+      <p>The plugin lists these for all its panels, and this one may use any of them.</p>
+      <p>They run with whatever sign-ins are set up there.</p>
+      <p>Approving the panel doesn&apos;t approve them: each needs its own approval there too.</p>
+    </details>
+  );
+}
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="approve-sheet-row"><dt>{label}</dt><dd>{children}</dd></div>;
+}
+
+/** A value on the closed sheet. Only one from a setting the user approved goes without where it was set, here or in `sharedSource`. */
+function Settled({ row: { names, value, source }, sourceBelow }: { row: SummaryValue; sourceBelow: boolean }) {
+  const settled = source.from === 'setting';
+  // A repository says what it is by itself.
+  if (settled && names.join() === 'repo' && typeof value === 'string' && /^[\w.-]+\/[\w.-]+$/.test(value)) return <Value value={value} />;
+  return (
+    <>
+      {names.length > 0 ? joined(names.map((name) => <Name key={name} name={name} />))
+        : settled && <Data value={source.key} />}: <Value value={value} />
+      {!settled && !sourceBelow && <> (<Source source={source} />)</>}
+    </>
+  );
+}
+
+function dotted(items: readonly ReactNode[]): ReactNode {
+  return <p>{items.map((item, index) => <span key={index}>{index > 0 && ' · '}{item}</span>)}</p>;
+}
+
+/** Where all of `values` were set, when that is one place that has to be said; else null. */
+function sharedSource(values: readonly SummaryValue[]): string | null {
+  const from = values[0]?.source.from;
+  if (values.length < 2 || from === 'setting' || values.some(({ source }) => source.from !== from)) return null;
+  if (from === 'unknown') return "Combine can't tell where these were set";
+  return `${values.length === 2 ? 'both' : 'all'} set in this panel's file`;
+}
+
+function RunsWith({ values, defaults, follows }: ApprovalSummary) {
+  // Past the fold it would stand beside none of the values.
+  const shared = follows.length < ROWS_MAX ? sharedSource(values) : null;
+  const lastShown = Math.min(values.length, ROWS_MAX - follows.length) - 1;
+  const items: ReactNode[] = [
+    ...follows.map((follow) => ('words' in follow ? follow.words : (
+      <>the selection <Data value={follow.key} />{follow.kind !== null && <> of <Data value={follow.kind} /></>}</>
+    ))),
+    ...values.map((row, index) => (
+      <><Settled row={row} sourceBelow={shared !== null} />{index === lastShown && shared !== null && ` (${shared})`}</>
+    )),
+  ];
+  const folded = items.slice(ROWS_MAX);
+  const shown = [
+    ...items.slice(0, ROWS_MAX),
+    ...(defaults > 0 ? [`${counted(defaults, 'value')} at the plugin's default${defaults === 1 ? '' : 's'}`] : []),
+  ];
+  if (shown.length === 0) return null;
+  return (
+    <Row label="Runs with">
+      {dotted(shown)}
+      {folded.length > 0 && <details><summary>{folded.length} more</summary>{dotted(folded)}</details>}
+    </Row>
+  );
+}
+
+/** Whether the sheet's title already says what type of panel this is. */
+function namesItsType(panel: string, manifest: ParsedManifest, names: ApprovalNames): boolean {
+  if (panel === REVIEWS_PANEL) return manifest.kind?.id === 'combine/branch-review';
+  const whole = names.panel(panel);
+  // What the heading cuts off can't tell the user anything.
+  const title = whole === null ? null : shownStart(whole, NAME_MAX);
+  // Without a title the heading has the reference, which ends in the type.
+  if (title === null || title.trim() === '') return shownStart(manifest.reference, NAME_MAX) === manifest.reference;
+  return titleNamesType(title, manifest.panelType, names.type(manifest.reference));
+}
+
+/**
+ * What approving `manifest` lets run, in a few words, and in more for what is unusual. Details has
+ * every member as text.
+ */
+export function Summary({ execution, panel, manifest, names }: {
+  panel: string;
+  execution: ExecutionManifest; manifest: ParsedManifest; names: ApprovalNames;
+}) {
+  const id = useId();
+  const summary = approvalSummary(execution, manifest);
+  const { unapproved, kind } = summary;
+  const { plugin } = manifest;
+  const host = <Data value={names.host} />;
+  const several = unapproved.length > 1;
+  return (
+    <>
+      {unapproved.length > 0 && (
+        <section className="approve-sheet-attention" aria-labelledby={id}>
+          <h3 id={id}>
+            Check {several ? `these ${unapproved.length} values` : 'this value'}: you haven&apos;t approved{' '}
+            {several ? 'them' : 'it'} yet
+          </h3>
+          <Values rows={unapproved} />
+          <p>
+            {several ? 'They' : 'It'} may come from the project&apos;s files, so someone else may have chosen{' '}
+            {several ? 'them' : 'it'}. Approving accepts {several ? 'them' : 'it'} for other panels in this space too.
+          </p>
+        </section>
+      )}
+      <dl>
+        {plugin.scope === 'project' && (
+          <Row label="Plugin"><p><Data value={plugin.name} /> is installed for this project only</p></Row>
+        )}
+        {!namesItsType(panel, manifest, names) && (
+          <Row label="Panel type"><p><Data value={manifest.panelType} /></p></Row>
+        )}
+        <RunsWith {...summary} />
+        <Row label="Uses"><Uses manifest={manifest} host={host} /></Row>
+        <Row label="Runs in">
+          <p>
+            <span title={visible(manifest.space)}>
+              <Data value={folderName(manifest.space, names.spaces)} max={VALUE_MAX} />
+            </span> on {host}
+          </p>
+        </Row>
+        {execution.also.length > 0 && (
+          <Row label="Also approves">
+            <Listed
+              count={counted(execution.also.length, 'other panel with the same setup', 'other panels with the same setup')}
+              items={execution.also.map((panel) => panelName(panel, names.panel(panel)) ?? <Data value={panel} />)}
+            />
+          </Row>
+        )}
+      </dl>
+      {kind !== null && <p>
+        This panel is of a kind {kind.startsWith('combine@') ? "this version of Combine doesn't know" : 'a plugin defines'}: <Data value={kind} />. See Details.
+      </p>}
+      <p>
+        Combine may ask again if the plugin {manifest.params.length + manifest.settings.length > 0 ? 'or its values change' : 'changes'}.
+      </p>
+    </>
+  );
+}
+
+/** The daemon's exact rule: only the values of the settings it already reads may differ, each to an approved one. */
+export function AsksAgain({ manifest }: { manifest: ParsedManifest }) {
+  return (
+    <p>
+      Combine asks again if anything this approval covers changes.
+      {manifest.settings.length > 0 && " If only the value of a space setting listed here changes, and you already approved it or save it in Combine, it doesn't ask."}
+      {manifest.reads.length > 0 && " If only the selection changes, it doesn't ask."}
+    </p>
+  );
+}
+
+export function Changed({ parts }: { parts: readonly Difference[] }) {
+  return (
+    <p role="status">
+      Changed since the last version you saw: {joined(parts.map((part) => (
+        'words' in part ? part.words : 'name' in part ? <Name name={part.name} />
+          : <>the space setting <Data value={part.setting} />{part.is === 'new' ? ' (new)' : part.is === 'gone' && ' (no longer used)'}</>)))}.
+    </p>
+  );
+}
