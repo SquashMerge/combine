@@ -237,6 +237,7 @@ pub use scheduler::{
 pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]
 pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};
+pub(crate) use selection::WindowShows;
 pub use selection::{
     AutomaticClear, ClearReason, NonNullSelectionValue, NotLoaded, RefKey, SelectedEvent,
     SelectionInitError, SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore,

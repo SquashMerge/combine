@@ -76,7 +76,7 @@ use crate::core::{
     MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
-use crate::core::{PanelFolder, SaveEnd, WebPages};
+use crate::core::{PanelFolder, SaveEnd, WebPages, WindowShows};
 use crate::mcp_server::{
     id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
 };
@@ -979,15 +979,15 @@ struct DetailProposal {
     selection: SetSelection,
     anchor: DetailAnchor,
     slots: usize,
-    /// The layout tab the gesture was made in, for a row and a related link alike.
-    layout_tab: Option<String>,
+    /// What the window showed at the gesture, for a row and a related link alike.
+    window: WindowShows,
 }
 
 struct ActiveDetail {
     epoch: u64,
     selection: SetSelection,
     anchor: DetailAnchor,
-    layout_tab: Option<String>,
+    window: WindowShows,
     handles: Vec<String>,
     sent: DetailModalState,
     offers: BTreeMap<String, ResultOffer>,
@@ -1030,7 +1030,7 @@ impl DetailWorld<'_> {
         space: &SpaceId,
         key: &str,
         destination: Option<&RelatedDetailRef>,
-        layout_tab: Option<&str>,
+        window: &WindowShows,
     ) -> Result<(), DetailOutcome> {
         if !self.scheduler.selection_ready(space) {
             return Err(DetailOutcome::NotReady);
@@ -1049,7 +1049,7 @@ impl DetailWorld<'_> {
         };
         match self
             .selections
-            .detail_pin(space, key, layout, self.panels, compatible, layout_tab)
+            .detail_pin(space, key, layout, self.panels, compatible, window)
         {
             Some(false) => Ok(()),
             Some(true) => Err(DetailOutcome::Pinned),
@@ -3081,19 +3081,15 @@ impl Server {
             chosen_in: None,
         };
         let proof = (|| {
-            let layout_tab = request.layout_tab.clone();
-            self.detail_world().no_pin(
-                &space,
-                &set.key,
-                Some(&destination),
-                layout_tab.as_deref(),
-            )?;
+            let window = WindowShows::new(request.layout_tab, request.shown_panels);
+            self.detail_world()
+                .no_pin(&space, &set.key, Some(&destination), &window)?;
             let route = self
                 .scheduler
                 .related_detail_route(&space, destination)
                 .ok_or(DetailOutcome::Unavailable)?;
             let slots = route.slots();
-            self.detail_capacity(conn, &set, DetailAnchor::Related(route), layout_tab, slots)
+            self.detail_capacity(conn, &set, DetailAnchor::Related(route), window, slots)
         })();
         let receipt = self.apply_detail_selection(conn, set, proof);
         self.queue_selection(conn, receipt);
@@ -3238,14 +3234,14 @@ impl Server {
         if !world.proves(conn, space, &row, state) {
             return Err(DetailOutcome::StaleSource);
         }
-        let layout_tab = row.layout_tab.clone();
-        world.no_pin(space, &row.key, None, layout_tab.as_deref())?;
+        let window = WindowShows::new(row.layout_tab.clone(), row.shown_panels.clone());
+        world.no_pin(space, &row.key, None, &window)?;
         let slots = self
             .scheduler
             .detail_slots(space, conn, &row, &self.selections)
             .ok_or(DetailOutcome::Unavailable)?;
         let anchor = DetailAnchor::Row { row, source };
-        self.detail_capacity(conn, selection, anchor, layout_tab, slots)
+        self.detail_capacity(conn, selection, anchor, window, slots)
     }
 
     fn detail_world(&self) -> DetailWorld<'_> {
@@ -3262,7 +3258,7 @@ impl Server {
         conn: ConnectionId,
         selection: &SetSelection,
         anchor: DetailAnchor,
-        layout_tab: Option<String>,
+        window: WindowShows,
         slots: usize,
     ) -> Result<DetailProposal, DetailOutcome> {
         let state = &self.conns[&conn];
@@ -3280,7 +3276,7 @@ impl Server {
             selection: selection.clone(),
             anchor,
             slots,
-            layout_tab,
+            window,
         })
     }
 
@@ -3492,7 +3488,7 @@ impl Server {
                 &space,
                 &active.selection.key,
                 active.anchor.destination(),
-                active.layout_tab.as_deref(),
+                &active.window,
             ) {
                 Err(DetailOutcome::NotReady) => {
                     self.pause_detail_owner(owner, &space);
@@ -5155,7 +5151,7 @@ impl Server {
             &space,
             &active.selection.key,
             active.anchor.destination(),
-            active.layout_tab.as_deref(),
+            &active.window,
         ) {
             Ok(()) if self.scheduler_dirty.contains(&space) => false,
             Ok(()) if world.source_current(&space, &active.anchor) => true,
@@ -8980,7 +8976,7 @@ impl Server {
                             &space,
                             &proposal.selection.key,
                             proposal.anchor.destination(),
-                            proposal.layout_tab.as_deref(),
+                            &proposal.window,
                         )?;
                         if !detail_world.source_current(&space, &proposal.anchor)
                             || matches!(&proposal.anchor, DetailAnchor::Row { row, .. }
@@ -9033,7 +9029,7 @@ impl Server {
                             epoch: proposal.epoch,
                             selection: proposal.selection,
                             anchor: proposal.anchor,
-                            layout_tab: proposal.layout_tab,
+                            window: proposal.window,
                             sent: snapshot,
                         };
                         opening = Some((active, plan, message));
@@ -13323,16 +13319,39 @@ mod tests {
             assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
         }
 
-        /// #289: a held related link keeps the tab named at the click, and is held to the layout
-        /// the reread finds.
+        /// #289: a held related link keeps the tab and the panels named at the click, and is held to
+        /// the layout the reread finds.
         #[tokio::test]
         async fn related_link_held_by_a_reread_keeps_the_layout_tab_it_named() {
             let main = || TileId::new("main").unwrap();
             let other = || TileId::new("t-1").unwrap();
-            for (case, from, to, expected) in [
-                ("moved in", other(), main(), DetailOutcome::Pinned),
-                ("moved out", main(), other(), DetailOutcome::Opened),
+            let seen: &[&str] = &["issues", "inspector"];
+            for (case, from, to, shown, expected) in [
+                ("moved in", other(), main(), None, DetailOutcome::Pinned),
+                ("moved out", main(), other(), None, DetailOutcome::Opened),
+                (
+                    "shown, moved in",
+                    other(),
+                    main(),
+                    Some(seen),
+                    DetailOutcome::Pinned,
+                ),
+                (
+                    "shown, moved out",
+                    main(),
+                    other(),
+                    Some(seen),
+                    DetailOutcome::Opened,
+                ),
+                (
+                    "not shown",
+                    other(),
+                    main(),
+                    Some(&seen[..1]),
+                    DetailOutcome::Opened,
+                ),
             ] {
+                let shown = shown.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect());
                 let (mut rig, owner, mut writer, mut source) = related_writer_draw().await;
                 // A follower of the linked issue: the plugin's detail panel, declared as one.
                 rig.trust.install(Scope::Host, &[
@@ -13384,6 +13403,7 @@ mod tests {
                 });
                 read_plugin(&mut rig, "inspector", "github@2/issue-detail");
                 source.layout_tab = Some("main".to_owned());
+                source.shown_panels = shown;
                 hold_related(&mut rig, owner, &mut writer, &source).await;
                 change(
                     &mut rig,
@@ -13457,16 +13477,39 @@ mod tests {
             assert!(rig.server.conns[&owner].detail.held.is_empty());
         }
 
-        /// The tab named at the click is held to the layout the reread finds.
+        /// The tab and the panels named at the click are held to the layout the reread finds.
         #[tokio::test]
         async fn row_detail_held_by_a_reread_finds_the_detail_panel_in_the_named_tab_or_out_of_it()
         {
             let main = || TileId::new("main").unwrap();
             let other = || TileId::new("t-1").unwrap();
-            for (case, from, to, expected) in [
-                ("moved in", other(), main(), DetailOutcome::Pinned),
-                ("moved out", main(), other(), DetailOutcome::Opened),
+            let seen: &[&str] = &["issues", "inspector"];
+            for (case, from, to, shown, expected) in [
+                ("moved in", other(), main(), None, DetailOutcome::Pinned),
+                ("moved out", main(), other(), None, DetailOutcome::Opened),
+                (
+                    "shown, moved in",
+                    other(),
+                    main(),
+                    Some(seen),
+                    DetailOutcome::Pinned,
+                ),
+                (
+                    "shown, moved out",
+                    main(),
+                    other(),
+                    Some(seen),
+                    DetailOutcome::Opened,
+                ),
+                (
+                    "not shown",
+                    other(),
+                    main(),
+                    Some(&seen[..1]),
+                    DetailOutcome::Opened,
+                ),
             ] {
+                let shown = shown.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect());
                 let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
                 install_inspector(&mut rig);
                 let panel = PanelId::new("inspector").unwrap();
@@ -13526,6 +13569,7 @@ mod tests {
                     None,
                 );
                 click.layout_tab = Some("main".to_owned());
+                click.shown_panels = shown;
                 rig.server.handle_event(ConnEvent::Message(
                     owner,
                     ClientMessage::SelectDetailRow(click),

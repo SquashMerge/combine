@@ -1,6 +1,6 @@
 /**
  * The approval sheet in a real layout engine: `approve.html?show=issues`, or `detail` (over a pull
- * request's popup), `setting`, `cloned`, `title`, `hostile`, `refused` or `changed`. `&popup` puts any of them over the
+ * request's popup), `tabs` (over a new space's one, for its three tabs; `&setting`, `&bindings`, `&partial`, `&partial&again`), `setting`, `cloned`, `title`, `hostile`, `refused` or `changed`. `&popup` puts any of them over the
  * popup, `&failed` lets Approve fail with a long error, `&details` opens Details, `&light` is the light theme. The projects are made up; what each panel holds comes from the shipped plugins.
  */
 import { createRoot } from 'react-dom/client';
@@ -39,9 +39,22 @@ const SCENES: Record<string, { title: string; manifest: ExecutionManifest }> = {
   changed: { title: 'Issues', manifest: shippedManifest('github', 'issues', { space: SPACE, settings }) },
 };
 const show = query.get('show') ?? 'issues';
-const scene = SCENES[show]!;
-const popup = show === 'detail' || query.has('popup');
+const scene = SCENES[show === 'tabs' ? 'detail' : show]!;
+const popup = show === 'detail' || show === 'tabs' || query.has('popup');
 const port = new MemoryPanelPort();
+const TABS = [['pr-detail', 'Pull request detail'], ['checks', 'Checks'], ['diff', 'Diff']] as const;
+const tabs = show === 'tabs';
+const tabManifest = (at: number): ExecutionManifest => {
+  const manifest = { ...shippedManifest('github', TABS[at]![0], { space: SPACE, panel: `@detail/2/${at}` }), manifestHash: String(at + 1).repeat(64) };
+  if (query.has('bindings')) {
+    const name = at === 2 ? 'base_repo' : 'repo';
+    return { ...manifest, unapprovedSettings: ['github.repo'], params: [{ name, value: 'acme/widgets', from: 'setting', setting: 'github.repo' }],
+      manifest: JSON.stringify({ ...JSON.parse(manifest.manifest), params: { [name]: 'acme/widgets' }, settings: { 'github.repo': 'acme/widgets' } }) };
+  }
+  if (!query.has('setting') || at !== 2) return manifest;
+  return { ...manifest, unapprovedSettings: ['github.repo'], params: [{ name: 'repo', value: 'acme/widgets', from: 'setting', setting: 'github.repo' }],
+    manifest: JSON.stringify({ ...JSON.parse(manifest.manifest), params: { repo: 'acme/widgets' }, settings: { 'github.repo': 'acme/widgets' } }) };
+};
 const names = { host: 'build-mini', panel: (id: string) => (id === 'issues-2' ? 'Issues of the team' : id === 'p' ? scene.title : null),
   type: () => null, spaces: [SPACE, '/srv/projects/gadgets'] };
 const n = (value: number) => String(value) as DecimalU64;
@@ -49,8 +62,8 @@ const n = (value: number) => String(value) as DecimalU64;
 createRoot(document.getElementById('root')!).render(<div style={{ height: '100vh', background: 'var(--ink)' }}>
   {popup
     ? <DetailModal scope={{ hostId: HOST, space: SPACE, nativeSession: n(1) }} port={port} names={names} claim={() => true} onClose={() => {}}
-      views={[{ panel: '@detail/2/0', title: scene.title, error: null, state: 'untrusted', plugin: { reference: 'github@2/pr-detail',
-        kind: { id: 'combine/pr-detail', hash: 'ab'.repeat(32) }, manifestHash: 'm', refresh: null, announcement: null } }]} />
+      views={(tabs ? TABS : [['pr-detail', scene.title] as const]).map(([type, title], at) => ({ panel: `@detail/2/${at}`, title, error: null, state: 'untrusted',
+        plugin: { reference: `github@2/${type}`, kind: { id: `combine/${type}`, hash: 'ab'.repeat(32) }, manifestHash: 'm', refresh: null, announcement: null } }))} />
     : <ApproveSheet hostId={HOST} space={SPACE} panel="p" names={names} port={port} onClose={() => { document.body.dataset.closed = 'true'; }} />}
 </div>);
 const pause = (ms: number) => new Promise((done) => { setTimeout(done, ms); });
@@ -62,8 +75,23 @@ if (popup) {
   press('Review and approve');
 }
 await until(() => port.manifestSends.length > 0);
-port.manifestSends[0]!.resolve(scene.manifest);
+if (tabs) port.manifestSends.forEach((send, at) => send.resolve(tabManifest(at)));
+else port.manifestSends[0]!.resolve(scene.manifest);
 await pause(200);
+if (query.has('partial')) {
+  press('Approve');
+  port.actions[0]!.resolve();
+  port.actions[1]!.reject(new PanelRequestError('manifest_changed', 'changed'));
+  port.actions[2]!.reject(new PanelRequestError('internal', "couldn't record the approval in trust.json: the disk is full; nothing was approved"));
+  if (query.has('again')) {
+    await pause(100);
+    press('Show the new version');
+    const next = tabManifest(1);
+    port.manifestSends[3]!.resolve({ ...next, manifestHash: '9'.repeat(64), manifest: next.manifest.replace(/"release":"[^"]*"/, '"release":"9.0.0"') });
+    port.manifestSends[4]!.resolve(tabManifest(2));
+  }
+  await pause(100);
+}
 if (query.has('failed')) {
   press('Approve');
   port.actions[0]!.reject(new PanelRequestError('internal', 'the trust file is read-only on this host '.repeat(12).slice(0, 400)));

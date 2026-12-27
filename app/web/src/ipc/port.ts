@@ -355,7 +355,13 @@ export interface PanelPort {
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean>;
 }
 
-export interface DetailPanelPort extends Pick<PanelPort, 'fetchExecutionManifest' | 'approvePanel' | 'requestPanelRefresh'> {
+/**
+ * A popup's calls reach the app one after another. Aborting `signal` withdraws one that still waits
+ * for its turn, and ends the wait for the answer of one already sent, which still counts.
+ */
+export interface DetailPanelPort extends Pick<PanelPort, 'requestPanelRefresh'> {
+  fetchExecutionManifest(...args: [...Parameters<PanelPort['fetchExecutionManifest']>, signal?: AbortSignal]): Promise<ExecutionManifest>;
+  approvePanel(...args: [...Parameters<PanelPort['approvePanel']>, signal?: AbortSignal]): Promise<void>;
   fetchResult(...args: [...Parameters<PanelPort['fetchResult']>, signal?: AbortSignal]): Promise<PanelResultContent>;
   fetchKind(...args: [...Parameters<PanelPort['fetchKind']>, signal?: AbortSignal]): Promise<JsonObject>;
   requestPage(...args: [...Parameters<PanelPort['requestPage']>, signal?: AbortSignal]): Promise<PageOutcome>;

@@ -9,6 +9,7 @@ import {
   focusedTileOf,
   layoutTabLabel,
   panelHolder,
+  panelsInSight,
   resolveShownTab,
   settleShownTab,
   withFocusedTile,
@@ -151,5 +152,24 @@ describe('tab names and what closing loses', () => {
   it('counts data panels and pinned terminals, not the follow-active one', () => {
     expect(closingLoses(['.active-terminal'])).toEqual({ panels: 0, terminals: 0 });
     expect(closingLoses(['a', 'b', '.terminal/core/t1', '.active-terminal'])).toEqual({ panels: 2, terminals: 1 });
+  });
+});
+
+describe('panelsInSight', () => {
+  const tile = (id: string, panels: string[], active: string | null) => ({ type: 'tile' as const, id, panels, active });
+  const one = (root: LayoutTab['root']): LayoutTab => ({ id: 'main', name: null, root });
+
+  it('takes the shown panel of each tile: the chosen one, else the active one, else the first', () => {
+    const root = {
+      type: 'split' as const, dir: 'h' as const, ratio: 0.5, a: tile('t1', ['a', 'b'], 'a'),
+      b: { type: 'split' as const, dir: 'v' as const, ratio: 0.5, a: tile('t2', ['c', 'd'], 'd'), b: tile('t3', ['e', 'f'], null) },
+    };
+    expect(panelsInSight(one(root), {})).toEqual(['a', 'd', 'e']);
+    expect(panelsInSight(one(root), { t1: 'b' })).toEqual(['b', 'd', 'e']);
+  });
+
+  it('leaves out terminals, the built-in tabs and empty tiles', () => {
+    for (const panel of ['.active-terminal', '.web', '.tracker']) expect(panelsInSight(one(tile('t1', [panel, 'a'], panel)), {})).toEqual([]);
+    expect(panelsInSight(one(tile('t1', [], null)), {})).toEqual([]);
   });
 });

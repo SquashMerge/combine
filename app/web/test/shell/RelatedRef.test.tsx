@@ -180,7 +180,7 @@ it('open after passive placed redraw', async () => {
   const [owner] = app.owners;
   expect(owner?.source).toEqual({
     sourcePanel: 'placed', firstResultId: '10', targetGeneration: '1', related: { list: 'detail', index: 1 },
-    layoutTab: 'main',
+    layoutTab: 'main', shownPanels: ['placed'],
   });
   expect(modal()).toBeNull();
   await app.redraw();
@@ -279,7 +279,7 @@ it.each(matrix)('$label', async ({ context, url, proof, activation, ...scenario 
     expect(app.owners.at(-1)?.source).toEqual({
       sourcePanel: app.source.id, firstResultId: app.source.plugin!.announcement!.resultId, targetGeneration: '1',
       related: isPrivate ? { list: 'record', index: 1, sourceActivation: '2' } : { list: 'detail', index: 1 },
-      layoutTab: 'main',
+      layoutTab: 'main', shownPanels: [isPrivate ? 'list' : 'placed'],
     });
     expect(app.selection()).toEqual(startingSelection);
     expect(modal()).toBe(original);

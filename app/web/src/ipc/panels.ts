@@ -584,6 +584,7 @@ class NativeDetail implements DetailActivation, DetailReceiver {
   private readonly early = new Map<DecimalU64, { state?: readonly DetailView[]; admission?: Extract<DetailEvent, { type: 'admission' }> }>();
   private readonly pending = new Map<number, DetailPending>();
   private callId = 0;
+  private turn: Promise<void> | undefined;
   private adopted = false;
   private claimed = false;
   private notify: (() => void) | undefined;
@@ -741,6 +742,21 @@ class NativeDetail implements DetailActivation, DetailReceiver {
     return invoke(DETAIL_MODAL_CALL_COMMAND, { ...this.scope, token: this.token, call });
   }
 
+  /**
+   * Sends calls one after another, each once the app has taken the one before. The app refuses a
+   * `callId` that isn't above the last, and nothing promises that two invokes arrive in order. The
+   * daemon's answers aren't waited for. `wanted` is asked when its turn comes: a call whose
+   * owner went away while it waited isn't sent.
+   */
+  private inTurn(call: DetailCall & { callId: number }, wanted: () => boolean): Promise<unknown> {
+    const send = async () => (wanted() ? this.invoke(call) : undefined);
+    const sent = this.turn === undefined ? send() : this.turn.then(send);
+    const done = () => { if (this.turn === turn) this.turn = undefined; };
+    const turn: Promise<void> = sent.then(done, done);
+    this.turn = turn;
+    return sent;
+  }
+
   private call<T>(
     scope: { hostId: string; space?: string; nativeSession?: DecimalU64 },
     call: DetailCall,
@@ -793,7 +809,11 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       };
       this.pending.set(callId, { receive, reject: complete });
       signal?.addEventListener('abort', abort, { once: true });
-      void this.invoke({ ...call, callId }).then((ack) => {
+      const wanted = () => {
+        if (isLive?.() === false) abort();
+        return this.pending.has(callId);
+      };
+      void this.inTurn({ ...call, callId }, wanted).then((ack) => {
         if (!this.pending.has(callId)) return;
         request = parseDecimalU64(ack);
         const buffered = earlyError ?? early.get(request);
@@ -823,12 +843,12 @@ class NativeDetail implements DetailActivation, DetailReceiver {
     fetchKind: (hostId, hash, signal) =>
       this.call({ hostId }, { type: 'get_kind', hash }, (r) =>
         r.operation === 'get_kind' && r.hash === hash ? r.definition : undefined, signal),
-    fetchExecutionManifest: (hostId, space, panel) =>
+    fetchExecutionManifest: (hostId, space, panel, signal) =>
       this.call({ hostId, space }, { type: 'get_execution_manifest', panel }, (r) =>
-        r.operation === 'get_execution_manifest' && r.manifest.space === space && r.manifest.panel === panel ? r.manifest : undefined),
-    approvePanel: (hostId, space, panel, manifestHash) =>
+        r.operation === 'get_execution_manifest' && r.manifest.space === space && r.manifest.panel === panel ? r.manifest : undefined, signal),
+    approvePanel: (hostId, space, panel, manifestHash, signal) =>
       this.call({ hostId, space }, { type: 'approve_panel', panel, manifestHash }, (r) =>
-        r.operation === 'approve_panel' && r.panel === panel && r.manifestHash === manifestHash ? true : undefined).then(() => undefined),
+        r.operation === 'approve_panel' && r.panel === panel && r.manifestHash === manifestHash ? true : undefined, signal).then(() => undefined),
     requestPanelRefresh: ({ hostId, space, nativeSession, ...call }, signal, isLive) =>
       this.call({ hostId, space, nativeSession }, { type: 'request_panel_refresh', ...call }, (r) =>
         r.operation === 'request_panel_refresh' && r.panel === call.panel ? r.refresh : undefined, signal, isLive),

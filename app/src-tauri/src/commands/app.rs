@@ -858,7 +858,8 @@ mod tests {
         selection.as_object_mut().unwrap().remove("chosenIn");
         selection["detail"] = json!({
             "token": token, "sourcePanel":"issues", "firstResultId":"18446744073709551615",
-            "rowResultId":result, "rowIndex":999, "targetGeneration":generation, "layoutTab":"main"
+            "rowResultId":result, "rowIndex":999, "targetGeneration":generation, "layoutTab":"main",
+            "shownPanels":["issues"]
         });
         assert!(
             invoke("set_selection", selection.clone()).is_err(),
@@ -897,6 +898,10 @@ mod tests {
         assert_eq!(row.row_index, 999);
         assert_eq!(row.target_generation, Some(u64::MAX - 1));
         assert_eq!(row.layout_tab.as_deref(), Some("main"));
+        assert_eq!(
+            row.shown_panels.as_deref(),
+            Some(&["issues".to_owned()][..])
+        );
         assert_eq!(row.value.as_str(), r#"{"id":18446744073709551615}"#);
 
         let call_args = |call| {
@@ -1083,7 +1088,7 @@ mod tests {
             "hostId":host.0,"nativeSession":"1","space":"/work","mutation":"related","reason":"gesture",
             "detail":{
                 "token":token,"sourcePanel":handle,"firstResultId":result,"targetGeneration":generation,
-                "layoutTab":"lt-1","related":{"list":"record","index":31,"sourceActivation":"2"}
+                "layoutTab":"lt-1","shownPanels":["issues","detail"],"related":{"list":"record","index":31,"sourceActivation":"2"}
             }
         });
         for (field, invalid) in [
@@ -1131,7 +1136,7 @@ mod tests {
             json!({
                 "type":"select_detail_row","request":10,"space":"/work","source_panel":handle,
                 "first_result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,
-                "layout_tab":"lt-1","related":{"list":"record","index":31,"source_activation":2}
+                "layout_tab":"lt-1","shown_panels":["issues","detail"],"related":{"list":"record","index":31,"source_activation":2}
             })
         );
         app.state::<HostsService>().stop();

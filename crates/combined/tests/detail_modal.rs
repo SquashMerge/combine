@@ -6,6 +6,7 @@ mod mcp_support;
 mod panel_support;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -330,6 +331,8 @@ struct Draw {
     key: &'static str,
     /// The layout tab the window shows, as its rows name it.
     tab: Option<&'static str>,
+    /// The panels it shows, as its rows name them.
+    shown: Option<&'static [&'static str]>,
 }
 
 impl Draw {
@@ -503,6 +506,7 @@ impl Draw {
             value: values[0].clone(),
             key,
             tab: None,
+            shown: None,
         }
     }
 
@@ -524,8 +528,13 @@ impl Draw {
             self.first.target_generation,
         );
         row.layout_tab = self.tab.map(str::to_owned);
+        row.shown_panels = self.shown.map(owned);
         ClientMessage::SelectDetailRow(row)
     }
+}
+
+fn owned(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
 fn assert_inactive_tab(layout: &LayoutSnapshot, follower: &str) {
@@ -5186,6 +5195,84 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
     assert_eq!(draw.engine.runs(), slot + 3);
 }
 
+/// Sends every approval before it reads an answer, as the popup's one Approve does.
+fn approve_at_once(
+    draw: &mut Draw,
+    asked: &[(u64, &str, &str)],
+) -> BTreeMap<u64, Option<ErrorCode>> {
+    for (id, panel, hash) in asked {
+        draw.owner.send(&ClientMessage::ApprovePanel(ApprovePanel {
+            request: RequestId(*id),
+            space: draw.server.space.0.clone(),
+            panel: (*panel).to_owned(),
+            manifest_hash: (*hash).to_owned(),
+        }));
+    }
+    let mut answers = BTreeMap::new();
+    receive(&draw.owner, ANSWER_WAIT, |message| {
+        match message {
+            DaemonMessage::PanelApproved(reply) => {
+                answers.insert(reply.request.0, None);
+            }
+            DaemonMessage::Error(error) => {
+                answers.insert(error.request.unwrap().0, Some(error.code));
+            }
+            _ => {}
+        }
+        (answers.len() == asked.len()).then_some(())
+    });
+    answers
+}
+
+#[test]
+fn the_three_views_of_a_popup_are_approved_at_once_and_one_that_changed_is_refused_alone() {
+    let stale = "0".repeat(64);
+    for changed in [None, Some(1)] {
+        let mut draw = Draw::open(
+            "github",
+            "github@2/pull-requests",
+            json!({}),
+            json!({}),
+            github_ref(7),
+            true,
+        );
+        let space = draw.server.space.0.clone();
+        draw.row(3, 0);
+        assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+        let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+        let handles: Vec<_> = opened.views.iter().map(|view| view.panel.clone()).collect();
+        let hashes: Vec<_> = (10..)
+            .zip(&handles)
+            .map(|(id, panel)| manifest(&mut draw.owner, &space, panel, id).manifest_hash)
+            .collect();
+        let slot = draw.engine.runs();
+        let asked: Vec<_> = (0..3)
+            .map(|at| {
+                let hash = if changed == Some(at) {
+                    &stale
+                } else {
+                    &hashes[at]
+                };
+                (20 + at as u64, handles[at].as_str(), hash.as_str())
+            })
+            .collect();
+        let answers = approve_at_once(&mut draw, &asked);
+        for (id, answer) in answers {
+            let refused = changed.map(|at| 20 + at as u64) == Some(id);
+            assert_eq!(
+                answer,
+                refused.then_some(ErrorCode::ManifestChanged),
+                "{id}"
+            );
+        }
+        let runs = if changed.is_some() { 2 } else { 3 };
+        assert!(
+            draw.engine.wait_for_runs(slot + runs),
+            "each approved view runs"
+        );
+    }
+}
+
 /// Adds a detail panel to the tile `t-1`, in the later layout tab `lt-1`.
 fn place_in_later_tab(draw: &mut Draw, panel: &str, plugin: &str, request: u64) {
     let space = draw.server.space.0.clone();
@@ -5408,4 +5495,142 @@ fn a_row_that_names_no_tab_counts_every_tab_and_an_unknown_tab_holds_none() {
     draw.tab = Some("lt-gone");
     draw.row(4, 0);
     assert_eq!(outcome(&draw.owner, 4), DetailOutcome::Opened);
+}
+
+/// The list with a detail panel behind it in the same tile, which each window shows or not. It
+/// is a Checks panel: a Pull request detail one would share its approval, and so its runs, with the
+/// popup's first View.
+fn draw_with_a_detail_panel_behind_the_list() -> Draw {
+    let mut draw = Draw::open(
+        "github",
+        "github@2/pull-requests",
+        json!({}),
+        json!({}),
+        github_ref(7),
+        true,
+    );
+    place_detail(
+        &mut draw,
+        "detail",
+        "github@2/checks",
+        json!({}),
+        "list",
+        41,
+    );
+    assert_inactive_tab(&draw.layout, "detail");
+    draw.tab = Some("main");
+    draw
+}
+
+#[test]
+fn only_a_detail_panel_the_window_shows_takes_the_row() {
+    let mut draw = draw_with_a_detail_panel_behind_the_list();
+    for (id, tab, shown, expected) in [
+        (3, "main", &["list", "detail"][..], DetailOutcome::Pinned),
+        (4, "main", &["list"][..], DetailOutcome::Opened),
+        (5, "main", &["list", "detail"][..], DetailOutcome::Pinned),
+        (6, "main", &[][..], DetailOutcome::Opened),
+        // Named, but in no tile of the layout tab the window shows.
+        (7, "lt-1", &["list", "detail"][..], DetailOutcome::Opened),
+    ] {
+        draw.tab = Some(tab);
+        draw.shown = Some(shown);
+        draw.row(id, 0);
+        assert_eq!(outcome(&draw.owner, id), expected, "{tab} {shown:?}");
+    }
+}
+
+#[test]
+fn a_detail_panel_behind_another_tab_still_follows_the_row_the_popup_shows() {
+    let mut draw = draw_with_a_detail_panel_behind_the_list();
+    let space = draw.server.space.0.clone();
+    let shown = manifest(&mut draw.owner, &space, "detail", 50);
+    approve(&mut draw.owner, &space, "detail", shown.manifest_hash, 51);
+    let slot = draw.engine.runs();
+    draw.shown = Some(&["list"]);
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    assert!(
+        draw.engine.wait_for_runs(slot + 1),
+        "the hidden panel runs for the row"
+    );
+}
+
+#[test]
+fn a_related_link_opens_the_popup_over_a_hidden_detail_panel_and_not_over_a_shown_one() {
+    for (shown, expected) in [
+        (&["list"][..], DetailOutcome::Opened),
+        (&["list", "detail"][..], DetailOutcome::Pinned),
+    ] {
+        let mut draw = draw_with_a_detail_panel_behind_the_list();
+        draw.shown = Some(&["list"]);
+        let body = linked_record(
+            &draw.value,
+            true,
+            json!([link("pull_request", github_ref(9))]),
+            json!([]),
+        );
+        let source = publish_private_source(&mut draw, body);
+        let mut request = source.locator(&draw.server.space.0, 20, RelatedDetailList::Detail, 0);
+        request.layout_tab = Some("main".to_owned());
+        request.shown_panels = Some(owned(shown));
+        draw.owner
+            .send(&ClientMessage::SelectRelatedDetail(request));
+        assert_eq!(
+            related_receipt(&draw.owner, 20, "selected_pr", &github_ref(9)),
+            expected,
+            "{shown:?}"
+        );
+    }
+}
+
+#[test]
+fn two_windows_each_go_by_what_they_show_themselves() {
+    let mut draw = draw_with_a_detail_panel_behind_the_list();
+    let (mut other, _) = WireClient::open(&draw.server.socket);
+    watch(&mut other, &draw.server.space.0, 1);
+    source_panel(&other, |panel| panel.announcement.is_some());
+    draw.shown = Some(&["list", "detail"]);
+    let theirs = draw.row_message(3, 0, &draw.value);
+    draw.shown = Some(&["list"]);
+    draw.row(3, 0);
+    other.send(&theirs);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    assert_eq!(outcome(&other, 3), DetailOutcome::Pinned);
+    // And the other way round, with the first window's popup still open.
+    snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    other.send(&draw.row_message(4, 0, &draw.value));
+    assert_eq!(outcome(&other, 4), DetailOutcome::Opened);
+    draw.shown = Some(&["list", "detail"]);
+    draw.row(4, 0);
+    assert_eq!(outcome(&draw.owner, 4), DetailOutcome::Pinned);
+}
+
+#[test]
+fn a_popup_stays_when_a_panel_the_window_did_not_show_comes_and_ends_when_a_shown_one_follows() {
+    for (shown, stays) in [(&["list"][..], true), (&["list", "detail"][..], false)] {
+        let mut draw = draw_beside_a_later_follower();
+        draw.tab = Some("main");
+        draw.shown = Some(shown);
+        draw.row(3, 0);
+        assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+        let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+        let handle = opened.views[2].panel.clone();
+        // Approved first, as in `a_popup_stays_when_another_layout_tab_changes`.
+        let slot = approve_the_diff(&mut draw, 3, &handle);
+        place_detail(
+            &mut draw,
+            "detail",
+            "github@2/pr-detail",
+            json!({}),
+            "list",
+            41,
+        );
+        if stays {
+            page_the_diff(&mut draw, &handle, slot);
+        } else {
+            snapshot(&draw.owner, 3, |state| state.views.is_empty());
+        }
+    }
 }

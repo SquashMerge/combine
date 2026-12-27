@@ -19,6 +19,31 @@ use super::trust::ManifestRead;
 use crate::model::{EventSource, PluginPanelFile, Provenance, SpaceId};
 use crate::ports::TrustState;
 
+/// What the window a detail gesture was made in showed then. Which tab of a tile shows is each
+/// window's own, so only the gesture can say it. What it doesn't name isn't narrowed.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WindowShows {
+    layout_tab: Option<String>,
+    panels: Option<Vec<String>>,
+}
+
+impl WindowShows {
+    pub(crate) fn new(layout_tab: Option<String>, panels: Option<Vec<String>>) -> Self {
+        Self { layout_tab, panels }
+    }
+
+    /// A named tab that the layout doesn't have holds no detail panel.
+    fn has_tab(&self, tab: &str) -> bool {
+        self.layout_tab.as_deref().is_none_or(|named| tab == named)
+    }
+
+    fn has_panel(&self, panel: &str) -> bool {
+        self.panels
+            .as_ref()
+            .is_none_or(|shown| shown.iter().any(|named| named == panel))
+    }
+}
+
 /// The inclusive byte limit on one selection value's canonical JSON.
 pub const SELECTION_VALUE_MAX_BYTES: usize = 4_096;
 
@@ -532,8 +557,7 @@ impl SelectionStore {
         SelectionContext { state, last }
     }
 
-    /// Fold the named layout tab of the authoritative tree, or every tab with none named,
-    /// preferring a definite match over an indeterminate member irrespective of layout order.
+    /// Fold what the clicking window shows of the authoritative tree, preferring a definite match over an indeterminate member irrespective of layout order.
     pub(crate) fn detail_pin(
         &self,
         space: &SpaceId,
@@ -541,23 +565,23 @@ impl SelectionStore {
         layout: &crate::model::SpaceLayout,
         panels: &PanelStore,
         compatible: impl Fn(&str) -> Option<bool>,
-        layout_tab: Option<&str>,
+        window: &WindowShows,
     ) -> Option<bool> {
         use crate::model::SplitNode;
         let state = self.spaces.get(space)?;
         let mut unknown = false;
-        // A named tab that the layout doesn't have holds no detail panel.
         let mut nodes: Vec<&SplitNode> = layout
             .tabs
             .iter()
-            .filter(|tab| layout_tab.is_none_or(|named| tab.id.as_str() == named))
+            .filter(|tab| window.has_tab(tab.id.as_str()))
             .map(|tab| &tab.root)
             .collect();
         while let Some(node) = nodes.pop() {
             match node {
                 SplitNode::Split(split) => nodes.extend([split.a.as_ref(), split.b.as_ref()]),
                 SplitNode::Tile(tile) => {
-                    for panel in &tile.panels {
+                    let shown = |panel: &&crate::model::PanelId| window.has_panel(panel.as_str());
+                    for panel in tile.panels.iter().filter(shown) {
                         let (incarnation, revision) =
                             match panels.detail_membership(space, panel.as_str()) {
                                 DetailMembership::Member(incarnation, revision) => {

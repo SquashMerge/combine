@@ -705,8 +705,8 @@ describe('App layout tabs: a detail popup still pending', () => {
   }];
 
   /** A records panel in the first tab, or in the later one shown, with a row clicked and its popup not yet open. */
-  async function clickRow({ shownTab = 'main', beforeClick = async () => {}, arms = 1 }: {
-    shownTab?: string; beforeClick?: () => Promise<void>; arms?: number;
+  async function clickRow({ shownTab = 'main', tabs, activeTabs = {}, beforeClick = async () => {}, arms = 1 }: {
+    shownTab?: string; tabs?: LayoutTab[]; activeTabs?: Record<string, string>; beforeClick?: () => Promise<void>; arms?: number;
   } = {}) {
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
@@ -716,7 +716,7 @@ describe('App layout tabs: a detail popup still pending', () => {
     const owners = holdDetailActivations(panels);
     const holding = (id: string, tileId: string) => layoutTab(id, tile(tileId, id === shownTab ? ['a'] : []));
     const app = await mountApp({
-      tabs: [holding('main', 't1'), holding('lt-1', 'r1')], state: stored({ shownTab }), panels, summaries: [listPanel],
+      tabs: tabs ?? [holding('main', 't1'), holding('lt-1', 'r1')], state: stored({ shownTab, activeTabs }), panels, summaries: [listPanel],
     });
     await waitFor(() => expect(panels.resultSends).toHaveLength(1));
     const result: PanelResultContent = {
@@ -743,7 +743,18 @@ describe('App layout tabs: a detail popup still pending', () => {
 
   it('names the layout tab shown when the row was clicked', async () => {
     const { owner } = await clickRow({ shownTab: 'lt-1' });
-    expect(owner.source).toMatchObject({ sourcePanel: 'a', layoutTab: 'lt-1' });
+    expect(owner.source).toMatchObject({ sourcePanel: 'a', layoutTab: 'lt-1', shownPanels: ['a'] });
+  });
+
+  it('names the panels this window shows, whatever the layout names as active, and no terminal', async () => {
+    const { owner } = await clickRow({
+      tabs: [
+        layoutTab('main', split(tile('t1', ['a', 'p1'], 'p1'), split(tile('t2', [pin('term-1'), 'p2']), tile('t3', ['p4', 'p5']), 0.5), 0.5)),
+        layoutTab('lt-1', tile('r1', ['p3'])),
+      ],
+      activeTabs: { t1: 'a', t3: 'p5' },
+    });
+    expect(owner.source).toMatchObject({ layoutTab: 'main', shownPanels: ['a', 'p5'] });
   });
 
   it('opens when nothing is switched', async () => {
