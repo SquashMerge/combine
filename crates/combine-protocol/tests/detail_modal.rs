@@ -156,6 +156,7 @@ fn view(slot: u32) -> DetailModalView {
             failed_generation: None,
             source_approval: None,
             worktree: None,
+            topics: None,
         },
     }
 }

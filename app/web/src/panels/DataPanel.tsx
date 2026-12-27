@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent,
+  useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore,
+} from 'react';
 import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
@@ -6,6 +9,7 @@ import {
   type RelatedDetailSource, type ResultAnnouncement, type SettingsListing, type SpacePlugins, type ChangesReviews,
   PanelRequestError,
   worktreeName,
+  type ChosenIn,
 } from '../model/panels';
 import {
   BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, EVENTS_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
@@ -20,7 +24,9 @@ import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/reco
 import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
+import { eventTerminalAt, linkEventNames, moveEventName, type TerminalsHere } from '../renderers/eventNames';
 import { renderRecords } from '../renderers/lazy';
+import { waitingFor } from '../model/eventTopics';
 import { adoptInPlace, disposeInPlace } from '../renderers/inPlace';
 import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
@@ -74,6 +80,7 @@ export type DrawRecords = (
     table?: TableSession<DocumentFragment>;
     memory?: SiteAccess;
     status?: TableToolbarSlot;
+    events?: boolean;
   },
 ) => Promise<RenderOutcome>;
 
@@ -88,7 +95,7 @@ export interface ViewDrawIdentity {
 }
 
 export type ViewSelectionChange = ViewDrawIdentity & (
-  | { key: string; value: SelectionValue | null; reason: 'gesture'; applicable?: () => boolean; detail?: DetailGesture }
+  | { key: string; value: SelectionValue | null; reason: 'gesture'; applicable?: () => boolean; chosenIn?: ChosenIn; detail?: DetailGesture }
   | {
       reason: 'refresh';
       content: PanelResultContent;
@@ -140,6 +147,11 @@ export interface DataPanelProps {
   reviews?: ReviewsSource;
   /** The host's terminals, which the menu of worktrees names. */
   residents?: readonly Resident[];
+  /**
+   * The space's own terminals and the way to one, for the names in an Events panel's lines.
+   * Without it they lead nowhere.
+   */
+  terminals?: { listed: readonly { id: string }[]; instance: string | null; open: (terminal: string) => void };
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
   /** Asked for by the Review sources button of a failed panel with a source not approved. */
@@ -187,6 +199,10 @@ export interface DataPanelProps {
   now?: () => number;
   draw?: DrawRecords;
 }
+
+const NO_TERMINALS: TerminalsHere = { instance: null, ids: new Set() };
+
+const isEvents = (entry: PanelEntry): boolean => entry.kind === 'listed' && entry.summary.plugin?.reference === EVENTS_REFERENCE;
 
 const NO_RECORDS = "The host sent no records for this panel.";
 
@@ -283,6 +299,7 @@ function DataPanelInstance({
   settings = null,
   reviews,
   residents = NOBODY,
+  terminals,
   onReviewApprove,
   onReviewPrivateApprove,
   onReviewSources,
@@ -312,6 +329,12 @@ function DataPanelInstance({
   const coherentKinds = useRef(new Map<number, (kind: JsonObject | null) => void>());
   const appendedResults = useRef(new Set<string>());
   const content = useRef<HTMLDivElement>(null);
+  const listedNow = useRef(NO_TERMINALS);
+  useLayoutEffect(() => {
+    listedNow.current = terminals === undefined ? NO_TERMINALS
+      : { instance: terminals.instance, ids: new Set(terminals.listed.map(({ id }) => id)) };
+    if (content.current !== null) linkEventNames(content.current, listedNow.current);
+  }, [terminals?.listed, terminals?.instance]);
   // A log's pause outlives each drawing of it: a result that arrives while paused is held here.
   // Its `onResync` reaches `dispatch` through `resync`, which is set once `dispatch` exists.
   const resync = useRef<() => void>(() => undefined);
@@ -462,6 +485,7 @@ function DataPanelInstance({
       }
       disposeInPlace(root);
       root.replaceChildren(fragment);
+      linkEventNames(root, listedNow.current);
       for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
         const kept = scrolls.get(node.getAttribute('data-scroll-id') ?? '');
         if (kept === undefined) continue;
@@ -618,6 +642,7 @@ function DataPanelInstance({
                   ...(tables.current === null ? {} : { table: tables.current }),
                   ...(memory === undefined ? {} : { memory }),
                   ...(statusHost.current === null ? {} : { status: statusHost.current }),
+                  ...(isEvents(entryRef.current) ? { events: true } : {}),
                 });
           void drawn.then((outcome) => {
             if (current.current.plugin.rendering?.token !== effect.token &&
@@ -1219,12 +1244,12 @@ function DataPanelInstance({
             const watch = pageAttemptsRef.current;
             const pageState = current.current.plugin.pages;
             const offer = watch?.currentFirstPage();
+            const index = row === undefined ? -1 : Number(row.at.slice(1));
+            const origin = pages?.origins[index] ?? (pages === null && index >= 0 && index < shown.content.result.records.length
+              ? { firstResultId: drawn.resultId, rowResultId: drawn.resultId, rowIndex: index } : undefined);
             if (row !== undefined && watch !== undefined && offer != null && offer.resultId === drawn.resultId
               && offer.generation === drawn.announcement.generation && offer.descriptorHash === drawn.announcement.descriptorHash
               && offer.mark === 'current') {
-              const index = Number(row.at.slice(1));
-              const origin = pages?.origins[index] ?? (pages === null && index < shown.content.result.records.length
-                ? { firstResultId: drawn.resultId, rowResultId: drawn.resultId, rowIndex: index } : undefined);
               if (origin !== undefined && index >= 0 && index < (pages?.records.length ?? shown.content.result.records.length)) {
                 detail = {
                   source: { ...origin, sourcePanel: panelId,
@@ -1244,7 +1269,9 @@ function DataPanelInstance({
               }
             }
             return intake.requestSelection({ ...identity, key: setter.key, value, reason: 'gesture',
-              applicable: sessionIsLive, ...(detail === undefined ? {} : { detail }) });
+              applicable: sessionIsLive,
+              ...(origin === undefined ? {} : { chosenIn: { panel: panelId, resultId: origin.rowResultId, row: origin.rowIndex } }),
+              ...(detail === undefined ? {} : { detail }) });
           },
         } : undefined,
         setState: privateView ? undefined : (key, value, trigger) => {
@@ -1272,8 +1299,23 @@ function DataPanelInstance({
   }
   const shownActions = viewActions;
   // An empty log says nothing by itself, and an Events panel starts as one.
-  const noEvents = view.content && drawn?.announcement.records === 0 && entry.kind === 'listed'
-    && entry.summary.plugin?.reference === EVENTS_REFERENCE;
+  const noEvents = view.content && drawn?.announcement.records === 0 && isEvents(entry);
+  const toTerminal = (event: ReactMouseEvent | ReactKeyboardEvent): void => {
+    const terminal = eventTerminalAt(event.target, listedNow.current);
+    if (terminal === null || terminals === undefined) return;
+    event.preventDefault();
+    // Else the tile takes the press as one for itself, after the terminal's tile got the focus.
+    event.stopPropagation();
+    if (event.detail > 1) return;
+    terminals.open(terminal);
+  };
+  const onNameKey = (event: ReactKeyboardEvent): void => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (event.key === 'Enter') {
+      if (!event.repeat) toTerminal(event);
+    } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && content.current !== null
+      && moveEventName(content.current, event.key === 'ArrowUp' ? -1 : 1)) event.preventDefault();
+  };
   const rendering = state.plugin.rendering;
   // Child readiness runs before our layout sync. Do not commit a candidate for the previous
   // announcement or session, even if its last asset settled in this very render.
@@ -1429,7 +1471,7 @@ function DataPanelInstance({
         </p>
       ))}
       {noEvents && (
-        <p className="data-panel-status">Nothing yet. The events chosen for this panel appear here as they happen.</p>
+        <p className="data-panel-status">{waitingFor(entry.kind === 'listed' ? entry.summary.plugin?.topics : undefined)}</p>
       )}
       {view.content && !view.greyed && relatedProblem?.isLive() === true && (
         <p className="data-panel-status" role="status" data-testid="related-ref-refusal">
@@ -1462,6 +1504,11 @@ function DataPanelInstance({
       <div
         className={shown == null ? 'data-panel-content' : undefined}
         ref={content}
+        onClick={toTerminal}
+        onKeyDown={onNameKey}
+        onFocus={(event) => {
+          if (eventTerminalAt(event.target, listedNow.current) !== null) linkEventNames(event.currentTarget, listedNow.current);
+        }}
         hidden={shown != null || !view.content}
         data-greyed={shown == null && view.greyed ? 'true' : undefined}
       />

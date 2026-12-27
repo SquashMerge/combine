@@ -4185,6 +4185,7 @@ fn s2_refreshed_cause_survives_merge_retry_and_eviction() {
                     count: 0,
                     as_of: "1970-01-01T00:00:00Z",
                     refs: &[],
+                    titles: &[],
                 },
                 at(s.rig.now),
                 Some(&parent),
@@ -8025,7 +8026,7 @@ fn a_matching_event_orders_a_projection_without_queue_or_permits() {
 }
 
 #[test]
-fn events_while_a_projection_is_in_flight_are_dropped() {
+fn events_while_a_projection_is_in_flight_are_shown_by_one_more_after_it() {
     let mut rig = Rig::new(spec());
     let a = rig.open("/work/a");
     events_panel(&mut rig, &a, "terminal.*", NONE);
@@ -8038,17 +8039,50 @@ fn events_while_a_projection_is_in_flight_are_dropped() {
     assert!(rig.projects.is_empty());
     assert_eq!(dropped(&rig, &a, "e"), 2);
     assert_eq!(generation(&rig, &a, "e"), before, "a drop bumps nothing");
+    // However long it takes, the one in flight isn't overtaken.
+    rig.now = 60_000;
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(rig.now);
+    assert!(rig.projects.is_empty());
     rig.project(&first);
-    assert!(rig.projects.is_empty(), "a drop orders nothing later");
-    assert_eq!(
-        rig.sched.last_good(&a, "e").unwrap().records,
-        Some(2),
-        "the lines read the ring as it is when they are made"
-    );
-    rig.now = 6_000;
+    assert!(rig.sched.last_good(&a, "e").is_some(), "its result is kept");
+    rig.tick(rig.now);
+    let more = rig.take_projects();
+    assert_eq!(more.len(), 1, "one for both");
+    assert_eq!(dropped(&rig, &a, "e"), 0);
+    rig.project(&more[0]);
+    assert_eq!(rig.sched.last_good(&a, "e").unwrap().records, Some(2));
+    assert_eq!(rig.sched.next_deadline(), None, "nothing is left out");
+    rig.now += 1;
     rig.finished(&a);
     rig.pull();
     assert_eq!(rig.take_projects().len(), 1);
+}
+
+#[test]
+fn a_flood_of_events_orders_one_follow_up_a_gap() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "agent/build", NONE);
+    let first = rig.take_projects().remove(0);
+    rig.project(&first);
+    let start = 10_000;
+    let mut orders = 0;
+    for at in (start..start + 5 * EVENT_RUN_GAP_MS).step_by(100) {
+        rig.now = at;
+        rig.emit(&a, "agent/build", r#"{"n":1}"#);
+        rig.pull();
+        rig.tick(rig.now);
+        for order in rig.take_projects() {
+            orders += 1;
+            rig.project(&order);
+        }
+    }
+    assert_eq!(orders, 5);
+    rig.now = start + 5 * EVENT_RUN_GAP_MS;
+    rig.tick(rig.now);
+    assert_eq!(rig.take_projects().len(), 1, "and one for the last");
+    assert_eq!(rig.sched.next_deadline(), None);
 }
 
 #[test]
@@ -8115,7 +8149,7 @@ fn refresh_while_in_flight_orders_exactly_one_more() {
 }
 
 #[test]
-fn agent_events_in_the_gap_after_a_projection_are_dropped() {
+fn agent_events_in_the_gap_after_a_projection_wait_for_its_end() {
     let mut rig = Rig::new(spec());
     let a = rig.open("/work/a");
     events_panel(&mut rig, &a, "agent/build terminal.*", NONE);
@@ -8141,6 +8175,33 @@ fn agent_events_in_the_gap_after_a_projection_are_dropped() {
         1,
         "a backend event ignores the gap"
     );
+    assert_eq!(dropped(&rig, &a, "e"), 0, "it shows the agent's too");
+}
+
+#[test]
+fn a_projection_asked_for_shows_the_dropped_events_and_none_follows() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "agent/build", NONE);
+    let first = rig.take_projects().remove(0);
+    rig.project(&first);
+    for at in [10_000, 10_500] {
+        rig.now = at;
+        rig.emit(&a, "agent/build", r#"{"n":1}"#);
+        rig.pull();
+        for order in rig.take_projects() {
+            rig.project(&order);
+        }
+    }
+    assert_eq!(
+        rig.sched.next_deadline(),
+        Some(Millis(10_000 + EVENT_RUN_GAP_MS))
+    );
+    rig.refresh(&a, "e").unwrap();
+    let order = rig.take_projects().remove(0);
+    rig.project(&order);
+    assert_eq!(rig.sched.last_good(&a, "e").unwrap().records, Some(2));
+    assert_eq!(rig.sched.next_deadline(), None);
 }
 
 #[test]

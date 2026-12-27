@@ -115,10 +115,37 @@ pub struct RefreshedEvent<'a> {
     pub count: usize,
     pub as_of: &'a str,
     pub refs: &'a [serde_json::Value],
+    /// The titles of the first [`RefreshedEvent::TITLES_MAX`] records, for the event's line.
+    pub titles: &'a [String],
 }
 
 impl RefreshedEvent<'_> {
     pub const REFS_MAX: usize = 20;
+    pub const TITLES_MAX: usize = 3;
+}
+
+/// What an event's line in an Events panel says that its payload doesn't, as it was when the
+/// event was appended. It never leaves the daemon but in such a line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventAbout {
+    /// The name of the terminal the event is about, or whose agent sent it.
+    pub name: Option<String>,
+    /// The titles of the payload's first issues or pull requests, in its order; empty text for
+    /// one that isn't known.
+    pub titles: Vec<String>,
+}
+
+/// The most characters kept of an issue's or a pull request's title for a line.
+pub const EVENT_TITLE_CHARS: usize = 120;
+
+/// The start of a title, as an event keeps it.
+pub fn event_title(title: &str) -> String {
+    if title.chars().nth(EVENT_TITLE_CHARS).is_none() {
+        return title.to_owned();
+    }
+    let mut cut: String = title.chars().take(EVENT_TITLE_CHARS - 1).collect();
+    cut.push('\u{2026}');
+    cut
 }
 
 /// Why a refreshed event could not be prepared. Only the hop limit permits publication
@@ -153,6 +180,8 @@ pub struct BusEvent {
     /// The program last seen in the terminal the daemon's news is about, which outlives the
     /// terminal's status. Never part of the envelope.
     pub program: Option<String>,
+    /// What its line in an Events panel adds to the payload. Never part of the envelope.
+    pub about: EventAbout,
 }
 
 fn quoted(text: &str) -> String {

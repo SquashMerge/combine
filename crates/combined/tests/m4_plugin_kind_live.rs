@@ -367,6 +367,7 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
         value: SelectionJson::new(page["records"][0]["id"].to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     // The follower's new draw can arrive before or after the reply.
     let mut applied = None;

@@ -20,6 +20,7 @@ fn event(topic: &str, source: EventSource, payload: &str, time_ms: u64) -> BusEv
         schema_digest: None,
         emitter: None,
         program: None,
+        about: Default::default(),
     }
 }
 

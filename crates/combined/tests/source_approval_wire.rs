@@ -818,6 +818,7 @@ fn a_tile_that_follows_the_selection_names_its_plugin() {
         value: SelectionJson::new(issue_ref().to_string()).unwrap(),
         reason: SelectionReason::Gesture,
         expected: None,
+        chosen_in: None,
     }));
     let panel = rig.failed("detail");
     assert_eq!(link_of(&panel), host_jira(), "{:?}", panel.error);

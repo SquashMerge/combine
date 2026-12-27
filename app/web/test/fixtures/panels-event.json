@@ -213,7 +213,8 @@
             "refresh": null,
             "manifestHash": null,
             "announcement": null,
-            "sourceApproval": {"name": "gh", "scope": {"type": "project", "path": "/work"}}
+            "sourceApproval": {"name": "gh", "scope": {"type": "project", "path": "/work"}},
+            "topics": "agent.status agent/*"
           }
         },
         {

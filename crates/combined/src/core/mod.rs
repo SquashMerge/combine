@@ -85,8 +85,8 @@ pub use event_delivery::{
     SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
 };
 pub use event_projection::{
-    parse_topics_param, projection_line, render, select, Projection, ProjectionInput,
-    ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES,
+    parse_topics_param, projection_line, render, select, LineParts, Projection, ProjectionInput,
+    ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES, PAYLOAD_PIECE_CHARS,
 };
 pub use event_reads::{
     check_agent_patterns, AgentPatternRefusal, EventFilter, EventPoll, EventType, AGENT_EVENTS_TYPE,
@@ -214,9 +214,9 @@ pub use scheduler::{
     AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ChangesOrder, ChangesSummary,
     ClientView, CreateRefusal, ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus,
     LastRun, ManifestRefusal, ManifestView, PageRefusal, PageRunState, PanelAnnouncement,
-    PluginPanelStatus, Priority, ProjectOrder, PublicationContext, RefreshRefusal, Refreshed,
-    ResultKind, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
-    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    PluginPanelStatus, Priority, ProjectOrder, PublicationContext, RefDigest, RefreshRefusal,
+    Refreshed, ResultKind, ResultRefusal, RowTitles, RunDone, RunOrder, RunOutcome, RunStatus,
+    RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
     SchedulerTiming, SelectedPanelStatus, SelectedStatusRefusal, SelectionReadRefusal,
     SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
     ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,

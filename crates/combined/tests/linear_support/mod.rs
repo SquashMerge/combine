@@ -542,6 +542,7 @@ impl Rig {
             value: selection_json(value),
             reason,
             expected: expected.map(selection_json),
+            chosen_in: None,
         }));
         let DaemonMessage::SelectionSet(reply) = self.answer(request) else {
             panic!("selection {reason:?} was not answered");

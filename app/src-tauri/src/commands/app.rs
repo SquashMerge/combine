@@ -798,6 +798,8 @@ mod tests {
         let result = "9007199254740993";
         let generation = "18446744073709551614";
         let mut selection = contract["setSelectionInvoke"]["args"].clone();
+        // The row itself says where it was chosen.
+        selection.as_object_mut().unwrap().remove("chosenIn");
         selection["detail"] = json!({
             "token": token, "sourcePanel":"issues", "firstResultId":"18446744073709551615",
             "rowResultId":result, "rowIndex":999, "targetGeneration":generation, "layoutTab":"main"
@@ -873,6 +875,7 @@ mod tests {
                             scope: PluginHome::Host {},
                         })),
                         worktree: None,
+                        topics: None,
                     },
                 }],
             })
@@ -1163,6 +1166,12 @@ mod tests {
                 assert_eq!(selection.value.as_str(), r#"{"id":18446744073709551615}"#);
                 assert_eq!(selection.reason, combine_protocol::SelectionReason::Gesture);
                 assert_eq!(selection.expected, None);
+                let chosen = combine_protocol::ChosenIn {
+                    panel: "issues".to_string(),
+                    result_id: u64::MAX,
+                    row: 999,
+                };
+                assert_eq!(selection.chosen_in, Some(chosen));
             }
             other => panic!("expected selection, got {other:?}"),
         }

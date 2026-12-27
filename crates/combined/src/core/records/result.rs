@@ -19,10 +19,10 @@ use crate::core::canonical::canonical_json;
 use crate::core::kinds::{Kind, KindRecord};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::core::scheduler::{
-    RefDigest, RunOutcome, ScheduledResult, ScheduledValidation, ValidatedRefresh,
+    RefDigest, RowTitles, RunOutcome, ScheduledResult, ScheduledValidation, ValidatedRefresh,
     ValidatedScheduledCompletion,
 };
-use crate::model::{json_len, RefreshedEvent, RefreshedTopic};
+use crate::model::{event_title, json_len, RefreshedEvent, RefreshedTopic};
 use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode, Trace, LINES_RECORDS_MAX, NOT_APPROVED};
 
 pub const RESULT_MAX_BYTES: usize = 983_040;
@@ -251,6 +251,7 @@ pub struct PreparedScheduledResult {
     refreshed: Option<ValidatedRefresh>,
     page: Option<ResultPage>,
     row_refs: Option<Arc<[RefDigest]>>,
+    row_titles: Option<Arc<RowTitles>>,
 }
 
 impl PreparedScheduledResult {
@@ -263,7 +264,7 @@ impl PreparedScheduledResult {
         self.validation
             .seal(self.result, self.refreshed)
             .with_page(self.page)
-            .with_row_refs(self.row_refs)
+            .with_row_refs(self.row_refs, self.row_titles)
     }
 }
 
@@ -372,7 +373,21 @@ impl ScheduledValidation {
                     })
                     .collect()
             });
+        let title_of = |record: &Value| {
+            let title = record.get("title").and_then(Value::as_str);
+            event_title(title.unwrap_or_default())
+        };
+        let row_titles = row_refs.as_ref().map(|refs: &Arc<[RefDigest]>| {
+            let titles = valid.records.iter().map(title_of);
+            Arc::new(RowTitles::new(refs.iter().copied().zip(titles)))
+        });
         let refreshed = topic.map(|topic| ValidatedRefresh {
+            titles: valid
+                .records
+                .iter()
+                .take(RefreshedEvent::TITLES_MAX)
+                .map(title_of)
+                .collect(),
             topic,
             as_of: valid.as_of,
             refs: valid
@@ -401,6 +416,7 @@ impl ScheduledValidation {
             refreshed,
             page,
             row_refs,
+            row_titles,
         })
     }
 }

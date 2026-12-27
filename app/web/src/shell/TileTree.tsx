@@ -145,6 +145,8 @@ interface TileTreeProps {
   /** What a Local changes panel's Reviews is made of. */
   reviews?: DataPanelProps['reviews'];
   residents?: DataPanelProps['residents'];
+  /** Goes to a terminal of the space that a line of an Events panel names. */
+  onOpenTerminal?: (terminal: TermId, panel: string) => void;
   /** The request threads of the space's panels, drawn under each. */
   threads?: ShellThreads | undefined;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
@@ -393,6 +395,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     settings,
     reviews,
     residents,
+    onOpenTerminal,
     threads,
     onCloseTab,
     onPinPanel,
@@ -663,6 +666,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...(settings === undefined ? {} : { settings })}
                 {...(reviews === undefined ? {} : { reviews })}
                 {...(residents === undefined ? {} : { residents })}
+                {...(onOpenTerminal === undefined || terminalTabs === null ? {} : { terminals: { listed: terminalTabs.spaceTerminals, instance: terminalTabs.backend?.instance ?? null, open: (id: string) => onOpenTerminal(id as TermId, active) } })}
                 {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}

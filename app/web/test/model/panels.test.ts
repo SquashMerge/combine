@@ -107,6 +107,7 @@ describe('parsePanelsChanged', () => {
       announcement: null,
       selectionEmpty: false,
       sourceApproval: { name: 'gh', scope: { type: 'project', path: '/work' } },
+      topics: 'agent.status agent/*',
     });
     expect(retained?.plugin).toMatchObject({
       selectionEmpty: false,

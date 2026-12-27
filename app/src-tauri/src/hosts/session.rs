@@ -916,6 +916,7 @@ mod tests {
                 .unwrap(),
             reason: combine_protocol::SelectionReason::Restore,
             expected: None,
+            chosen_in: None,
         }
     }
 
@@ -1677,6 +1678,7 @@ mod tests {
                     failed_generation: None,
                     source_approval: None,
                     worktree: None,
+                    topics: None,
                 },
             }],
         })

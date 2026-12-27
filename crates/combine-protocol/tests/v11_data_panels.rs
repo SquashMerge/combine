@@ -53,6 +53,7 @@ fn plugin_entry() -> PanelSummary {
             failed_generation: None,
             source_approval: None,
             worktree: None,
+            topics: None,
         }),
         file: None,
     }

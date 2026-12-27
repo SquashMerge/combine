@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BUILT_IN_EVENT_TOPICS, EVENT_CHOICES, EVENT_PATTERNS_MAX, EVENT_PATTERN_MAX, defaultEventChoices, eventTopics,
-  isEventPattern,
+  isEventPattern, waitingFor,
 } from '../../src/model/eventTopics';
 
 /** The daemon's `events_type_listing` test holds this file to its own list and check. */
@@ -76,6 +76,32 @@ describe('event topics', () => {
     });
     // Pair by pair it was over 9 million.
     expect(made).toBeLessThan(count * 20);
+  });
+
+  it('says_what_an_empty_panel_waits_for_in_the_forms_words', () => {
+    const nothing = 'Nothing yet. The events chosen for this panel appear here as they happen.';
+    for (const [topics, text] of [
+      [undefined, nothing],
+      ['', nothing],
+      ['agent.status agent.turn', "Waiting for agents' status and turns."],
+      ['agent.*', "Waiting for agents' status and turns."],
+      ['agent.status agent.turn agent/*', "Waiting for agents' status and turns, and messages between agents."],
+      ['agent/* terminal.*', 'Waiting for messages between agents and terminals.'],
+      ['panel.* layout.* plugin/*', "Waiting for panels, layout changes, and plugins' events."],
+      ['issue.* pull_request.*', 'Waiting for issues and pull requests.'],
+      // Part of a choice is named, not taken for the whole of it.
+      ['agent.status', 'Waiting for agent.status.'],
+      ['issue.*', 'Waiting for issue.*.'],
+      ['agent/* agent/build.*', 'Waiting for messages between agents.'],
+      ['agent/build.* plugin/gh/merged', 'Waiting for agent/build.* and plugin/gh/merged.'],
+      ['terminal.* agent/a agent/b agent/c agent/d', 'Waiting for terminals, agent/a, agent/b, agent/c, and agent/d.'],
+      ['agent/a agent/b agent/c agent/d agent/e', 'Waiting for agent/a, agent/b, agent/c, and 2 more.'],
+    ] as const) expect(waitingFor(topics)).toBe(text);
+    // Each box of the form gives its own words back.
+    for (const { id, label } of EVENT_CHOICES) {
+      const made = topicsOf([id]) as { topics: string };
+      expect(waitingFor(made.topics)).toBe(`Waiting for ${label.charAt(0).toLowerCase()}${label.slice(1)}.`);
+    }
   });
 
   it('says_when_nothing_is_chosen', () => {

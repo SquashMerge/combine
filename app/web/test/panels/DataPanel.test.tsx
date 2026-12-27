@@ -9,6 +9,7 @@ import { createPageAttempts } from '../../src/panels/laterPages';
 import type { SelectionIntakeResult } from '../../src/panels/viewActionDispatcher';
 import * as viewClock from '../../src/panels/viewClock';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { eventRecord } from '../support/eventLines';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { PanelRequestError } from '../../src/model/panels';
 import type { DecimalU64 } from '../../src/model/ids';
@@ -181,6 +182,8 @@ function mount(entry: PanelEntry, overrides: Partial<DataPanelProps> = {}) {
   return {
     port,
     rerender: (next: PanelEntry) => view.rerender(<DataPanel {...props(next)} />),
+    /** The same panel with other props. */
+    again: (more: Partial<DataPanelProps>) => view.rerender(<DataPanel {...props(entry)} {...more} />),
     section: () => view.container.querySelector('section.data-panel') as HTMLElement,
   };
 }
@@ -209,6 +212,116 @@ describe('DataPanel', () => {
     expect(port.sends).toHaveLength(0);
   });
 
+  describe('a name in an events panel', () => {
+    const EVENTS = { plugin: { reference: 'combine@1/events' } };
+    const content = (id: string, terminals: string[]): PanelResultContent => ({
+      ...resultContent(id),
+      result: parseResult({ type: 'combine/log@1', records: terminals.map((terminal, i) => eventRecord('agent.status', `${terminal}-name: idle`, {
+        at: `2026-12-26T10:15:0${i}.000Z`, terminal, name: `${terminal}-name`, state: 'idle', quote: 'hello',
+      })) })!,
+    });
+    const open = vi.fn();
+    const listing = (...ids: string[]) => ({ listed: ids.map((id) => ({ id })), instance: 'core-a' as string | null, open });
+    const names = () => [...document.querySelectorAll<HTMLElement>('.records-event-name')];
+    const links = () => names().filter((name) => name.getAttribute('role') === 'link').map((name) => name.textContent);
+    const stops = () => names().filter((name) => name.tabIndex === 0 && name.hasAttribute('tabindex')).map((name) => name.textContent);
+    const drawn = async (terminals: string[], props: Partial<DataPanelProps>) => {
+      open.mockReset();
+      const mounted = mount(pluginEntry('5', EVENTS), props);
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      act(() => mounted.port.resultSends[0]?.resolve(content('5', terminals)));
+      await waitFor(() => expect(names()).toHaveLength(terminals.length));
+      return mounted;
+    };
+
+    it('leads_to_its_terminal_on_a_press_and_only_while_the_space_lists_it', async () => {
+      const { again, section } = await drawn(['a', 'gone', 'b'], { terminals: listing('a', 'b') });
+      expect(links()).toEqual(['a-name', 'b-name']);
+      expect(document.activeElement).toBe(document.body);
+      fireEvent.click(names()[1]!);
+      fireEvent.click(section().querySelector('q')!);
+      fireEvent.click(section().querySelector('.records-event-state')!);
+      expect(open).not.toHaveBeenCalled();
+      fireEvent.click(names()[0]!);
+      // The second half of a double click selects the word, and opens nothing again.
+      fireEvent.click(names()[0]!, { detail: 2 });
+      expect(open.mock.calls).toEqual([['a']]);
+      fireEvent.keyDown(names()[2]!, { key: 'Enter' });
+      fireEvent.keyDown(names()[2]!, { key: 'Enter', repeat: true });
+      fireEvent.keyDown(names()[2]!, { key: 'Enter', metaKey: true });
+      expect(open.mock.calls).toEqual([['a'], ['b']]);
+
+      // The lines stay, and a terminal that went or came back is told without a new drawing.
+      const line = names()[0];
+      again({ terminals: listing('gone') });
+      expect(names()[0]).toBe(line);
+      expect(links()).toEqual(['gone-name']);
+      fireEvent.click(names()[0]!);
+      expect(open).toHaveBeenCalledTimes(2);
+    });
+
+    it('leads_nowhere_once_the_backend_is_another_or_when_the_line_does_not_say_which', async () => {
+      const { again } = await drawn(['a'], { terminals: listing('a') });
+      const line = names()[0]!;
+      act(() => line.focus());
+      for (const instance of ['core-b', null]) {
+        again({ terminals: { ...listing('a'), instance } });
+        expect(names()[0]).toBe(line);
+        expect(links()).toEqual([]);
+        fireEvent.click(line);
+        fireEvent.keyDown(line, { key: 'Enter' });
+        fireEvent.focus(line);
+        expect(links()).toEqual([]);
+      }
+      expect(open).not.toHaveBeenCalled();
+      again({ terminals: listing('a') });
+      expect(links()).toEqual(['a-name']);
+      line.removeAttribute('data-event-instance');
+      fireEvent.click(line);
+      expect(open).not.toHaveBeenCalled();
+    });
+
+    it('leads_nowhere_where_there_are_no_terminals_to_go_to', async () => {
+      await drawn(['a'], {});
+      expect(links()).toEqual([]);
+      fireEvent.click(names()[0]!);
+      expect(open).not.toHaveBeenCalled();
+    });
+
+    it('is_one_stop_of_the_tab_key_and_the_arrows_go_from_one_to_the_next', async () => {
+      const { port, rerender } = await drawn(['a', 'gone', 'b', 'c'], { terminals: listing('a', 'b', 'c') });
+      expect(stops()).toEqual(['c-name']);
+      act(() => names()[3]!.focus());
+      const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+      press('ArrowUp');
+      press('ArrowUp');
+      expect(document.activeElement).toBe(names()[0]);
+      expect(stops()).toEqual(['a-name']);
+      press('ArrowUp');
+      expect(document.activeElement).toBe(names()[0]);
+      press('ArrowDown');
+      expect(document.activeElement).toBe(names()[2]);
+      expect(open).not.toHaveBeenCalled();
+
+      // A newer result keeps the focus on the same line, and never takes it.
+      act(() => document.querySelector<HTMLElement>('.records-log-pause[data-paused]')?.click());
+      act(() => names()[2]!.focus());
+      rerender(pluginEntry('6', EVENTS));
+      await waitFor(() => expect(port.resultSends).toHaveLength(2));
+      act(() => port.resultSends[1]?.resolve(content('6', ['a', 'gone', 'b', 'c', 'a'])));
+      await waitFor(() => expect(names()).toHaveLength(5));
+      expect(document.activeElement).toBe(names()[2]);
+      expect(stops()).toEqual(['b-name']);
+      act(() => names()[2]!.blur());
+      rerender(pluginEntry('7', EVENTS));
+      await waitFor(() => expect(port.resultSends).toHaveLength(3));
+      act(() => port.resultSends[2]?.resolve(content('7', ['a', 'b'])));
+      await waitFor(() => expect(names()).toHaveLength(2));
+      expect(document.activeElement).toBe(document.body);
+      expect(stops()).toEqual(['b-name']);
+    });
+  });
+
   it('an_events_panel_with_no_events_says_what_it_waits_for_until_one_comes', async () => {
     const events = (id: string, records: number, reference = 'combine@1/events') =>
       pluginEntry(id, { plugin: { reference }, announce: { records } });
@@ -218,6 +331,8 @@ describe('DataPanel', () => {
     act(() => port.resultSends[0]?.resolve(resultContent('5', 0)));
     await waitFor(() => expect(section().textContent)
       .toContain('Nothing yet. The events chosen for this panel appear here as they happen.'));
+    rerender(pluginEntry('5', { plugin: { reference: 'combine@1/events', topics: 'agent.status agent.turn agent/*' }, announce: { records: 0 } }));
+    expect(section().textContent).toContain("Waiting for agents' status and turns, and messages between agents.");
     rerender(events('6', 1));
     await waitFor(() => expect(port.resultSends).toHaveLength(2));
     act(() => port.resultSends[1]?.resolve(resultContent('6', 1)));

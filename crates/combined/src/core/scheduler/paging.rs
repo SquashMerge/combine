@@ -58,6 +58,7 @@ impl StagedRun {
     fn new(slot: RunSlot, completion: ValidatedScheduledCompletion) -> StagedRun {
         let mut good = last_good(&slot.ran(), &completion.result, Millis(0));
         good.row_refs.clone_from(&completion.row_refs);
+        good.row_titles.clone_from(&completion.row_titles);
         attach_changes(&mut good, completion.changes.clone());
         let (space, panel) = &slot.key.panel;
         let input = slot.effective_input.as_deref().unwrap_or_default();
@@ -660,6 +661,7 @@ impl Scheduler {
     ) -> bool {
         let mut good = last_good(&slot.ran(), &completion.result, now);
         good.row_refs = completion.row_refs.clone();
+        good.row_titles = completion.row_titles.clone();
         attach_changes(&mut good, completion.changes.clone());
         self.publish_validated(
             slot,

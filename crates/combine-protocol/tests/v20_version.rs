@@ -111,6 +111,7 @@ fn set_selection_round_trips_reasons_and_exact_json_values() {
                 value: SelectionJson::new(value.into()).unwrap(),
                 reason,
                 expected: expected.map(|v| SelectionJson::new(v.into()).unwrap()),
+                chosen_in: None,
             })
         );
         assert_eq!(message.encode().unwrap(), control_frame(&json));

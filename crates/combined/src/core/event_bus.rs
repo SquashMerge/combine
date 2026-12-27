@@ -17,8 +17,8 @@ use super::records::parse_rfc3339_ms;
 use super::terminal_list::agent_info;
 use crate::model::{
     parse_strict, valid_plugin_name, AgentSession, AgentState, AgentStatus, BusEvent, ContentHash,
-    EventCause, EventCursor, EventSource, Millis, Provenance, RefreshAppendRefusal, RefreshedEvent,
-    SpaceId,
+    EventAbout, EventCause, EventCursor, EventSource, Millis, Provenance, RefreshAppendRefusal,
+    RefreshedEvent, SpaceId,
 };
 
 /// The most bytes of a topic name.
@@ -620,6 +620,19 @@ impl BuiltIn {
         }
     }
 
+    /// The terminal the event is about.
+    fn terminal(&self) -> Option<&TermId> {
+        match self {
+            BuiltIn::AgentStatusChanged(change) => Some(&change.terminal),
+            BuiltIn::AgentTurn { terminal, .. }
+            | BuiltIn::TerminalCreated { terminal, .. }
+            | BuiltIn::TerminalFinished { terminal, .. }
+            | BuiltIn::TerminalLost { terminal }
+            | BuiltIn::TerminalRestarted { terminal } => Some(terminal),
+            _ => None,
+        }
+    }
+
     /// The payload's JSON text, its fields in the catalogue's order.
     pub fn payload_text(&self) -> String {
         match self {
@@ -769,6 +782,9 @@ struct NewEvent {
     cause: Option<EventCause>,
     payload: String,
     schema_digest: Option<ContentHash>,
+    /// The terminal its line in an Events panel names.
+    terminal: Option<TermId>,
+    titles: Vec<String>,
 }
 
 impl From<&BuiltIn> for NewEvent {
@@ -780,6 +796,8 @@ impl From<&BuiltIn> for NewEvent {
             cause: None,
             payload: event.payload_text(),
             schema_digest: None,
+            terminal: event.terminal().cloned(),
+            titles: Vec::new(),
         }
     }
 }
@@ -912,6 +930,10 @@ pub struct EventBus {
     /// The program of each terminal's last status that named one. It outlives a cleared status
     /// and a move to another space, and goes with the terminal.
     programs: BTreeMap<String, String>,
+    /// Each terminal's name as the rail shows it, until the terminal is lost.
+    names: BTreeMap<String, String>,
+    /// The backend instance every terminal here is of.
+    instance: Option<String>,
 }
 
 impl EventBus {
@@ -924,7 +946,25 @@ impl EventBus {
             order: 0,
             layout_seen: BTreeMap::new(),
             programs: BTreeMap::new(),
+            names: BTreeMap::new(),
+            instance: None,
         }
+    }
+
+    /// Notes the backend instance, which is one for as long as the daemon runs.
+    pub fn set_instance(&mut self, instance: Option<String>) {
+        self.instance = instance;
+    }
+
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+
+    /// Takes the terminals' names, which the events appended from now on keep. One that isn't
+    /// among them keeps its last, so an event of its end still has it.
+    pub fn name_terminals(&mut self, names: impl IntoIterator<Item = (TermId, String)>) {
+        self.names
+            .extend(names.into_iter().map(|(terminal, name)| (terminal.0, name)));
     }
 
     pub fn host(&self) -> &HostId {
@@ -981,6 +1021,7 @@ impl EventBus {
                     bus.status.remove(&terminal.0);
                 }
                 self.programs.remove(&terminal.0);
+                self.names.remove(&terminal.0);
             }
             other => {
                 self.append_built_in(&space, &other, at, ids);
@@ -989,10 +1030,12 @@ impl EventBus {
     }
 
     /// S1 supplies the classification and affected holder. Like other built-ins, selected
-    /// events bypass rate limits and drop an exhausted append without coalescing.
+    /// events bypass rate limits and drop an exhausted append without coalescing. `title` is that
+    /// of what was selected, when a result holds it.
     pub fn publish_selected(
         &mut self,
         event: super::selection::SelectedEvent,
+        title: Option<String>,
         at: AppendTime,
         ids: &mut dyn IdSource,
     ) {
@@ -1006,6 +1049,8 @@ impl EventBus {
                 cause: None,
                 payload,
                 schema_digest: None,
+                terminal: None,
+                titles: title.into_iter().collect(),
             },
             at,
             |_| Ok(ids.take_id()),
@@ -1058,11 +1103,15 @@ impl EventBus {
         let CallSource { terminal, session } = source;
         let append = self.prepare_external(space, at, ids, || NewEvent {
             topic: topic.to_owned(),
-            source: EventSource::Agent { terminal },
+            source: EventSource::Agent {
+                terminal: terminal.clone(),
+            },
             provenance: Provenance::Agent,
             cause: None,
             payload: payload.to_owned(),
             schema_digest: None,
+            terminal,
+            titles: Vec::new(),
         })?;
         Ok(append.with_session(session).commit())
     }
@@ -1091,6 +1140,11 @@ impl EventBus {
     ) -> Result<PreparedAppend<'_>, EmitRefusal> {
         self.prepare_external(space, at, ids, || NewEvent {
             topic: event.declaration.topic.clone(),
+            terminal: match &attribution.source {
+                EventSource::Agent { terminal } => terminal.clone(),
+                _ => None,
+            },
+            titles: Vec::new(),
             source: attribution.source,
             provenance: attribution.provenance,
             cause: attribution.cause,
@@ -1137,6 +1191,7 @@ impl EventBus {
             })
             .transpose()?;
         let topic = input.topic.name().to_owned();
+        let titles = input.titles.to_vec();
         let payload = refreshed_payload(input)?;
         self.prepare_append(
             space,
@@ -1147,6 +1202,8 @@ impl EventBus {
                 cause,
                 payload,
                 schema_digest: None,
+                terminal: None,
+                titles,
             },
             at,
             |bus| {
@@ -1403,6 +1460,10 @@ impl EventBus {
             Some(epoch) => epoch,
             None => missing_epoch(self)?,
         };
+        let name = event.terminal.as_ref().map(|terminal| {
+            let name = self.names.get(&terminal.0);
+            name.unwrap_or(&terminal.0).clone()
+        });
         Ok(PreparedAppend {
             owner: self,
             space: space.clone(),
@@ -1424,6 +1485,10 @@ impl EventBus {
                 schema_digest: event.schema_digest,
                 emitter: None,
                 program: None,
+                about: EventAbout {
+                    name,
+                    titles: event.titles,
+                },
             },
         })
     }
@@ -1610,6 +1675,8 @@ impl EventBus {
                 status: status.as_ref().map(agent_info),
             }),
             schema_digest: None,
+            terminal: Some(terminal.clone()),
+            titles: Vec::new(),
         };
         let Ok(mut append) = self.prepare_append(space, event, at, |_| {
             Err(RefreshAppendRefusal::EpochUnavailable)

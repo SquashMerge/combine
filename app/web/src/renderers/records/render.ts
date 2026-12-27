@@ -15,7 +15,7 @@ import {
 } from '../../model/records';
 import { failure, failureFrom } from '../outcome';
 import { drawChart } from './chart';
-import { drawLog } from './log';
+import { drawLog, eventRow, lineRow } from './log';
 import { drawTable } from './table';
 import type { LiveTable, ViewTableOptions } from './table';
 import { drawObjects } from './objects';
@@ -33,6 +33,8 @@ interface RecordsOptions {
   memory?: SiteAccess;
   /** The panel's slot on a table's toolbar line, right after the row count, for its status. */
   status?: TableToolbarSlot;
+  /** Whether a log is the Events panel's, whose lines say what they are about. */
+  events?: boolean;
 }
 
 function wrapRecords(content: HTMLElement): HTMLElement {
@@ -77,7 +79,8 @@ export async function renderRecords(
         break;
       }
       case 'log':
-        content = drawLog(result.records, options.logPause, result.envelopeBytes, descriptor.recordType);
+        content = drawLog(result.records, options.logPause, result.envelopeBytes, descriptor.recordType,
+          options.events === true ? eventRow : lineRow);
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);

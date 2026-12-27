@@ -2202,7 +2202,7 @@ export function App({
   };
 
   const openTerminal = useCallback(
-    (space: SpaceKey, id: TermId, fromTile = false) => {
+    (space: SpaceKey, id: TermId, from: string | null = null) => {
       recordSelection(space, id);
       const live = layout.snapshot;
       if (selected === null || !sameSpace(space, selected) || live === null || live.readOnly) return;
@@ -2211,8 +2211,8 @@ export function App({
       const instance = terminalTabs?.backend?.instance ?? null;
       const tab = instance === null ? null : terminalTabId(instance, id);
       if (tab === null) return;
-      // A press in the Tracker's tile is one in that tile, whichever has the tile focus.
-      const pressed = fromTile ? panelHolder(live.tabs, layoutTab, TRACKER_TAB) : null;
+      // A press in the Tracker's or an Events panel's tile is one in that tile, whichever has the tile focus.
+      const pressed = from === null ? null : panelHolder(live.tabs, layoutTab, from);
       const focusedId = pressed ?? restoredTiles.focusedTile;
       const focusedData = layoutTiles(root).get(focusedId);
       if (focusedData === undefined) return;
@@ -2221,7 +2221,7 @@ export function App({
       const holder = panelHolder(live.tabs, layoutTab, tab);
       const follow = pressed !== null && holder === null ? panelHolder(live.tabs, layoutTab, ACTIVE_TERMINAL_TAB) : null;
       if (follow !== null) {
-        // The Tracker's rows lead to terminals: each press would else split a tile again.
+        // Their rows lead to terminals: each press would else split a tile again.
         focusInLayout(space, live.tabs, follow, ACTIVE_TERMINAL_TAB);
         return;
       }
@@ -2241,10 +2241,10 @@ export function App({
   // The rail's terminal rows, the notices and the palette: a selection that takes no input and
   // ends any earlier choice that might (#311).
   const openAndView = useCallback(
-    (space: SpaceKey, id: TermId, fromTile = false) => {
+    (space: SpaceKey, id: TermId, from: string | null = null) => {
       endChoices();
       viewed(terminalKey(space.hostId, id));
-      openTerminal(space, id, fromTile);
+      openTerminal(space, id, from);
     },
     [endChoices, openTerminal, viewed],
   );
@@ -2252,7 +2252,7 @@ export function App({
   const newestView = useRef(openAndView);
   newestView.current = openAndView;
   const openFromTracker = useCallback((space: SpaceKey, id: TermId) => newestView.current(space, id), []);
-  const openFromTrackerTile = useCallback((space: SpaceKey, id: TermId) => newestView.current(space, id, true), []);
+  const openFromTrackerTile = useCallback((space: SpaceKey, id: TermId) => newestView.current(space, id, TRACKER_TAB), []);
   const selectSpaceFromPalette = useCallback(
     (space: SpaceKey) => {
       endChoices();
@@ -3337,6 +3337,7 @@ export function App({
           settings={layout.plugins?.settings ?? null}
           reviews={{ announced: layout.reviews, plugins: layout.plugins }}
           residents={residents}
+          onOpenTerminal={(terminal, panel) => selected !== null && openAndView(selected, terminal, panel)}
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}

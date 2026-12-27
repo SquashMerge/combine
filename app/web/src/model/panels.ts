@@ -175,6 +175,8 @@ export interface PluginPanel {
   sourceApproval?: PluginTarget;
   /** The worktree a Local changes panel was made to show; absent for the space's folder. */
   worktree?: string;
+  /** The topics an Events panel shows, with a space between them (protocol 25). */
+  topics?: string;
 }
 
 /** The currently resolved fill, which need not have produced the last good result. */
@@ -707,6 +709,15 @@ export interface SelectionMutation extends SelectionAddress {
   valueJson: string | null;
   reason: 'gesture' | 'cleared' | 'restore';
   expectedJson?: string;
+  /** Where a gesture's value was chosen. A detail gesture's own source says it instead. */
+  chosenIn?: ChosenIn;
+}
+
+/** A record of one result of a panel, a first or a later page. */
+export interface ChosenIn {
+  panel: string;
+  resultId: DecimalU64;
+  row: number;
 }
 
 export interface RelatedSelectionMutation extends SelectionAddress {
@@ -714,6 +725,7 @@ export interface RelatedSelectionMutation extends SelectionAddress {
   key?: never;
   valueJson?: never;
   expectedJson?: never;
+  chosenIn?: never;
 }
 
 export function isRelatedSelectionKey(key: string): boolean {
@@ -966,6 +978,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
     ...(failedGeneration === undefined ? {} : { failedGeneration: parseDecimalU64(failedGeneration) }),
     ...(sourceApproval === undefined ? {} : { sourceApproval: parsePluginTarget(sourceApproval) }),
     ...(r['worktree'] === undefined ? {} : { worktree: str(r['worktree'], `${what}.worktree`) }),
+    ...(r['topics'] === undefined ? {} : { topics: str(r['topics'], `${what}.topics`) }),
   };
 }
 

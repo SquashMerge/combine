@@ -1291,7 +1291,10 @@ fn paused_catalogue_change(change: Option<Value>, restore_before_scan: bool) {
     assert_ne!(history.result_id, feed);
     let draw = result(&rig, &mut client, 3, "feed", history.result_id);
     assert_eq!(draw["records"][0]["source"], TOPIC);
-    assert_eq!(draw["records"][0]["text"], TOPIC);
+    assert_eq!(
+        draw["records"][0]["text"],
+        format!("panel producer sent {TOPIC} \u{2014} text from another program: n: 7")
+    );
 
     install(&trust, &original, EMITTER);
     status(&rig, "producer", |p| {

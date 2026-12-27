@@ -40,14 +40,14 @@ export const EVENT_CHOICES: readonly EventChoice[] = [
   {
     id: 'agents',
     label: "Agents' status and turns",
-    hint: "When an agent starts working, finishes a turn or needs you. You don't see which agent.",
+    hint: "When an agent starts working, finishes a turn or needs you, with the agent's name.",
     patterns: ['agent.status', 'agent.turn'],
     ticked: true,
   },
   {
     id: 'messages',
     label: 'Messages between agents',
-    hint: 'When an agent sends an event to the others. You see its name, not its content.',
+    hint: 'When an agent sends an event to the others: who sent it, its name and the start of its content.',
     patterns: ['agent/*'],
     ticked: true,
   },
@@ -75,14 +75,14 @@ export const EVENT_CHOICES: readonly EventChoice[] = [
   {
     id: 'items',
     label: 'Issues and pull requests',
-    hint: "When a panel loads them again, or you select one. You don't see which one.",
+    hint: 'When a panel loads them again, with the first few, or you select one.',
     patterns: ['issue.*', 'pull_request.*'],
     ticked: false,
   },
   {
     id: 'plugins',
     label: "Plugins' events",
-    hint: 'When a plugin sends an event of its own. You see its name, not its content.',
+    hint: 'When a plugin sends an event of its own: its name and the start of its content.',
     patterns: ['plugin/*'],
     ticked: false,
   },
@@ -161,4 +161,36 @@ export function eventTopics(ticked: ReadonlySet<string>, typed: string | null): 
 /** The choices ticked when the form opens. */
 export function defaultEventChoices(): ReadonlySet<string> {
   return new Set(EVENT_CHOICES.filter((choice) => choice.ticked).map((choice) => choice.id));
+}
+
+/** The topics an empty panel names one by one, besides the form's choices. */
+const NAMED_MAX = 3;
+
+function listed(items: readonly string[]): string {
+  const last = items[items.length - 1] ?? '';
+  if (items.length < 2) return last;
+  // With an "and" inside an item, a comma keeps the last one apart.
+  const comma = items.length > 2 || items.some((item) => item.includes(' and ')) ? ',' : '';
+  return `${items.slice(0, -1).join(', ')}${comma} and ${last}`;
+}
+
+/** What an Events panel without events says it waits for, in the form's words, or by name for a topic the form has no box for. */
+export function waitingFor(topics: string | undefined): string {
+  const patterns = (topics ?? '').split(' ').filter((pattern) => pattern !== '');
+  if (patterns.length === 0) return 'Nothing yet. The events chosen for this panel appear here as they happen.';
+  const all = new Set(patterns);
+  const within = (pattern: string, of: ReadonlySet<string>): boolean => of.has(pattern) || isCovered(pattern, of);
+  const choices = EVENT_CHOICES.filter((choice) => choice.patterns.every((pattern) => within(pattern, all)));
+  const chosen = new Set(choices.flatMap((choice) => choice.patterns));
+  const rest = patterns.filter((pattern) => {
+    if (within(pattern, chosen)) return false;
+    // `agent.*` is both of the first choice's topics, and nothing else.
+    const same = isPrefix(pattern) ? BUILT_IN_EVENT_TOPICS.filter((topic) => topic.startsWith(pattern.slice(0, -1))) : [];
+    return same.length === 0 || !same.every((topic) => within(topic, chosen));
+  });
+  const over = rest.length - NAMED_MAX;
+  return `Waiting for ${listed([
+    ...choices.map(({ label }) => label.charAt(0).toLowerCase() + label.slice(1)),
+    ...(over > 1 ? [...rest.slice(0, NAMED_MAX), `${over} more`] : rest),
+  ])}.`;
 }

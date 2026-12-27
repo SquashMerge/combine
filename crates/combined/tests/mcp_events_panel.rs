@@ -138,13 +138,14 @@ fn a_matching_event_and_refresh_panel_reproject() {
     world.lines(&id, 0);
     world.emit("agent/build", json!({"n": 1}));
     assert_eq!(world.lines(&id, 1).len(), 1);
-    // A second agent event within the 2 s gap is dropped: the panel is stale until a refresh.
+    // A second agent event within the 2 s gap waits for its end, or for a refresh.
     world.emit("agent/build", json!({"n": 2}));
-    let status = world.status_until(&id, |body| body["run"]["dropped"] == 1);
-    assert_eq!(status["run"]["last_good"]["records"], 1);
     let refreshed = world.mcp.tool("refresh_panel", json!({"panel": id}));
     assert!(!refreshed.is_error, "{:?}", refreshed.body);
     assert_eq!(world.lines(&id, 2).len(), 2);
+    world.emit("agent/build", json!({"n": 3}));
+    world.emit("agent/build", json!({"n": 4}));
+    assert_eq!(world.lines(&id, 4).len(), 4);
     assert_eq!(world.engine.runs(), 0);
 }
 

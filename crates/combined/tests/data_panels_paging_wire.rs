@@ -11,7 +11,7 @@ mod panel_support;
 mod plugin_support;
 
 use combine_protocol::{
-    write_message, ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetPanelResult,
+    write_message, ChosenIn, ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetPanelResult,
     PageRefusalCode, PageRequested, PageRequestedOutcome, PanelResult, PanelState, Panels,
     RequestId, RequestPage, ResultAnnouncement, ResultMark, SelectionJson, SelectionReason,
     SelectionSetOutcome, SetSelection, UnwatchLayout, WatchLayout,
@@ -84,12 +84,17 @@ fn pager_in(world: World, panels: &[&str]) -> World {
 
 /// [`pager_in`] with `manifest` as the plugin's.
 fn pager_as(mut world: World, manifest: &str, panels: &[&str]) -> World {
+    // Only a kind that sets the issue ref's own schema makes `issue.selected`.
+    let registry = combined::core::RecordTypeRegistry::shipped().unwrap();
+    let issue = registry.schema(combined::core::RecordType::Issue).json();
+    let reference = issue["properties"]["ref"].to_string();
+    let list = LIST.replace(r#"{"type":"object"}"#, &reference);
     world.trust.install(
         Scope::Host,
         &[
             ("plugin.json", manifest),
             ("l.js", LOADER),
-            ("kinds/list.json", LIST),
+            ("kinds/list.json", &list),
             ("kinds/snap.json", SNAP),
             ("kinds/detail.json", DETAIL),
             ("kinds/bare.json", BARE),
@@ -364,6 +369,7 @@ fn set_selection(
         value: SelectionJson::new(value.to_string()).unwrap(),
         reason,
         expected: expected.map(|value| SelectionJson::new(value.to_string()).unwrap()),
+        chosen_in: None,
     }));
     let DaemonMessage::SelectionSet(reply) = world
         .next(client, ANSWER_WAIT, |message| match message {
@@ -1230,4 +1236,82 @@ fn leaving_and_returning_to_a_space_keeps_every_page() {
     assert_eq!(returned.later_pages.len(), 2);
     let texts = [fresh_text(3), fresh_text(4), fresh_text(5)];
     assert_pulls(&world, &mut client, 300, &assembly(&returned), &texts);
+}
+
+/// The text of the last `issue.selected` line of the Events panel, once there are `count`.
+fn selected_line(world: &mut World, count: usize) -> String {
+    let deadline = std::time::Instant::now() + ANSWER_WAIT;
+    loop {
+        let draw = announcement(world, "events");
+        if let Ok(result) = world.result("events", draw.result_id) {
+            let body: Value = serde_json::from_str(result.result.as_str()).unwrap();
+            let lines = body["records"].as_array().unwrap();
+            if lines.len() == count {
+                return lines[count - 1]["text"].as_str().unwrap().to_owned();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "line {count} never came"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// #524: two lists hold the same issue under different titles, both on their second page.
+#[test]
+fn a_selected_line_has_the_title_of_the_row_it_was_chosen_in() {
+    let mut world = pager(&["pages", "heard"]);
+    let events = json!({"version": 1, "plugin": "combine@1/events", "title": "Events",
+        "params": {"topics": "issue.selected"}});
+    world.write(&plugin_support::panel_path("events"), &events.to_string());
+    let mut client = world.rig.client();
+    watch(&world, &mut client, 1);
+    let mut later = Vec::new();
+    for (request, (panel, title)) in (10..).zip([("pages", "As chosen"), ("heard", "Elsewhere")]) {
+        let run = world.engine.runs();
+        send_page(&mut client, &world.space, request, panel, "c2");
+        assert!(world.engine.wait_for_runs(run + 1));
+        let mut page: Value = serde_json::from_str(&page_text(&["x", "c"], None)).unwrap();
+        page["records"][1]["title"] = json!(title);
+        world.finish(run, &page.to_string());
+        later.push(published(page_answer(&world, &client, request)));
+    }
+    let mut choose = |request: u64, value: Value, chosen_in: Option<ChosenIn>| {
+        client.send(&ClientMessage::SetSelection(SetSelection {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: SelectionJson::new(value.to_string()).unwrap(),
+            reason: SelectionReason::Gesture,
+            expected: None,
+            chosen_in,
+        }));
+        selected_line(&mut world, request as usize - 20)
+    };
+    let row = |panel: &str, result_id: u64, row: u16| {
+        Some(ChosenIn {
+            panel: panel.to_owned(),
+            result_id,
+            row,
+        })
+    };
+    let (chosen, other) = (selection_ref("c"), selection_ref("a"));
+    let line = |title: &str| format!("issue selected \u{2014} c {title}");
+    let plain = "issue selected \u{2014} a Issue";
+    assert_eq!(
+        choose(21, chosen.clone(), row("pages", later[0], 1)),
+        line("As chosen")
+    );
+    assert_eq!(choose(22, other.clone(), None), plain);
+    assert_eq!(
+        choose(23, chosen.clone(), row("heard", later[1], 1)),
+        line("Elsewhere")
+    );
+    assert_eq!(choose(24, other, None), plain);
+    // A place that names another record is no place: the newest title there is stands.
+    assert_eq!(
+        choose(25, chosen, row("pages", later[0], 0)),
+        line("Elsewhere")
+    );
 }
