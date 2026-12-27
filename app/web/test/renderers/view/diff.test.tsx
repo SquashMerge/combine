@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { KindDraw } from '../../../src/panels/dataPanelMachine';
 import { KindResultView } from '../../../src/panels/KindResultView';
+import { OPEN_URL_ATTRIBUTE } from '../../../src/renderers/links';
 import { View } from '../../../src/renderers/view/View';
 import { KIND_HASH, pageContent } from '../../fixtures/paging';
 import { geometry } from '../../support/viewGeometry';
@@ -123,6 +124,23 @@ it('17b: keeps the words for an empty patch, with the cut row when it was cut', 
   const { container } = draw({ path: 'x', patch: '', truncated: true });
   expect(screen.getByText('No patch text.').localName).toBe('p');
   expect(texts(container, '.combine-view__diff-cut')).toEqual(["Patch cut here. The rest of this file wasn't loaded."]);
+});
+
+const UNSENT = { path: 'big.lock', status: 'Modified', additions: 9000, deletions: 8000, patch: '', truncated: true, url: 'https://github.com/acme/widget/pull/42/files#diff-1' };
+
+it('says that a file’s changes weren’t sent, with the link to them', () => {
+  const { container } = draw(UNSENT, { view: { ...FILE, url: '/url' } });
+  expect(texts(container, 'h3 .combine-view__diff-type')).toEqual(['Modified', 'not loaded']);
+  expect(screen.getByRole('button').getAttribute('aria-label')).toBe('big.lock, modified, 9000 added, 8000 removed, not loaded');
+  expect(container.querySelector('.combine-view__empty')!.textContent)
+    .toBe('The changes of this file weren’t sent. It may be binary or too large, or only its name or mode changed. Open in browser');
+  expect(screen.getByRole('link', { name: 'Open in browser' }).getAttribute(OPEN_URL_ATTRIBUTE)).toBe(UNSENT.url);
+  expect(container.querySelector('.combine-view__diff-cut')).toBeNull();
+});
+
+it('refuses a link that isn’t https', () => {
+  const { container } = draw({ ...UNSENT, url: 'http://github.com/acme' }, { view: { ...FILE, url: '/url' } });
+  expect(container.querySelector('.combine-view__diff')).toBeNull();
 });
 
 const RENAMED = {

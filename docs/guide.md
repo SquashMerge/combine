@@ -202,7 +202,7 @@ Records tables and kind View tables support:
 A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux), or right-click the row and choose **Show all fields**. It works on tables and lists, on the files of a diff, on a log's lines, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
 
 - **Moving on:** the sheet stays open while you move through the rows, and shows the one you are on. `Tab` goes into it.
-- **Closing:** press `Escape`, `Cmd+I` / `Ctrl+I` again, or **Close**.
+- **Closing:** press `Escape`, `Cmd+I` / `Ctrl+I` again, or click the × in its corner.
 - **Copying:** **Copy as JSON** copies the whole record, also the parts the sheet shows closed.
 - **After a refresh** the sheet shows the record's new values. If the record is gone, it keeps the last ones and says so.
 - **Names and values** are the source's own, and nothing is hidden, so look at who sees your screen when a source sends something private.
@@ -394,13 +394,13 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
 - **With a detail panel placed:** clicking or pressing `Enter` on a row in an issue or pull request list updates every placed detail panel in the space that follows that key, regardless of tile or plugin. For example, clicking a GitHub PR updates placed GitHub **Pull request detail**, **Checks** and **Diff** panels, and updates a placed Jira **Issue detail** panel if it finds a matching Jira key.
 - **Without a detail panel placed (detail popup):** if no placed tab in the layout tab you are looking at follows that selection (inactive panel tabs there count as placed; detail panels in other layout tabs don't), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
   - GitHub, Jira and Linear issue lists open that plugin's issue detail.
-  - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
+  - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**. A pull request over GitHub's limit of 20,000 changed lines shows its files 50 at a time, with **Load more**. A file GitHub sends no changes for, such as a binary or very large one, has a link to them. This needs one more approval of the GitHub plugin's sources, which **Plugins…** asks for when you update the plugin.
   - **Comments:** select text on the **Detail** tab, or lines on a pull request's **Diff** tab, and comment as in a panel. The comments stay as drafts in the popup until you press **Send**, which types all of them into the agent you chose, as one message. The answer comes in that agent's terminal. Nothing is posted to GitHub.
   - **Closing with comments not sent** asks first: **Keep open**, or **Discard and close**. If the popup goes for another reason, such as a related link or another space, the comments stay: open the pull request again, or press **Show** on the line in the space.
   - **Quitting** (`Cmd+Q`), closing the window and reloading also ask while a popup's comments aren't sent. Quitting from the Dock or the app switcher, and logging out, don't ask, and drop them. If the window has hung, quit again after 2 seconds.
   - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
   - **Move and resize:** drag the popup by its header, and its edges or corners to resize it, for example to give a side-by-side diff the whole window. It opens again where you left it. Double-click the header for the standard size. See [Popups](#moving-and-resizing-popups).
-  - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
+  - Dismiss with the × in its corner, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
   - If the popup says **Needs your approval**, click **Review and approve** right inside the popup.
 - Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
 
@@ -410,7 +410,7 @@ The detail popup and the records popup each remember one place and size on this 
 
 - **Move:** drag the header. **Resize:** drag an edge or a corner. `Escape` while you drag puts the popup back.
 - **Standard size:** double-click the header.
-- **With the keyboard:** press `Tab` until the grip in the lower right corner shows (`Shift+Tab` from **Close** in the detail popup gets there at once). The arrow keys resize, `Alt` with an arrow key moves, `Shift` takes bigger steps, and `Home` restores the standard size.
+- **With the keyboard:** press `Tab` until the grip in the lower right corner shows (`Shift+Tab` from the × of the detail popup gets there at once). The arrow keys resize, `Alt` with an arrow key moves, `Shift` takes bigger steps, and `Home` restores the standard size.
 
 A popup always stays inside the window. In a smaller window it shrinks, and it gets its size back when the window grows. Until you resize it, it is as large as what it shows.
 

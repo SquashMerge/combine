@@ -324,6 +324,41 @@ fn a_nonzero_exit_is_its_status() {
     );
 }
 
+/// The output itself never leaves the runner, only the number a web API's error names.
+#[test]
+fn a_failed_command_keeps_the_http_status_of_an_api_error() {
+    let rig = Rig::new();
+    let error = |status: &str| format!(r#"{{"message":"SECRET \"x\"","status":{status}}}"#);
+    let long = format!(r#"{{"message":"{}","status":"404"}}"#, "x".repeat(70_000));
+    for (output, http) in [
+        (error(r#""404""#), Some(404)),
+        (error(r#""599""#), Some(599)),
+        (error(r#""200""#), None),
+        (error(r#""+44""#), None),
+        (error(r#""4040""#), None),
+        (error("404"), None),
+        (r#"{"status":"404"}"#.to_owned(), None),
+        (r#"{"message":"a","status":"404"} more"#.to_owned(), None),
+        ("HTTP 404: Not Found".to_owned(), None),
+        (String::new(), None),
+        (long, None),
+    ] {
+        let file = rig.scratch.path().join("output");
+        std::fs::write(&file, &output).unwrap();
+        let program = rig.script("api.sh", &format!("/bin/cat {}; exit 1", file.display()));
+        let expected = match http {
+            Some(http) => CommandFailure::Http { status: 1, http },
+            None => CommandFailure::Status(1),
+        };
+        assert_eq!(
+            run(&runner(), rig.command(&program, &[], 10_000)),
+            CommandEnd::Failed(expected),
+            "{}",
+            &output[..output.len().min(60)]
+        );
+    }
+}
+
 #[test]
 fn a_signal_is_a_signal_failure() {
     let rig = Rig::new();

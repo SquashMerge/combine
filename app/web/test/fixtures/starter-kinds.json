@@ -124,6 +124,16 @@
           "deletions": 0,
           "patch": "",
           "truncated": false
+        },
+        {
+          "path": "big.lock",
+          "status": "Modified",
+          "binary": false,
+          "additions": 9000,
+          "deletions": 8000,
+          "patch": "",
+          "truncated": true,
+          "url": "https://github.com/acme/widget/pull/42/files#diff-1"
         }
       ],
       "page": { "next_cursor": null, "truncated": true },
@@ -193,6 +203,19 @@
               "additions": 0,
               "deletions": 0,
               "binary": true
+            }
+          },
+          {
+            "at": "/2",
+            "item": {
+              "node": "diff",
+              "patch": "",
+              "truncated": true,
+              "path": "big.lock",
+              "status": "Modified",
+              "additions": 9000,
+              "deletions": 8000,
+              "url": "https://github.com/acme/widget/pull/42/files#diff-1"
             }
           }
         ]

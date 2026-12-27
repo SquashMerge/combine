@@ -258,3 +258,11 @@ it('32: a file stays viewed as its review threads change, and its count follows'
   redraw(records(thread('a', 3), thread('b', 4, { resolved: true })));
   expect([isViewed(1), isOpen(1), count()]).toEqual([true, false, '1']);
 });
+
+it('gives no viewed mark to a file whose changes weren’t sent', () => {
+  const unsent = { path: 'big.lock', patch: '', status: 'Modified', truncated: true, url: 'https://github.com/acme/widget/pull/42/files#diff-1' };
+  draw([file(0), unsent], { node: 'list', item: { ...DIFF, truncated: '/truncated', url: '/url' } });
+  expect([header(0), header(1)].map((each) => each.querySelector('button[aria-pressed]') !== null)).toEqual([true, false]);
+  key('v', 1);
+  expect(isOpen(1)).toBe(true);
+});

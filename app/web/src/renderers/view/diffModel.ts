@@ -190,7 +190,9 @@ function fnv1a(text: string, seed: number): string {
 }
 
 function fileId(patch: string, drafts: readonly Draft[]): string {
-  const ids = drafts.map((draft) => draft.index);
+  // Zeros where a file was changed stand for an ID the source doesn't know.
+  const ids = drafts.map(({ index, section, added, deleted }) =>
+    (added || deleted || (section.oldId !== null && section.newId !== null) ? index : null));
   if (ids.length > 0 && ids.every((id) => id !== null)) return ids.join('+');
   return `f:${patch.length}:${fnv1a(patch, 0x811c9dc5)}${fnv1a(patch, 0x050c5d1f)}`;
 }
@@ -214,18 +216,24 @@ const marks = new WeakMap<Markable, string>();
 
 /**
  * Stands for this diff of this file: a hash of the path and the blob IDs and modes. A patch without
- * IDs counts as a whole, with its status and counts. Nothing is parsed.
+ * IDs, or with zeros for one its source doesn't know, counts as a whole, with its status and counts. Nothing is parsed.
  */
 export function viewedMark(node: Markable): string {
   let mark = marks.get(node);
   if (mark === undefined) {
     let ids = false;
+    let made = false;
+    let unknown = false;
     const identity = [...node.patch.matchAll(IDENTITY)].map(([, before, after, mode, line]) => {
-      if (before === undefined || after === undefined) return line;
+      if (before === undefined || after === undefined) {
+        made ||= /^(?:new|deleted) file/.test(line ?? '');
+        return line;
+      }
       ids = true;
+      unknown ||= blobId(before) === null || blobId(after) === null;
       return `${before.slice(0, MARK_ID_CHARACTERS)}..${after.slice(0, MARK_ID_CHARACTERS)}${mode}`;
     });
-    mark = fnv1a(JSON.stringify([node.path, ...(ids ? identity
+    mark = fnv1a(JSON.stringify([node.path, ...(ids && (made || !unknown) ? identity
       : [node.status ?? null, node.additions ?? null, node.deletions ?? null, node.patch])]), 0x811c9dc5);
     marks.set(node, mark);
   }

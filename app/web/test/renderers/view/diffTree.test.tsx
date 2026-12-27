@@ -507,6 +507,12 @@ it('33 and 34: counts a file’s open review threads and the user’s comments a
   expect(document.querySelectorAll('[data-thread]')).toHaveLength(0);
 });
 
+it('an empty file that was added is in the diff, though a thread is on it', () => {
+  draw([file(0, 5), { ...absent('src/empty.ts', [thread('a', 3)]), status: 'Added' }, file(1, 5)], 1_200, REVIEWED);
+  expect(node('empty.ts').querySelector('button')).not.toBeNull();
+  expect(node('empty.ts').title).not.toContain('Not in the diff any more');
+});
+
 it('35: a file that is there only for its threads isn’t viewed, and its folder is without it', () => {
   draw([file(0, 5), absent('src/gone.ts', [thread('a', 3)]), absent('lost/b.ts', [thread('b', 3, { resolved: true })]),
     absent('lost/c.ts', [thread('c', 3)]), file(1, 5)], 1_200, REVIEWED);

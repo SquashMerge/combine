@@ -431,6 +431,8 @@ export interface BoundDiff {
   deletions?: number;
   binary?: true;
   threads?: BoundThreads;
+  /** Where the file's changes are on the web. */
+  url?: string;
   on?: BoundOn;
 }
 
@@ -1135,6 +1137,8 @@ function bindDiff(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
     const threads = maybe({ value: walk(ctx.value, at), at: [...ctx.path, ...at] }, bindThreads);
     if (threads !== undefined) bound.threads = threads;
   }
+  const url = diffValue(run, ctx, node, 'url', ...HTTPS);
+  if (url !== undefined) bound.url = url;
   const tooltip = bindTooltip(run, ctx, node);
   return withTooltip(withOn(bound, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }

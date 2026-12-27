@@ -85,6 +85,7 @@ fn github_reference_matches() {
             "github-pr-detail",
             "github-pr-checks",
             "github-pr-diff",
+            "github-pr-files",
             "github-pr-review",
             "github-branch-pr",
             "github-file",
@@ -192,7 +193,12 @@ fn an_update_adds_one_source() {
     );
     assert_eq!(
         state(EntryState::Pending),
-        BTreeSet::from(["github-branch-pr", "github-file", "github-pr-review"])
+        BTreeSet::from([
+            "github-branch-pr",
+            "github-file",
+            "github-pr-files",
+            "github-pr-review",
+        ])
     );
 }
 

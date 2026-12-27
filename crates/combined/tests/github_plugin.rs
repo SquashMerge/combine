@@ -75,6 +75,7 @@ const DIFF: PrFill = PrFill {
     output: OutputFormat::Text,
 };
 const REVIEW_SOURCE: &str = "github-pr-review";
+const FILES_SOURCE: &str = "github-pr-files";
 const BRANCH_SOURCE: &str = "github-branch-pr";
 const PR_FILLS: [PrFill; 3] = [PR_DETAIL, CHECKS, DIFF];
 const G1_README: &str = include_str!("fixtures/github-g1/README.md");
@@ -268,9 +269,10 @@ fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
     }
     assert_eq!(old.entries().len(), 14);
     assert_eq!(found.len(), 14);
-    assert_eq!(settings.entries().len(), 21);
+    assert_eq!(settings.entries().len(), 22);
     found.insert(DETAIL_SOURCE.to_owned());
     found.insert(REVIEW_SOURCE.to_owned());
+    found.insert(FILES_SOURCE.to_owned());
     // The daemon calls it itself, and only as it was built to: see `snippet_wire.rs`.
     found.insert(SNIPPET_SOURCE.to_owned());
     let approved = parse_host_settings(&approve_all(allowlist(&file_text("README.md")))).unwrap();
@@ -524,7 +526,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
     let installed = &fixture.store.plugins[0];
     let manifest = &installed.approved.as_ref().unwrap().manifest;
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release.to_string(), "2.4.0");
+    assert_eq!(manifest.release.to_string(), "2.5.0");
     assert!(manifest.kinds.is_empty());
     assert_eq!(
         manifest
@@ -693,8 +695,8 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             ("2.1.0", installed.install.hash.as_str(), false),
             ("2.2.0", installed.install.hash.as_str(), false),
             ("2.2.1", installed.install.hash.as_str(), false),
-            ("2.4.0", &"0".repeat(64), false),
-            ("2.4.0", installed.install.hash.as_str(), true),
+            ("2.5.0", &"0".repeat(64), false),
+            ("2.5.0", installed.install.hash.as_str(), true),
         ] {
             let pin =
                 json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
@@ -742,6 +744,9 @@ struct Scripted {
     /// Calls to the review source, and its answers. With none left it knows of no reviews.
     review_calls: Mutex<Vec<Value>>,
     reviews: Mutex<VecDeque<CliAnswer>>,
+    /// The paths the list of files was asked for, and its answers. With none left it is refused.
+    file_calls: Mutex<Vec<String>>,
+    files: Mutex<VecDeque<CliAnswer>>,
 }
 
 /// The review source's answer about the pull request `url` names.
@@ -773,6 +778,13 @@ impl CliSources for Scripted {
             self.review_calls.lock().unwrap().push(slots.clone());
             let answer = self.reviews.lock().unwrap().pop_front();
             return answer.unwrap_or_else(|| no_reviews(&slots));
+        }
+        if call.label == FILES_SOURCE {
+            let slots: Value = serde_json::from_str(call.args.as_deref().unwrap()).unwrap();
+            let path = slots["path"].as_str().unwrap().to_owned();
+            self.file_calls.lock().unwrap().push(path);
+            let answer = self.files.lock().unwrap().pop_front();
+            return answer.unwrap_or_else(CliAnswer::denied);
         }
         std::thread::sleep(std::mem::take(&mut *self.delay.lock().unwrap()));
         self.calls.lock().unwrap().push(call);
@@ -1354,10 +1366,22 @@ impl Fixture {
         stdout: &str,
         status: i32,
     ) -> (Executed, Option<LoaderViewVerdict>) {
+        self.pr_processes(fill, (stdout, status), ("", 1)).await
+    }
+
+    /// Runs the approved commands for real: `gh` is a script that prints `own`, or `files` when it
+    /// is asked for the list of files, and exits with their status.
+    async fn pr_processes(
+        &mut self,
+        fill: PrFill,
+        (stdout, status): (&str, i32),
+        (files, files_status): (&str, i32),
+    ) -> (Executed, Option<LoaderViewVerdict>) {
         let scratch = ShortTempDir::new();
         let cwd = scratch.path().join("space");
         fs::create_dir(&cwd).unwrap();
         fs::write(cwd.join("response"), stdout).unwrap();
+        fs::write(cwd.join("files"), files).unwrap();
         let CliAnswer {
             result: Ok(CliValue::Json(none)),
             ..
@@ -1376,7 +1400,7 @@ impl Fixture {
         };
         write_executable(
             &program,
-            &format!("#!/bin/sh\n[ \"$1\" = api ] && exec /bin/cat ./reviews\n/bin/cat ./response || exit 93\n{stderr}exit {status}\n"),
+            &format!("#!/bin/sh\n[ \"$2\" = graphql ] && exec /bin/cat ./reviews\n[ \"$1\" = api ] && {{ /bin/cat ./files; exit {files_status}; }}\n/bin/cat ./response || exit 93\n{stderr}exit {status}\n"),
         );
 
         let readme: Value = serde_json::from_str(&readme_settings()).unwrap();
@@ -1390,13 +1414,17 @@ impl Fixture {
             entry["program"] = json!(program);
             entry
         };
-        let mut settings = json!({"version": 1, "cli": [entry(fill.source), entry(REVIEW_SOURCE)]});
+        let mut settings = json!({
+            "version": 1, "cli": [entry(fill.source), entry(REVIEW_SOURCE), entry(FILES_SOURCE)],
+        });
         let pending = parse_host_settings(&settings.to_string()).unwrap();
         let definition = pending.entry(fill.source).unwrap();
         assert_eq!(pending.state(definition), EntryState::Pending);
         let review = pending.entry(REVIEW_SOURCE).unwrap();
+        let files = pending.entry(FILES_SOURCE).unwrap();
         settings["approvals"] = json!({
             fill.source: definition.definition_hash, REVIEW_SOURCE: review.definition_hash,
+            FILES_SOURCE: files.definition_hash,
         });
         let approved = parse_host_settings(&settings.to_string()).unwrap();
         assert_eq!(
@@ -1509,6 +1537,12 @@ async fn github_g3_source_errors_are_not_empty_draws() {
                 "the command couldn't be started",
             ),
         ] {
+            // The diff goes on to the list of files instead: see the large pull requests' tests.
+            if fill.panel == DIFF.panel
+                && (source_code == CliErrorCode::RateLimited || broker_message == overflow)
+            {
+                continue;
+            }
             let answer = CliAnswer::refused(fill.source, source_code, broker_message.to_owned());
             let observation = fixture.pr_reply(&order, None, Some(answer)).await;
             assert_pr_error(&observation, fill, code, message);
@@ -2171,12 +2205,18 @@ async fn github_g3_diff_real_runner_stdout_cap() {
         let result = fixture.pr_process(DIFF, &text, 0).await;
         assert_large_file(&result, &text);
     }
-    let result = fixture.pr_process(DIFF, &over, 0).await;
-    assert_pr_error(
-        &result,
-        DIFF,
-        "source_failed",
-        "github-pr-diff: the command wrote more than 2000000 bytes; its output was refused",
+    let listed = json!([listed_file(
+        path,
+        "added",
+        [1, 0],
+        Some("@@ -0,0 +1 @@\n+listed")
+    )]);
+    let result = fixture
+        .pr_processes(DIFF, (&over, 0), (&listed.to_string(), 0))
+        .await;
+    assert_eq!(
+        passed(&result).records[0]["patch"],
+        format!("{CHANGED}@@ -0,0 +1 @@\n+listed\n")
     );
     assert!(!result.0.envelope().to_string().contains(prefix));
 }
@@ -2452,7 +2492,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
     let old_install = &old.plugins[0].install;
     let new_install = &fixture.store.plugins[0].install;
     assert_eq!(old_install.release.to_string(), "2.0.0");
-    assert_eq!(new_install.release.to_string(), "2.4.0");
+    assert_eq!(new_install.release.to_string(), "2.5.0");
     assert_ne!(old_install.hash, new_install.hash);
 
     let pin = |install: &PluginInstall| {
@@ -2501,6 +2541,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
         expected.capabilities.retain(|label| {
             label != DETAIL_SOURCE
                 && label != REVIEW_SOURCE
+                && label != FILES_SOURCE
                 && label != BRANCH_SOURCE
                 && label != SNIPPET_SOURCE
                 && !PR_FILLS.iter().any(|fill| label == fill.source)
@@ -6605,4 +6646,633 @@ async fn branch_reviews_say_what_they_could_not_read() {
     let envelope = result.envelope();
     assert_eq!(envelope["errors"][0]["source"], REVIEW_SOURCE);
     assert_eq!(envelope["errors"][0]["message"], NEEDS_REVIEW_SOURCE);
+}
+
+/// The head commit of the made-up pull request.
+const HEAD: &str = "1111111111111111111111111111111111111111";
+const STALE_DIFF: &str = "Diff continuation is no longer valid; refresh to load the first page.";
+
+const BLOB: &str = "2222222222222222222222222222222222222222";
+const NO_BLOB: &str = "0000000000000000000000000000000000000000";
+/// The line above the hunks of a listed file that is still there.
+const CHANGED: &str =
+    "index 0000000000000000000000000000000000000000..2222222222222222222222222222222222222222\n";
+/// The commit of the base that GitHub's links to a deleted file name.
+const BASE: &str = "9999999999999999999999999999999999999999";
+
+/// A file as GitHub's list of a pull request's files has it. The links of a deleted file name the
+/// base's commit, not the head.
+fn listed_file(path: &str, status: &str, counts: [u64; 2], patch: Option<&str>) -> Value {
+    let name = path.replace('/', "%2F");
+    let commit = if status == "removed" { BASE } else { HEAD };
+    let mut file = json!({
+        "sha": BLOB, "filename": path, "status": status,
+        "additions": counts[0], "deletions": counts[1], "changes": counts[0] + counts[1],
+        "blob_url": format!("https://github.com/Acme/space-repo/blob/{commit}/{name}"),
+        "contents_url": format!("https://api.github.com/repos/Acme/space-repo/contents/{name}?ref={commit}"),
+    });
+    if let Some(patch) = patch {
+        file["patch"] = json!(patch);
+    }
+    file
+}
+
+fn edited(index: usize) -> Value {
+    let path = format!("src/part-{index}.rs");
+    listed_file(
+        &path,
+        "modified",
+        [1, 1],
+        Some("@@ -3 +3 @@ fn total()\n-old\n+new"),
+    )
+}
+
+fn files_refused(code: CliErrorCode, message: &str) -> CliAnswer {
+    CliAnswer::refused(FILES_SOURCE, code, format!("{FILES_SOURCE}: {message}"))
+}
+
+fn files_too_large() -> CliAnswer {
+    let message = "the command wrote more than 2000000 bytes; its output was refused";
+    files_refused(CliErrorCode::SourceFailed, message)
+}
+
+/// `gh pr diff` as it fails over GitHub's limit: the reason is on stderr, which nobody reads.
+fn diff_exit(status: i32) -> CliAnswer {
+    let message = format!("github-pr-diff: the command exited with status {status}");
+    CliAnswer::refused(DIFF.source, CliErrorCode::SourceFailed, message)
+}
+
+fn files_path(count: usize, page: usize) -> String {
+    format!("repos/acme/space-repo/pulls/42/files?per_page={count}&page={page}")
+}
+
+fn files_cursor(head: &str, index: usize) -> String {
+    files_cursor_by(head, index, 0)
+}
+
+/// The cursor of a page whose head commit the file at `witness` told.
+fn files_cursor_by(head: &str, index: usize, witness: usize) -> String {
+    let whole = diff_cursor(head, 0).replacen("d1.", "f1.", 1);
+    let hash = whole.strip_suffix("0000000").unwrap();
+    format!("{hash}{index:04}{witness:03x}")
+}
+
+/// The cursor after nothing but deleted files, which name no head commit.
+fn files_cursor_unknown(index: usize) -> String {
+    files_cursor_by("", index, 0xfff)
+}
+
+fn deleted(index: usize) -> Value {
+    let path = format!("src/part-{index}.rs");
+    listed_file(&path, "removed", [0, 1], Some("@@ -1 +0,0 @@\n-old"))
+}
+
+/// `files` as GitHub lists them after a push.
+fn pushed(files: Vec<Value>) -> Vec<Value> {
+    let text = Value::from(files).to_string();
+    serde_json::from_str(&text.replace(HEAD, &HEAD.replace('1', "3"))).unwrap()
+}
+
+fn unsent_url(path: &str) -> String {
+    let place = Sha256::digest(path.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("https://github.com/acme/space-repo/pull/42/files#diff-{place}")
+}
+
+impl Fixture {
+    /// Runs Diff with `own` as the answer of `gh pr diff` and `files` as those of the list of
+    /// files, and gives the paths that list was asked for.
+    async fn listed_diff(
+        &self,
+        cursor: Option<&str>,
+        own: CliAnswer,
+        files: impl IntoIterator<Item = CliAnswer>,
+    ) -> ((Executed, Option<LoaderViewVerdict>), Vec<String>) {
+        self.sources.files.lock().unwrap().extend(files);
+        let order = self.pr_order(&SpaceId(SPACE.into()), DIFF);
+        let result = self.pr_reply(&order, cursor, Some(own)).await;
+        self.sources.files.lock().unwrap().clear();
+        let asked = std::mem::take(&mut *self.sources.file_calls.lock().unwrap());
+        (result, asked)
+    }
+}
+
+fn assert_files_error(
+    observation: &(Executed, Option<LoaderViewVerdict>),
+    code: &str,
+    message: &str,
+) {
+    let source = PrFill {
+        source: FILES_SOURCE,
+        ..DIFF
+    };
+    assert_pr_error(observation, source, code, message);
+}
+
+#[tokio::test]
+async fn a_pull_request_within_the_limits_asks_for_no_list_of_files() {
+    let fixture = Fixture::new();
+    let small = diff_answer(&added_diff("file", "new"));
+    let (result, asked) = fixture.listed_diff(None, small, []).await;
+    assert_eq!(passed(&result).records.len(), 1);
+    assert!(asked.is_empty());
+    // Neither does a failure that isn't about the size.
+    let (result, asked) = fixture.listed_diff(None, diff_exit(4), []).await;
+    assert_pr_error(
+        &result,
+        DIFF,
+        "auth_required",
+        "gh isn't signed in to GitHub on this host: run gh auth login",
+    );
+    assert!(asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_pull_request_over_the_limits_shows_its_files_one_by_one() {
+    let fixture = Fixture::new();
+    let overflow = CliAnswer::refused(
+        DIFF.source,
+        CliErrorCode::SourceFailed,
+        "github-pr-diff: the command wrote more than 2000000 bytes; its output was refused".into(),
+    );
+    let backoff = CliAnswer::refused(DIFF.source, CliErrorCode::RateLimited, "a backoff".into());
+    for own in [diff_exit(1), overflow, backoff] {
+        let patch = "@@ -1,2 +1,2 @@\n keep\n-old\n+new\n\\ No newline at end of file";
+        let list = json!([
+            listed_file("src/a \"b\".rs", "modified", [1, 1], Some(patch)),
+            listed_file("gone.txt", "removed", [0, 1], Some("@@ -1 +0,0 @@\n-bye")),
+        ]);
+        let (result, asked) = fixture
+            .listed_diff(None, own, [gh_json(FILES_SOURCE, &list)])
+            .await;
+        assert_eq!(asked, [files_path(50, 1)]);
+        assert_eq!(
+            passed(&result).records,
+            [
+                diff_record(
+                    "src/a \"b\".rs",
+                    "Modified",
+                    &format!("{CHANGED}{patch}\n"),
+                    false,
+                    [1, 1]
+                ),
+                diff_record(
+                    "gone.txt",
+                    "Deleted",
+                    &format!("index {BLOB}..{NO_BLOB}\n@@ -1 +0,0 @@\n-bye\n"),
+                    false,
+                    [0, 1]
+                ),
+            ]
+        );
+        assert_diff_offer(&result.0, None);
+    }
+}
+
+#[tokio::test]
+async fn a_file_without_a_patch_says_where_its_changes_are() {
+    let fixture = Fixture::new();
+    let mut moved = listed_file("new/été.md", "renamed", [0, 0], None);
+    moved["previous_filename"] = json!("old/été.md");
+    let mut empty = listed_file("src/empty.rs", "added", [0, 0], None);
+    empty["sha"] = json!("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    let mut copy = listed_file("copy.rs", "copied", [1, 0], Some("@@ -0,0 +1 @@\n+x"));
+    copy["previous_filename"] = json!("first.rs");
+    let mut emptied = listed_file("emptied.sql", "modified", [0, 30_000], None);
+    emptied["sha"] = empty["sha"].clone();
+    let list = json!([
+        listed_file("logo.png", "modified", [0, 0], None),
+        emptied,
+        listed_file("big.lock", "modified", [9000, 8000], None),
+        listed_file("run.sh", "changed", [0, 0], None),
+        moved,
+        empty,
+        copy,
+    ]);
+    let answers = [gh_json(FILES_SOURCE, &list)];
+    let (result, _) = fixture.listed_diff(None, diff_exit(1), answers).await;
+    let unsent = |path: &str, status: &str, counts: [u64; 2]| {
+        let mut record = diff_record(path, status, "", false, counts);
+        record["truncated"] = json!(true);
+        record["url"] = json!(unsent_url(path));
+        record
+    };
+    let mut renamed = unsent("new/été.md", "Renamed", [0, 0]);
+    renamed["old_path"] = json!("old/été.md");
+    let mut copied = diff_record(
+        "copy.rs",
+        "Copied",
+        &format!("{CHANGED}@@ -0,0 +1 @@\n+x\n"),
+        false,
+        [1, 0],
+    );
+    copied["old_path"] = json!("first.rs");
+    assert_eq!(
+        passed(&result).records,
+        [
+            unsent("logo.png", "Modified", [0, 0]),
+            unsent("emptied.sql", "Modified", [0, 30_000]),
+            unsent("big.lock", "Modified", [9000, 8000]),
+            unsent("run.sh", "Modified", [0, 0]),
+            renamed,
+            diff_record("src/empty.rs", "Added", "", false, [0, 0]),
+            copied,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_long_list_of_files_comes_page_by_page() {
+    let fixture = Fixture::new();
+    let list = |range: std::ops::Range<usize>| {
+        gh_json(FILES_SOURCE, &range.map(edited).collect::<Vec<_>>().into())
+    };
+    let (first, _) = fixture.listed_diff(None, diff_exit(1), [list(0..50)]).await;
+    assert_eq!(passed(&first).records.len(), 50);
+    let next = files_cursor(HEAD, 50);
+    assert_diff_offer(&first.0, Some(&next));
+
+    // A later page asks for no whole diff.
+    let (second, asked) = fixture
+        .listed_diff(Some(&next), CliAnswer::denied(), [list(50..53)])
+        .await;
+    assert_eq!(asked, [files_path(50, 2)]);
+    assert!(second.0.calls.is_empty());
+    assert_eq!(passed(&second).records[0]["path"], "src/part-50.rs");
+    assert_diff_offer(&second.0, None);
+    // A list of exactly 50 files ends with an empty page, once its first file says there was no push.
+    let (end, asked) = fixture
+        .listed_diff(
+            Some(&next),
+            CliAnswer::denied(),
+            [list(50..50), list(0..10)],
+        )
+        .await;
+    assert_eq!(asked, [files_path(50, 2), files_path(10, 1)]);
+    assert!(passed(&end).records.is_empty());
+    assert_diff_offer(&end.0, None);
+
+    // A push in between, or a cursor nobody offered.
+    let pushed = files_cursor(&HEAD.replace('1', "3"), 50);
+    for (cursor, answers) in [
+        (pushed.as_str(), vec![list(50..53)]),
+        ("f1.00000000.0000000", vec![]),
+        ("f1.00000000.3000000", vec![]),
+        ("f1.00000000.0050fff", vec![list(50..53)]),
+        ("f1.zz", vec![]),
+    ] {
+        let (result, _) = fixture
+            .listed_diff(Some(cursor), CliAnswer::denied(), answers)
+            .await;
+        assert_files_error(&result, "source_failed", STALE_DIFF);
+    }
+    // The whole diff's own cursor doesn't go on in the list.
+    let (result, asked) = fixture
+        .listed_diff(Some("d1.00000000.0000001"), diff_exit(1), [])
+        .await;
+    assert!(asked.is_empty());
+    assert_pr_error(&result, DIFF, "source_failed", NO_REASON);
+
+    // GitHub's list ends at 3,000 files.
+    let last = files_cursor(HEAD, 2950);
+    let (result, asked) = fixture
+        .listed_diff(Some(&last), CliAnswer::denied(), [list(2950..3000)])
+        .await;
+    assert_eq!(asked, [files_path(50, 60)]);
+    let valid = result.0.valid();
+    assert_eq!(valid.records.len(), 50);
+    assert_diff_offer(&result.0, None);
+    assert_eq!(
+        valid.errors,
+        [json!({"source": FILES_SOURCE, "code": "source_failed",
+            "message": "GitHub lists at most 3,000 files of a pull request; any more aren't shown"})]
+    );
+}
+
+#[tokio::test]
+async fn deleted_files_dont_tell_the_head_commit() {
+    let fixture = Fixture::new();
+    let answer = |files: Vec<Value>| gh_json(FILES_SOURCE, &files.into());
+    // Deleted files in front, and the rest edited.
+    let list = |deletions: usize, range: std::ops::Range<usize>| {
+        range
+            .map(|index| {
+                if index < deletions {
+                    deleted(index)
+                } else {
+                    edited(index)
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let more = async |cursor: &str, answers: Vec<CliAnswer>| {
+        fixture
+            .listed_diff(Some(cursor), CliAnswer::denied(), answers)
+            .await
+    };
+
+    // The first file of page 1 is deleted, then that of page 2.
+    let (first, _) = fixture
+        .listed_diff(None, diff_exit(1), [answer(list(1, 0..50))])
+        .await;
+    assert_eq!(passed(&first).records.len(), 50);
+    let next = files_cursor_by(HEAD, 50, 1);
+    assert_diff_offer(&first.0, Some(&next));
+    let second = || vec![deleted(50), edited(51)];
+    let (result, asked) = more(&next, vec![answer(second())]).await;
+    assert_eq!(asked, [files_path(50, 2)]);
+    assert_eq!(passed(&result).records[0]["status"], "Deleted");
+    assert_eq!(passed(&result).records.len(), 2);
+    // A push between them is noticed though both begin with one.
+    let (result, _) = more(&next, vec![answer(pushed(second()))]).await;
+    assert_files_error(&result, "source_failed", STALE_DIFF);
+
+    // A later page of nothing else asks for the file that told the head commit.
+    let gone = || answer((50..100).map(deleted).collect());
+    let witness = list(1, 0..10);
+    let (result, asked) = more(&next, vec![gone(), answer(witness.clone())]).await;
+    assert_eq!(asked, [files_path(50, 2), files_path(10, 1)]);
+    assert_eq!(passed(&result).records.len(), 50);
+    assert_diff_offer(&result.0, Some(&files_cursor_by(HEAD, 100, 1)));
+    // A push changed it, deleted it or took it off the list.
+    for now in [pushed(witness), list(2, 0..10), vec![deleted(0)]] {
+        let (result, _) = more(&next, vec![gone(), answer(now)]).await;
+        assert_files_error(&result, "source_failed", STALE_DIFF);
+    }
+
+    // Nothing but deleted files so far: the first other one tells the head commit.
+    let (first, asked) = fixture
+        .listed_diff(None, diff_exit(1), [answer(list(50, 0..50))])
+        .await;
+    assert_eq!(asked, [files_path(50, 1)]);
+    assert_eq!(passed(&first).records.len(), 50);
+    let unknown = files_cursor_unknown(50);
+    assert_diff_offer(&first.0, Some(&unknown));
+    let (result, asked) = more(&unknown, vec![answer(list(53, 50..100))]).await;
+    assert_eq!(asked, [files_path(50, 2)]);
+    assert_eq!(passed(&result).records.len(), 50);
+    assert_diff_offer(&result.0, Some(&files_cursor_by(HEAD, 100, 53)));
+    let (result, asked) = more(&unknown, vec![gone()]).await;
+    assert_eq!(asked, [files_path(50, 2)]);
+    assert_diff_offer(&result.0, Some(&files_cursor_unknown(100)));
+    // The list ends there, or a push made it shorter.
+    let (result, asked) = more(&unknown, vec![answer(vec![]), answer(list(50, 40..50))]).await;
+    assert_eq!(asked, [files_path(50, 2), files_path(10, 5)]);
+    assert!(passed(&result).records.is_empty());
+    let (result, _) = more(&unknown, vec![answer(vec![]), answer(list(50, 40..49))]).await;
+    assert_files_error(&result, "source_failed", STALE_DIFF);
+}
+
+#[tokio::test]
+async fn a_push_that_shortens_the_list_makes_the_next_page_stale() {
+    let fixture = Fixture::new();
+    let answer = |files: Vec<Value>| gh_json(FILES_SOURCE, &files.into());
+    let next = files_cursor(HEAD, 50);
+    let now = pushed((0..10).map(edited).collect());
+    for first in [now, vec![]] {
+        let (result, _) = fixture
+            .listed_diff(
+                Some(&next),
+                CliAnswer::denied(),
+                [answer(vec![]), answer(first)],
+            )
+            .await;
+        assert_files_error(&result, "source_failed", STALE_DIFF);
+    }
+    // Why the file that tells couldn't be had is said, not taken for the end.
+    let late = files_refused(CliErrorCode::SourceTimeout, "late");
+    let (result, _) = fixture
+        .listed_diff(Some(&next), CliAnswer::denied(), [answer(vec![]), late])
+        .await;
+    assert_files_error(&result, "source_timeout", "gh didn't answer in time");
+}
+
+#[tokio::test]
+async fn files_that_are_large_together_come_in_smaller_pages() {
+    let fixture = Fixture::new();
+    let tens = |from: usize| {
+        gh_json(
+            FILES_SOURCE,
+            &(from..from + 10).map(edited).collect::<Vec<_>>().into(),
+        )
+    };
+    // The second run finds the large request backing off after the first one's refusal.
+    let backoff = files_refused(CliErrorCode::RateLimited, "a backoff");
+    for refused in [files_too_large(), backoff] {
+        let (result, asked) = fixture
+            .listed_diff(None, diff_exit(1), [refused, tens(0)])
+            .await;
+        assert_eq!(asked, [files_path(50, 1), files_path(10, 1)]);
+        assert_eq!(passed(&result).records.len(), 10);
+        assert_diff_offer(&result.0, Some(&files_cursor(HEAD, 10)));
+    }
+    // From there a page of 50 has its first ten files left out, and one of ten starts there.
+    let from = files_cursor(HEAD, 10);
+    let all = gh_json(
+        FILES_SOURCE,
+        &(0..50).map(edited).collect::<Vec<_>>().into(),
+    );
+    let (result, asked) = fixture
+        .listed_diff(Some(&from), CliAnswer::denied(), [all])
+        .await;
+    assert_eq!(asked, [files_path(50, 1)]);
+    assert_eq!(passed(&result).records.len(), 40);
+    assert_eq!(passed(&result).records[0]["path"], "src/part-10.rs");
+    assert_diff_offer(&result.0, Some(&files_cursor(HEAD, 50)));
+    let (_, asked) = fixture
+        .listed_diff(
+            Some(&from),
+            CliAnswer::denied(),
+            [files_too_large(), tens(10)],
+        )
+        .await;
+    assert_eq!(asked, [files_path(50, 1), files_path(10, 2)]);
+    let (result, _) = fixture
+        .listed_diff(None, diff_exit(1), [files_too_large(), files_too_large()])
+        .await;
+    let message = "the changes are too large to load at once";
+    assert_files_error(&result, "source_failed", message);
+
+    // What fits in GitHub's answer can still be too much for one of the panel's pages.
+    let big = |index: usize| {
+        let patch = format!("@@ -0,0 +1 @@\n+{}", "x".repeat(250_000));
+        listed_file(&format!("big-{index}"), "added", [1, 0], Some(&patch))
+    };
+    let list = json!((0..6).map(big).collect::<Vec<_>>());
+    let (result, _) = fixture
+        .listed_diff(None, diff_exit(1), [gh_json(FILES_SOURCE, &list)])
+        .await;
+    let records = &passed(&result).records;
+    assert_eq!(records.len(), 4);
+    assert!(records.iter().all(|record| record["truncated"] == true));
+    assert_diff_offer(&result.0, Some(&files_cursor(HEAD, 4)));
+    let (result, asked) = fixture
+        .listed_diff(
+            Some(&files_cursor(HEAD, 4)),
+            CliAnswer::denied(),
+            [gh_json(FILES_SOURCE, &list)],
+        )
+        .await;
+    assert_eq!(asked, [files_path(50, 1)]);
+    assert_eq!(passed(&result).records.len(), 2);
+    assert_diff_offer(&result.0, None);
+}
+
+#[tokio::test]
+async fn threads_are_on_the_listed_files() {
+    let fixture = Fixture::new();
+    let nodes = || {
+        vec![
+            thread(1, "src/part-1.rs", 3, "Why?"),
+            thread(2, "elsewhere.rs", 3, "And here?"),
+        ]
+    };
+    let run = async |count: usize| {
+        let list = Value::from((0..count).map(edited).collect::<Vec<_>>());
+        let answers = [gh_json(FILES_SOURCE, &list)];
+        fixture
+            .sources
+            .reviews
+            .lock()
+            .unwrap()
+            .push_back(threads_answer(2, nodes()));
+        fixture.listed_diff(None, diff_exit(1), answers).await.0
+    };
+    // The whole list says that a thread's file isn't in the diff; the first page of several can't.
+    for (count, records) in [(3, 4), (50, 50)] {
+        let result = run(count).await;
+        let valid = passed(&result);
+        assert_eq!(valid.records.len(), records);
+        assert_eq!(valid.records[1]["threads"]["total"], 1);
+        assert_eq!(
+            valid.records[0]["threads"]["all"],
+            json!({"total": 2, "loaded": 2})
+        );
+        assert_eq!(
+            valid.records.iter().any(|r| r["path"] == "elsewhere.rs"),
+            count == 3
+        );
+    }
+}
+
+const NO_LIST: &str = "gh couldn't get the pull request's changes. To see why, run on this host: gh api repos/acme/space-repo/pulls/42/files";
+const NO_REASON: &str = "gh couldn't get the pull request's changes. To see why, run on this host: gh pr diff 42 --repo github.com/acme/space-repo";
+
+#[tokio::test]
+async fn a_diff_that_cant_be_had_says_why() {
+    let fixture = Fixture::new();
+    let exit = |text: &str| {
+        let message = format!("the command exited with status {text}");
+        files_refused(CliErrorCode::SourceFailed, &message)
+    };
+    let backoff = || files_refused(CliErrorCode::RateLimited, "a backoff");
+    for (answers, code, message) in [
+        (
+            vec![exit("1 (HTTP 404)")],
+            "source_failed",
+            "GitHub has no such pull request, or gh's account on this host can't see it",
+        ),
+        // The request for 50 files is waiting, the one for ten says why.
+        (
+            vec![backoff(), exit("1 (HTTP 404)")],
+            "source_failed",
+            "GitHub has no such pull request, or gh's account on this host can't see it",
+        ),
+        (
+            vec![exit("4")],
+            "auth_required",
+            "gh isn't signed in to GitHub on this host: run gh auth login",
+        ),
+        (
+            vec![exit("1 (HTTP 401)")],
+            "auth_required",
+            "GitHub no longer accepts gh's sign-in on this host: run gh auth login",
+        ),
+        (
+            vec![exit("1 (HTTP 403)")],
+            "source_failed",
+            "GitHub refused: its rate limit is used up for now, or gh's account on this host has no access",
+        ),
+        (
+            vec![exit("1 (HTTP 429)")],
+            "rate_limited",
+            "GitHub's rate limit is used up for now",
+        ),
+        (
+            vec![exit("1 (HTTP 502)")],
+            "source_failed",
+            "GitHub had a problem (HTTP 502); try again later",
+        ),
+        (vec![exit("1")], "source_failed", NO_LIST),
+        (
+            vec![backoff(), backoff()],
+            "rate_limited",
+            "gh is waiting out its backoff",
+        ),
+        (
+            vec![files_refused(CliErrorCode::SourceTimeout, "late")],
+            "source_timeout",
+            "gh didn't answer in time",
+        ),
+        (
+            vec![gh_json(FILES_SOURCE, &json!({"message": "no list"}))],
+            "source_failed",
+            "gh api returned an unusable list of files.",
+        ),
+        (
+            vec![gh_json(FILES_SOURCE, &json!([{"filename": "a"}]))],
+            "source_failed",
+            "gh api returned an unusable list of files.",
+        ),
+    ] {
+        let (result, _) = fixture.listed_diff(None, diff_exit(1), answers).await;
+        assert_files_error(&result, code, message);
+    }
+    // Without its approval the run says so, which leads to the review of the sources.
+    let (result, _) = fixture
+        .listed_diff(None, diff_exit(1), [CliAnswer::denied()])
+        .await;
+    assert_failure(&result.0, RunErrorCode::NotApproved);
+}
+
+#[tokio::test]
+async fn the_real_runner_hands_on_the_status_and_no_words() {
+    let mut fixture = Fixture::new();
+    let refused = r#"{"message":"Not Found: g3-private","documentation_url":"https://docs.github.com/rest","status":"404"}"#;
+    let result = fixture.pr_processes(DIFF, ("", 1), (refused, 1)).await;
+    assert_files_error(
+        &result,
+        "source_failed",
+        "GitHub has no such pull request, or gh's account on this host can't see it",
+    );
+    assert!(!result.0.envelope().to_string().contains("g3-private"));
+}
+
+#[test]
+fn the_files_slot_takes_only_the_list_of_one_pull_requests_files() {
+    let settings = parse_host_settings(&readme_settings()).unwrap();
+    let entry = settings.entry(FILES_SOURCE).unwrap();
+    let resolves = |path: &str| {
+        entry
+            .resolve(Some(&json!({ "path": path }).to_string()))
+            .is_ok()
+    };
+    for path in [files_path(50, 1), files_path(10, 300)] {
+        assert!(resolves(&path), "{path}");
+    }
+    for path in [
+        "repos/acme/space-repo/pulls/42/files",
+        "repos/acme/space-repo/pulls/42/files?per_page=100&page=1",
+        "repos/acme/space-repo/pulls/42/files?per_page=50&page=0",
+        "repos/acme/space-repo/pulls/42/files?per_page=50&page=1&x=y",
+        "repos/acme/../pulls/42/files?per_page=50&page=1",
+        "repos/acme/space-repo/pulls/42/merge",
+        "repos/acme/space-repo/contents/x?per_page=50&page=1",
+        "/repos/acme/space-repo/pulls/42/files?per_page=50&page=1",
+        "-X",
+    ] {
+        assert!(!resolves(path), "{path}");
+    }
 }

@@ -238,6 +238,16 @@ fn every_failure_is_a_daemon_summary() {
         ),
         (
             "arg",
+            CommandEnd::Failed(CommandFailure::Http {
+                status: 1,
+                http: 404,
+            }),
+            CliErrorCode::SourceFailed,
+            "arg: the command exited with status 1 (HTTP 404)".to_owned(),
+            "failed",
+        ),
+        (
+            "arg",
             CommandEnd::Failed(CommandFailure::Signal),
             CliErrorCode::SourceFailed,
             "arg: the command was ended by a signal".to_owned(),
@@ -963,7 +973,13 @@ fn a_not_found_exit_does_not_back_off_while_its_check_has_no_failure() {
         let answer = run_one(&rig, look_call(), status(1));
         assert_eq!(error_of(&answer).code, CliErrorCode::SourceFailed);
     }
-    assert_eq!(rig.runner.starts(), 4);
+    let http = CommandEnd::Failed(CommandFailure::Http {
+        status: 1,
+        http: 404,
+    });
+    let answer = run_one(&rig, look_call(), http);
+    assert_eq!(error_of(&answer).status, Some(1));
+    assert_eq!(rig.runner.starts(), 5);
     assert_eq!(backing_off_keys(&rig, "look"), 0);
 }
 

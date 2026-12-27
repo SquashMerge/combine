@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { quoteText, utf8Bytes } from '../../../src/model/commentPrompt';
 import { aboutThread, threadAnchor } from '../../../src/renderers/view/addressThread';
 import type { BoundDiff, BoundThread, ThreadComment, ThreadLine } from '../../../src/renderers/view/binder';
-import { placeOf } from '../../../src/renderers/view/diffComments';
+import { parseDiff, viewedMark } from '../../../src/renderers/view/diffModel';
+import { anchorOf, placeOf, sideLines } from '../../../src/renderers/view/diffComments';
+import { placeThreads } from '../../../src/renderers/view/reviewThreads';
 
 const SUBJECT = { id: 'pr/12', label: 'acme/widgets#12' };
 const LINK = 'https://git.example/acme/widgets/pull/12#discussion_r1';
@@ -114,5 +116,104 @@ describe('41a: the lines it is for', () => {
       .toEqual([{ text: 'x', changed: false, cut: true }]);
     // On the whole file.
     expect(threadAnchor(node, thread(), null, SUBJECT)).toBeNull();
+  });
+});
+
+describe('a file as GitHub lists it, whose version before the change isn\'t known', () => {
+  const none = '0'.repeat(40);
+  const id = `5d6e7f8${'a'.repeat(33)}`;
+  const hunk = ['@@ -1,5 +1,4 @@', '-}', ' keep', '-}', ' keep', '-}', '+new', '+}', ''];
+  const of = (index: string, items: BoundThread[] = [], body = hunk): BoundDiff => ({
+    node: 'diff', path: 'src/retry.ts', status: 'Modified', patch: [index, ...body].join('\n'), threads: { items, total: items.length },
+  });
+  const listed = `index ${none}..${id}`;
+  const whole = 'index 1a2b3c4..5d6e7f8 100644';
+  const place = (anchor: Parameters<typeof placeOf>[0], node: BoundDiff) => placeOf(anchor, { files: [node], subject: SUBJECT, complete: true });
+
+  const ways = [[listed, listed], [listed, whole], [whole, listed]] as const;
+  /** The user's own comment on old lines of a diff. */
+  const own = (node: BoundDiff, from: number, to = from) => {
+    const file = parseDiff(node.patch, false);
+    const at = (n: number) => file.sections[0]!.hunks.flatMap((each) => sideLines(each, 'old')).find(({ line }) => line.n === n)!.line;
+    return anchorOf(file, node, 'old', at(from), at(to), SUBJECT)!;
+  };
+  /** Old lines of these texts, all removed. */
+  const removed = (texts: readonly string[]) => [`@@ -1,${texts.length} +0,0 @@`, ...texts.map((text) => `-${text}`), ''];
+
+  it.each(ways)('a comment on a thread made on %s keeps its line on %s, with the reviews there or not', (made, drawn) => {
+    for (const side of ['new', 'old'] as const) {
+      const items = [thread({ side, start: 3, end: 3 })];
+      const anchor = threadAnchor(of(made, items), items[0]!, 0, SUBJECT)!;
+      const kept = { at: side === 'new' ? 'here' : 'moved', side, start: 3, end: 3 };
+      for (const now of [items, [], [{ ...items[0]!, outdated: true }]]) expect(place(anchor, of(drawn, now))).toMatchObject(kept);
+      // As it is stored once it was sent from there.
+      const sent = { ...anchor, ...place(anchor, of(drawn, items)), type: 'diff' as const };
+      for (const index of [listed, whole]) expect(place(sent, of(index))).toMatchObject({ side, start: 3, end: 3 });
+    }
+  });
+
+  it.each(ways)('so does the user\'s own, on a line with twins, from %s to %s', (made, drawn) => {
+    const anchor = own(of(made), 3);
+    expect(place(anchor, of(drawn))).toMatchObject({ at: 'moved', side: 'old', start: 3, end: 3 });
+    // Another text there now, and the line's twins say nothing.
+    expect(place(anchor, of(drawn, [], ['@@ -1,5 +1,2 @@', '-}', ' keep', '-other', ' keep', '-}', '']))).toEqual({ at: 'outdated' });
+  });
+
+  it.each([[listed, whole], [whole, listed]])('one made on %s isn\'t looked for on other lines of %s', (made, drawn) => {
+    const before = removed(['a', 'b', 'c']);
+    const after = removed(['b', 'c', 'd']);
+    const items = [thread({ side: 'old', start: 2, end: 2 })];
+    expect(place(own(of(made, [], before), 2), of(drawn, [], after))).toEqual({ at: 'outdated' });
+    expect(place(threadAnchor(of(made, items, before), items[0]!, 0, SUBJECT)!, of(drawn, items, after))).toEqual({ at: 'outdated' });
+  });
+
+  it.each([[listed, whole], [whole, listed]])('one made on %s whose quote isn\'t whole is outdated on %s', (made, drawn) => {
+    // A line whose end changed past what is quoted, and an unquoted line in the middle of a long range.
+    const long = 'x'.repeat(400);
+    expect(place(own(of(made, [], removed([`${long}a`])), 1), of(drawn, [], removed([`${long}b`])))).toEqual({ at: 'outdated' });
+    const many = Array.from({ length: 24 }, (_, at) => `line ${at + 1}`);
+    const anchor = own(of(made, [], removed(many)), 1, 24);
+    expect(place(anchor, of(drawn, [], removed(many.map((text, at) => (at === 21 ? 'other' : text)))))).toEqual({ at: 'outdated' });
+    // Nothing shows that all of it is the same, so neither is it where nothing changed.
+    expect(place(anchor, of(drawn, [], removed(many)))).toEqual({ at: 'outdated' });
+    expect(place(own(of(made, [], removed(many)), 1, 20), of(drawn, [], removed(many)))).toMatchObject({ at: 'moved', start: 1, end: 20 });
+  });
+
+  it('a version GitHub doesn\'t tell is not the start of one whose ID starts with zeros', () => {
+    const items = [thread({ side: 'old', start: 1, end: 1 })];
+    const anchor = threadAnchor(of(listed, items, removed(['a'])), items[0]!, 0, SUBJECT)!;
+    const zeros = 'index 0000000ab12cd34..1111111 100644';
+    expect(place(anchor, of(zeros, items, removed(['a'])))).toMatchObject({ at: 'moved', start: 1, end: 1 });
+    expect(place(anchor, of(zeros, items, removed(['b'])))).toEqual({ at: 'outdated' });
+  });
+
+  it.each([listed, whole])('a thread listed at the top of its file has no line on %s, with the reviews there or not', (index) => {
+    const twin = { text: 'return null;', changed: true, cut: false };
+    const of300 = { start: 300, end: 300, was: { start: 300, end: 300, lines: [twin] } };
+    const of3 = { start: 3, end: 3, was: { start: 3, end: 3, lines: [twin] } };
+    for (const side of ['new', 'old'] as const) {
+      const sign = side === 'new' ? '+' : '-';
+      const body = (...texts: string[]) => [side === 'new' ? `@@ -0,0 +1,${texts.length} @@` : `@@ -1,${texts.length} +0,0 @@`,
+        ...texts.map((text) => sign + text), ''];
+      for (const [over, patch] of [
+        // Past the cut, and on a line with another text now; each with a twin.
+        [of300, body('a', 'return null;', 'b')], [of3, body('return null;', 'a', 'b')],
+        // Outdated for its reviewers, though the text is at its numbers.
+        [{ ...of3, outdated: true }, body('a', 'b', 'return null;')],
+      ] as const) {
+        const on = thread({ side, ...over });
+        const node = of(index, [on], patch);
+        expect(placeThreads(node).listed).toHaveLength(1);
+        const anchor = threadAnchor(node, on, null, SUBJECT)!;
+        for (const items of [[on], [], [{ ...on, outdated: false }]]) {
+          for (const drawn of [listed, whole]) expect(place(anchor, of(drawn, items, patch))).toEqual({ at: 'outdated' });
+        }
+      }
+    }
+  });
+
+  it('counts as another diff when what it was before changed', () => {
+    expect(viewedMark(of(listed))).toBe(viewedMark(of(listed)));
+    expect(viewedMark(of(listed))).not.toBe(viewedMark(of(listed, [], ['@@ -1 +1 @@', '-other', '+new', ''])));
   });
 });

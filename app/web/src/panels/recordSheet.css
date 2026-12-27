@@ -42,9 +42,21 @@
 }
 
 .record-sheet-head {
+  position: relative;
   flex: none;
   padding: 8px 12px;
   border-bottom: 1px solid var(--control-border);
+}
+
+/* In the corner, though it comes after the copy button in the Tab order. */
+.record-sheet-head .popup-close {
+  position: absolute;
+  top: 5px;
+  right: 8px;
+}
+
+.record-sheet-head .popup-close:hover {
+  background: var(--surface);
 }
 
 .record-sheet-head h3,
@@ -55,6 +67,11 @@
   font-size: 13px;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* Beside the ×. */
+.record-sheet-head h3 {
+  padding-right: 28px;
 }
 
 .record-sheet-actions {

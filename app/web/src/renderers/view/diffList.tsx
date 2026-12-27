@@ -36,7 +36,7 @@ export const openedThreads = new Set<string>();
 
 /** Whether this diff of the file has been marked viewed. No mark is worked out while there are none. */
 export function isViewed(viewed: ReadonlySet<string>, node: BoundDiff): boolean {
-  return viewed.size > 0 && !!node.path && viewed.has(viewedMark(node));
+  return viewed.size > 0 && !!node.path && !isUnsent(node) && viewed.has(viewedMark(node));
 }
 
 /** The folds with the file marked, or not, whose own fold is under `key`. Its own fold goes, so it starts again: folded if viewed. */
@@ -116,15 +116,21 @@ export interface Reading extends LinePlace {
 /** A line row as read off the screen. */
 export type SeenLine = Omit<Reading, 'index' | 'rowOffset' | 'at'>;
 
-/** Whether the record is a file that isn't in the diff, and is there only for its review threads. */
+/** Whether the record is a file that isn't in the diff, and is there only for its review threads. An added one is empty. */
 export const isAbsent = (node: BoundDiff): boolean =>
-  Boolean(node.path) && node.patch === '' && (node.threads?.total ?? 0) > 0 && node.truncated !== true && node.binary !== true;
+  Boolean(node.path) && node.patch === '' && node.status !== 'Added' && (node.threads?.total ?? 0) > 0 && node.truncated !== true && node.binary !== true;
 
 /** What the header of a file that is there only for its threads says in place of its counts. */
 export const absentText = (node: BoundDiff): string => {
   const why = node.threads?.local?.absent;
   return why === 'unchanged' ? 'No changes here' : why === 'unseen' ? 'Not among the files shown' : 'Not in the diff any more';
 };
+
+/** Whether the source could send none of the file's changes, and says where they are. No mark says it was viewed. */
+export const isUnsent = (node: BoundDiff): boolean => node.patch === '' && node.truncated === true && node.url !== undefined;
+
+export const UNSENT_NOTE =
+  'The changes of this file weren’t sent. It may be binary or too large, or only its name or mode changed.';
 
 const parsed = new WeakMap<BoundDiff, DiffFile>();
 
@@ -265,7 +271,7 @@ export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name
     [node.status?.toLowerCase(), isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
     additions === undefined ? undefined : `${additions} added`,
     deletions === undefined ? undefined : `${deletions} removed`,
-    node.truncated ? 'partly loaded' : undefined,
+    node.truncated ? isUnsent(node) ? 'not loaded' : 'partly loaded' : undefined,
     comments,
     viewed ? 'viewed' : undefined,
     folded ? 'folded' : undefined,

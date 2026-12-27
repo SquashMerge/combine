@@ -166,7 +166,8 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   expect(await screen.findByText('partly loaded')).toBeTruthy();
   expect(screen.queryByText('Mac checks')).toBeNull();
   expect(screen.getByRole('heading', { name: longTitle })).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+  const close = screen.getByRole('button', { name: 'Close' });
+  expect([close.textContent, close.className, close.title]).toEqual(['×', 'popup-close', 'Close']);
   const body = screen.getByTestId('detail-body');
   expect(within(body).getByRole('alert').textContent).toContain(longError);
   expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);

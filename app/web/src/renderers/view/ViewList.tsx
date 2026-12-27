@@ -12,7 +12,7 @@ import { useCopiedList } from './diffCopy';
 import { cardsHeight, changedCards, commentsLabel, DiffCommentsContext, locate, placeCards } from './diffComments';
 import type { DiffAnchor, DiffCard, FileCards, GoTo, Located } from './diffComments';
 import {
-  LINE_ROWS, columnsAt, DiffRowContext, DiffToolbar, diffRows, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isAbsent, isViewed, lastLine, lineIndex, LINE_HEIGHT,
+  LINE_ROWS, columnsAt, DiffRowContext, DiffToolbar, diffRows, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isAbsent, isUnsent, isViewed, lastLine, lineIndex, LINE_HEIGHT,
   linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openedThreads, openSteps, parsedFile,
   RENAME_HEADER_HEIGHT, rowsOf,
   repeatsIn, seenLine, stepsFor, tabTo, useSelectionEnds, withViewed,
@@ -59,7 +59,7 @@ function shows(node: BoundNode): unknown {
     case 'table': return [node.node, node.columns.map(({ label }) => label),
       node.rows.map(({ cells }) => cells.map(shows))];
     case 'diff': return ['diff', node.patch, node.truncated === true, node.path, node.old_path, node.status,
-      node.additions, node.deletions, node.binary === true, threadStates(node)];
+      node.additions, node.deletions, node.binary === true, node.url !== undefined, threadStates(node)];
     default: return [node.node, node.text];
   }
 }
@@ -1021,7 +1021,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   function markFile(index: number, file: HTMLElement | null): void {
     const node = files[index];
-    if (!fill || !node?.path || isAbsent(node)) return;
+    if (!fill || !node?.path || isAbsent(node) || isUnsent(node)) return;
     const { key } = diffs[index]![0]!;
     changeFile(index, key, withViewed(folds, node, key, !isViewed(folds.viewed, node)), file);
   }

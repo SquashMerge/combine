@@ -248,7 +248,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
         >
           <header className="detail-modal-header" data-popup-header>
             <h2 ref={heading} id={`${id}-title`} tabIndex={-1}>{title}</h2>
-            <button type="button" data-testid="detail-close" onClick={requestClose}>Close</button>
+            <button type="button" className="popup-close" aria-label="Close" title="Close" data-testid="detail-close" onClick={requestClose}>×</button>
           </header>
           {relatedNotice != null && (
             <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
