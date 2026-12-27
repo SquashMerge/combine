@@ -7,7 +7,6 @@ import { forgetPanelView } from '../../../src/panels/panelViewMemory';
 import { DiffCommentsContext } from '../../../src/renderers/view/diffComments';
 import type { DiffAnchor, DiffCard, DiffComments } from '../../../src/renderers/view/diffComments';
 import type { BoundDiff } from '../../../src/renderers/view/binder';
-import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
 import { focusPicked } from '../../../src/renderers/view/diffPick';
 import {
   DIFF, file, files, foldButton, header, isOpen, layOut, lineAt, offsetOf, patch, read, remembered, row, settle, show, viewport,
@@ -19,7 +18,6 @@ let layout: Layout;
 beforeEach(() => { layout = layOut(); });
 afterEach(() => {
   forgetPanelView('host' as HostId, '/work', 'panel');
-  writeUnstoredMarks(new Set());
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });

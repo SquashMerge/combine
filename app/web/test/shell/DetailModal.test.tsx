@@ -6,6 +6,7 @@ import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64 } from '../../src/model/ids';
 import { type DetailCall, type DetailView, type ExecutionManifest, type PanelResultContent } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import { forgetPopupDiffs } from '../../src/panels/panelViewMemory';
 import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { thread } from '../support/reviewThreads';
@@ -56,7 +57,7 @@ function result(source: DetailView, records: JsonObject[], extra: Record<string,
   };
 }
 
-it('32b: keeps the line through wrap in the modal, and starts from the defaults when reopened', async () => {
+it('32b: keeps the line through wrap in the modal, and keeps wrap, but not the line, in the next one', async () => {
   const diff = view(2, 'diff', 'combine/diff@1');
   const records = [{ path: 'src/config.ts', patch: widePatch, truncated: false }];
   const lineHeight = (row: HTMLElement) => (row.closest('[data-wrap]') === null ? 18 : 36);
@@ -71,18 +72,19 @@ it('32b: keeps the line through wrap in the modal, and starts from the defaults 
     });
     await modal.draw(diff, 'diff', records);
     const wrap = await screen.findByRole('button', { name: 'Wrap long lines' });
-    expect(wrap.getAttribute('aria-pressed')).toBe('false');
+    expect(wrap.getAttribute('aria-pressed')).toBe(String(opening === 1));
     const list = screen.getByTestId<HTMLDivElement>('view-list');
     const line = () => list.querySelector<HTMLElement>('.combine-view__diff-row[data-new-line="30"]')!;
     const settle = () => { for (let pass = 0; pass < 3; pass += 1) sized.notify(); };
     settle();
+    expect(list.scrollTop).toBe(0);
     list.scrollTop = line().getBoundingClientRect().top - 28;
     fireEvent.scroll(list);
     settle();
     expect(line().getBoundingClientRect().top).toBe(28);
     fireEvent.click(wrap);
     settle();
-    expect(wrap.getAttribute('aria-pressed')).toBe('true');
+    expect(wrap.getAttribute('aria-pressed')).toBe(String(opening === 0));
     expect(line().getBoundingClientRect().top).toBe(28);
     modal.unmount();
     vi.restoreAllMocks();
@@ -108,7 +110,7 @@ function renderModal(views: readonly DetailView[]) {
   return { ...rendered, port, close, claim, draw, update: (next: readonly DetailView[]) => rendered.rerender(dialog(next)) };
 }
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(() => { forgetPopupDiffs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 it.each(['github', 'jira', 'linear'] as const)('draws the existing issue detail View for the supplied %s fill', async (backend) => {
   const source = view(0, 'issue-detail', 'combine/issue_detail@1');

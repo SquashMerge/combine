@@ -6,7 +6,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { DiffView } from '../../../src/model/panelView';
 import { forgetPanelView } from '../../../src/panels/panelViewMemory';
 import { DiffTree } from '../../../src/renderers/view/DiffTree';
-import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
 import type { HostId } from '../../../src/model/ids';
 import { absent, reviewed, REVIEWED, thread, unplaced } from '../../support/reviewThreads';
 import {
@@ -17,7 +16,6 @@ import {
 let layout: Layout;
 afterEach(() => {
   forgetPanelView('host' as HostId, '/work', 'panel');
-  writeUnstoredMarks(new Set());
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });

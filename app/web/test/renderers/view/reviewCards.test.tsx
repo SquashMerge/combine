@@ -1,16 +1,16 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../../src/model/ids';
-import { forgetPanelView } from '../../../src/panels/panelViewMemory';
+import { forgetPanelView, forgetPopupDiffs, PopupSites } from '../../../src/panels/panelViewMemory';
 import { attachRenderedLinks } from '../../../src/panels/renderedLinks';
 import type { BoundThread } from '../../../src/renderers/view/binder';
 import { DiffCommentsContext } from '../../../src/renderers/view/diffComments';
 import type { DiffAnchor, DiffCard, DiffComments } from '../../../src/renderers/view/diffComments';
-import { forgetUnstoredReviews, openedThreads } from '../../../src/renderers/view/diffList';
+import { openedThreads } from '../../../src/renderers/view/diffList';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 import type { ViewSites } from '../../../src/renderers/view/viewSites';
-import { file, files, foldButton, header, layOut, lineAt, remembered, row, settle, viewport } from '../../support/diffPanel';
+import { file, files, foldButton, header, layOut, lineAt, popupTab, remembered, row, settle, viewport } from '../../support/diffPanel';
 import type { FileRecord, Layout } from '../../support/diffPanel';
 import { absent, reviewed, REVIEWED, said, thread, unplaced } from '../../support/reviewThreads';
 
@@ -72,7 +72,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   openedThreads.clear();
-  forgetUnstoredReviews();
+  forgetPopupDiffs();
   forgetPanelView('host' as HostId, '/work', 'panel');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -390,15 +390,15 @@ describe('30: a resolved thread', () => {
   });
 
   it('is open in a popup for as long as the popup, and in no panel', async () => {
-    const first = await mount(records());
+    const popup = new PopupSites();
+    const first = await mount(records(), { sites: popupTab(popup) });
     await press('t');
     first.unmount();
-    const tab = await mount(records());
+    const tab = await mount(records(), { sites: popupTab(popup) });
     expect(turn('t')!.textContent).toBe('Show less');
     tab.unmount();
     expect(openedThreads.size).toBe(0);
-    forgetUnstoredReviews();
-    await mount(records());
+    await mount(records(), { sites: popupTab(new PopupSites()) });
     expect(card('t')!.dataset.finished).toBe('true');
   });
 
@@ -447,14 +447,14 @@ describe('33: hidden and folded', () => {
   });
 
   it('hides them in a popup for as long as the popup', async () => {
-    const first = await mount(one(thread('t', 9)));
+    const popup = new PopupSites();
+    const first = await mount(one(thread('t', 9)), { sites: popupTab(popup) });
     fireEvent.click(tool()!);
     first.unmount();
-    const tab = await mount(one(thread('t', 9)));
+    const tab = await mount(one(thread('t', 9)), { sites: popupTab(popup) });
     expect(ids()).toEqual([]);
     tab.unmount();
-    forgetUnstoredReviews();
-    await mount(one(thread('t', 9)));
+    await mount(one(thread('t', 9)), { sites: popupTab(new PopupSites()) });
     expect(ids()).toEqual(['t']);
   });
 });

@@ -9,7 +9,7 @@ import type { LayoutNode } from '../../src/model/layout';
 import type { DetailView, PanelResultContent, PanelSummary } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import type { ViewEvent } from '../../src/renderers/view/viewEvents';
-import { forgetPanelView } from '../../src/panels/panelViewMemory';
+import { forgetPanelView, forgetPopupDiffs } from '../../src/panels/panelViewMemory';
 import { App } from '../../src/shell/App';
 import { file, files, layOut, settle } from '../support/diffPanel';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -47,8 +47,8 @@ const KINDS: Record<string, JsonObject> = {
 };
 const AGENTS = [terminal('term-1', 'claude', 'claude', 'running', agent('working')), terminal('term-2', 'codex', 'codex', 'running', agent('working'))];
 
-/** What the popup's diff has. */
-const DRAWN = { files: files(2, 30) as object[] };
+/** What the popup's checks and diff have. */
+const DRAWN = { checks: [{ title: 'All green' }] as object[], files: files(2, 30) as object[] };
 
 let layout: ReturnType<typeof layOut>;
 const flush = async () => {
@@ -97,7 +97,7 @@ function answer(owner: HeldDetail): void {
           updated_at: '2026-01-01T00:00:00Z', url: 'https://github.com/acme/widgets/pull/12',
         },
         body_markdown: '', comments: [], links: [{ label: 'Next', rel: 'implements', type: 'pull_request', ref: LINKED }],
-      }], [{ title: 'All green' }], DRAWN.files,
+      }], DRAWN.checks, DRAWN.files,
     ][at]! as JsonObject[]));
   };
   owner.port.fetchKind = (_host, hash) => Promise.resolve(KINDS[hash]!);
@@ -107,8 +107,8 @@ const tile = (id: string, panels: string[]): LayoutNode => ({ type: 'tile', id, 
 const MAIN = { id: 'main', name: 'Main', root: tile('t1', ['prs']) };
 const REVIEW = { id: 'lt-1', name: 'Review', root: tile('t2', ['spare']) };
 
-async function mount() {
-  layout = layOut();
+async function mount(sizes?: Parameters<typeof layOut>[0]) {
+  layout = layOut(sizes);
   const daemon = new Daemon();
   const owners = holdDetailActivations(daemon);
   const layouts = new MemoryLayoutPort();
@@ -231,6 +231,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   for (const id of ['prs', 'spare']) forgetPanelView(HOST_A, PATH, id);
+  forgetPopupDiffs();
 });
 
 describe('57: a popup that goes without being closed', () => {
@@ -584,5 +585,223 @@ describe('a review thread in the popup', () => {
     expect(rows.map((each) => each.textContent!.includes('Outdated'))).toContain(true);
     await click(button('Close'));
     expect(screen.getByTestId('detail-close-question').textContent).toContain('2 comments');
+  });
+});
+
+describe('#529: a diff in the popup that reloads', () => {
+  const header = (at: number) => within(row(at)).getByRole('button', { name: new RegExp(`^src/file-${at}\\.ts`) });
+  const isOpen = (at: number) => header(at).getAttribute('aria-expanded') === 'true';
+  const wrapped = () => button('Wrap long lines').getAttribute('aria-pressed') === 'true';
+  const tree = () => screen.queryByRole('tree', { name: 'Changed files' });
+  const list = () => within(modal()!).getByTestId('view-list');
+  const topOf = (at: number, n: number) => lineAt(at, n)!.getBoundingClientRect().top;
+  /** Puts the line just under its file's header. */
+  async function read(at: number, n: number) {
+    for (let pass = 0; pass < 4; pass += 1) {
+      const line = row(at) === null ? null : lineAt(at, n);
+      list().scrollTop = line === null ? (row(at) === null ? at * 1_100 : parseFloat(row(at).style.top) + n * 19) : list().scrollTop + line.getBoundingClientRect().top - 28;
+      fireEvent.scroll(list());
+      await flush();
+    }
+    expect(topOf(at, n)).toBe(28);
+  }
+  /** Delivers the next result of the popup's diff, which is drawn as a new list. */
+  async function reload(owner: HeldDetail, id = '12', result = '900') {
+    const before = list();
+    const [detail, checks, diff] = viewsOf(id);
+    const announcement = { ...diff!.plugin.announcement!, resultId: result as DecimalU64 };
+    act(() => owner.update([detail!, checks!, { ...diff!, plugin: { ...diff!.plugin, announcement } }]));
+    await flush();
+    expect(before.isConnected).toBe(false);
+  }
+
+  beforeEach(() => { DRAWN.files = files(4, 40); });
+
+  it('keeps wrap, folds, the tree and the line, through a reload and through another tab and back', async () => {
+    const app = await mount({ box: 1_300 });
+    const owner = await app.open();
+    expect([wrapped(), isOpen(0), tree() === null]).toEqual([false, true, false]);
+    await click(button('Wrap long lines'));
+    await click(button('Changed files'));
+    await click(header(0));
+    await read(2, 25);
+    const same = () => {
+      expect([wrapped(), tree()]).toEqual([true, null]);
+      expect(topOf(2, 25)).toBe(28);
+    };
+    same();
+    await reload(owner);
+    same();
+    await reload(owner, '12', '901');
+    same();
+    await click(screen.getByRole('tab', { name: 'Checks' }));
+    await click(screen.getByRole('tab', { name: 'Diff' }));
+    same();
+    list().scrollTop = 0;
+    fireEvent.scroll(list());
+    await flush();
+    expect([0, 1].map(isOpen)).toEqual([false, true]);
+  });
+
+  it('starts another pull request with that wrap and tree, and with no folds or place', async () => {
+    const app = await mount({ box: 1_300 });
+    await app.open();
+    await click(button('Wrap long lines'));
+    await click(button('Changed files'));
+    await click(header(0));
+    await read(2, 25);
+    await click(button('Close'));
+    for (const id of ['13', '12']) {
+      await app.open(id);
+      expect([wrapped(), tree(), list().scrollTop, isOpen(0)]).toEqual([true, null, 0, true]);
+      await click(button('Close'));
+    }
+    await app.open();
+    await click(button('Wrap long lines'));
+    await click(button('Changed files'));
+    await click(button('Close'));
+    await app.open('13');
+    expect([wrapped(), tree() === null]).toEqual([false, false]);
+  });
+
+  it('keeps fold all, the viewed marks and hidden threads', async () => {
+    DRAWN.files = [reviewed(file(0, 30), [thread('t', 9)]), file(1, 30), file(2, 30)];
+    const app = await mount();
+    const owner = await app.open();
+    await click(within(row(1)).getByRole('button', { name: 'Viewed' }));
+    await click(button(/^Reviews/));
+    await click(button('Fold all files'));
+    await click(header(2));
+    await reload(owner);
+    expect([0, 1, 2].map(isOpen)).toEqual([false, false, true]);
+    expect(within(row(1)).getByRole('button', { name: 'Viewed' }).getAttribute('aria-pressed')).toBe('true');
+    expect(button(/^Reviews/).getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('keeps the lines picked, the open box with its words, and the focus in it', async () => {
+    const app = await mount();
+    const owner = await app.open();
+    await pick(3);
+    write('Being written');
+    act(() => box()!.focus());
+    const before = box();
+    const chosen = () => [3, 4].map((n) => lineAt(0, n)!.querySelector('[data-picked]') !== null);
+    expect(chosen()).toEqual([true, false]);
+    await reload(owner);
+    expect(box()).toBe(before);
+    expect([box()!.value, document.activeElement]).toEqual(['Being written', before]);
+    expect(chosen()).toEqual([true, false]);
+  });
+
+  it('keeps the focus on a line, and how far its file is scrolled sideways', async () => {
+    const lefts = new WeakMap<Element, number>();
+    vi.spyOn(Element.prototype, 'scrollLeft', 'get').mockImplementation(function (this: Element) { return lefts.get(this) ?? 0; });
+    vi.spyOn(Element.prototype, 'scrollLeft', 'set').mockImplementation(function (this: Element, value: number) { lefts.set(this, value); });
+    const long = ` ${'x'.repeat(300)}\n`.repeat(60);
+    DRAWN.files = [file(0, 40), { path: 'src/file-1.ts', patch: `index a1a1a1a..b1b1b1b 100644\n@@ -1,60 +1,60 @@\n${long}` }];
+    const app = await mount();
+    const owner = await app.open();
+    await read(1, 20);
+    const strip = () => row(1).querySelector<HTMLElement>('.combine-view__diff-scroll')!;
+    strip().scrollLeft = 80;
+    fireEvent.scroll(strip());
+    act(() => lineAt(1, 22)!.focus());
+    await flush();
+    await reload(owner);
+    expect(document.activeElement).toBe(lineAt(1, 22));
+    expect([topOf(1, 20), strip().scrollLeft]).toEqual([28, 80]);
+  });
+});
+
+describe('#529: a table or list in the popup that reloads', () => {
+  const LIST = KINDS[HASHES[1]!]!;
+  const CHECKS = JSON.parse(readFileSync(resolve(
+    import.meta.dirname, '../../../../crates/combined/src/core/kinds/checks.json',
+  ), 'utf8')) as JsonObject;
+  const check = (n: number, system = n % 3 === 0 ? 'mac' : 'linux') => ({
+    name: `${system} ${String(n).padStart(3, '0')}`, state: n % 2 === 0 ? 'failure' : 'success',
+    subject: { type: 'pull_request', ref: LINKED },
+  });
+  const checks = (count: number) => Array.from({ length: count }, (_, n) => check(n));
+  const field = () => screen.getByLabelText<HTMLInputElement>('Filter rows');
+  const scroller = (selector: string) => modal()!.querySelector<HTMLElement>(selector)!;
+  const sorted = () => within(modal()!).getByRole('columnheader', { name: /^State/ }).getAttribute('aria-sort');
+  const seen = () => [...modal()!.querySelectorAll('.records-table [role="row"][data-position]')].map((each) => each.querySelector('[role="gridcell"]')!.textContent!);
+  async function scroll(selector: string, to: number) {
+    scroller(selector).scrollTop = to;
+    fireEvent.scroll(scroller(selector));
+    await flush();
+  }
+  async function filter(text: string) {
+    fireEvent.input(field(), { target: { value: text } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    await flush();
+  }
+  async function reload(owner: HeldDetail, result: string) {
+    const [detail, tab, diff] = viewsOf('12');
+    const announcement = { ...tab!.plugin.announcement!, resultId: result as DecimalU64 };
+    act(() => owner.update([detail!, { ...tab!, plugin: { ...tab!.plugin, announcement } }, diff!]));
+    await flush();
+  }
+  const open = async (kind: JsonObject, records: object[]) => {
+    KINDS[HASHES[1]!] = kind;
+    DRAWN.checks = records;
+    const app = await mount();
+    const owner = await app.open('12', viewsOf('12'), 'Checks');
+    // The table is loaded when first drawn.
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    return { app, owner };
+  };
+  afterEach(() => {
+    KINDS[HASHES[1]!] = LIST;
+    DRAWN.checks = [{ title: 'All green' }];
+  });
+
+  it('keeps the sort, the filter in its field and the position of the checks, through another tab too', async () => {
+    const { app, owner } = await open(CHECKS, checks(90));
+    await click(within(modal()!).getByRole('columnheader', { name: /^State/ }));
+    await filter('linux');
+    await scroll('.records-scroller', 300);
+    const before = seen();
+    const same = () => {
+      expect([sorted(), field().value, scroller('.records-scroller').scrollTop]).toEqual(['ascending', 'linux', 300]);
+      expect(seen()).toEqual(before);
+    };
+    expect(before.every((name) => name.startsWith('linux'))).toBe(true);
+    same();
+    await reload(owner, '900');
+    same();
+    await click(screen.getByRole('tab', { name: 'Diff' }));
+    await click(screen.getByRole('tab', { name: 'Checks' }));
+    await reload(owner, '901');
+    same();
+    await click(button('Close'));
+    await app.open('12', viewsOf('12'), 'Checks');
+    expect([sorted(), field().value, scroller('.records-scroller').scrollTop]).toEqual(['none', '', 0]);
+  });
+
+  it('says so when the filter it kept hides every row', async () => {
+    const { owner } = await open(CHECKS, checks(9));
+    await filter('linux');
+    DRAWN.checks = [check(1, 'mac'), check(2, 'mac')];
+    await reload(owner, '900');
+    expect([seen(), field().value]).toEqual([[], 'linux']);
+    expect(modal()!.textContent).toMatch(/0 of 2/);
+    await filter('');
+    expect(seen()).toHaveLength(2);
+  });
+
+  it('keeps the position of a list', async () => {
+    const { app, owner } = await open(LIST, Array.from({ length: 90 }, (_, n) => ({ title: `Check ${n}` })));
+    await scroll('[data-testid="view-list"]', 300);
+    await reload(owner, '900');
+    expect(scroller('[data-testid="view-list"]').scrollTop).toBe(300);
+    await click(screen.getByRole('tab', { name: 'Diff' }));
+    await click(screen.getByRole('tab', { name: 'Checks' }));
+    expect(scroller('[data-testid="view-list"]').scrollTop).toBe(300);
+    await click(button('Close'));
+    await app.open('12', viewsOf('12'), 'Checks');
+    expect(scroller('[data-testid="view-list"]').scrollTop).toBe(0);
   });
 });

@@ -2,7 +2,7 @@ import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } f
 import type { ReactElement, ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import type { DecimalU64 } from '../../model/ids';
-import { emptySite, resolvePlace, scrollCause, selectionReveal, withKeptTop } from '../../model/panelView';
+import { emptySite, FOLDS_MAX_ENTRIES, resolvePlace, scrollCause, selectionReveal, withKeptTop } from '../../model/panelView';
 import type { DiffView, LinePlace, RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
@@ -13,9 +13,9 @@ import { cardsHeight, changedCards, commentsLabel, DiffCommentsContext, locate, 
 import type { DiffAnchor, DiffCard, FileCards, GoTo, Located } from './diffComments';
 import {
   LINE_ROWS, columnsAt, DiffRowContext, DiffToolbar, diffRows, estimateHeight, fileLabel, fileNodeOf, findLine, headerHeight, isAbsent, isViewed, lastLine, lineIndex, LINE_HEIGHT,
-  linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openedThreads, openSteps, parsedFile, readUnstoredMarks,
+  linesAreNext, lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openedThreads, openSteps, parsedFile,
   RENAME_HEADER_HEIGHT, rowsOf,
-  repeatsIn, seenLine, stepsFor, tabTo, unstoredReviews, useSelectionEnds, withViewed, writeUnstoredMarks,
+  repeatsIn, seenLine, stepsFor, tabTo, useSelectionEnds, withViewed,
 } from './diffList';
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import type { Side } from './diffModel';
@@ -374,18 +374,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const cardPressed = useCallback((id: DecimalU64) => void pressed.current.set(id, Date.now()), []);
   const cardsMoved = useCallback(() => Date.now() - cardsChanged.current < CARDS_SETTLE_MS, []);
   // Folds and wrap are stored for a list that fills its panel; elsewhere they last while it is mounted.
-  const [ownFolds, setFolds] = useState((): DiffFolds => (path === '' && memory === undefined
-    ? { ...NO_FOLDS, viewed: readUnstoredMarks() } : foldsFrom(memory?.read()?.diff)));
+  const [ownFolds, setFolds] = useState((): DiffFolds => foldsFrom(memory?.read()?.diff));
   /** Only a list that fills its panel has viewed marks. */
   const folds = useMemo(() => (fill || ownFolds.viewed.size === 0 ? ownFolds
     : { ...ownFolds, viewed: NO_FOLDS.viewed }), [fill, ownFolds]);
   const [wrap, setWrap] = useState(() => memory?.read()?.diff?.wrap === true);
   const [tree, setTree] = useState(() => memory?.read()?.diff?.tree);
-  /** A popup's diff keeps this for as long as the popup, as it does the threads shown whole. */
-  const popup = path === '' && memory === undefined;
-  const [reviewsHidden, setReviewsHidden] = useState(() => (popup ? unstoredReviews.hidden
-    : memory?.read()?.diff?.reviews === 'hidden'));
-  const opened = popup ? unstoredReviews.opened : openedThreads;
+  const [reviewsHidden, setReviewsHidden] = useState(() => memory?.read()?.diff?.reviews === 'hidden');
+  const opened = context?.sites.opened ?? openedThreads;
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const frame = useRef<HTMLDivElement>(null);
   const frameWidth = useFrameWidth(frame, fill);
@@ -536,13 +532,21 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     act();
   }
 
-  /** Stores the folds that differ from how a file starts, the viewed marks, the wrap, the tree and whether threads are hidden. */
-  function keepDiffs(next: DiffFolds, wrapped: boolean, shown = tree, unreviewed = reviewsHidden): void {
-    if (!fill) return;
-    if (memory === undefined) {
-      writeUnstoredMarks(next.viewed);
-      return;
-    }
+  /** Without the oldest folds of files not here, which may be on a page to come, or gone for good. */
+  function bounded(next: DiffFolds): DiffFolds {
+    const here = new Set(diffs.flat().map(({ key }) => key));
+    const away = [...next.files.keys()].filter((key) => !here.has(key));
+    if (away.length <= FOLDS_MAX_ENTRIES) return next;
+    const files = new Map(next.files);
+    for (const key of away.slice(0, -FOLDS_MAX_ENTRIES)) files.delete(key);
+    return { ...next, files };
+  }
+
+  /** Takes up the folds, and stores those that differ from how a file starts, the viewed marks, the wrap, the tree and whether threads are hidden. */
+  function keepDiffs(changed: DiffFolds, wrapped: boolean, shown = tree, unreviewed = reviewsHidden): void {
+    const next = bounded(changed);
+    setFolds(next);
+    if (!fill || memory === undefined) return;
     const base: DiffFolds = { ...next, files: new Map() };
     const nodes = new Map(diffs.flat().map((diff) => [diff.key, diff.node]));
     const kept = [...next.files].filter(([key, steps]) => {
@@ -575,7 +579,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   function toggleReviews(): void {
     folding();
-    if (popup) unstoredReviews.hidden = !reviewsHidden;
     setReviewsHidden(!reviewsHidden);
     keepDiffs(folds, wrap, tree, !reviewsHidden);
   }
@@ -601,7 +604,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       all: anyOpen ? 'folded' : 'open', files: new Map(files.map((diff) => [diff.key, 1])), viewed: folds.viewed,
     };
     reading.current = null;
-    setFolds(next);
     keepDiffs(next, wrap);
   }
 
@@ -887,7 +889,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const changed = new Map(folds.files);
     changed.delete(key);
     const next = { ...folds, files: changed.set(key, 1) };
-    setFolds(next);
     keepDiffs(next, wrap);
     return next;
   }
@@ -941,7 +942,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       }, 0);
     }
     if (!reviewsHidden) return;
-    if (popup) unstoredReviews.hidden = false;
     setReviewsHidden(false);
     // Last, since unfolding the file stores them as hidden.
     keepDiffs(unfold(file, diffs[index]![0]!.key), wrap, tree, false);
@@ -1016,17 +1016,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     }
     // What is in sight after this is where the user reads, though the scroll may not move.
     position.dirty = true;
-    setFolds(next);
     keepDiffs(next, wrap);
   }
 
   function markFile(index: number, file: HTMLElement | null): void {
     const node = files[index];
     if (!fill || !node?.path || isAbsent(node)) return;
-    // Another list without stored state may have added marks to the ones they share.
-    const base = memory === undefined ? { ...folds, viewed: readUnstoredMarks() } : folds;
     const { key } = diffs[index]![0]!;
-    changeFile(index, key, withViewed(base, node, key, !isViewed(folds.viewed, node)), file);
+    changeFile(index, key, withViewed(folds, node, key, !isViewed(folds.viewed, node)), file);
   }
 
   function markFromTree(index: number): void {
@@ -1246,7 +1243,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const row = host.querySelector(`:scope > ul > li[data-view-index="${index}"]`);
     const width = fill ? geometry.frame : row?.querySelector<HTMLElement>('.combine-view__diff')?.offsetWidth ?? 0;
     const needed = stepsFor(node, line, columnsAt(width));
-    if (needed > steps) setFolds({ ...restored, files: new Map(restored.files).set(line.key, needed) });
+    if (needed > steps) setFolds(bounded({ ...restored, files: new Map(restored.files).set(line.key, needed) }));
     const hostTop = host.getBoundingClientRect().top;
     const element = row === null || line.card !== undefined ? null : findLine(row, key, line);
     const by = row !== null && line.card !== undefined ? cardMoved(row, key, line.card, hostTop)
