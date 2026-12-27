@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { expect } from 'vitest';
 import type { HostId } from '../../src/model/ids';
-import { PanelSites } from '../../src/panels/panelViewMemory';
+import { PanelSites, type PopupSites } from '../../src/panels/panelViewMemory';
 import { View } from '../../src/renderers/view/View';
 import type { ViewInteraction } from '../../src/renderers/view/viewInteraction';
 import type { ViewSites } from '../../src/renderers/view/viewSites';
@@ -101,4 +101,10 @@ export function remembered(records: readonly { path: string }[], stored?: unknow
     sites, site, kept,
     draw: () => render(show(records, DIFFS, undefined, kept)),
   };
+}
+
+/** What the diff tab of this popup keeps, each time the tab is drawn. */
+export function popupTab(popup: PopupSites): ViewSites {
+  const own = popup.diff(popup.panel('host' as HostId, '/work', '@detail/1/2').site('kind', ''));
+  return { site: (path) => (path === '' ? own : undefined), opened: popup.opened, pending: () => null, keyAt: () => null };
 }

@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readUnstoredMarks, writeUnstoredMarks } from '../../../src/renderers/view/diffList';
+import { emptySite, FOLDS_MAX_ENTRIES } from '../../../src/model/panelView';
+import { forgetPopupDiffs, PopupSites } from '../../../src/panels/panelViewMemory';
 import type { ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 import {
-  DIFF, DIFFS, file, files, foldButton, header, isOpen, type Layout, layOut, lineAt, offsetOf, placeOf, read, row, settle,
+  DIFF, DIFFS, file, files, foldButton, header, isOpen, type Layout, layOut, lineAt, offsetOf, placeOf, popupTab, read, row, settle,
   show, toTop, viewport,
 } from '../../support/diffPanel';
 import { reviewed, REVIEWED, thread } from '../../support/reviewThreads';
@@ -13,7 +14,7 @@ beforeEach(() => {
   layout = layOut();
 });
 afterEach(() => {
-  writeUnstoredMarks(new Set());
+  forgetPopupDiffs();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -141,20 +142,65 @@ it('18: marks a file on greyed content', () => {
   expect(isViewed(1)).toBe(true);
 });
 
-it('19: keeps the marks of a list without stored state when it is drawn again, and 500 at most', () => {
-  const first = render(show(files(2)));
-  settle(layout);
+it('19: keeps the marks of a popup in the next one, and 500 at most', () => {
+  const open = () => {
+    const tab = popupTab(new PopupSites());
+    const drawn = render(show(files(2), undefined, undefined, tab));
+    settle(layout);
+    return { drawn, site: tab.site('')! };
+  };
+  const first = open();
   mark(0);
-  first.unmount();
-  draw(files(2));
+  first.drawn.unmount();
+  const second = open();
   expect([0, 1].map(isViewed)).toEqual([true, false]);
   expect([0, 1].map(isOpen)).toEqual([false, true]);
-  const [oldest] = readUnstoredMarks();
-  act(() => writeUnstoredMarks(new Set([oldest!, ...Array.from({ length: 499 }, (_, i) => i.toString(16).padStart(8, '0'))])));
+  const marks = () => second.site.read()!.diff!.viewed!;
+  const [oldest] = marks();
+  second.site.write({ ...emptySite(), diff: { viewed: [oldest!, ...Array.from({ length: 499 }, (_, i) => i.toString(16).padStart(8, '0'))] } }, null);
+  second.drawn.unmount();
+  const third = open();
   mark(1);
-  expect(readUnstoredMarks().size).toBe(500);
-  expect(readUnstoredMarks().has(oldest!)).toBe(false);
+  expect(marks()).toHaveLength(500);
+  expect(marks()).not.toContain(oldest!);
+  third.drawn.unmount();
+  open();
   expect(isViewed(1)).toBe(true);
+});
+
+it('#529: keeps the folds of the files shown, and only the newest of files that are gone', () => {
+  layout.dimensions.height = 4_000;
+  const tab = popupTab(new PopupSites());
+  const folds = () => (tab.site('')!.read()!.diff!.folds ?? []).map(([key]) => key);
+  const result = (at: number) => Array.from({ length: 20 }, (_, i) => file(at * 20 + i, 5));
+  const names = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => `src/file-${from + i}.ts`);
+  const open = (records: readonly unknown[]) => {
+    const drawn = render(show(records, undefined, undefined, tab));
+    settle(layout);
+    return drawn;
+  };
+  // Nine results before these, each with other files.
+  tab.site('')!.write({ ...emptySite(), diff: { folds: names(0, 180).map((name): [string, number] => [name, 0]) } }, null);
+  for (let at = 9; at < 12; at += 1) {
+    const drawn = open(result(at));
+    for (let i = 0; i < 20; i += 1) fireEvent.click(foldButton(i));
+    drawn.unmount();
+  }
+  expect(folds()).toEqual(names(20, 240));
+  // Those kept are folded again when their files come back, and the others start as they do.
+  const back = open(result(1));
+  expect([0, 19].map(isOpen)).toEqual([false, false]);
+  back.unmount();
+  const gone = open(result(0));
+  expect([0, 19].map(isOpen)).toEqual([true, true]);
+  gone.unmount();
+  // However many files are shown, none of their folds goes.
+  const many = FOLDS_MAX_ENTRIES + 10;
+  const site = tab.site('')!;
+  site.write({ ...emptySite(), diff: { folds: names(0, many).map((name): [string, number] => [name, 0]) } }, null);
+  open(Array.from({ length: many }, (_, i) => file(i, 5)));
+  press('Wrap long lines');
+  expect(folds()).toEqual(names(0, many));
 });
 
 it('20: opens a viewed file folded again by hand once its diff changes', () => {
@@ -168,7 +214,6 @@ it('20: opens a viewed file folded again by hand once its diff changes', () => {
 });
 
 it('21: has no control on a file without a path, or in a list that does not fill its panel', () => {
-  writeUnstoredMarks(new Set());
   const { patch } = file(0);
   const drawn = render(show([{ patch }], { node: 'list', item: { node: 'diff', patch: '/patch' } }));
   expect(document.querySelector('.combine-view__diff')).not.toBeNull();
@@ -180,7 +225,6 @@ it('21: has no control on a file without a path, or in a list that does not fill
   act(() => row(0).focus());
   key('v', 0);
   expect(isOpen(0)).toBe(true);
-  expect(readUnstoredMarks().size).toBe(0);
 });
 
 it('22: toggles the mark with V on the file\'s row', () => {

@@ -57,7 +57,7 @@ import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { attachRenderedLinks } from './renderedLinks';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
-import { forgetPanelView, keepTypedBase, PanelSites } from './panelViewMemory';
+import { forgetPanelView, keepTypedBase, PanelSites, type PopupSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
 import { RecordSheet } from './RecordSheet';
 import './dataPanel.css';
@@ -128,6 +128,8 @@ export interface DataPanelProps {
   port: DataPanelPort;
   /** A modal View has no layout, persisted table state, report or ordinary event subscription. */
   privateView?: boolean;
+  /** Where a private View keeps how its tables and lists were left. Without it, it keeps nothing. */
+  popupSites?: PopupSites | undefined;
   openUrlPort?: OpenUrlPort;
   /** The space's settings as last listed, for the bar of a Local changes panel; null until they are. */
   settings?: SettingsListing | null;
@@ -269,6 +271,7 @@ function DataPanelInstance({
   connected,
   port,
   privateView = false,
+  popupSites,
   openUrlPort,
   settings = null,
   reviews,
@@ -347,11 +350,12 @@ function DataPanelInstance({
     });
     statusHost.current = host;
   }
-  // How each table and list of this panel was left. A private View keeps nothing.
+  // How each table and list of this panel was left. A private View's is kept by its popup.
   const sites = useRef<PanelSites | null>(null);
-  if (sites.current === null && !privateView) {
+  if (sites.current === null) {
     // With the stored entry at once: a child's layout effects run before this panel's.
-    sites.current = new PanelSites(hostId, space, panelId, restartSave, storedView);
+    if (!privateView) sites.current = new PanelSites(hostId, space, panelId, restartSave, storedView);
+    else if (popupSites !== undefined) sites.current = popupSites.panel(hostId, space, panelId);
   }
   const viewSites = useRef(new Map<string, ViewSites>());
   const pendingRows = useRef<ReturnType<ViewSites['pending']>>(null);
@@ -1259,11 +1263,14 @@ function DataPanelInstance({
     ? rendering.preparing
     : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
-  const sitesOf = (hash: string): ViewSites => {
+  const sitesOf = ({ hash, definition }: KindDraw['kind']): ViewSites => {
     let kept = viewSites.current.get(hash);
     if (kept === undefined) {
+      const own = popupSites !== undefined && fillsPanel(definition.view) ? sites.current?.site(hash, '') : undefined;
+      const diff = own === undefined ? undefined : popupSites?.diff(own);
       kept = {
-        site: (path) => sites.current?.site(hash, path),
+        site: (path) => (path === '' && diff !== undefined ? diff : sites.current?.site(hash, path)),
+        opened: popupSites?.opened,
         pending: () => pendingRows.current,
         keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
         focused: new Map(),
@@ -1411,7 +1418,7 @@ function DataPanelInstance({
           records={draw === shown ? pages?.records : undefined}
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
-          sites={sitesOf(draw.kind.hash)}
+          sites={sitesOf(draw.kind)}
         />
       ))}
       {placedTexts !== undefined && textsDrawing !== null

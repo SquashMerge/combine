@@ -159,6 +159,7 @@ Records tables and kind View tables support:
 
 - **Sorting:** click a sortable column header (or press `Enter` on it) to toggle ascending, descending and original order. In a View table, only columns whose kind defines a `sort` are sortable.
 - **Filtering:** type in the free-text filter box, or open a column's funnel button for per-column text and value filters. Records tables put a funnel on every column; a View table only on columns its kind marks `filter: true` (the starter issue and pull request kinds don't). Filters and sorting apply to loaded rows only.
+- **Coming back:** a table remembers its columns, sorting, filters and your place, and a list your place. In a detail popup they last through a reload and a switch of tabs, until you close the popup.
 - **Columns:** open **Columns** in the toolbar to show, hide, reorder or rename columns, and drag column separators (or use `←`/`→` on a focused separator) to resize. Double-click or press `Enter` on a separator to fit width.
 - **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. While an app is connected, an interval or event refresh with unchanged inputs reloads the first page and up to 16 of the later pages you loaded, then swaps them in at once. A refresh you ask for, or a changed input, goes back to the first page. If no app is connected when the first page finishes, the refresh publishes just that page. Private detail views also refresh only the first page.
 - **Copy:** press `Cmd+C` / `Ctrl+C` on a focused row to copy its visible columns, tab-separated.
@@ -232,7 +233,7 @@ Each file has a header with its path, status and line counts. It stays at the to
   - **Counts:** a person with a number, in a file's header and in the tree, says how many threads are open.
   - **Hiding them:** press **Reviews** in the toolbar, which also says how many are open. Press it again to bring them back.
 - **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
-- **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting, whether the tree is open and whether reviewers' comments are hidden.
+- **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, the wrap setting, whether the tree is open and whether reviewers' comments are hidden. A popup remembers the wrap setting, the tree and the ticks for every diff you open in one, until you quit Combine. Your place, what you folded and whether reviewers' comments are hidden last until you close the popup.
 
 ### The Plugins screen
 

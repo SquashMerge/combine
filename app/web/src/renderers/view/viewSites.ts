@@ -30,6 +30,8 @@ export interface FocusPlace {
 export interface ViewSites {
   /** Where the table or list at this node path keeps how it was left; undefined to keep nothing. */
   site(path: string): SiteAccess | undefined;
+  /** Which review threads are shown whole, where that isn't every panel's. */
+  opened?: Set<string> | undefined;
   /** What of the panel's records may still come, also where nothing is kept. */
   pending(): ReturnType<SiteAccess['pending']>;
   /** The key of the panel record drawn at this pointer. */

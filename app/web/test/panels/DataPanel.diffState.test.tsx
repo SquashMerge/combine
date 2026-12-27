@@ -2,10 +2,12 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { PanelRequestError, type PanelEntry } from '../../src/model/panels';
+import { emptySite } from '../../src/model/panelView';
 import type { JsonObject } from '../../src/model/records';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
-import { forgetPanelView, PanelSites } from '../../src/panels/panelViewMemory';
+import { forgetPanelView, forgetPopupDiffs, PanelSites, PopupSites } from '../../src/panels/panelViewMemory';
 import type { DiffCard } from '../../src/renderers/view/diffComments';
+import { RecordsModal } from '../../src/shell/RecordsModal';
 import { KIND_HASH, PANEL, SPACE, pageContent, pagedAnnouncement, pagedSummary } from '../fixtures/paging';
 import { reviewed, thread, unplaced } from '../support/reviewThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -41,6 +43,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   forgetPanelView(HOST, SPACE, PANEL);
+  forgetPopupDiffs();
 });
 
 interface Shown {
@@ -49,7 +52,8 @@ interface Shown {
   storedView?: unknown;
 }
 
-function mount(first: Shown = {}, kind = KIND, more: Partial<DataPanelProps> = {}) {
+const inTile = (props: DataPanelProps) => <DataPanel {...props} />;
+function mount(first: Shown = {}, kind = KIND, more: Partial<DataPanelProps> = {}, drawn = inTile) {
   const port = new MemoryPanelPort();
   let saved: unknown;
   // Null is a stored state with no entry; undefined is one not read yet.
@@ -66,7 +70,7 @@ function mount(first: Shown = {}, kind = KIND, more: Partial<DataPanelProps> = {
       ...more,
     };
   };
-  const rendered = render(<DataPanel {...props()} />);
+  const rendered = render(drawn(props()));
   let results = 0;
   let kinds = 0;
 
@@ -75,7 +79,7 @@ function mount(first: Shown = {}, kind = KIND, more: Partial<DataPanelProps> = {
     saved: () => saved as { sites: Record<string, { diff?: unknown; place?: { line?: unknown } }> } | undefined,
     show(next: Shown) {
       shown = { ...shown, ...next };
-      rendered.rerender(<DataPanel {...props()} />);
+      rendered.rerender(drawn(props()));
     },
     async pull(records: JsonObject[], cursor: string | null = null) {
       await waitFor(() => expect(port.resultSends.length).toBeGreaterThan(results));
@@ -509,7 +513,7 @@ it('38: takes the threads away when a refresh has none, and keeps the user’s o
     anchor: { type: 'diff', path: 'src/file-0.ts', side: 'new', section: 0, start: 3, end: 3, blob: 'b1b1b1b',
       lines: [{ text: 'line 3', changed: false, cut: false }], subject: null, lost: false },
   };
-  const panel = mount({}, kind, { privateView: true, comments: { subject: null, picked: null, pick: () => {}, cards: [card] } });
+  const panel = mount({}, kind, { privateView: true, popupSites: new PopupSites(), comments: { subject: null, picked: null, pick: () => {}, cards: [card] } });
   const withThreads = [reviewed(file(0), [thread('a', 3), unplaced('b', { outdated: true })], { total: 2, loaded: 2 }), file(1)];
   await panel.pull(withThreads as unknown as JsonObject[]);
   mark(1);
@@ -520,4 +524,70 @@ it('38: takes the threads away when a refresh has none, and keeps the user’s o
   expect(drawn()).toEqual([expect.stringContaining('Mine.')]);
   expect(screen.queryByRole('button', { name: /^Reviews/ })).toBeNull();
   expect([0, 1].map(viewed)).toEqual([false, true]);
+});
+
+const inModal = ({ hostId, space, session, connected, port, entry, storedView, onPanelView }: DataPanelProps) => (
+  <RecordsModal hostId={hostId} space={space} panel={(entry as Extract<PanelEntry, { kind: 'listed' }>).summary} waiting={0}
+    session={session} connected={connected} port={port as MemoryPanelPort} busy={false} pinBlocked={null} onClose={vi.fn()} onPin={vi.fn()}
+    storedView={storedView} {...(onPanelView === undefined ? {} : { onPanelView })} />
+);
+
+it.each([['a tile', inTile], ['the records modal', inModal]])('#529: keeps wrap, folds, the tree and the line through a refresh in %s', async (_name, drawn) => {
+  sized.dimensions.box = 1_300;
+  const panel = mount({}, KIND, {}, drawn);
+  await panel.pull(range(0, 5));
+  const tree = () => screen.queryByRole('tree', { name: 'Changed files' });
+  expect(tree()).not.toBeNull();
+  press('Changed files');
+  press('Wrap long lines');
+  toggle(0);
+  read(2, 40);
+  const before = viewport();
+  await refresh(panel, '20', range(0, 5));
+  expect(viewport()).not.toBe(before);
+  expect([wrapped(), tree(), offsetOf(2, 40), expanded(0)]).toEqual(['true', null, 28, 'false']);
+});
+
+it('#529: brings a paged diff in a popup back to a line of a later page, with the folds there', async () => {
+  const popupSites = new PopupSites();
+  const panel = mount({ later: ['11'] }, KIND, { privateView: true, popupSites });
+  await panel.pull(range(0, 2), 'c2');
+  await panel.pull(range(3, 5));
+  toggle(3);
+  read(4, 40);
+  const before = viewport();
+  panel.show({ resultId: '20', later: ['21'] });
+  await panel.pull(range(0, 2), 'c3');
+  await panel.pull(range(3, 5));
+  expect(viewport()).not.toBe(before);
+  expect([offsetOf(4, 40), expanded(3), expanded(5)]).toEqual([28, 'false', 'true']);
+  // Another tab and back draws the first page before the later one.
+  panel.unmount();
+  const back = mount({ resultId: '20', later: ['21'] }, KIND, { privateView: true, popupSites });
+  await back.pull(range(0, 2), 'c3');
+  await back.pull(range(3, 5));
+  expect([offsetOf(4, 40), expanded(3)]).toEqual([28, 'false']);
+});
+
+it('#529: forgets the oldest folds of files that are gone in a list whose rows a snapshot replaces', async () => {
+  const popupSites = new PopupSites();
+  const old = Array.from({ length: 200 }, (_, i): [string, number] => [`src/file-${i}.ts`, 0]);
+  popupSites.panel(HOST, SPACE, PANEL).site(KIND_HASH, '').write({ ...emptySite(), diff: { folds: old } }, null);
+  const panel = mount({}, { ...KIND, paging: { mode: 'snapshot', key: '/path' } }, { privateView: true, popupSites });
+  await panel.pull([file(300)], 'c1');
+  const list = viewport();
+  toggle(300);
+  const later: string[] = [];
+  const next = async (records: JsonObject[]) => {
+    later.push(String(11 + later.length));
+    panel.show({ later: [...later] });
+    await panel.pull(records, `c${later.length + 1}`);
+  };
+  for (const index of [301, 302]) {
+    await next([file(index)]);
+    toggle(index);
+  }
+  await next([file(0), file(1), file(2), file(300)]);
+  expect(viewport()).toBe(list);
+  expect([0, 1, 2, 300].map(expanded)).toEqual(['true', 'true', 'false', 'false']);
 });

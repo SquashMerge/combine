@@ -5,8 +5,8 @@ import type { DiffSubject, PopupAnchor } from '../model/panelThreads';
 import type { DetailScope, DetailView, PanelEntry } from '../model/panels';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import { createPageAttempts } from '../panels/laterPages';
+import { PopupSites } from '../panels/panelViewMemory';
 import { composing } from '../panels/RequestThread';
-import { forgetUnstoredReviews } from '../renderers/view/diffList';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import type { ApprovalNames } from './ApprovalSummary';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
@@ -48,8 +48,8 @@ function viewEntry(view: DetailView): PanelEntry {
   };
 }
 
-function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, comments, commentKey, onTouch, onReviewSources, onReviewPrivateApprove }: {
-  scope: DetailScope; view: DetailView; port: DetailPanelPort; openUrlPort?: OpenUrlPort;
+function DetailViewBody({ scope, view, port, sites, openUrlPort, relatedDetail, comments, commentKey, onTouch, onReviewSources, onReviewPrivateApprove }: {
+  scope: DetailScope; view: DetailView; port: DetailPanelPort; sites: PopupSites; openUrlPort?: OpenUrlPort;
   relatedDetail?: DataPanelProps['relatedDetail'];
   comments: DetailCommentsOffer | undefined;
   commentKey: DetailKey | null;
@@ -76,7 +76,7 @@ function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, comment
   );
   return <DataPanel
     hostId={scope.hostId} space={scope.space} panelId={view.panel} nativeSession={scope.nativeSession}
-    session={0} entry={viewEntry(view)} port={port} focused connected privateView pageAttempts={attempts}
+    session={0} entry={viewEntry(view)} port={port} focused connected privateView popupSites={sites} pageAttempts={attempts}
     comments={diff} textComments={texts} relatedDetail={relatedDetail} {...(onReviewSources === undefined ? {} : { onReviewSources })}
     onReviewPrivateApprove={onReviewPrivateApprove} {...(openUrlPort === undefined ? {} : { openUrlPort })}
   />;
@@ -90,8 +90,8 @@ const DRAWS: Readonly<Record<string, PopupAnchor['type']>> = {
 export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, placement, names, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
-  // The next popup starts with the reviewers' threads shown and closed.
-  useEffect(() => forgetUnstoredReviews, []);
+  // The next popup starts with its files unfolded, at the top, and the reviewers' threads shown and closed.
+  const [sites] = useState(() => new PopupSites());
   const [tabs] = useState(() => views.map((view) => view.title || 'Detail'));
   const pr = useRef(views.map(({ plugin }) => plugin.kind?.id).join() === 'combine/pr-detail,combine/checks,combine/diff');
   const multi = tabs.length > 1;
@@ -273,7 +273,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
             <div key={at} className="detail-modal-body" id={`${id}-view-${at}`} hidden={index !== at}
               data-testid={index === at ? 'detail-body' : undefined} role={multi ? 'tabpanel' : undefined}
               aria-labelledby={multi ? `${id}-tab-${at}` : undefined} tabIndex={multi && index === at ? 0 : undefined}>
-              {index === at && <DetailViewBody key={view.panel} scope={scope} view={view} port={port}
+              {index === at && <DetailViewBody key={view.panel} scope={scope} view={view} port={port} sites={sites}
                 relatedDetail={reviewing === null ? relatedDetail : undefined}
                 comments={comments} commentKey={commentKey} onTouch={keepOpen}
                 {...(onReviewSources === undefined ? {} : { onReviewSources })}

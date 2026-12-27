@@ -31,22 +31,8 @@ export interface DiffFolds {
 
 export const NO_FOLDS: DiffFolds = { files: new Map(), viewed: new Set() };
 
-/** The marks of lists that fill a panel with no stored state, as the detail modal does. Kept until the app quits. */
-let unstoredMarks: ReadonlySet<string> = new Set();
-export const readUnstoredMarks = (): ReadonlySet<string> => unstoredMarks;
-export function writeUnstoredMarks(marks: ReadonlySet<string>): void {
-  unstoredMarks = marks;
-}
-
 /** Which review threads are shown whole, in every panel. Never stored: until the app quits. */
 export const openedThreads = new Set<string>();
-
-/** The same for lists with no stored state, and whether they hide the threads. As long as the popup. */
-export const unstoredReviews = { opened: new Set<string>(), hidden: false };
-export function forgetUnstoredReviews(): void {
-  unstoredReviews.opened = new Set();
-  unstoredReviews.hidden = false;
-}
 
 /** Whether this diff of the file has been marked viewed. No mark is worked out while there are none. */
 export function isViewed(viewed: ReadonlySet<string>, node: BoundDiff): boolean {

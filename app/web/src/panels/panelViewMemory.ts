@@ -1,7 +1,7 @@
 import type { HostId } from '../model/ids';
 import type { ScalarValue } from '../model/panels';
 import { emptySite, parsePanelView, serializePanelView } from '../model/panelView';
-import type { Pending, RowPlace, SiteAccess, SiteView } from '../model/panelView';
+import type { DiffView, Pending, RowPlace, SiteAccess, SiteView } from '../model/panelView';
 import type { Column, JsonObject } from '../model/records';
 import { serializeTableView } from '../model/tableView';
 
@@ -27,7 +27,8 @@ interface Panel {
  * shown again, starts from it, and it wins over the stored value. A panel's entry goes when the
  * panel is removed or drawn with another kind, and all of it when the app quits.
  */
-const spaces = new Map<string, Map<string, Panel>>();
+type Spaces = Map<string, Map<string, Panel>>;
+const spaces: Spaces = new Map();
 
 /** A list's rows come and go, so what the tables in them keep is bounded; the oldest written go first. */
 export const ROW_SITES_MAX = 200;
@@ -63,7 +64,7 @@ export class PanelSites {
 
   /**
    * `onChange` is told that there is something to store. `stored` is the panel's stored entry, null
-   * for none, and undefined while the client state is unknown.
+   * for none, and undefined while the client state is unknown. `kept` is where this run's parts are.
    */
   constructor(
     private readonly hostId: HostId,
@@ -71,6 +72,7 @@ export class PanelSites {
     private readonly panelId: string,
     private readonly onChange: () => void,
     stored?: unknown,
+    private readonly kept: Spaces = spaces,
   ) {
     if (stored !== undefined) this.take(stored);
     this.reset();
@@ -175,7 +177,7 @@ export class PanelSites {
   }
 
   private panel(): Panel | undefined {
-    return spaces.get(spaceKey(this.hostId, this.space))?.get(this.panelId);
+    return this.kept.get(spaceKey(this.hostId, this.space))?.get(this.panelId);
   }
 
   private written(kind: string | null, path: string): Written | undefined {
@@ -209,10 +211,10 @@ export class PanelSites {
     if (!layout && !position) return;
 
     const key = spaceKey(this.hostId, this.space);
-    let panels = spaces.get(key);
+    let panels = this.kept.get(key);
     if (panels === undefined) {
       panels = new Map();
-      spaces.set(key, panels);
+      this.kept.set(key, panels);
     }
     let panel = panels.get(this.panelId);
     if (panel?.kind !== kind) {
@@ -255,6 +257,47 @@ export class PanelSites {
 
   private drawnText(): string {
     return JSON.stringify([...this.drawn.values()].map(({ kind, path }) => this.read(kind, path) ?? null));
+  }
+}
+
+/** What the diffs of all popups share, for every space and host, until the app quits. */
+let popupDiffs: Pick<DiffView, 'wrap' | 'tree' | 'viewed'> = {};
+export function forgetPopupDiffs(): void {
+  popupDiffs = {};
+}
+
+/**
+ * How the tables and lists of one popup were left. Nothing is stored: a diff's wrap, choice of tree and
+ * viewed marks are every popup's, and the rest goes with this object, which lasts as long as the popup.
+ */
+export class PopupSites {
+  /** Which review threads are shown whole. */
+  readonly opened = new Set<string>();
+  private readonly spaces: Spaces = new Map();
+
+  /** The sites of one of its tabs, for each time the tab is drawn. */
+  panel(hostId: HostId, space: string, panelId: string): PanelSites {
+    return new PanelSites(hostId, space, panelId, () => undefined, null, this.spaces);
+  }
+
+  /** The tab's site for its diff, with what the popups share. */
+  diff(site: SiteAccess): SiteAccess {
+    return {
+      ...site,
+      read: () => {
+        const own = site.read();
+        const diff: DiffView = { ...own?.diff, ...popupDiffs };
+        return Object.keys(diff).length === 0 ? own : { ...own ?? emptySite(), diff };
+      },
+      write: ({ diff = {}, ...next }, columns) => {
+        const { wrap, tree, viewed, ...own } = diff;
+        popupDiffs = {
+          ...(wrap === undefined ? {} : { wrap }), ...(tree === undefined ? {} : { tree }),
+          ...(viewed === undefined ? {} : { viewed }),
+        };
+        site.write(Object.keys(own).length === 0 ? next : { ...next, diff: own }, columns);
+      },
+    };
   }
 }
 
