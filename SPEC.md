@@ -1,4 +1,4 @@
-# Combine — Spec (rev 208)
+# Combine — Spec (rev 209)
 
 Updated 2026-12-27
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes in rev TBD (#540: the rail's Tracker by space, and an item in a popup):**
+**Changes from rev 208 (#540: the rail's Tracker by space, and an item in a popup):**
 
 - **A space's row says how much waits for the user there,** items and questions, by the rule of the Tracker's own number. Pressing it selects the space and shows its items in the rail's Tracker (Navigation, the rail; Tracker).
 - **The rail's Tracker shows the selected space's items or all of them,** This space at first, each on one line. Its number stays that of all spaces, and a space with nothing says how many wait in others.
