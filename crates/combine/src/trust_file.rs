@@ -6,10 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use combine_protocol::PageHosts;
 use serde::Serialize;
 use serde_json::{Number, Value};
 
-use crate::plugin_manifest::{json_len, valid_plugin_name, valid_settings_key, Release};
+use crate::plugin_manifest::{
+    json_len, valid_plugin_name, valid_settings_key, Release, APP_URL_KEY,
+};
 use crate::strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
 
 /// The one trust.json version.
@@ -24,6 +27,10 @@ pub const APPROVALS_PER_ORIGIN_MAX: usize = 4_096;
 pub const VALUE_APPROVALS_MAX: usize = 4_096;
 /// The most bytes of a value approval's string value, as JSON.
 pub const VALUE_APPROVAL_VALUE_MAX_BYTES: usize = 4_096;
+/// The most web page records.
+pub const PAGE_RECORDS_MAX: usize = 1_024;
+/// The most bytes of a page folder's identity.
+pub const PAGE_FOLDER_MAX_BYTES: usize = 64;
 /// The most settings an approval records.
 pub const APPROVAL_SETTINGS_MAX: usize = 32;
 /// The most bytes of a project path or a space.
@@ -42,6 +49,7 @@ pub enum TrustFileErrorKind {
     Install,
     Approval,
     Value,
+    Page,
 }
 
 impl TrustFileErrorKind {
@@ -56,6 +64,7 @@ impl TrustFileErrorKind {
             TrustFileErrorKind::Install => "install",
             TrustFileErrorKind::Approval => "approval",
             TrustFileErrorKind::Value => "value",
+            TrustFileErrorKind::Page => "page",
         }
     }
 }
@@ -148,12 +157,54 @@ pub struct ValueApproval {
     pub at_ms: u64,
 }
 
+/// What a page record lets load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageGrant {
+    /// Every version in the recorded folder that reaches no site beyond the recorded ones.
+    Changes,
+    /// The recorded version only.
+    Version,
+    /// Nothing. The record stays for its key, so that the page's stored data can be cleared.
+    Revoked,
+}
+
+impl PageGrant {
+    /// `changes`, `version` or `revoked`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PageGrant::Changes => "changes",
+            PageGrant::Version => "version",
+            PageGrant::Revoked => "revoked",
+        }
+    }
+}
+
+/// What this host allows one web page: a panel of one space, in one folder on its disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRecord {
+    pub space: String,
+    pub panel: String,
+    /// The identity on disk of the panel's folder. The same files in another folder are
+    /// another page.
+    pub folder: String,
+    /// Whose act the grant is: the agent that made the page, or the user.
+    pub origin: Origin,
+    pub grant: PageGrant,
+    pub hosts: PageHosts,
+    /// The page's version when the record was written.
+    pub version: String,
+    /// A random value, part of what keeps the page's stored data apart from every other page's.
+    pub key: String,
+    pub at_ms: u64,
+}
+
 /// A parsed trust.json, its installs and approvals in the order the file encodes them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrustFile {
     plugins: Vec<PluginInstall>,
     manifests: Vec<ManifestApproval>,
     values: Vec<ValueApproval>,
+    pages: Vec<PageRecord>,
 }
 
 fn value_key(record: &ValueApproval) -> (&str, &str, String) {
@@ -188,6 +239,18 @@ impl TrustFile {
         &self.values
     }
 
+    /// The page records, by space and panel.
+    pub fn pages(&self) -> &[PageRecord] {
+        &self.pages
+    }
+
+    /// The record of the page `panel` of `space`, if there is one.
+    pub fn page(&self, space: &str, panel: &str) -> Option<&PageRecord> {
+        self.pages
+            .iter()
+            .find(|record| record.space == space && record.panel == panel)
+    }
+
     /// The approval of `hash`, if there is one.
     pub fn approval(&self, hash: &str) -> Option<&ManifestApproval> {
         self.manifests.iter().find(|record| record.hash == hash)
@@ -201,6 +264,8 @@ impl TrustFile {
             let (space, key, value) = value_key(record);
             (space.to_owned(), key.to_owned(), value)
         });
+        self.pages
+            .sort_by(|a, b| (&a.space, &a.panel).cmp(&(&b.space, &b.panel)));
         self
     }
 
@@ -238,7 +303,8 @@ impl TrustFile {
     /// The file with `approval` in it. A hash already there leaves the file as it is. Past
     /// [`APPROVALS_PER_ORIGIN_MAX`] records of the origin, the oldest of that origin goes; past
     /// [`TRUST_MAX_BYTES`] of encoding, the oldest agent approval goes, then the oldest value
-    /// approval, and the oldest user approval only once neither is left.
+    /// approval, then the oldest page record, and the oldest user approval only once none of
+    /// them is left.
     pub fn with_approval(&self, approval: ManifestApproval) -> TrustFile {
         if self.approval(&approval.hash).is_some() {
             return self.clone();
@@ -279,8 +345,31 @@ impl TrustFile {
         next
     }
 
+    /// The file with `record` in it, replacing the record of the same space and panel. Past
+    /// [`PAGE_RECORDS_MAX`] records, the oldest goes; past [`TRUST_MAX_BYTES`] of encoding,
+    /// records go as [`TrustFile::with_approval`] says.
+    pub fn with_page(&self, record: PageRecord) -> TrustFile {
+        let mut next = self.without_page(&record.space, &record.panel);
+        next.pages.push(record);
+        next = next.sorted();
+        while next.pages.len() > PAGE_RECORDS_MAX {
+            next.evict_oldest_page();
+        }
+        next.shrink();
+        next
+    }
+
+    /// The file without the record of the page `panel` of `space`.
+    pub fn without_page(&self, space: &str, panel: &str) -> TrustFile {
+        let mut next = self.clone();
+        next.pages
+            .retain(|record| record.space != space || record.panel != panel);
+        next
+    }
+
     /// The shared shrink rule: while the encoding passes [`TRUST_MAX_BYTES`], the oldest agent
-    /// approval goes, then the oldest value approval, then the oldest user approval.
+    /// approval goes, then the oldest value approval, then the oldest page record, then the
+    /// oldest user approval.
     fn shrink(&mut self) {
         while self.encoded_len_over_max() {
             let has = |origin: Origin| self.manifests.iter().any(|r| r.origin == origin);
@@ -288,12 +377,30 @@ impl TrustFile {
                 self.evict_oldest(Some(Origin::Agent))
             } else if !self.values.is_empty() {
                 self.evict_oldest_value()
+            } else if !self.pages.is_empty() {
+                self.evict_oldest_page()
             } else {
                 self.evict_oldest(Some(Origin::User))
             };
             if !evicted {
                 break;
             }
+        }
+    }
+
+    fn evict_oldest_page(&mut self) -> bool {
+        let oldest = self
+            .pages
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, record)| record.at_ms)
+            .map(|(at, _)| at);
+        match oldest {
+            Some(at) => {
+                self.pages.remove(at);
+                true
+            }
+            None => false,
         }
     }
 
@@ -356,7 +463,19 @@ impl TrustFile {
                 200 + json_len(&record.space) + json_len(&record.key) + value
             })
             .sum();
-        installs + approvals + values > TRUST_MAX_BYTES && self.encode().len() > TRUST_MAX_BYTES
+        let pages: usize = self
+            .pages
+            .iter()
+            .map(|record| {
+                let hosts: usize = match &record.hosts {
+                    PageHosts::Any => 20,
+                    PageHosts::Names(names) => names.iter().map(|name| name.len() + 20).sum(),
+                };
+                600 + json_len(&record.space) + json_len(&record.panel) + hosts
+            })
+            .sum();
+        installs + approvals + values + pages > TRUST_MAX_BYTES
+            && self.encode().len() > TRUST_MAX_BYTES
     }
 
     fn evict_oldest(&mut self, origin: Option<Origin>) -> bool {
@@ -406,12 +525,26 @@ impl TrustFile {
             at_ms: u64,
         }
         #[derive(Serialize)]
+        struct Page<'a> {
+            space: &'a str,
+            panel: &'a str,
+            folder: &'a str,
+            origin: &'static str,
+            grant: &'static str,
+            hosts: Vec<String>,
+            version: &'a str,
+            key: &'a str,
+            at_ms: u64,
+        }
+        #[derive(Serialize)]
         struct File<'a> {
             version: u64,
             plugins: Vec<Install<'a>>,
             manifests: Vec<Approval<'a>>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             values: Vec<ValueRecord<'a>>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            pages: Vec<Page<'a>>,
         }
         let file = File {
             version: TRUST_VERSION,
@@ -449,6 +582,21 @@ impl TrustFile {
                     space: &record.space,
                     key: &record.key,
                     value: &record.value,
+                    at_ms: record.at_ms,
+                })
+                .collect(),
+            pages: self
+                .pages
+                .iter()
+                .map(|record| Page {
+                    space: &record.space,
+                    panel: &record.panel,
+                    folder: &record.folder,
+                    origin: record.origin.as_str(),
+                    grant: record.grant.as_str(),
+                    hosts: record.hosts.to_list(),
+                    version: &record.version,
+                    key: &record.key,
                     at_ms: record.at_ms,
                 })
                 .collect(),
@@ -510,10 +658,12 @@ pub fn parse_trust_file(bytes: &[u8]) -> Result<TrustFile, TrustFileError> {
             format!("trust.json must be an object whose version is {TRUST_VERSION}"),
         ));
     };
-    if top
-        .iter()
-        .any(|(key, _)| !matches!(key.as_str(), "version" | "plugins" | "manifests" | "values"))
-    {
+    if top.iter().any(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "version" | "plugins" | "manifests" | "values" | "pages"
+        )
+    }) {
         return Err(fail(
             TrustFileErrorKind::Schema,
             "trust.json has a field that isn't part of the file",
@@ -528,14 +678,16 @@ pub fn parse_trust_file(bytes: &[u8]) -> Result<TrustFile, TrustFileError> {
         }
     };
     let (plugin_items, manifest_items) = (list("plugins")?, list("manifests")?);
-    let value_items = list("values")?;
+    let (value_items, page_items) = (list("values")?, list("pages")?);
     let plugins = parse_installs(plugin_items)?;
     let manifests = parse_approvals(manifest_items)?;
     let values = parse_values(value_items)?;
+    let pages = parse_pages(page_items)?;
     Ok(TrustFile {
         plugins,
         manifests,
         values,
+        pages,
     }
     .sorted())
 }
@@ -786,7 +938,7 @@ fn parse_values(items: &[StrictValue]) -> Result<Vec<ValueApproval>, TrustFileEr
             .ok_or_else(|| bad(format!("{label}.space must be an absolute path")))?;
         let key = lookup(entries, "key")
             .and_then(StrictValue::as_str)
-            .filter(|key| valid_settings_key(key))
+            .filter(|key| valid_settings_key(key) || *key == APP_URL_KEY)
             .ok_or_else(|| bad(format!("{label}.key isn't a settings key")))?;
         let value = lookup(entries, "value")
             .map(StrictValue::to_value)
@@ -821,4 +973,110 @@ fn parse_values(items: &[StrictValue]) -> Result<Vec<ValueApproval>, TrustFileEr
         });
     }
     Ok(values)
+}
+
+/// Whether `text` can be a page folder's identity.
+fn is_folder_identity(text: &str) -> bool {
+    (1..=PAGE_FOLDER_MAX_BYTES).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'-'))
+}
+
+fn parse_pages(items: &[StrictValue]) -> Result<Vec<PageRecord>, TrustFileError> {
+    let bad = |detail: String| fail(TrustFileErrorKind::Page, detail);
+    if items.len() > PAGE_RECORDS_MAX {
+        return Err(bad(format!(
+            "pages holds more than {PAGE_RECORDS_MAX} records"
+        )));
+    }
+    const FIELDS: [&str; 9] = [
+        "space", "panel", "folder", "origin", "grant", "hosts", "version", "key", "at_ms",
+    ];
+    let mut pages: Vec<PageRecord> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let label = format!("pages[{i}]");
+        let entries = object_fields(
+            item,
+            &FIELDS,
+            &label,
+            TrustFileErrorKind::Page,
+            "a page record",
+        )?;
+        for name in FIELDS {
+            if lookup(entries, name).is_none() {
+                return Err(bad(format!("{label}.{name} is missing")));
+            }
+        }
+        let text = |name: &str, valid: fn(&str) -> bool, rule: &str| {
+            lookup(entries, name)
+                .and_then(StrictValue::as_str)
+                .filter(|text| valid(text))
+                .map(str::to_owned)
+                .ok_or_else(|| bad(format!("{label}.{name} {rule}")))
+        };
+        let space = text("space", is_absolute_path, "must be an absolute path")?;
+        let panel = text(
+            "panel",
+            |panel| {
+                !panel.is_empty()
+                    && panel.len() <= APPROVAL_PANEL_MAX_BYTES
+                    && !panel.chars().any(char::is_control)
+            },
+            "must be 1 to 255 bytes with no control characters",
+        )?;
+        let folder = text("folder", is_folder_identity, "isn't a folder's identity")?;
+        let origin = match lookup(entries, "origin").and_then(StrictValue::as_str) {
+            Some("user") => Origin::User,
+            Some("agent") => Origin::Agent,
+            _ => return Err(bad(format!("{label}.origin must be user or agent"))),
+        };
+        let grant = match lookup(entries, "grant").and_then(StrictValue::as_str) {
+            Some("changes") => PageGrant::Changes,
+            Some("version") => PageGrant::Version,
+            Some("revoked") => PageGrant::Revoked,
+            _ => {
+                return Err(bad(format!(
+                    "{label}.grant must be changes, version or revoked"
+                )))
+            }
+        };
+        let names: Option<Vec<&str>> = lookup(entries, "hosts")
+            .and_then(StrictValue::as_array)
+            .and_then(|items| items.iter().map(StrictValue::as_str).collect());
+        let hosts = names
+            .ok_or_else(|| bad(format!("{label}.hosts must be a list of names")))
+            .and_then(|names| {
+                PageHosts::parse(&names).map_err(|error| bad(format!("{label}: {error}")))
+            })?;
+        let hash_rule = "must be 64 lowercase hex digits";
+        let version = text("version", is_hash, hash_rule)?;
+        let key = text("key", is_hash, hash_rule)?;
+        let at_ms = lookup(entries, "at_ms")
+            .and_then(StrictValue::as_number)
+            .and_then(Number::as_u64)
+            .ok_or_else(|| {
+                bad(format!(
+                    "{label}.at_ms must be a whole number of at least 0"
+                ))
+            })?;
+        if let Some(j) = pages
+            .iter()
+            .position(|earlier| earlier.space == space && earlier.panel == panel)
+        {
+            return Err(bad(format!("{label} repeats pages[{j}]")));
+        }
+        pages.push(PageRecord {
+            space,
+            panel,
+            folder,
+            origin,
+            grant,
+            hosts,
+            version,
+            key,
+            at_ms,
+        });
+    }
+    Ok(pages)
 }

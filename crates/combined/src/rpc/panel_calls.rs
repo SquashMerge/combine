@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[cfg(feature = "test-support")]
 use std::sync::{mpsc as thread, Mutex, PoisonError};
 
-use combine_protocol::{DroppedNotice, Renderer, TermId};
+use combine_protocol::{DroppedNotice, PageHosts, Renderer, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
@@ -65,6 +65,8 @@ pub enum PanelCall {
         space: SpaceId,
         id: String,
         update: PanelUpdate,
+        /// The sites to set, for a web panel only.
+        hosts: Option<PageHosts>,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
     },
     Remove {
@@ -375,10 +377,22 @@ impl PanelHandle {
         id: &str,
         update: PanelUpdate,
     ) -> Result<PanelView, PanelApiError> {
+        self.update_page(space, id, update, None)
+    }
+
+    /// [`PanelHandle::update`], which can set a web panel's sites too.
+    pub fn update_page(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        update: PanelUpdate,
+        hosts: Option<PageHosts>,
+    ) -> Result<PanelView, PanelApiError> {
         self.call(|reply| PanelCall::Update {
             space: space.clone(),
             id: id.to_owned(),
             update,
+            hosts,
             reply,
         })
     }
@@ -749,6 +763,7 @@ impl PanelHandle {
             space: space.clone(),
             id: id.to_owned(),
             update,
+            hosts: None,
             reply,
         })
         .await

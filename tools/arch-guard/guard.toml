@@ -71,6 +71,12 @@ crates = ["rmcp", "reqwest"]
 packages = ["combined"]
 reason = "The outbound MCP client belongs to the daemon's sources adapter."
 
+[[crate_scope]]
+id = "web-engine-only-in-the-app"
+crates = ["wry", "objc2-web-kit", "webkit2gtk", "webview2-com"]
+packages = ["combine-app"]
+reason = "Web pages are drawn by the desktop app only."
+
 # --- Rust paths and identifiers in production source.
 # A path rule matches `use` trees (braces expanded, aliases included) and qualified paths
 # in code, after test-gated items are removed. Dependency renames map back to the real
@@ -119,14 +125,44 @@ except = ["crates/combined/src/adapters/sources/**"]
 forbid = ["rmcp", "reqwest"]
 reason = "Only the sources adapter may use the outbound MCP client dependencies."
 
+[[rust_path]]
+id = "web-engine-only-in-pages"
+in = ["**"]
+except = ["app/src-tauri/src/pages/**"]
+forbid = ["wry", "objc2_web_kit", "webkit2gtk", "webview2_com", "tauri::wry"]
+reason = "A web page's view is made in one place, with its rules; everything else goes through its engine trait."
+
+# The same by name, for a class reached through the Objective-C runtime.
+[[rust_ident]]
+id = "web-engine-classes-only-in-pages"
+in = ["**"]
+except = ["app/src-tauri/src/pages/**"]
+forbid = ["WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKUserContentController", "WKContentRuleListStore"]
+reason = "A web page's view is made in one place, with its rules; everything else goes through its engine trait."
+
+[[rust_path]]
+id = "pages-know-no-tauri"
+in = ["app/src-tauri/src/pages.rs", "app/src-tauri/src/pages/**"]
+forbid = ["tauri"]
+reason = "Page code gets no way into the app: its view has no Tauri object, handler or scheme."
+
 # Listeners and PTYs. A conservative list of prohibited spellings, not proof that none
 # exists: other ways to open a socket or a PTY need review (SPEC.md, architecture table).
 # Identifier rules reserve names, so a local type called TcpListener is flagged too.
 [[rust_ident]]
 id = "no-listener-no-pty"
 in = ["**"]
-forbid = ["TcpListener", "TcpSocket", "UdpSocket", "openpty", "forkpty", "posix_openpt", "login_tty"]
+forbid = ["TcpSocket", "UdpSocket", "openpty", "forkpty", "posix_openpt", "login_tty"]
 reason = "No network listener (Unix sockets only) and no PTY in any production code."
+
+# The one listener (#520, SPEC.md "Security model", App URLs): the ports of an app URL on another
+# host, on this Mac's loopback, while its tab is open. The daemon has none.
+[[rust_ident]]
+id = "one-listener-for-app-urls"
+in = ["**"]
+except = ["app/src-tauri/src/forward/listen.rs"]
+forbid = ["TcpListener"]
+reason = "Only the app's forward of an app URL listens, on loopback; the daemon never does."
 
 [[rust_path]]
 id = "no-raw-listen-or-pty"

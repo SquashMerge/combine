@@ -48,7 +48,12 @@ fn announcement(entry: &PanelSummary) -> Option<&ResultAnnouncement> {
 }
 
 fn chosen(entry: &PanelSummary) -> Option<&str> {
-    entry.plugin.as_ref()?.worktree.as_deref()
+    entry
+        .plugin
+        .as_ref()?
+        .worktree
+        .as_ref()
+        .map(|name| name.as_str())
 }
 
 /// The worktree the panel's result is of, `None` while it has no result.

@@ -24,6 +24,7 @@ fn summary(file: Option<Box<FollowedFile>>) -> PanelSummary {
         lifetime: PanelLifetime::Persistent,
         plugin: None,
         file,
+        page: None,
     }
 }
 

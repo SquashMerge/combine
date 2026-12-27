@@ -17,6 +17,7 @@
 //! The top-level message must still be an object.
 #![forbid(unsafe_code)]
 
+mod app_urls;
 mod client;
 mod codec;
 mod daemon;
@@ -28,6 +29,8 @@ mod ids;
 mod layout;
 mod mcp;
 mod object;
+mod page_hosts;
+mod pages;
 mod panels;
 mod plugin_management;
 mod plugins;
@@ -39,6 +42,13 @@ mod terminals;
 mod threads;
 mod tracker;
 
+pub use app_urls::{
+    parse_app_urls, AppAddress, AppUrl, AppUrlApproved, AppUrlEntry, AppUrlError, AppUrls,
+    AppUrlsSaved, ApproveAppUrl, ForwardEndReason, ForwardEnded, ForwardStarted, OpenStream,
+    SaveAppUrls, StartForward, StopForward, StreamClosed, StreamData, StreamEnd, StreamOpened,
+    StreamRoom, StreamsArrived, APP_URLS_MAX, APP_URL_MAX_BYTES, APP_URL_NAME_MAX,
+    APP_URL_PORTS_MAX, STREAMS_MAX, STREAMS_UP_MAX, STREAM_CHUNK, STREAM_WINDOW,
+};
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ChooseWorktree,
     ChosenIn, ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent,
@@ -75,7 +85,7 @@ pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
 pub use frame::{
     MAX_AUTOMATIC_REPLY, MAX_DATA_CHUNK, MAX_ERROR_DETAIL, MAX_FRAME_LEN, MAX_IMAGE_CHUNK,
-    MAX_INPUT_CHUNK,
+    MAX_INPUT_CHUNK, MAX_PAGE_CHUNK,
 };
 pub use handshake::{
     answer_hello, check_welcome, client_handshake, daemon_handshake, HandshakeError,
@@ -89,6 +99,12 @@ pub use layout::{
     DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab, Ratio, SplitDirection,
 };
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
+pub use page_hosts::{PageHosts, PageHostsError, PAGE_HOSTS_MAX, PAGE_HOST_MAX_BYTES};
+pub use pages::{
+    AllowPageChanges, ApprovePage, PageApproved, PageAskReason, PageChanged, PageData,
+    PageFileInfo, PageFiles, PageProblem, PageRevoked, PageSummary, PageVersion, ReadPageFile,
+    RevokePage,
+};
 pub use panels::{
     detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX, REVIEWS_HANDLE,
 };

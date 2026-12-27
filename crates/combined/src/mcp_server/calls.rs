@@ -9,7 +9,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer,
+    CreatedBy, JsonRpcMessage, PageHosts, PanelError, PanelState, RenderStatus, Renderer,
     SubscriptionDelivery, TermId,
 };
 use serde::{Deserialize, Serialize};
@@ -32,25 +32,26 @@ use crate::core::{
     ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
     SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
     SubscribeRefusal, ThreadRefusal, TopicInfo, TopicRefusal, TrackerCall, TrackerRefusal,
-    TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES,
-    TOPIC_MAX_BYTES,
+    TrustStatus, ValidResult, BUILT_IN_TOPICS, PANELS_DIR, PANEL_ID_MAX_BYTES,
+    SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus, KindRef,
     LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
-    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TRACKER_TAB,
+    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TRACKER_TAB, WEB_TAB,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
     PageContext, RunErrorCode, SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES,
-    LOADER_SOURCE_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES, PAGE_DIR,
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
-    "create_panel makes Mermaid, Markdown and records panels and plugin panels";
+    "create_panel makes Mermaid, Markdown and records panels, web pages and plugin panels";
 const CREATE_ARGUMENTS: &str =
     "create_panel takes renderer and content, or plugin with optional params";
 const RECORDS_FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
+const HOSTS_RULE: &str = "hosts goes only with renderer web";
 const RECORDS_PLACEMENT_RULE: &str = "a records panel opens over the window, not in a tile";
 const RECORDS_LIFETIME_RULE: &str =
     "a records panel is a scratch panel; the user pins it to keep it";
@@ -210,6 +211,7 @@ impl Tool {
 struct CreateArgs<'a> {
     renderer: Option<String>,
     content: Option<String>,
+    hosts: Option<Vec<String>>,
     title: Option<String>,
     id: Option<String>,
     lifetime: Option<String>,
@@ -239,6 +241,7 @@ struct CreateArgs<'a> {
 struct UpdateArgs {
     panel: Option<String>,
     content: Option<String>,
+    hosts: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     title: Option<Option<String>>,
 }
@@ -446,6 +449,9 @@ struct PanelResult<'a> {
     /// Set only for a file panel.
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<FileJson<'a>>,
+    /// Set only for a web panel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<PageJson>,
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
@@ -458,6 +464,13 @@ struct PanelResult<'a> {
     /// Set only by the waiting tools, for a Markdown panel with Mermaid blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     diagrams: Option<&'a NoteDiagrams>,
+}
+
+/// The folder the files of a web page are in, and the sites it may reach.
+#[derive(Serialize)]
+struct PageJson {
+    folder: String,
+    hosts: Vec<String>,
 }
 
 /// The project file a file panel shows, and why its text may be old.
@@ -878,7 +891,7 @@ fn panel_json(
             .collect()
     });
     match &view.file.body {
-        PanelBody::Static(_) | PanelBody::File(_) => to_json(&PanelResult {
+        PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => to_json(&PanelResult {
             panel: &view.id,
             revision: view.revision,
             state: view.state,
@@ -899,7 +912,18 @@ fn panel_json(
                         .as_ref()
                         .map(|problem| problem.message.as_str()),
                 }),
-                PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+                PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
+            },
+            page: match &view.file.body {
+                PanelBody::Web(hosts) => Some(PageJson {
+                    folder: format!(
+                        "{}/.workspace/{PANELS_DIR}/{}/{PAGE_DIR}",
+                        view.space.0.trim_end_matches('/'),
+                        view.id
+                    ),
+                    hosts: hosts.to_list(),
+                }),
+                PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => None,
             },
             render_status,
             placement_note,
@@ -1417,6 +1441,9 @@ fn shown_title(panel: &PanelId, panels: &[PanelView]) -> Option<String> {
     if panel.as_str() == TRACKER_TAB {
         return Some("the user's tracker".to_owned());
     }
+    if panel.as_str() == WEB_TAB {
+        return Some("the space's web pages".to_owned());
+    }
     if panel.is_terminal_tab() {
         return Some("a pinned terminal".to_owned());
     }
@@ -1424,8 +1451,13 @@ fn shown_title(panel: &PanelId, panels: &[PanelView]) -> Option<String> {
     view.file.title.clone().or_else(|| match &view.file.body {
         PanelBody::Plugin(file) => Some(file.reference.to_string()),
         PanelBody::File(path) => Some(path.as_str().to_owned()),
-        PanelBody::Static(_) => None,
+        PanelBody::Static(_) | PanelBody::Web(_) => None,
     })
+}
+
+/// The `hosts` of a web page.
+fn page_hosts(hosts: &[String]) -> Result<PageHosts, ToolError> {
+    PageHosts::parse(hosts).map_err(|why| ToolError::invalid_field("hosts", why.to_string()))
 }
 
 /// The `plugin` and `params` of a plugin panel's create: the reference's grammar, and the shape of
@@ -1690,7 +1722,11 @@ impl McpServer {
             (false, true) => return self.create_plugin(args, named, api, closed),
             _ => return refused(ToolError::invalid(CREATE_ARGUMENTS), named),
         }
+        if args.hosts.is_some() && args.renderer.as_deref() != Some("web") {
+            return refused(ToolError::invalid(HOSTS_RULE), named);
+        }
         let renderer = match args.renderer.as_deref() {
+            Some("web") => return self.create_web(args, named, api, closed),
             Some("mermaid") => Renderer::Mermaid,
             Some("markdown") => Renderer::Markdown,
             Some("records") => return self.create_records(args, named, api, closed),
@@ -1704,7 +1740,7 @@ impl McpServer {
             }
             _ => {
                 return refused(
-                    ToolError::invalid(r#"renderer must be "mermaid", "markdown" or "records""#),
+                    ToolError::invalid(r#"renderer must be "mermaid", "markdown", "records" or "web""#),
                     named,
                 )
             }
@@ -1797,6 +1833,50 @@ impl McpServer {
         self.create_and_wait(request, named, api, closed)
     }
 
+    /// The web form of `create_panel`: `content` is the page's first file, and the answer names the
+    /// folder the agent writes the others in.
+    fn create_web(
+        &self,
+        args: CreateArgs<'_>,
+        named: Option<String>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
+        let Some(content) = args.content else {
+            return refused(ToolError::required("content"), named);
+        };
+        if args.params.is_some() {
+            return refused(ToolError::invalid("params goes only with plugin"), named);
+        }
+        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+            return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
+        }
+        match args.lifetime.as_deref() {
+            None | Some("persistent") => {}
+            Some(_) => {
+                return refused(
+                    ToolError::invalid_field("lifetime", "a web page is persistent"),
+                    named,
+                )
+            }
+        }
+        let hosts = match page_hosts(args.hosts.as_deref().unwrap_or_default()) {
+            Ok(hosts) => hosts,
+            Err(error) => return refused(error, named),
+        };
+        let request = PanelCreate {
+            id: args.id,
+            lifetime: Lifetime::Persistent,
+            body: PanelBody::Web(hosts),
+            title: args.title,
+            idempotency_key: args.idempotency_key,
+            created_by: Some(self.created_by()),
+            placement: args.placement,
+            content,
+        };
+        self.create_and_wait(request, named, api, closed)
+    }
+
     /// The plugin form of `create_panel`: the checks of a plugin panel that the arguments alone
     /// decide. Its plugin and params are checked against the installs when the daemon creates it.
     fn create_plugin(
@@ -1808,6 +1888,9 @@ impl McpServer {
     ) -> Outcome {
         if args.content.is_some() {
             return refused(ToolError::invalid("a plugin panel has no content"), named);
+        }
+        if args.hosts.is_some() {
+            return refused(ToolError::invalid(HOSTS_RULE), named);
         }
         if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
             return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
@@ -2064,13 +2147,24 @@ impl McpServer {
         let unplaced_note = match (&request.placement, &request.body) {
             (Some(_), _) => Some(PLACEMENT_NOTE),
             (None, PanelBody::File(_)) => Some(FILE_UNPLACED_NOTE),
-            (None, PanelBody::Static(_) | PanelBody::Plugin(_)) => None,
+            (None, PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_)) => None,
         };
         let creator = self.proven_terminal();
         let create = || api.create_by(request.clone(), creator.clone());
         match self.past_first_read(closed, create) {
             Some(Ok(view)) => {
                 let deadline = Instant::now() + self.options.wait;
+                if matches!(request.body, PanelBody::Web(_)) {
+                    // Its first write is over by now, and gave way to files it found there.
+                    let kept = api.status(&view.id);
+                    if !kept.is_ok_and(|now| now.state != PanelState::Removed) {
+                        let why = format!(
+                            ".workspace/{PANELS_DIR}/{} already holds files, so no page was made; choose another id",
+                            view.id
+                        );
+                        return refused(ToolError::new("id_taken", why), Some(view.id));
+                    }
+                }
                 if !matches!(request.body, PanelBody::File(_)) {
                     return self.wait(view, unplaced_note, api, deadline, closed);
                 }
@@ -2160,7 +2254,15 @@ impl McpServer {
             content: args.content,
             title: args.title,
         };
-        match api.update(&panel, update) {
+        let hosts = match args.hosts.as_deref().map(page_hosts).transpose() {
+            Ok(hosts) => hosts,
+            Err(error) => return refused(error, Some(panel)),
+        };
+        let updated = match hosts {
+            None => api.update(&panel, update),
+            Some(hosts) => api.update_page(&panel, update, hosts),
+        };
+        match updated {
             Ok(view) => {
                 let deadline = Instant::now() + self.options.wait;
                 self.wait(view, None, api, deadline, closed)

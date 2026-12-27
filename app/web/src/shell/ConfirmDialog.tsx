@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import { useBackdropPress } from './useBackdropPress';
 
 interface ConfirmDialogProps {
   title: string;
@@ -51,6 +52,7 @@ export function ConfirmDialog({
   const heldKey = useRef(keyHeld);
   const [holding, setHolding] = useState(keyHeld);
 
+  const backdropPress = useBackdropPress(onCancel);
   const opened = useRef(over);
   useEffect(() => {
     const previous = opened.current === undefined ? document.activeElement : opened.current.from;
@@ -130,13 +132,13 @@ export function ConfirmDialog({
       ref={backdrop}
       className="confirm-backdrop"
       onKeyDown={onKeyDown}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onCancel();
-      }}
+      {...backdropPress}
     >
+      {/* In WebKit a press on a button focuses what is around it: this, so the keys stay the question's. */}
       <div
         className="confirm-close"
         role="alertdialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby={`${id}-title`}
         aria-describedby={`${id}-text`}

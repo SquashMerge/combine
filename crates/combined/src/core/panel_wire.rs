@@ -5,17 +5,18 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{
     BasePart, ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, FileBase,
-    FileBaseResult, FollowedFile, GitOperation, ManifestParam, Panel, PanelError, PanelLifetime,
-    PanelPart, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary, PanelTypeListing,
-    Panels, ParamListing, ParamSource, ParamType, PluginAvailability, PluginEntry, PluginPanel,
-    PluginScope, PluginTarget, RefreshKind, Renderer, RequestId, ResultAnnouncement, ResultChanges,
-    ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, Snippet, SnippetFrom, SnippetResult, SpacePlugins, StringFormat, WireMessage,
-    MAX_FRAME_LEN,
+    FileBaseResult, FollowedFile, GitOperation, ManifestParam, PageAskReason, PageHosts,
+    PageSummary, Panel, PanelError, PanelLifetime, PanelPart, PanelPinned, PanelRefresh,
+    PanelResult, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamSource,
+    ParamType, PluginAvailability, PluginEntry, PluginPanel, PluginScope, PluginTarget,
+    RefreshKind, Renderer, RequestId, ResultAnnouncement, ResultChanges, ResultJson, ResultMark,
+    ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, Snippet, SnippetFrom,
+    SnippetResult, SpacePlugins, StringFormat, WireMessage, MAX_FRAME_LEN,
 };
 
 use super::snippet_source::{snippet_answer, SnippetAnswer};
 use crate::core::event_projection::parse_topics_param;
+use crate::core::page_trust::PageAsk;
 use crate::core::panel_file::{frame_len, panel_reply_len};
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
@@ -28,6 +29,7 @@ use crate::core::plugins::{
 use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
+use crate::core::web_pages::{WebPageStatus, WebPages};
 use crate::model::ParamSchema;
 use crate::model::{
     cut_json, FollowedPath, HostSettings, Lifetime, Operation, PanelBody, ParamFormat, ParamKind,
@@ -65,17 +67,18 @@ pub const SKIPPED_TRIMMED: &str =
 /// state, error and `plugin` from `announcement`, the scheduler's view of it: while the scheduler
 /// doesn't know the panel yet it is `validating`, with only its reference.
 pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>) -> PanelSummary {
-    summary(view, announcement, None)
+    summary(view, announcement, None, None)
 }
 
 fn summary(
     view: &PanelView,
     announcement: Option<&PanelAnnouncement>,
     settings: Option<&HostSettings>,
+    page: Option<&WebPageStatus>,
 ) -> PanelSummary {
-    let mut summary = summary_of(view, announcement, settings);
+    let mut summary = summary_of(view, announcement, settings, page);
     if let Some(plugin) = &mut summary.plugin {
-        plugin.worktree = shown_worktree(&view.file.body, announcement);
+        plugin.worktree = shown_worktree(&view.file.body, announcement).map(Box::new);
         plugin.topics = shown_topics(&view.file.body).map(Box::new);
     }
     summary
@@ -85,9 +88,12 @@ fn summary_of(
     view: &PanelView,
     announcement: Option<&PanelAnnouncement>,
     settings: Option<&HostSettings>,
+    page: Option<&WebPageStatus>,
 ) -> PanelSummary {
     let (state, error, plugin) = match &view.file.body {
-        PanelBody::Static(_) | PanelBody::File(_) => (view.state, failed_error(view), None),
+        PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => {
+            (view.state, failed_error(view), None)
+        }
         PanelBody::Plugin(file) => match announcement {
             Some(announced) => (
                 announced.state,
@@ -139,8 +145,53 @@ fn summary_of(
                     .as_ref()
                     .map(|problem| problem.message.clone()),
             })),
-            PanelBody::Static(_) | PanelBody::Plugin(_) => None,
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
         },
+        page: match &view.file.body {
+            PanelBody::Web(hosts) => Some(Box::new(page_summary(hosts, page))),
+            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => None,
+        },
+    }
+}
+
+/// What a client is told of a page with these sites; `None` before the daemon looked at it.
+fn page_summary(hosts: &PageHosts, status: Option<&WebPageStatus>) -> PageSummary {
+    let Some(status) = status else {
+        return PageSummary {
+            version: None,
+            hosts: hosts.to_list(),
+            files: 0,
+            bytes: 0,
+            made_here: false,
+            ask: None,
+            new_hosts: Vec::new(),
+            changed: Vec::new(),
+            changed_more: 0,
+            problem: None,
+            key: None,
+        };
+    };
+    let (ask, new_hosts) = match &status.ask {
+        None => (None, Vec::new()),
+        Some(PageAsk::Found) => (Some(PageAskReason::Found), Vec::new()),
+        Some(PageAsk::Elsewhere) => (Some(PageAskReason::Elsewhere), Vec::new()),
+        Some(PageAsk::Changed) => (Some(PageAskReason::Changed), Vec::new()),
+        Some(PageAsk::Sites(sites)) => (Some(PageAskReason::Sites), sites.clone()),
+        Some(PageAsk::Revoked) => (Some(PageAskReason::Revoked), Vec::new()),
+        Some(PageAsk::NoIdentity) => (Some(PageAskReason::NoIdentity), Vec::new()),
+    };
+    PageSummary {
+        version: status.version.clone(),
+        hosts: status.hosts.to_list(),
+        files: status.files as u64,
+        bytes: status.size,
+        made_here: status.made_here,
+        ask,
+        new_hosts,
+        changed: status.changed.clone(),
+        changed_more: status.changed_more as u64,
+        problem: status.problem.clone(),
+        key: status.key.clone(),
     }
 }
 
@@ -186,17 +237,16 @@ fn shown_topics(body: &PanelBody) -> Option<String> {
 
 /// The worktree a local changes panel was made to show: the path git lists once it was read, and
 /// before that the name `panel.json` gives. `None` for the one the space's folder is in.
-fn shown_worktree(body: &PanelBody, announced: Option<&PanelAnnouncement>) -> Option<Box<str>> {
+fn shown_worktree(body: &PanelBody, announced: Option<&PanelAnnouncement>) -> Option<String> {
     let PanelBody::Plugin(file) = body else {
         return None;
     };
     let name = chosen_worktree(file)?;
     let known = announced.and_then(|announced| announced.worktree.as_ref());
-    let listed = match known.filter(|(known, _)| *known == name) {
+    match known.filter(|(known, _)| *known == name) {
         Some((_, listed)) => listed.clone(),
         None => Some(name),
-    };
-    listed.map(String::into_boxed_str)
+    }
 }
 
 impl PanelAnnouncement {
@@ -293,17 +343,19 @@ pub fn panels_message(
     list: PanelList,
     announcements: &BTreeMap<String, PanelAnnouncement>,
 ) -> Panels {
-    panels_message_with_settings(request, space, list, announcements, None)
+    let pages = WebPages::default();
+    panels_message_with_settings(request, space, list, announcements, None, &pages)
 }
 
 /// [`panels_message`] with `source_approval` filled from `settings`, the host's as the loaders
-/// run with them.
+/// run with them, and what `pages` knows of the web panels.
 pub fn panels_message_with_settings(
     request: Option<RequestId>,
     space: &SpaceId,
     list: PanelList,
     announcements: &BTreeMap<String, PanelAnnouncement>,
     settings: Option<&HostSettings>,
+    pages: &WebPages,
 ) -> Panels {
     let mut views: Vec<&PanelView> = list
         .panels
@@ -313,7 +365,10 @@ pub fn panels_message_with_settings(
     views.sort_by(|a, b| a.id.cmp(&b.id));
     let panels: Vec<PanelSummary> = views
         .into_iter()
-        .map(|view| summary(view, announcements.get(&view.id), settings))
+        .map(|view| {
+            let page = pages.status(space, &view.id);
+            summary(view, announcements.get(&view.id), settings, page)
+        })
         .collect();
     let mut closed_views: Vec<&PanelView> = list.closed.iter().collect();
     closed_views.sort_by(|a, b| a.id.cmp(&b.id));
@@ -426,6 +481,8 @@ pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option
                 None => ("", None, None),
             }
         }
+        // A page's files go only through `read_page_file`, once it may load.
+        Renderer::Web => ("", None, None),
         Renderer::Mermaid | Renderer::Markdown => (source, None, None),
     };
     Some(Panel {

@@ -2,7 +2,7 @@
 
 use std::sync::{mpsc, Arc};
 
-use combine_protocol::{DroppedNotice, TermId};
+use combine_protocol::{DroppedNotice, PageHosts, TermId};
 
 use super::CancelKey;
 use crate::core::{
@@ -78,6 +78,15 @@ pub trait PanelApi {
         Ok(true)
     }
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError>;
+    /// [`PanelApi::update`] of a web panel with the sites it may reach.
+    fn update_page(
+        &self,
+        _id: &str,
+        _update: PanelUpdate,
+        _hosts: PageHosts,
+    ) -> Result<PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError>;
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError>;
     /// The panel and its source, both of one revision.

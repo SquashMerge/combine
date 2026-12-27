@@ -626,6 +626,7 @@ impl SpaceState {
                     let Some(content) = content_name(&file.body) else {
                         let kind = match file.body {
                             PanelBody::File(_) => "file",
+                            PanelBody::Web(_) => "web",
                             PanelBody::Plugin(_) | PanelBody::Static(_) => "plugin",
                         };
                         let why = format!("a {kind} panel can't be a scratch panel");

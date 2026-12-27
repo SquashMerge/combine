@@ -1,7 +1,7 @@
 //! Saving one space setting: what a `save_setting` checks on arrival, and the edit it makes to
 //! the settings.json it read (SPEC.md, Plugins). Pure: the caller reads and writes the file.
 
-use combine_protocol::ErrorCode;
+use combine_protocol::{AppUrl, ErrorCode};
 use serde_json::Value;
 
 use crate::model::{
@@ -132,16 +132,12 @@ pub struct SettingEdit {
     pub settings: SpaceSettings,
 }
 
-/// The edit that saves `value` for `key` into the settings.json `read` found, provided the key
-/// holds `expected` there (`None`: absent). A read from the fallback copy is refused, so nothing
-/// is decided on one, and a file that can't be used is never replaced.
-pub fn edit_setting(
+/// The settings a save starts from. A read from the fallback copy is refused, so nothing is decided
+/// on one, and a file that can't be used is never replaced.
+fn settings_read(
     read: &Result<Option<StoredFile>, StoreError>,
-    key: &str,
-    value: &Value,
-    expected: Option<&Value>,
-) -> Result<SettingEdit, SaveRefusal> {
-    let mut settings = match read {
+) -> Result<SpaceSettings, SaveRefusal> {
+    Ok(match read {
         Ok(None) => SpaceSettings::default(),
         Ok(Some(file)) if file.read_only => {
             return Err(SaveRefusal::ReadOnly(FALLBACK_IN_USE.to_owned()));
@@ -153,7 +149,19 @@ pub fn edit_setting(
             )));
         }
         Err(error) => return Err(SaveRefusal::Failed(error.to_string())),
-    };
+    })
+}
+
+/// The edit that saves `value` for `key` into the settings.json `read` found, provided the key
+/// holds `expected` there (`None`: absent). A read from the fallback copy is refused, so nothing
+/// is decided on one, and a file that can't be used is never replaced.
+pub fn edit_setting(
+    read: &Result<Option<StoredFile>, StoreError>,
+    key: &str,
+    value: &Value,
+    expected: Option<&Value>,
+) -> Result<SettingEdit, SaveRefusal> {
+    let mut settings = settings_read(read)?;
     let current = settings.values.get(key);
     let expected_held = match (expected, current) {
         (None, None) => true,
@@ -170,6 +178,11 @@ pub fn edit_setting(
         });
     }
     settings.values.insert(key.to_owned(), value.clone());
+    encoded(settings)
+}
+
+/// The file `settings` make, within its limits.
+fn encoded(settings: SpaceSettings) -> Result<SettingEdit, SaveRefusal> {
     let text = encode_space_settings(&settings);
     if text.len() > SPACE_SETTINGS_MAX_BYTES {
         return Err(SaveRefusal::TooLarge(text.len()));
@@ -183,4 +196,24 @@ pub fn edit_setting(
         bytes: Some(bytes),
         settings,
     })
+}
+
+/// The edit that replaces the space's app URLs, provided the file has the ones the user edited.
+pub fn edit_app_urls(
+    read: &Result<Option<StoredFile>, StoreError>,
+    expected: &[AppUrl],
+    urls: &[AppUrl],
+) -> Result<SettingEdit, SaveRefusal> {
+    let mut settings = settings_read(read)?;
+    if settings.app_urls != expected {
+        return Err(SaveRefusal::Conflict);
+    }
+    if settings.app_urls == urls {
+        return Ok(SettingEdit {
+            bytes: None,
+            settings,
+        });
+    }
+    settings.app_urls = urls.to_vec();
+    encoded(settings)
 }

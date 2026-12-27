@@ -12,6 +12,7 @@ use combine_protocol::{
     SpacePlugins, TermId, ThreadAction, TrackerItem,
 };
 
+use super::app_urls::AppUrlTraffic;
 use super::attachments::{Attachments, TerminalSink};
 use super::config::{HostConfig, HostsStore, Transport};
 use super::link::Connector;
@@ -33,6 +34,7 @@ use super::supervisor::{
     SystemClock,
 };
 use super::terminal_actions::TerminalActionReply;
+use super::web_pages::PageTraffic;
 
 pub trait SnapshotSink: Send + Sync {
     fn publish(&self, snapshot: &HostsSnapshot);
@@ -252,6 +254,18 @@ impl HostEvents for Inner {
         self.deps.layout_sink.panel_reply(host_id, reply);
     }
 
+    fn page_traffic(&self, host_id: &HostId, native_session: u64, traffic: PageTraffic) {
+        self.deps
+            .layout_sink
+            .page_traffic(host_id, native_session, traffic);
+    }
+
+    fn app_urls(&self, host_id: &HostId, native_session: u64, traffic: AppUrlTraffic) {
+        self.deps
+            .layout_sink
+            .app_urls(host_id, native_session, traffic);
+    }
+
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
         self.deps.layout_sink.terminal_action_reply(host_id, reply);
     }
@@ -381,6 +395,22 @@ impl HostsService {
             name: host.name.clone(),
             thread: spawn_supervisor(host.name.clone(), stored, ssh, deps, stop.clone()),
             stop,
+        }
+    }
+
+    /// Tells whether a host is this Mac, reached through its own socket and not over SSH.
+    pub fn is_local(&self) -> impl Fn(&HostId) -> bool + Send + Sync + 'static {
+        let inner = Arc::clone(&self.inner);
+        move |host_id| {
+            let registry = inner
+                .registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            registry.name_of(host_id).is_some_and(|name| {
+                inner.hosts.iter().any(|host| {
+                    host.name == name && matches!(host.transport, Transport::Local { .. })
+                })
+            })
         }
     }
 

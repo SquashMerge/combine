@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::{
-    ApprovedPlugin, ManifestApproval, PluginInstall, TrustFile, TrustFileError, ValueApproval,
+    ApprovedPlugin, ManifestApproval, PageRecord, PluginInstall, TrustFile, TrustFileError,
+    ValueApproval,
 };
 
 /// What the last read of trust.json found.
@@ -89,6 +90,45 @@ impl fmt::Display for TrustWriteError {
 
 impl std::error::Error for TrustWriteError {}
 
+/// One change of a web page's record in trust.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageWrite {
+    /// Writes `record`, but only over one of the records it was made from (`None` for no record
+    /// yet), so that a revoke made meanwhile stands.
+    Put {
+        record: PageRecord,
+        over: Vec<Option<PageRecord>>,
+    },
+    /// Writes `record`, a revoked one, whatever the file says of its page by then.
+    /// `number` tells it from the page's other revokes.
+    Revoke { record: PageRecord, number: u64 },
+    /// Drops the record with this key: its page was removed.
+    Forget {
+        space: String,
+        panel: String,
+        key: String,
+    },
+}
+
+impl PageWrite {
+    /// The file with the change made, or `None` when its record isn't one the change was made
+    /// from.
+    pub fn apply(&self, file: &TrustFile) -> Option<TrustFile> {
+        match self {
+            PageWrite::Put { record, over } => {
+                let now = file.page(&record.space, &record.panel);
+                (now == Some(record) || over.iter().any(|from| from.as_ref() == now))
+                    .then(|| file.with_page(record.clone()))
+            }
+            PageWrite::Revoke { record, .. } => Some(file.with_page(record.clone())),
+            PageWrite::Forget { space, panel, key } => Some(match file.page(space, panel) {
+                Some(record) if record.key == *key => file.without_page(space, panel),
+                _ => file.clone(),
+            }),
+        }
+    }
+}
+
 /// Where the daemon reads installs and approvals from, and writes agent approvals to.
 pub trait HostTrust: Send + Sync {
     /// The trust state now in force; never blocks on the file.
@@ -114,6 +154,14 @@ pub trait HostTrust: Send + Sync {
     fn read_copy(&self, _folder: &Path, _install: &PluginInstall) -> Option<LoadedPlugin> {
         None
     }
+
+    /// Blocking: takes an approval of the same space, key and value back under the file's lock,
+    /// after which the snapshot doesn't hold it. When there is none nothing is written.
+    fn forget_value(&self, approval: &ValueApproval) -> Result<(), TrustWriteError>;
+
+    /// Blocking: changes a web page's record under the file's lock, after which the snapshot
+    /// holds it. `Changed` when the file's record isn't one the change was made from.
+    fn write_page(&self, write: PageWrite) -> Result<(), TrustWriteError>;
 }
 
 /// No trust file: every read answers [`HostTrustSnapshot::missing`] and nothing can be recorded.
@@ -132,6 +180,14 @@ impl HostTrust for NoHostTrust {
     }
 
     fn record_value(&self, _approval: ValueApproval) -> Result<(), TrustWriteError> {
+        Err(TrustWriteError::NoFile)
+    }
+
+    fn forget_value(&self, _approval: &ValueApproval) -> Result<(), TrustWriteError> {
+        Err(TrustWriteError::NoFile)
+    }
+
+    fn write_page(&self, _write: PageWrite) -> Result<(), TrustWriteError> {
         Err(TrustWriteError::NoFile)
     }
 }

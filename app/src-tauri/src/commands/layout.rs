@@ -12,12 +12,16 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State, Wry};
 
 use super::{panels, terminal_actions};
+use crate::forward::service as ways;
+use crate::hosts::app_urls::AppUrlTraffic;
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
 use crate::hosts::panels::SessionPanels;
 use crate::hosts::service::HostsService;
 use crate::hosts::session::LayoutSink;
 use crate::hosts::terminal_actions::TerminalActionReply;
+use crate::hosts::web_pages::PageTraffic;
+use crate::pages::service::{FromHost, HostReports};
 
 /// The event the webview listens on for every layout reply, push, error and disconnect.
 pub const LAYOUT_EVENT: &str = "layout-changed";
@@ -244,7 +248,13 @@ pub enum IpcLayoutEvent {
 
 /// Publishes layout traffic to the webview as `layout-changed` events. Generic over the runtime
 /// only so tests can run it on Tauri's mock runtime; the app uses the default.
-pub struct TauriLayoutSink<R: Runtime = Wry>(pub AppHandle<R>);
+pub struct TauriLayoutSink<R: Runtime = Wry> {
+    pub app: AppHandle<R>,
+    /// The web pages, which need the panel lists too.
+    pub pages: Option<HostReports>,
+    /// The ways of the app URLs.
+    pub ways: Option<ways::HostReports>,
+}
 
 fn snapshot_event(
     host_id: &HostId,
@@ -280,7 +290,7 @@ fn disconnected_event(host_id: &HostId) -> IpcLayoutEvent {
 
 impl<R: Runtime> TauriLayoutSink<R> {
     fn emit(&self, event: IpcLayoutEvent) {
-        if let Err(err) = self.0.emit(LAYOUT_EVENT, event) {
+        if let Err(err) = self.app.emit(LAYOUT_EVENT, event) {
             eprintln!("could not emit {LAYOUT_EVENT}: {err}");
         }
     }
@@ -300,17 +310,36 @@ impl<R: Runtime> LayoutSink for TauriLayoutSink<R> {
     }
 
     fn session_panels(&self, host_id: &HostId, native_session: u64, event: SessionPanels) {
+        if let (Some(pages), SessionPanels::List(list)) = (&self.pages, &event) {
+            pages.send(host_id, native_session, FromHost::Panels(list.clone()));
+        }
         forward_panels(host_id, native_session, event, |event| {
-            panels::try_emit(&self.0, event)
+            panels::try_emit(&self.app, event)
         });
     }
 
     fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
-        panels::emit(&self.0, panels::space_plugins_event(host_id, plugins));
+        panels::emit(&self.app, panels::space_plugins_event(host_id, plugins));
+    }
+
+    fn page_traffic(&self, host_id: &HostId, native_session: u64, traffic: PageTraffic) {
+        if let Some(pages) = &self.pages {
+            super::pages::report(pages, host_id, native_session, traffic);
+        }
+    }
+
+    fn app_urls(&self, host_id: &HostId, native_session: u64, traffic: AppUrlTraffic) {
+        super::app_urls::report(
+            &self.app,
+            self.ways.as_ref(),
+            host_id,
+            native_session,
+            traffic,
+        );
     }
 
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
-        terminal_actions::emit(&self.0, terminal_actions::reply_event(host_id, reply));
+        terminal_actions::emit(&self.app, terminal_actions::reply_event(host_id, reply));
     }
 }
 
@@ -364,8 +393,16 @@ fn forward_panels(
     }
 }
 
-pub fn layout_sink(handle: AppHandle) -> Arc<dyn LayoutSink> {
-    Arc::new(TauriLayoutSink(handle))
+pub fn layout_sink(
+    app: AppHandle,
+    pages: HostReports,
+    ways: ways::HostReports,
+) -> Arc<dyn LayoutSink> {
+    Arc::new(TauriLayoutSink {
+        app,
+        pages: Some(pages),
+        ways: Some(ways),
+    })
 }
 
 fn watch(outbound: &Outbound, host_id: String, space: String) -> Result<DecimalU64, String> {
@@ -1127,7 +1164,12 @@ mod tests {
                 records: RecordsJson::new(r#"[{"text":"tail"}]"#.to_string()).expect("records"),
                 lines_dropped: 2,
             };
-            TauriLayoutSink(app.handle().clone()).session_panels(
+            TauriLayoutSink {
+                app: app.handle().clone(),
+                pages: None,
+                ways: None,
+            }
+            .session_panels(
                 &host,
                 1,
                 crate::hosts::panels::SessionPanels::Append(append.clone()),
@@ -1147,7 +1189,12 @@ mod tests {
             let app = app();
             let events = heard(&app, LAYOUT_EVENT);
             let host = HostId("host-1".to_string());
-            TauriLayoutSink(app.handle().clone()).layout_disconnected(&host);
+            TauriLayoutSink {
+                app: app.handle().clone(),
+                pages: None,
+                ways: None,
+            }
+            .layout_disconnected(&host);
             let payload = events
                 .recv_timeout(Duration::from_secs(5))
                 .expect("the disconnect was emitted");

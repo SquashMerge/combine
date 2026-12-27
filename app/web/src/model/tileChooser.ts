@@ -3,7 +3,7 @@ import type { TermId } from './ids';
 import { type LayoutNode, type LayoutSnapshot, layoutTiles, tabOfTile } from './layout';
 import type { LastAgent } from './lastAgent';
 import { type ActionSession, sameSession } from './terminalActions';
-import { TRACKER_TAB, terminalTabId } from './terminalTabs';
+import { TRACKER_TAB, WEB_TAB, terminalTabId } from './terminalTabs';
 
 export const NO_SPAWN = "Terminals can't be started here";
 export const NO_PROMPT_PORT = 'Not available';
@@ -114,11 +114,16 @@ export function pinTarget(
 export const ALREADY_OPEN = 'Already open in this layout';
 export const UNPINNABLE = "This terminal can't be pinned: its ID is invalid or too long";
 
-/** The Tracker option: a layout tab holds the Tracker once. `root` is the shown layout tab's tree. */
-export function trackerOption(root: LayoutNode | null): ChooserOption {
-  const open = root !== null && [...layoutTiles(root).values()].some((tile) => tile.panels.includes(TRACKER_TAB));
+function onceOption(root: LayoutNode | null, tab: string): ChooserOption {
+  const open = root !== null && [...layoutTiles(root).values()].some((tile) => tile.panels.includes(tab));
   return open ? { enabled: false, reason: ALREADY_OPEN } : { enabled: true };
 }
+
+/** The Tracker option: a layout tab holds the Tracker once. `root` is the shown layout tab's tree. */
+export const trackerOption = (root: LayoutNode | null): ChooserOption => onceOption(root, TRACKER_TAB);
+
+/** The Web option, on the same terms. */
+export const webOption = (root: LayoutNode | null): ChooserOption => onceOption(root, WEB_TAB);
 
 /** A row of the Herdr step's Existing terminals: a terminal of the space, and why it can't be picked. */
 export interface ExistingTerminalRow {

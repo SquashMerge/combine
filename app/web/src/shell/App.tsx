@@ -34,6 +34,8 @@ import type {
   SpaceManagementPort,
   SpawnPort,
   TerminalActionPort,
+  AppUrlPort,
+  WebPagePort,
 } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { DEFAULT_LOOK } from '../model/look';
@@ -83,7 +85,7 @@ import { type DetailScope, type DetailView, type PanelSummary, closedPanelLabel,
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
-import { type DescribeOption, describeOption, existingTerminalRows, pinTarget, trackerOption } from '../model/tileChooser';
+import { type DescribeOption, describeOption, existingTerminalRows, pinTarget, trackerOption, webOption } from '../model/tileChooser';
 import {
   type ActionSession,
   type SubscriptionTarget,
@@ -96,6 +98,7 @@ import { managementTarget, managementTargetIsCurrent } from '../model/spaceManag
 import {
   ACTIVE_TERMINAL_TAB,
   TRACKER_TAB,
+  WEB_TAB,
   type TerminalTabsContext,
   isTerminalTab,
   parseTerminalTabId,
@@ -159,6 +162,8 @@ import { type Press, type Presses, useCurrentPress } from './currentPress';
 import type { IntentOutcome } from '../model/layoutQueue';
 import { usePanelPress } from './usePanelPress';
 import { TRACKER_TILE_STATE, TrackerTile } from './TrackerTile';
+import { useWebPages } from './useWebPages';
+import { WebTile } from './WebTile';
 import {
   type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
   DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
@@ -191,6 +196,9 @@ interface AppProps {
   promptPort?: PromptPort;
   openUrlPort?: OpenUrlPort;
   quitPort?: QuitPort;
+  /** Without it the app can't show web pages. */
+  webPagePort?: WebPagePort;
+  appUrlPort?: AppUrlPort;
   terminalPort: TerminalPort;
   createAdapter?: XtermAdapterFactory;
   newTileId?: () => string;
@@ -525,6 +533,8 @@ export function App({
   promptPort,
   openUrlPort,
   quitPort,
+  webPagePort,
+  appUrlPort,
   terminalPort,
   createAdapter,
   newTileId,
@@ -621,8 +631,15 @@ export function App({
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
   const threads = usePanelThreads(panelPort, snapshot, lastAgents);
   const [trackerTile, setTrackerTile] = useState(TRACKER_TILE_STATE);
+  const windowPages = useWebPages(webPagePort, appUrlPort);
+  const webPages = windowPages?.pages;
+  // Per space, the page its Web tab shows. In memory only.
+  const [webChosen, setWebChosen] = useState<ReadonlyMap<string, string>>(new Map());
   const hasTracker = terminalActionPort !== undefined && openUrlPort !== undefined;
   const detailComments = useDetailComments(promptPort, threads);
+  /** How many questions and dialogs the Web tile has open. */
+  const [webModals, setWebModals] = useState(0);
+  const onWebModal = useCallback((open: boolean) => setWebModals((count) => count + (open ? 1 : -1)), []);
   const [quitAsked, setQuitAsked] = useState<Asked | null>(null);
   // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
@@ -1975,6 +1992,30 @@ export function App({
     [panelPort, threads?.store],
   );
 
+  // A page ends with its panel: closed, removed, or on a host the app has no more. A list that isn't
+  // the host's word now ends none.
+  useEffect(() => {
+    if (webPages === undefined || selected === null || panelList === null || layout.panels?.authoritative !== true) return;
+    webPages.keep(selected.hostId, selected.path, new Set(panelList.panels.flatMap((panel) =>
+      panel.renderer === 'web' && panel.state !== 'removed' ? [panel.id] : [])));
+  }, [webPages, selected, panelList, layout.panels?.authoritative]);
+  // An app URL lives as long as its space has the Web tab: until then a port of this Mac is open for it.
+  useEffect(() => {
+    if (webPages === undefined || selected === null || shownLayout === null || layout.snapshot === null) return;
+    const hasWeb = shownLayout.tabs.some((tab) => tabPanels(tab).includes(WEB_TAB));
+    if (!hasWeb) webPages.endApps(selected.hostId, selected.path);
+  }, [webPages, selected, shownLayout, layout.snapshot]);
+  useEffect(() => {
+    // A host that hasn't said who it is may be any page's.
+    const hosts = snapshot?.hosts.map((host) => host.hostId) ?? [null];
+    if (!hosts.includes(null)) webPages?.keepHosts(new Set(hosts.flatMap((host) => host ?? [])));
+  }, [webPages, snapshot]);
+  // The question before a quit comes from the menu, where a page may have the keyboard.
+  const quitQuestion = quitAsked !== null;
+  useEffect(() => {
+    if (quitQuestion) webPages?.takeKeyboard();
+  }, [quitQuestion, webPages]);
+
   const closePanel = useCallback(
     (space: SpaceKey, tile: string | null, panel: string, opener: CloseOpener = 'pointer') => {
       if (!layoutEditable) return;
@@ -2813,6 +2854,7 @@ export function App({
             },
       focusedTile: focusedTileData === undefined ? null : focusedId,
       tracker: hasTracker,
+      web: webPages !== undefined,
       canMove: {
         tab:
           focusedId !== null && panel !== null &&
@@ -2823,7 +2865,7 @@ export function App({
       },
       editable: layoutEditable,
     };
-  }, [selected, shownLayout, shownLayoutTab, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, hasTracker, terminalTabs]);
+  }, [selected, shownLayout, shownLayoutTab, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, hasTracker, webPages, terminalTabs]);
 
   // Counts the records panels the user asked the modal for, so that the queue is made anew.
   const [modalAsked, setModalAsked] = useState(0);
@@ -2938,10 +2980,10 @@ export function App({
   const modalOpen =
     detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
-    || managementView !== null || pluginsView !== null || quitAsked !== null;
+    || managementView !== null || pluginsView !== null || quitAsked !== null || webModals > 0;
   overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
-    || shownMovePicker !== null || managementView !== null || pluginsView !== null || quitAsked !== null;
+    || shownMovePicker !== null || managementView !== null || pluginsView !== null || quitAsked !== null || webModals > 0;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const openSettings = useCallback(() => {
@@ -3326,6 +3368,25 @@ export function App({
               onState={setTrackerTile}
             />
           )}
+          webPages={webPages}
+          web={webPages === undefined || selected === null ? undefined : (tile) => (
+            <WebTile
+              pages={webPages}
+              apps={windowPages?.apps}
+              nameOfHost={(hostId) => findHostName(snapshot, hostId)}
+              severalHosts={(snapshot?.hosts.length ?? 0) > 1}
+              space={selected}
+              list={panelList}
+              host={{ name: findHostName(snapshot, selected.hostId), connected: hostConnected }}
+              chosen={webChosen.get(spaceKeyId(selected)) ?? null}
+              onChoose={(entry) => setWebChosen((current) => new Map(current).set(spaceKeyId(selected), entry))}
+              onClose={layoutEditable ? (panel, opener) => closePanel(selected, null, panel, opener) : undefined}
+              onReopen={layoutEditable ? (panel) => reopenPanel(selected, panel, tile) : undefined}
+              onFocusTile={() => focusTile(tile)}
+              onModal={onWebModal}
+              openUrlPort={openUrlPort}
+            />
+          )}
           terminalTabs={terminalTabs}
           onSelectActiveTerminal={selectActiveTerminal}
           onRepinTerminal={repinTerminal}
@@ -3389,6 +3450,7 @@ export function App({
         onReopenPanel={reopenPanel}
         onShowActiveTerminal={(space, tile) => showTabHere(space, tile, ACTIVE_TERMINAL_TAB)}
         onShowTracker={(space, tile) => showTabHere(space, tile, TRACKER_TAB)}
+        onShowWeb={(space, tile) => showTabHere(space, tile, WEB_TAB)}
         onMovePanel={(space, tile, panel, opener) => openMovePicker(space, { kind: 'tab', tile, panel }, opener)}
         onMoveTile={(space, tile, opener) => {
           const shown = palettePanels?.focused?.panel;
@@ -3533,6 +3595,11 @@ export function App({
           onTracker={() => {
             setChooser(null);
             showTabHere(shownChooser.space, shownChooser.tile, TRACKER_TAB);
+          }}
+          {...(webPages === undefined ? {} : { web: webOption(shownLayoutTab?.root ?? null) })}
+          onWeb={() => {
+            setChooser(null);
+            showTabHere(shownChooser.space, shownChooser.tile, WEB_TAB);
           }}
           onSpawned={(terminal, instance, stands) => {
             setChooser(null);

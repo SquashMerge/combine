@@ -67,7 +67,7 @@ fn each_unusable_settings_file_has_its_reason() {
         ),
         (
             r#"{"version":1,"extra":1}"#.into(),
-            "settings.json has a top-level field other than version and settings".into(),
+            "settings.json has a top-level field other than version, settings and app_urls".into(),
         ),
         (
             r#"{"version":1,"settings":[]}"#.into(),

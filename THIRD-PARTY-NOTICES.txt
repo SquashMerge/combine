@@ -4575,7 +4575,7 @@ block-buffer 0.12.1
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/block-buffer/0.12.1
 Repository: https://github.com/RustCrypto/utils
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -5523,7 +5523,7 @@ const-oid 0.10.3
 License: Apache-2.0 OR MIT
 Source: https://crates.io/crates/const-oid/0.10.3
 Repository: https://github.com/RustCrypto/formats
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -6967,7 +6967,7 @@ cpufeatures 0.3.1
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/cpufeatures/0.3.1
 Repository: https://github.com/RustCrypto/utils
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -8520,7 +8520,7 @@ crypto-common 0.2.2
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/crypto-common/0.2.2
 Repository: https://github.com/RustCrypto/traits
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -9446,7 +9446,7 @@ digest 0.11.3
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/digest/0.11.3
 Repository: https://github.com/RustCrypto/traits
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -17272,7 +17272,7 @@ hybrid-array 0.4.15
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/hybrid-array/0.4.15
 Repository: https://github.com/RustCrypto/hybrid-array
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -31258,7 +31258,7 @@ sha2 0.11.3
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/sha2/0.11.3
 Repository: https://github.com/RustCrypto/hashes
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE-APACHE --
 
@@ -37007,7 +37007,7 @@ typenum 1.20.1
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/typenum/1.20.1
 Repository: https://github.com/paholg/typenum
-Ships in: combined, combine on every release target
+Ships in: combined, combine on every release target; combine-app on every release target
 
 -- LICENSE --
 

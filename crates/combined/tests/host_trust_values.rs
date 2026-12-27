@@ -81,6 +81,40 @@ fn record_value_writes_under_the_lock_and_rereads() {
 }
 
 #[test]
+fn a_value_that_is_taken_back_leaves_the_others() {
+    let dir = ShortTempDir::new();
+    let trust = open(dir.path());
+    let one = approval("jira.project", json!("PROJ"), 5);
+    let others = [
+        approval("jira.project", json!("NEW"), 5),
+        approval("jira.board", json!("PROJ"), 5),
+        ValueApproval {
+            space: "/work/q".to_owned(),
+            ..one.clone()
+        },
+    ];
+    for value in others.iter().chain([&one]) {
+        trust.record_value(value.clone()).unwrap();
+    }
+    // When it was approved doesn't matter.
+    let asked = ValueApproval {
+        at_ms: 9,
+        ..one.clone()
+    };
+    trust.forget_value(&asked).unwrap();
+    let left = trust.current();
+    assert_eq!(left.file.values().len(), 3);
+    assert!(others
+        .iter()
+        .all(|other| left.file.values().contains(other)));
+    let written = fs::read(dir.path().join("trust.json")).unwrap();
+    assert_eq!(parse_trust_file(&written).unwrap(), *left.file);
+    // One that isn't there writes nothing.
+    trust.forget_value(&asked).unwrap();
+    assert_eq!(trust.current().generation, left.generation);
+}
+
+#[test]
 fn record_value_never_writes_an_invalid_file() {
     let dir = ShortTempDir::new();
     fs::write(dir.path().join("trust.json"), "{ not json").unwrap();

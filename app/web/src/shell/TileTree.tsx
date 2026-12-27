@@ -14,6 +14,7 @@ import { type SettingsListing, type SpacePanelsView, panelEntry, tabLabel, tabLa
 import type { TerminalFocusTarget } from '../model/terminalFocus';
 import {
   TRACKER_TAB,
+  WEB_TAB,
   type TerminalTabEntry,
   type TerminalTabsContext,
   isTerminalTab,
@@ -35,6 +36,9 @@ import { ChangesButton } from '../panels/ChangesButton';
 import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
 import { type ShellThreads, sendHint } from './usePanelThreads';
 import { panelOfName } from '../model/panelThreads';
+import { NO_WEB_PAGES } from '../model/render';
+import type { WebPages } from '../panels/webPages';
+import { WebPage } from './WebPage';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 
@@ -72,6 +76,7 @@ function TileActionIcon({ action }: { action: keyof typeof TILE_ACTION_PATHS }) 
 /** The title of the × of a terminal tab or the Tracker's: it says the terminal keeps running only where the list shows that it is. */
 function removeTabTitle(entry: TerminalTabEntry): string {
   if (entry.kind === 'tracker') return 'Take the tracker out of this tile';
+  if (entry.kind === 'web') return 'Take the web pages out of this tile';
   const terminal = entry.kind === 'pinned' || entry.kind === 'follow-active' ? entry.terminal : null;
   const running = terminal !== null && terminal.state !== 'exited' && terminal.state !== 'unknown';
   return running ? 'Remove tab (the terminal keeps running)' : 'Remove tab';
@@ -121,6 +126,10 @@ interface TileTreeProps {
   terminalPort: TerminalPort;
   /** What the Tracker's tab shows; without it, that it is missing. */
   tracker?: ReactNode;
+  /** What the Web tab shows in a tile; without it, that it is missing. */
+  web?: ((tile: string) => ReactNode) | undefined;
+  /** The app's web pages, for a page in a tab of its own. */
+  webPages?: WebPages | undefined;
   /** What the terminal tabs of this space resolve against; null when the host isn't known. */
   terminalTabs?: TerminalTabsContext | null;
   /** Picks the terminal the follow-active tab shows. */
@@ -187,7 +196,7 @@ export const READ_ONLY_TITLE = 'This layout is read-only';
 interface TerminalTabBodyProps {
   tabId: string;
   tile: string;
-  entry: Exclude<TerminalTabEntry, { kind: 'tracker' }>;
+  entry: Exclude<TerminalTabEntry, { kind: 'tracker' | 'web' }>;
   ctx: TerminalTabsContext;
   focused: boolean;
   offline: OfflineReason | null;
@@ -381,6 +390,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onClose,
     terminalPort,
     tracker,
+    web,
+    webPages,
     terminalTabs = null,
     onSelectActiveTerminal,
     onRepinTerminal,
@@ -419,11 +430,11 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   const active = shownPanel(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
-  // A tab ID that starts with `.` is a terminal tab or the Tracker's, whatever the panel list says.
+  // A tab ID that starts with `.` is a terminal tab, the Tracker's or the Web tab, whatever the panel list says.
   const terminalEntry = (id: string): TerminalTabEntry | null =>
     terminalTabs === null
       ? isTerminalTab(id)
-        ? { kind: id === TRACKER_TAB ? 'tracker' : 'unknown' }
+        ? { kind: id === TRACKER_TAB ? 'tracker' : id === WEB_TAB ? 'web' : 'unknown' }
         : null
       : terminalTabEntry(id, terminalTabs);
   const activeEntry = active === null ? null : terminalEntry(active);
@@ -458,6 +469,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       event.currentTarget.focus();
     }
     onSelectTab(node.id, panel);
+    // Enter on the tab of the page that is shown goes into the page.
+    if (event.detail === 0 && panel === active && space !== null && webPages !== undefined) {
+      webPages.focus({ hostId: space.hostId, space: space.path, panel });
+    }
   };
   return (
     <div
@@ -618,7 +633,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
           'No panels'
         ) : activeEntry?.kind === 'tracker' && tracker !== undefined ? (
           tracker
-        ) : activeEntry !== null && activeEntry.kind !== 'tracker' && terminalTabs !== null ? (
+        ) : activeEntry?.kind === 'web' && web !== undefined ? (
+          web(node.id)
+        ) : activeEntry !== null && activeEntry.kind !== 'tracker' && activeEntry.kind !== 'web' && terminalTabs !== null ? (
           <TerminalTabBody
             tabId={active}
             tile={node.id}
@@ -657,6 +674,20 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
               port: panelPort,
               ...(openUrlPort === undefined ? {} : { openUrlPort }),
             };
+            if (entry.kind === 'listed' && entry.summary.renderer === 'web') {
+              if (webPages === undefined) return <p className="view-panel-status" role="status">{NO_WEB_PAGES}</p>;
+              return (
+                <WebPage
+                  key={key}
+                  pages={webPages}
+                  page={{ hostId: space.hostId, space: space.path, panel: active }}
+                  summary={entry.summary}
+                  host={{ name: terminalTabs?.hostName ?? space.hostId, connected: panels?.connected ?? false }}
+                  onFocusTile={() => onFocus(node.id)}
+                  openUrlPort={openUrlPort}
+                />
+              );
+            }
             return entry.kind === 'listed' && entry.summary.renderer === 'records' ? (
               <DataPanel
                 key={key}

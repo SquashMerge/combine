@@ -874,8 +874,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         }),
                         lifetime: PanelLifetime::Persistent,
                         plugin: None,
-                        file: None,
-                    },
+                        file: None, page: None, },
                     PanelSummary {
                         id: s("flow"),
                         title: None,
@@ -892,8 +891,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         created_by: Some(CreatedBy::User),
                         lifetime: PanelLifetime::Scratch,
                         plugin: None,
-                        file: None,
-                    },
+                        file: None, page: None, },
                 ],
                 closed: vec![ClosedPanel {
                     id: s("notes"),
@@ -957,8 +955,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     created_by: None,
                     lifetime: PanelLifetime::Scratch,
                     plugin: None,
-                    file: None,
-                }],
+                    file: None, page: None, }],
                 closed: vec![],
                 skipped: vec![SkippedPanel {
                     panel: s("build"),

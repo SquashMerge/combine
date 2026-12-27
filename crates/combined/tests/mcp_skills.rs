@@ -26,7 +26,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use yaml_rust2::{Yaml, YamlLoader};
 
-const NAMES: [&str; 4] = ["panels", "loaders", "space-events", "plugins"];
+const NAMES: [&str; 5] = ["panels", "loaders", "space-events", "plugins", "web-pages"];
 const VIEW_GUIDE_URI: &str = "skill://combine/plugins/references/view-language.md";
 const MAX_FILES: usize = 512;
 const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
@@ -243,7 +243,7 @@ fn skill_md(server: &McpServer, name: &str) -> String {
 }
 
 #[test]
-fn skills_list_is_the_four_shipped_skills_in_one_page() {
+fn skills_list_is_the_five_shipped_skills_in_one_page() {
     let (server, audit) = server();
     let reply = modern(&server, "skills/list", "{}");
     let result = &reply["result"];
@@ -768,7 +768,7 @@ fn skills_name_only_real_tools_and_record_types() {
 #[test]
 fn skills_cover_their_workflows() {
     let (server, _) = server();
-    let required: [(&str, Vec<&str>); 4] = [
+    let required: [(&str, Vec<&str>); 5] = [
         (
             "panels",
             vec![
@@ -827,6 +827,16 @@ fn skills_cover_their_workflows() {
                 "combine approvals mcp approve-tool <label> <tool>",
                 ".workspace/settings.json",
                 "x-combine-setting",
+            ],
+        ),
+        (
+            "web-pages",
+            vec![
+                "create_panel",
+                "update_panel",
+                "hosts",
+                "index.html",
+                "placement",
             ],
         ),
     ];
@@ -890,7 +900,16 @@ fn the_plugins_skill_links_to_the_generated_view_guide() {
 #[test]
 fn skills_explain_the_shipped_panel_authoring_contracts() {
     let (server, _) = server();
-    let required: [(&str, &[&str]); 4] = [
+    let required: [(&str, &[&str]); 5] = [
+        (
+            "web-pages",
+            &[
+                "A font or a CDN needs each of its names listed",
+                "A subdomain is another name",
+                "takes the keyboard only when the user clicks it",
+                "No tool approves it",
+            ],
+        ),
         (
             "panels",
             &[

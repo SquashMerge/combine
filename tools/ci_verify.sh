@@ -12,7 +12,8 @@
 # heavy-run lease itself (medium tier), so don't wrap this script in a heavy-run wrapper. The
 # output goes to <records>/<sha>.log; its last 40 lines are printed at the end. A pass writes
 # <records>/<sha>.pass naming the sha, and a later run on the same commit reuses it without
-# running again. The worktree and its build directory are removed on every exit; the log and pass
+# running again. A pass in which tests couldn't run here (./tools/verify ends with "verify: NOT RUN:"
+# lines) is no answer: it exits 75, says which, and leaves no record. The worktree and its build directory are removed on every exit; the log and pass
 # records stay.
 #
 # Each run claims <root>/<first 12 of sha> with one mkdir and writes its pid to `owner` in it, and
@@ -29,7 +30,8 @@
 #   0   ./tools/verify passed, now or in a recorded earlier run
 #   1   ./tools/verify failed, the tracked tree or index has changes, or HEAD is not a commit
 #   75  no answer (.factory.json verify_unavailable_exit): the records, the claim or the checkout
-#       couldn't be made, another run holds the claim, the pass record couldn't be written, the
+#       couldn't be made, tests couldn't run on this machine (the web page tests need its account
+#       to be the one logged in at the screen), another run holds the claim, the pass record couldn't be written, the
 #       heavy-run lease wasn't had (see below), or this script got INT, TERM or HUP (it sends TERM
 #       to ./tools/verify, which releases the lease, and cleans up first).
 # The factory pauses on 75 and picks the run up again later.
@@ -290,6 +292,10 @@ tail -n 40 "$log" >&2
 
 case $rc in
   0)
+    if grep -q '^verify: NOT RUN: ' "$log"; then
+      grep '^verify: NOT RUN: ' "$log" >&2
+      unavailable "what ran passed, but the tests above can't run here now, and nobody else runs them"
+    fi
     if [ -L "$pass" ] || [ -d "$pass" ] || [ -L "$pass.tmp" ] || [ -d "$pass.tmp" ] ||
       ! { printf '%s\n%s\n' "$sha" "$(utc)" >"$pass.tmp" && mv -f "$pass.tmp" "$pass"; }; then
       unavailable "passed, but cannot write record $pass"

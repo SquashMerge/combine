@@ -1,6 +1,6 @@
 //! The built-in skills: how-to text for Combine's tools, held in the binary and served through
 //! `skills/list`, `skills/get` and the resource set (the MCP Skills extension). There is no file
-//! I/O, and only these four skills are served.
+//! I/O, and only these five skills are served.
 //!
 //! Nothing here builds a JSON tree. The catalog is computed once from the same bytes
 //! `resources/read` returns, so a digest or size can't drift from what is served.
@@ -103,8 +103,14 @@ static PLUGINS: [SkillFile; 2] = [
     },
 ];
 
+static WEB_PAGES: [SkillFile; 1] = [SkillFile {
+    path: "SKILL.md",
+    mime_type: MARKDOWN,
+    text: include_str!("skills/web-pages/SKILL.md"),
+}];
+
 /// The shipped skills, in catalog order.
-static SKILLS: [Skill; 4] = [
+static SKILLS: [Skill; 5] = [
     Skill {
         path: "combine/panels",
         name: "panels",
@@ -128,6 +134,12 @@ static SKILLS: [Skill; 4] = [
         name: "plugins",
         description: "Write a Combine plugin (plugin.json, panel types, loaders, parameters and space settings), install it with combine plugin install, and make its panels with create_panel, which the app draws as tables, logs or charts. Use it to turn a tested loader into a panel type a project can reuse.",
         files: &PLUGINS,
+    },
+    Skill {
+        path: "combine/web-pages",
+        name: "web-pages",
+        description: "Make a web page as a Combine panel, with your own HTML, CSS and JavaScript files in the project. Create it with create_panel and renderer web, write its files in the folder the answer names, and list every site it may reach. Use it when a diagram, a note or records can't show what the user needs, such as an interactive explainer, a small tool or a custom dashboard.",
+        files: &WEB_PAGES,
     },
 ];
 

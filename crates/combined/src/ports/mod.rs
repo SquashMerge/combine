@@ -11,8 +11,10 @@ mod git_probe;
 mod host_trust;
 mod loader_engine;
 mod local_changes;
+mod loopback;
 mod mcp;
 mod monotonic;
+mod page_files;
 mod plugin_host;
 mod project_dirs;
 mod project_files;
@@ -51,7 +53,7 @@ pub use file_store::{
 };
 pub use git_probe::{GitEntry, GitProbe};
 pub use host_trust::{
-    HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, TrustState, TrustWriteError,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, PageWrite, TrustState, TrustWriteError,
 };
 pub use loader_engine::{
     LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
@@ -66,6 +68,9 @@ pub use loader_engine::{
 #[cfg(feature = "test-support")]
 pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};
 pub use local_changes::{BaseProblem, BaseVersion, Cancel, CommitFile, FileBase, LocalChanges};
+pub use loopback::{
+    Loopback, LoopbackPair, LoopbackReader, LoopbackWriter, NoLoopback, NoLoopbacks,
+};
 pub use mcp::{
     ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
@@ -73,6 +78,10 @@ pub use mcp::{
     McpTool, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
 };
 pub use monotonic::Monotonic;
+pub use page_files::{
+    PageFile, PageFiles, PageProblem, PageScan, PAGE_DEPTH_MAX, PAGE_DIR, PAGE_FILES_MAX,
+    PAGE_FILE_MAX_BYTES, PAGE_INDEX, PAGE_MAX_BYTES, PAGE_PATH_MAX_BYTES,
+};
 pub use plugin_host::{NoPluginHost, PluginHost, PluginHostError};
 pub use project_dirs::{DirRefusal, ProjectDirs};
 pub use project_files::{

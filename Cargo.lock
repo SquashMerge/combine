@@ -400,17 +400,24 @@ dependencies = [
 name = "combine-app"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "combine-protocol",
  "combined",
  "futures",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "objc2-web-kit",
+ "raw-window-handle",
+ "regex",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "url",
+ "wry",
 ]
 
 [[package]]

@@ -6,6 +6,10 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::app_urls::{
+    AppUrlApproved, AppUrls, AppUrlsSaved, ForwardEnded, ForwardStarted, StreamClosed, StreamData,
+    StreamEnd, StreamOpened, StreamRoom, StreamsArrived,
+};
 use crate::client::{validate_selection_key, SelectionJson};
 use crate::codec::{bad_json, deserialize_present, floor_char_boundary, parse};
 use crate::display::Display;
@@ -16,6 +20,7 @@ use crate::ids::{
 };
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
+use crate::pages::{PageApproved, PageChanged, PageData, PageFiles, PageProblem, PageRevoked};
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
 use crate::plugin_management::{PluginManagementResult, PluginTarget};
 use crate::plugins::SpacePlugins;
@@ -135,6 +140,15 @@ pub enum ErrorCode {
     /// An `approve_panel` named a manifest hash that isn't the panel's current one; nothing was
     /// approved.
     ManifestChanged,
+    /// A page is at another version than the request named, or its files changed while they were
+    /// read; nothing was approved, and what was sent of a file is to be dropped.
+    VersionChanged,
+    /// The version of a page waits for the user, so its files aren't sent.
+    NotApproved,
+    /// The page's files, as they are on disk now, aren't a page that can be shown: the entry's
+    /// `problem` says why. The version it is at, if any, stays, and its files aren't sent until
+    /// the page has no `problem` again.
+    PageProblem,
     /// A `save_setting` whose `expected` value isn't the one the file holds; nothing was written.
     SettingConflict,
     /// Combine can't write the project's files, so a `save_setting` wrote nothing anywhere.
@@ -1485,7 +1499,7 @@ pub struct Lost {
     pub cursor: Cursor,
 }
 
-/// Every message a daemon sends. `Data` is a binary frame; the rest are JSON
+/// Every message a daemon sends. `Data` and `PageData` are binary frames; the rest are JSON
 /// control frames tagged by `type`.
 ///
 /// There is no `Deserialize`: [`WireMessage::decode`](crate::WireMessage::decode)
@@ -1540,12 +1554,31 @@ pub enum DaemonMessage {
     Tracker(Tracker),
     Questions(Questions),
     ItemSet(ItemSet),
+    PageFiles(PageFiles),
+    PageProblem(PageProblem),
+    PageApproved(PageApproved),
+    PageRevoked(PageRevoked),
+    PageChanged(PageChanged),
+    AppUrls(AppUrls),
+    AppUrlsSaved(AppUrlsSaved),
+    AppUrlApproved(AppUrlApproved),
+    ForwardStarted(ForwardStarted),
+    ForwardEnded(ForwardEnded),
+    StreamOpened(StreamOpened),
+    StreamRoom(StreamRoom),
+    StreamsArrived(StreamsArrived),
+    StreamEnd(StreamEnd),
+    StreamClosed(StreamClosed),
     ImagePasted(ImagePasted),
     SubscriptionEnded(SubscriptionEnded),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
     Mcp(Mcp),
     Started(Started),
+    #[serde(skip)]
+    PageData(PageData),
+    #[serde(skip)]
+    StreamData(StreamData),
     #[serde(skip)]
     Data(Data),
     Resized(Resized),
@@ -1556,7 +1589,7 @@ pub enum DaemonMessage {
 }
 
 impl DaemonMessage {
-    /// The JSON `type` tag, or `"data"` for the binary message.
+    /// The JSON `type` tag, or `"data"` / `"page_data"` for the binary messages.
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Welcome(_) => "welcome",
@@ -1606,6 +1639,23 @@ impl DaemonMessage {
             Self::Tracker(_) => "tracker",
             Self::Questions(_) => "questions",
             Self::ItemSet(_) => "item_set",
+            Self::PageFiles(_) => "page_files",
+            Self::PageProblem(_) => "page_problem",
+            Self::PageApproved(_) => "page_approved",
+            Self::PageRevoked(_) => "page_revoked",
+            Self::PageChanged(_) => "page_changed",
+            Self::AppUrls(_) => "app_urls",
+            Self::AppUrlsSaved(_) => "app_urls_saved",
+            Self::AppUrlApproved(_) => "app_url_approved",
+            Self::ForwardStarted(_) => "forward_started",
+            Self::ForwardEnded(_) => "forward_ended",
+            Self::StreamOpened(_) => "stream_opened",
+            Self::StreamRoom(_) => "stream_room",
+            Self::StreamsArrived(_) => "streams_arrived",
+            Self::StreamEnd(_) => "stream_end",
+            Self::StreamClosed(_) => "stream_closed",
+            Self::StreamData(_) => "stream_data",
+            Self::PageData(_) => "page_data",
             Self::ImagePasted(_) => "image_pasted",
             Self::SubscriptionEnded(_) => "subscription_ended",
             Self::McpOpened(_) => "mcp_opened",
@@ -1650,7 +1700,8 @@ impl DaemonMessage {
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `files`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
+    /// `prompt_sent`, `page_files`, `page_problem`, `page_data`, `page_approved`, `page_revoked`, `page_changed`, `app_urls`, the answers
+    /// about them, every message of a forwarded stream, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
     /// of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {

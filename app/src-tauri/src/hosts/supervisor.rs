@@ -15,6 +15,7 @@ use combine_protocol::{
     Questions, ReadError, RequestId, SpacePlugins, TrackerItem,
 };
 
+use super::app_urls::AppUrlTraffic;
 use super::backoff::Backoff;
 use super::config::StoreError;
 use super::failure::classify;
@@ -29,6 +30,7 @@ use super::panels::PanelReply;
 use super::spawn::SpawnReply;
 use super::terminal_actions::TerminalActionReply;
 use super::text::is_blank;
+use super::web_pages::PageTraffic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
@@ -180,6 +182,9 @@ pub trait HostEvents: Send + Sync {
     fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     /// A reply to a panel fetch, or the end of the session that could still answer one.
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
+    /// What the host says of its web pages, in order.
+    fn page_traffic(&self, _host_id: &HostId, _native_session: u64, _traffic: PageTraffic) {}
+    fn app_urls(&self, _host_id: &HostId, _native_session: u64, _traffic: AppUrlTraffic) {}
     /// A reply to an end or remove request, or the end of the session that could still answer one.
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
     /// Records a streaming loader appended to a panel's result, pushed with no request.

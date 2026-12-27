@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use combine_protocol::{DroppedNotice, JsonRpcMessage, TermId};
+use combine_protocol::{DroppedNotice, JsonRpcMessage, PageHosts, TermId};
 use tokio::sync::mpsc::Sender;
 
 use super::connection::ConnEvent;
@@ -493,6 +493,16 @@ impl PanelApi for SpacePanels {
 
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError> {
         self.handle.update(&self.space.get(), id, update)
+    }
+
+    fn update_page(
+        &self,
+        id: &str,
+        update: PanelUpdate,
+        hosts: PageHosts,
+    ) -> Result<PanelView, PanelApiError> {
+        self.handle
+            .update_page(&self.space.get(), id, update, Some(hosts))
     }
 
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError> {

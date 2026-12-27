@@ -1740,6 +1740,8 @@ pub struct Scheduler {
     page_ends: BTreeSet<SpaceId>,
     /// The spaces whose plugin listing may have changed since `take_listing_changes`.
     listing_changed: BTreeSet<SpaceId>,
+    /// Counts the changes of any space's settings.
+    settings_turn: u64,
     /// The spaces nothing uses now: no terminal is listed in them, no client watches them, no
     /// MCP channel is bound to them and no subscription names them. Their interval and
     /// event-triggered runs wait (see [`Scheduler::set_active`]).
@@ -2307,6 +2309,7 @@ impl Scheduler {
             client_changed: BTreeMap::new(),
             page_ends: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
+            settings_turn: 0,
             inactive: BTreeSet::new(),
             selection: SelectionScheduling {
                 instance: Instance(Arc::new(())),
@@ -4150,6 +4153,7 @@ impl Scheduler {
                     };
                 }
                 sp.settings.in_flight = false;
+                self.settings_turn += 1;
             }
             SpaceFile::Lock => {
                 sp.lock.state = match read {
@@ -7139,6 +7143,7 @@ impl Scheduler {
         if let Some(sp) = self.spaces.get_mut(space) {
             sp.settings.state = SlotState::Loaded(settings);
             sp.settings_hash = Some(hash);
+            self.settings_turn += 1;
         }
         self.listing_changed.insert(space.clone());
         match trust {
@@ -7204,6 +7209,22 @@ impl Scheduler {
     fn kinds_lock(&self, space: &SpaceId) -> Option<LockInput<'_>> {
         let sp = self.spaces.get(space)?;
         (self.trust_accepted && !sp.lock.unread()).then(|| lock_input(&sp.lock))
+    }
+
+    /// The settings of `space` as last read: `None` before the first read, and the reason when the
+    /// file can't be used.
+    pub fn space_settings(&self, space: &SpaceId) -> Option<Result<Option<&SpaceSettings>, &str>> {
+        match &self.spaces.get(space)?.settings.state {
+            SlotState::Unread => None,
+            SlotState::Missing => Some(Ok(None)),
+            SlotState::Loaded(settings) => Some(Ok(Some(settings))),
+            SlotState::Unusable(reason) => Some(Err(reason)),
+        }
+    }
+
+    /// Changes whenever [`Scheduler::space_settings`] may say something else.
+    pub fn settings_turn(&self) -> u64 {
+        self.settings_turn
     }
 
     /// The spaces whose plugin listing may have changed since the last call.

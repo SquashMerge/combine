@@ -198,6 +198,32 @@ export interface PanelSummary {
   plugin?: PluginPanel | null;
   /** The project file the panel shows; absent when it shows none. */
   file?: FollowedFile;
+  /** A web panel's page; absent on any other panel. */
+  page?: PageSummary;
+}
+
+const PAGE_ASKS = ['found', 'elsewhere', 'changed', 'sites', 'revoked', 'no_identity'] as const;
+export type PageAskReason = (typeof PAGE_ASKS)[number];
+
+/** What a host says of a web panel's page. */
+export interface PageSummary {
+  /** Null until its files were first read whole. */
+  version: string | null;
+  /** The sites it may reach, or `*` alone for any; empty for none. */
+  hosts: string[];
+  files: DecimalU64;
+  bytes: DecimalU64;
+  /** Later versions load without asking. */
+  madeHere: boolean;
+  /** Why the version waits for the user; null while it may load. */
+  ask: PageAskReason | null;
+  /** The sites it wasn't allowed yet, while `ask` is `sites`. */
+  newHosts: string[];
+  /** Files that differ from the version last allowed, and how many more. */
+  changed: string[];
+  changedMore: DecimalU64;
+  /** Why the files, as they are now, aren't `version`. */
+  problem: string | null;
 }
 
 /**
@@ -789,8 +815,8 @@ function array(value: unknown, what: string): unknown[] {
 }
 
 function renderer(value: unknown, what: string): RendererName {
-  if (value !== 'mermaid' && value !== 'markdown' && value !== 'records') {
-    throw new ModelError(`${what} must be "mermaid", "markdown" or "records"`);
+  if (value !== 'mermaid' && value !== 'markdown' && value !== 'records' && value !== 'web') {
+    throw new ModelError(`${what} must be "mermaid", "markdown", "records" or "web"`);
   }
   return value;
 }
@@ -1011,6 +1037,27 @@ function parseFollowedFile(value: unknown, what: string): FollowedFile {
   };
 }
 
+function parsePage(value: unknown, what: string): PageSummary {
+  const r = asRecord(value, what);
+  const texts = (key: string) => array(r[key], `${what}.${key}`).map((text, i) => str(text, `${what}.${key}[${i}]`));
+  const ask = PAGE_ASKS.find((known) => known === r['ask']) ?? null;
+  // A reason this app doesn't know still means that the page may not load.
+  if (ask === null && r['ask'] !== null) throw new ModelError(`${what}.ask is unknown`);
+  if (typeof r['madeHere'] !== 'boolean') throw new ModelError(`${what}.madeHere must be a boolean`);
+  return {
+    version: nullableStr(r['version'], `${what}.version`),
+    hosts: texts('hosts'),
+    files: parseDecimalU64(r['files']),
+    bytes: parseDecimalU64(r['bytes']),
+    madeHere: r['madeHere'],
+    ask,
+    newHosts: texts('newHosts'),
+    changed: texts('changed'),
+    changedMore: parseDecimalU64(r['changedMore']),
+    problem: nullableStr(r['problem'], `${what}.problem`),
+  };
+}
+
 function parseSummary(value: unknown, what: string): PanelSummary {
   const r = asRecord(value, what);
   const file = r['file'];
@@ -1025,6 +1072,7 @@ function parseSummary(value: unknown, what: string): PanelSummary {
     lifetime: parseLifetime(r['lifetime'], `${what}.lifetime`),
     plugin: parsePlugin(r['plugin'], `${what}.plugin`),
     ...(file === undefined ? {} : { file: parseFollowedFile(file, `${what}.file`) }),
+    ...(r['page'] === undefined ? {} : { page: parsePage(r['page'], `${what}.page`) }),
   };
 }
 

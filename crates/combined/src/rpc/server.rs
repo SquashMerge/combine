@@ -76,6 +76,7 @@ use crate::core::{
     MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
+use crate::core::{PanelFolder, SaveEnd, WebPages};
 use crate::mcp_server::{
     id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
 };
@@ -98,6 +99,8 @@ use crate::ports::{
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
+pub(super) use app_urls::approvals as app_url_approvals;
+use app_urls::{AppUrlConn, AppUrlLane, StreamNote};
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
 use local_changes::{LocalDone, LocalLane};
 use mcp_events::{push_event_streams, DirectEventBudget};
@@ -109,7 +112,9 @@ use same_file::{FileLookedUp, TurnedCreate};
 use streams::{StreamHost, StreamWake};
 use threads::{Look, ThreadKey, Threads};
 use tracker::KeptTracker;
+use web_pages::{PageDone, PageLane, PageRead, PageWritten};
 
+mod app_urls;
 mod file_base;
 mod image_paste;
 mod inbox;
@@ -125,6 +130,7 @@ mod streams;
 mod subscription;
 mod threads;
 mod tracker;
+mod web_pages;
 mod worktrees;
 
 pub use streams::StreamParts;
@@ -247,6 +253,11 @@ struct ConnState {
     page_asks_due: bool,
     /// The `get_panel_result` requests not handed to the writer yet.
     result_out: VecDeque<ResultOut>,
+    /// The `read_page_file` requests not answered whole yet.
+    page_reads: VecDeque<PageRead>,
+    /// The web pages that changed since the last flush, in whatever space.
+    pages_changed: BTreeSet<(SpaceId, String)>,
+    app_urls: AppUrlConn,
     /// One shared writer slot, charged to both result quotas until the writer releases it.
     results_unwritten: Arc<AtomicUsize>,
     /// The appends each watched stream owes the connection, flushed after its `panels`. Cleared
@@ -1318,6 +1329,7 @@ struct PanelReadWorld<'a> {
     scheduler: &'a Scheduler,
     /// The host's settings as the loaders run with them; `None` names no source to review.
     settings: Option<&'a HostSettings>,
+    pages: &'a WebPages,
     now: Millis,
 }
 
@@ -1385,6 +1397,11 @@ enum Wake {
     Checked(CheckDone),
     Panel,
     PanelCall(Option<PanelCall>),
+    /// A web page was read, one of its files was, or its record was written.
+    Page(PageDone),
+    PageWritten(PageWritten),
+    /// A web page's changed files have rested.
+    PageDue,
     PanelIo(Result<LaneOutcome, JoinError>),
     LayoutIo(Result<LayoutOutcome, JoinError>),
     SetupDone(Result<Option<WatchSetup>, JoinError>),
@@ -1393,6 +1410,7 @@ enum Wake {
     ThreadStored(ThreadKey),
     /// A step of looking at a terminal whose messages are held for its menu or draft.
     Looked(TermId, Look),
+    AppStream(StreamNote),
 }
 
 type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
@@ -1794,6 +1812,8 @@ struct Server {
     /// one, and an agent's create marks it, only once its write won (see `pump_scheduler`).
     pending_creates: BTreeMap<(SpaceId, String), PendingCreate>,
     panels: PanelStore,
+    page_lane: PageLane,
+    app_url_lane: AppUrlLane,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
     layout_running: Option<BoxFuture<'static, Result<LayoutOutcome, JoinError>>>,
@@ -1942,6 +1962,8 @@ pub async fn serve_watched(
         wall_clock,
         scratch,
         project_files,
+        page_files,
+        loopback,
         panel_timing,
         panel_calls,
         caller_identity,
@@ -2101,6 +2123,8 @@ pub async fn serve_watched(
         scheduler_dirty: BTreeSet::new(),
         pending_creates: BTreeMap::new(),
         panels: PanelStore::new(panel_timing),
+        page_lane: PageLane::new(Arc::clone(&page_files)),
+        app_url_lane: AppUrlLane::new(loopback),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane), lane_trust),
         layout_running: None,
         layout_queue: VecDeque::new(),
@@ -2113,6 +2137,7 @@ pub async fn serve_watched(
             Arc::clone(&file_store_for_lane),
             scratch,
             Arc::clone(&project_files),
+            page_files,
         ),
         served_told: BTreeMap::new(),
         follow_told: BTreeMap::new(),
@@ -2179,6 +2204,7 @@ pub async fn serve_watched(
     if let Some(running) = server.setup_running.take() {
         let _ = running.await;
     }
+    server.finish_pages().await;
     server.setup_queue.clear();
     // A write that found an outside edit is rebased by the conflict and written by the second
     // pass. Panels have nothing to flush: a save retry still held here is lost, and a call
@@ -2542,6 +2568,14 @@ fn with_scheduled_publication<T>(
 async fn next_item<T>(watch: &mut Option<BoxStream<'static, T>>) -> Option<T> {
     match watch {
         Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The record's write that is running.
+async fn page_write_next(writing: &mut Option<BoxFuture<'static, PageWritten>>) -> PageWritten {
+    match writing {
+        Some(writing) => writing.await,
         None => std::future::pending().await,
     }
 }
@@ -3379,6 +3413,7 @@ impl Server {
         self.scheduler
             .trust_changed(snapshot.clone(), self.clock.now(), wall);
         self.applied_host_trust = Some(snapshot);
+        self.page_trust_changed();
 
         if approvals_only {
             // Even unrelated-looking records can displace the source's value-derived approval.
@@ -3520,6 +3555,10 @@ impl Server {
                 () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
+                Some(note) = self.app_url_lane.notes.recv() => Wake::AppStream(note),
+                Some(done) = self.page_lane.running.next(), if !self.page_lane.running.is_empty() => Wake::Page(done),
+                done = page_write_next(&mut self.page_lane.writing), if self.page_lane.writing.is_some() => Wake::PageWritten(done),
+                () = &mut self.page_lane.timer, if self.page_lane.armed => Wake::PageDue,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
                 result = lane_next(&mut self.panel_running), if self.panel_running.is_some() => Wake::PanelIo(result),
                 result = lane_next(&mut self.layout_running), if self.layout_running.is_some() => Wake::LayoutIo(result),
@@ -3577,6 +3616,11 @@ impl Server {
                 }
                 Wake::File(Some(change)) => self.file_changed(change),
                 Wake::File(None) => self.changes = None,
+                Wake::Page(done) => self.page_done(done),
+                Wake::PageWritten(done) => self.page_written(done),
+                Wake::AppStream(note) => self.stream_notes(note),
+                // The settle that follows starts the reads.
+                Wake::PageDue => self.page_lane.armed = false,
                 Wake::Followed(Some(change)) => self.followed_changed(change),
                 Wake::Followed(None) => self.followed = None,
                 Wake::Layout => {
@@ -3713,6 +3757,7 @@ impl Server {
                     }
                 }
                 Wake::Housekeeping => {
+                    self.close_idle_streams();
                     self.driver.core_mut().tick(self.clock.now());
                     let now = Instant::now();
                     for state in self.conns.values_mut() {
@@ -3745,6 +3790,8 @@ impl Server {
             }
             self.layouts.apply_change(&change.space);
         } else if change.path == PANELS_DIR || change.path.starts_with(&format!("{PANELS_DIR}/")) {
+            let now = self.clock.now();
+            self.page_lane.changed(&change.space, &change.path, now);
             self.panel_change(change.space, change.path);
         }
     }
@@ -3849,6 +3896,9 @@ impl Server {
                 page_asks: Vec::new(),
                 page_asks_due: false,
                 result_out: VecDeque::new(),
+                page_reads: VecDeque::new(),
+                pages_changed: BTreeSet::new(),
+                app_urls: AppUrlConn::default(),
                 results_unwritten,
                 stream_appends: BTreeMap::new(),
                 approvals: 0,
@@ -3970,6 +4020,16 @@ impl Server {
                     ClientMessage::CountWorktree(count) => self.count_worktree(conn, count),
                     ClientMessage::ChooseWorktree(choose) => self.choose_worktree(conn, choose),
                     ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
+                    ClientMessage::SaveAppUrls(save) => self.save_app_urls(conn, save),
+                    ClientMessage::ApproveAppUrl(ask) => self.approve_app_url(conn, ask),
+                    ClientMessage::StartForward(ask) => self.start_forward(conn, ask),
+                    ClientMessage::StopForward(stop) => self.stop_forward(conn, stop),
+                    ClientMessage::OpenStream(open) => self.open_stream(conn, open),
+                    ClientMessage::StreamData(data) => self.stream_data(conn, data),
+                    ClientMessage::StreamRoom(room) => self.stream_room(conn, room),
+                    ClientMessage::StreamsArrived(bytes) => self.streams_arrived(conn, bytes),
+                    ClientMessage::StreamEnd(end) => self.stream_end(conn, end),
+                    ClientMessage::StreamClosed(closed) => self.stream_closed(conn, closed),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
                         space,
@@ -4034,6 +4094,11 @@ impl Server {
                         self.panel_thread_action(conn, action)
                     }
                     ClientMessage::ActOnItem(act) => self.act_on_item(conn, act),
+                    ClientMessage::PageVersion(ask) => self.page_version(conn, ask),
+                    ClientMessage::ReadPageFile(ask) => self.read_page_file(conn, ask),
+                    ClientMessage::ApprovePage(ask) => self.approve_page(conn, ask),
+                    ClientMessage::AllowPageChanges(ask) => self.allow_page_changes(conn, ask),
+                    ClientMessage::RevokePage(ask) => self.revoke_page(conn, ask),
                     ClientMessage::PasteImage(paste) => self.paste_image(conn, paste),
                     ClientMessage::ImageData(data) => self.image_data(conn, data),
                     ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
@@ -4051,6 +4116,12 @@ impl Server {
                     | ClientMessage::RequestOwnership(_)
                     | ClientMessage::Input(_)
                     | ClientMessage::AutomaticReply(_)) => {
+                        // What the terminal answers to a key is not to wait behind a download.
+                        if matches!(message, ClientMessage::Input(_)) {
+                            if let Some(state) = self.conns.get_mut(&conn) {
+                                state.app_urls.terminal_used(now);
+                            }
+                        }
                         self.driver.core_mut().client_message(conn, message, now)
                     }
                 }
@@ -4077,6 +4148,7 @@ impl Server {
                     return;
                 }
                 state.closing = true;
+                state.app_urls = AppUrlConn::default();
                 state.watching = false;
                 state.answers.clear();
                 state.stale = false;
@@ -4576,6 +4648,7 @@ impl Server {
         };
         displace_held(state, |_| true);
         displace_detail(state);
+        state.app_urls = AppUrlConn::default();
         state.mcp = Some(link);
         state.management.close();
         self.mcp_slots += 1;
@@ -4698,6 +4771,7 @@ impl Server {
                         state.selected_watch_generation.wrapping_add(1);
                     state.plugins_sent = None;
                     state.plugins_stale = false;
+                    state.app_urls.follow(&watched);
                 }
                 self.check_layout_backlog(conn)
             }
@@ -6397,6 +6471,12 @@ impl Server {
         used.extend(
             self.conns
                 .values()
+                .flat_map(|state| state.app_urls.spaces())
+                .cloned(),
+        );
+        used.extend(
+            self.conns
+                .values()
                 .filter_map(|state| state.mcp.as_ref())
                 .filter_map(McpLink::folder)
                 .cloned(),
@@ -6642,6 +6722,10 @@ impl Server {
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
+                || !state.pages_changed.is_empty()
+                || state.page_reads.front().is_some_and(PageRead::ready)
+                || (state.app_urls.owes_lists() && state.watch_unanswered.is_none())
+                || state.app_urls.owes_streams(now)
                 || Self::events_list_changed(state, &self.scheduler).is_some()
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
                 || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
@@ -6886,6 +6970,7 @@ impl Server {
                 }
                 LayoutQueued::SpaceFile { space, file } => LayoutWork::SpaceFile { space, file },
                 LayoutQueued::SaveSetting(job) => LayoutWork::SaveSetting(job),
+                LayoutQueued::AppUrls(job) => LayoutWork::AppUrls(job),
             };
             self.layout_running = Some(self.layout_io.start(work));
         }
@@ -6911,6 +6996,11 @@ impl Server {
                 self.scheduler
                     .apply_space_file(&space, file, read, now, wall);
             }
+            LayoutOutcome::AppUrls {
+                job,
+                outcome,
+                approved,
+            } => self.app_url_job_done(job, outcome, approved),
             LayoutOutcome::SettingSaved { job, outcome } => {
                 if let Ok(saved) = &outcome {
                     if saved.approved.is_ok() {
@@ -7497,15 +7587,27 @@ impl Server {
                 space,
                 id,
                 update,
+                hosts,
                 reply,
             } => {
                 let wall_ms = self.wall.now_unix_ms();
-                let result =
-                    self.panels
-                        .update(&space, &id, update, now, wall_ms, self.driver.core_mut());
+                let before = self.panel_revision(&space, &id);
+                let result = self.panels.update_page(
+                    &space,
+                    &id,
+                    update,
+                    hosts.clone(),
+                    wall_ms,
+                    self.driver.core_mut(),
+                );
+                if let Ok(view) = &result {
+                    self.page_lane
+                        .updated(&space, &id, before, view.revision, hosts);
+                }
                 PanelAnswer::View(reply, result)
             }
             PanelCall::Remove { space, id, reply } => {
+                self.page_lane.remove_asked(&space, &id);
                 let result = self.panels.remove(&space, &id, now);
                 if matches!(result, Ok(_) | Err(PanelApiError::UnknownPanel { .. })) {
                     self.drop_hidden_thread(&(space.clone(), id.clone()));
@@ -7773,7 +7875,10 @@ impl Server {
                     }
                 }
             }
-            PanelBody::Plugin(_) | PanelBody::Static(_) | PanelBody::File(_) => None,
+            PanelBody::Plugin(_)
+            | PanelBody::Static(_)
+            | PanelBody::File(_)
+            | PanelBody::Web(_) => None,
         };
         let selections = &self.selections;
         let scheduler = &self.scheduler;
@@ -7799,6 +7904,10 @@ impl Server {
             if outcome.created {
                 self.place(&space, &outcome.view, needs_placement, now);
                 self.start_thread((space.clone(), outcome.view.id.clone()), creator);
+                if let (true, PanelBody::Web(hosts)) = (by_agent, &outcome.view.file.body) {
+                    let (id, revision) = (&outcome.view.id, outcome.view.revision);
+                    self.page_lane.created(&space, id, revision, hosts.clone());
+                }
                 if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
                     self.pending_creates.insert(
                         (space.clone(), outcome.view.id.clone()),
@@ -8210,7 +8319,14 @@ impl Server {
                         self.queue_watch(space.clone());
                         self.setups_first(&space);
                     } else {
-                        self.panel_running = Some(self.panel_io.start(effect));
+                        let page = match &effect {
+                            PanelEffect::Delete {
+                                at: PanelFolder::Workspace { space, panel },
+                                ..
+                            } => self.page_lane.take_removing(space, panel),
+                            _ => None,
+                        };
+                        self.panel_running = Some(self.panel_io.start(effect, page));
                     }
                     return;
                 }
@@ -8291,8 +8407,22 @@ impl Server {
                     !ended
                 });
             }
-            LaneOutcome::Saved { ticket, report } => self.panels.apply_saved(ticket, report, now),
-            LaneOutcome::Deleted { ticket, report } => {
+            LaneOutcome::Saved {
+                ticket,
+                at,
+                folder,
+                report,
+            } => {
+                if let PanelFolder::Workspace { space, panel } = &at {
+                    self.page_saved(space, panel, folder, &report);
+                }
+                self.panels.apply_saved(ticket, report, now)
+            }
+            LaneOutcome::Deleted { ticket, at, report } => {
+                if let (PanelFolder::Workspace { space, panel }, SaveEnd::Done) = (&at, &report.end)
+                {
+                    self.page_removed(space, panel);
+                }
                 self.panels.apply_deleted(ticket, report, now)
             }
         }
@@ -8351,6 +8481,7 @@ impl Server {
             }
             Deferred::Reread(space) => self.panel_turn(|server| {
                 let now = server.clock.now();
+                server.page_lane.changed(&space, PANELS_DIR, now);
                 server.panels.reread(&space, now);
             }),
             Deferred::Check(done) => self.apply_check(done),
@@ -8404,6 +8535,7 @@ impl Server {
         }
         for space in changed {
             self.tell_followed(&space);
+            self.follow_pages(&space);
             self.tell_served_panels(space);
         }
     }
@@ -8540,6 +8672,8 @@ impl Server {
             self.pump_terminal_actions();
             self.queue_terminal_action_replies();
             self.settle_panels();
+            self.pump_pages();
+            self.pump_app_urls();
             // A removed connection's unwatch can flush a layout.
             for conn in self.driver.take_disconnects() {
                 self.remove(conn);
@@ -8641,7 +8775,12 @@ impl Server {
             panels: &self.panels,
             scheduler: &self.scheduler,
             settings: settings.as_deref(),
+            pages: self.page_lane.pages(),
             now,
+        };
+        let page_trust = match &self.applied_host_trust {
+            Some(snapshot) => Arc::clone(&snapshot.file),
+            None => Arc::new(crate::model::TrustFile::empty()),
         };
         let detail_world = DetailWorld {
             layouts: &self.layouts,
@@ -8966,6 +9105,10 @@ impl Server {
                     }
                 }
             }
+            batch.extend(Self::page_notices(&self.page_lane, state));
+            if state.watch_unanswered.is_none() {
+                batch.extend(state.app_urls.take_lists());
+            }
             batch.extend(state.spawn_out.drain(..));
             batch.extend(state.terminal_out.drain(..));
             batch.extend(state.management.replies.drain(..));
@@ -9146,6 +9289,19 @@ impl Server {
                     results = 1;
                     state.results_unwritten.fetch_add(1, Ordering::SeqCst);
                     batch.push(answer);
+                } else if let Some(part) = self.page_lane.next_part(state, &page_trust) {
+                    // A part of a page's file is as large as a result, so it takes its place.
+                    results = 1;
+                    state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                    batch.push(part);
+                } else {
+                    // The app URLs' bytes too, and fewer of them while a terminal is in use.
+                    let parts = Self::stream_parts(state, &batch, now);
+                    if !parts.is_empty() {
+                        results = 1;
+                        state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                        batch.extend(parts);
+                    }
                 }
             }
             if batch.is_empty() {
@@ -9263,7 +9419,7 @@ fn plugin_target(
     }
     match view.file.body {
         PanelBody::Plugin(_) => Ok(view.revision),
-        PanelBody::Static(_) | PanelBody::File(_) => {
+        PanelBody::Static(_) | PanelBody::File(_) | PanelBody::Web(_) => {
             Err((ErrorCode::InvalidRequest, static_text()))
         }
     }
@@ -9986,11 +10142,12 @@ fn panels_for(
         panels,
         scheduler,
         settings,
+        pages,
         now,
     } = world;
     let (body, loading, announced) = bodies
         .entry((space.clone(), conn))
-        .or_insert_with(|| panels_body(panels, scheduler, settings, space, conn, now));
+        .or_insert_with(|| panels_body(panels, scheduler, settings, pages, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
     state.panels_sent = Some(body.clone());
@@ -10020,6 +10177,7 @@ fn panels_body(
     panels: &PanelStore,
     scheduler: &Scheduler,
     settings: Option<&HostSettings>,
+    pages: &WebPages,
     space: &SpaceId,
     conn: ConnectionId,
     now: Millis,
@@ -10031,7 +10189,7 @@ fn panels_body(
         Ok(list) => {
             let announced = scheduler.client_announcements(space, conn, now);
             (
-                panels_message_with_settings(None, space, list, &announced, settings),
+                panels_message_with_settings(None, space, list, &announced, settings, pages),
                 false,
                 announced,
             )
@@ -10732,6 +10890,7 @@ mod tests {
                     &self.server.panels,
                     &self.server.scheduler,
                     None,
+                    &WebPages::default(),
                     &self.space,
                     conn,
                     now,
@@ -16624,6 +16783,10 @@ mod tests {
                 self.trust.on_change(wake);
             }
 
+            fn write_page(&self, write: crate::ports::PageWrite) -> Result<(), TrustWriteError> {
+                self.trust.write_page(write)
+            }
+
             fn record_all(
                 &self,
                 approvals: Vec<crate::model::ManifestApproval>,
@@ -16642,6 +16805,13 @@ mod tests {
                 approval: crate::model::ValueApproval,
             ) -> Result<(), TrustWriteError> {
                 self.trust.record_value(approval)
+            }
+
+            fn forget_value(
+                &self,
+                approval: &crate::model::ValueApproval,
+            ) -> Result<(), TrustWriteError> {
+                self.trust.forget_value(approval)
             }
         }
 
@@ -18420,6 +18590,7 @@ mod tests {
                     panels: &rig.server.panels,
                     scheduler: &rig.server.scheduler,
                     settings: None,
+                    pages: &WebPages::default(),
                     now,
                 },
                 &mut BTreeMap::new(),

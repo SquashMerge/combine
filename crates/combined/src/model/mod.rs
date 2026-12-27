@@ -51,7 +51,7 @@ pub use followed_path::{names_git, FollowedPath, FollowedPathRefusal, FOLLOWED_P
 pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
     InvalidId, LayoutRevision, LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir,
-    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB, TRACKER_TAB,
+    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB, TRACKER_TAB, WEB_TAB,
 };
 pub use local_changes::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesCount, ChangesError, ChangesHead,
@@ -72,7 +72,7 @@ pub use plugin_manifest::{
     valid_cli_label, valid_panel_type, valid_param_name, valid_plugin_name, valid_plugin_path,
     valid_plugin_segment, valid_settings_key, ApprovedPlugin, EventEmitter, ManifestError,
     ManifestErrorKind, PanelType, ParamFormat, ParamKind, ParamPattern, ParamProperty, ParamSchema,
-    PluginEvent, PluginManifest, PluginRef, RefreshPolicy, Release, CAPABILITIES_MAX,
+    PluginEvent, PluginManifest, PluginRef, RefreshPolicy, Release, APP_URL_KEY, CAPABILITIES_MAX,
     DESCRIPTION_MAX_BYTES, ENUM_MAX, INTERVAL_MAX_SECS, INTERVAL_MIN_SECS, KINDS_MAX,
     PANEL_TYPES_MAX, PARAMS_MAX, PARAM_PATTERN_MAX_BYTES, PARAM_STRING_MAX_BYTES, PLUGIN_BYTES_MAX,
     PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_MANIFEST_MAX_BYTES,
@@ -98,8 +98,9 @@ pub use thread::{
 pub use time::Millis;
 pub use tracker::{DoneBy, ItemDone, ItemLink, ItemStatus, TrackerItem};
 pub use trust_file::{
-    parse_trust_file, ManifestApproval, Origin, PluginInstall, Scope, TrustFile, TrustFileError,
-    TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, APPROVAL_PANEL_MAX_BYTES,
-    APPROVAL_SETTINGS_MAX, INSTALLS_MAX, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES, TRUST_VERSION,
-    VALUE_APPROVALS_MAX, VALUE_APPROVAL_VALUE_MAX_BYTES,
+    parse_trust_file, ManifestApproval, Origin, PageGrant, PageRecord, PluginInstall, Scope,
+    TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX,
+    APPROVAL_PANEL_MAX_BYTES, APPROVAL_SETTINGS_MAX, INSTALLS_MAX, PAGE_FOLDER_MAX_BYTES,
+    PAGE_RECORDS_MAX, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES, TRUST_VERSION, VALUE_APPROVALS_MAX,
+    VALUE_APPROVAL_VALUE_MAX_BYTES,
 };

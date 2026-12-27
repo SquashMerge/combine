@@ -22,7 +22,7 @@ pub(super) const CHECK: Duration = Duration::from_secs(1);
 /// What a stat of a path found: enough to tell a write, a rename over it or a removal from what
 /// was there before, without reading it. A write changes the modification time, a rename over
 /// the file its inode, and either one the change time, which a program can't set back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Stamp {
     Missing,
     Failed(io::ErrorKind),

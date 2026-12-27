@@ -181,6 +181,29 @@ fn classify_reports_panel_files() {
 }
 
 #[test]
+fn classify_reports_anything_in_a_page_as_the_page() {
+    let space = SpaceId("/work/shop".to_owned());
+    let roots = roots(&space);
+    let panel = Path::new("/work/shop/.workspace/panels/p");
+    for path in ["page", "page/index.html", "page/js/lib/app.js"] {
+        let event = event(
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            &[&panel.join(path)],
+        );
+        assert_eq!(
+            classify(&event, &roots),
+            [panels_change(&space, "panels/p/page")],
+            "{path}"
+        );
+    }
+    let hidden = event(
+        EventKind::Create(CreateKind::File),
+        &[&panel.join("page/js/.app.js.tmp")],
+    );
+    assert!(classify(&hidden, &roots).is_empty());
+}
+
+#[test]
 fn classify_ignores_panel_temp_and_other_files() {
     let space = SpaceId("/work/project".to_string());
     let roots = roots(&space);

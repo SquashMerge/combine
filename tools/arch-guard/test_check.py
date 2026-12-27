@@ -211,6 +211,23 @@ class GuardTest(unittest.TestCase):
             ("js-engine-only-in-loader", "crates/combined/src/main.rs"),
         )
 
+    def test_web_engine_stays_in_pages_and_pages_know_no_tauri(self):
+        self.assertFlags(
+            {
+                "app/src-tauri/Cargo.toml": package("combine-app", '[dependencies]\nwry = "0.58"\nobjc2-web-kit = "0.3"\n'),
+                "crates/combine/Cargo.toml": package("combine", '[dependencies]\nwry = "0.58"\n'),
+                "app/src-tauri/src/pages/mac.rs": "use objc2_web_kit::WKWebView;\nuse wry::WebViewBuilder;\n",
+                "app/src-tauri/src/pages/service.rs": "use tauri::AppHandle;\n",
+                "app/src-tauri/src/commands/pages.rs": "use tauri::AppHandle;\nuse wry::WebView;\n",
+                "app/src-tauri/src/commands/app.rs": "fn f() { let _ = objc2::class!(WKWebView); }\n",
+                "app/src-tauri/tests/pages_mac.rs": "use objc2_web_kit::WKWebView;\n",
+            },
+            ("web-engine-only-in-the-app", "crates/combine/Cargo.toml"),
+            ("pages-know-no-tauri", "app/src-tauri/src/pages/service.rs"),
+            ("web-engine-only-in-pages", "app/src-tauri/src/commands/pages.rs"),
+            ("web-engine-classes-only-in-pages", "app/src-tauri/src/commands/app.rs"),
+        )
+
     def test_listener_and_pty_anywhere(self):
         self.assertFlags(
             {
@@ -218,8 +235,26 @@ class GuardTest(unittest.TestCase):
                 "app/src-tauri/src/hosts/pty.rs": "extern \"C\" { fn openpty(); }\n",
                 "crates/combined/src/adapters/fs/sock.rs": "use tokio::net::UnixListener;\n",
             },
-            ("no-listener-no-pty", "crates/combined/src/rpc.rs"),
+            ("one-listener-for-app-urls", "crates/combined/src/rpc.rs"),
             ("no-listener-no-pty", "app/src-tauri/src/hosts/pty.rs"),
+        )
+
+    def test_the_one_listener_has_one_home(self):
+        listens = "use std::net::TcpListener;\n"
+        self.assertFlags({"app/src-tauri/src/forward/listen.rs": listens})
+        self.assertFlags(
+            {
+                "app/src-tauri/src/forward/listen.rs": "use std::net::{TcpListener, UdpSocket};\n",
+                "app/src-tauri/src/forward/service.rs": listens,
+                "app/src-tauri/src/pages/apps.rs": listens,
+                "crates/combined/src/adapters/loopback.rs": listens,
+                "crates/combined/src/forward/listen.rs": listens,
+            },
+            ("no-listener-no-pty", "app/src-tauri/src/forward/listen.rs"),
+            ("one-listener-for-app-urls", "app/src-tauri/src/forward/service.rs"),
+            ("one-listener-for-app-urls", "app/src-tauri/src/pages/apps.rs"),
+            ("one-listener-for-app-urls", "crates/combined/src/adapters/loopback.rs"),
+            ("one-listener-for-app-urls", "crates/combined/src/forward/listen.rs"),
         )
 
     def test_rust_path_attribute_into_spike(self):
@@ -481,7 +516,7 @@ class GuardTest(unittest.TestCase):
         # Deliberate: the identifier list reserves these names. Rename the local type.
         self.assertFlags(
             {"crates/combined/src/model.rs": "pub struct TcpListener { pub enabled: bool }\n"},
-            ("no-listener-no-pty", "crates/combined/src/model.rs"),
+            ("one-listener-for-app-urls", "crates/combined/src/model.rs"),
         )
 
     # --- Review 2: skipped directories

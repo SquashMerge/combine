@@ -12,7 +12,9 @@ use crate::model::{
     parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ManifestApproval, Origin,
     PluginInstall, Scope, TrustFile, ValueApproval,
 };
-use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
+use crate::ports::{
+    HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError,
+};
 
 struct State {
     snapshot: HostTrustSnapshot,
@@ -261,5 +263,32 @@ impl HostTrust for FixedHostTrust {
         let state = self.state();
         let same = |copy: &&LoadedPlugin| copy.install == *install;
         state.staged.iter().find(same).cloned()
+    }
+
+    fn forget_value(&self, approval: &ValueApproval) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        self.update(|state| {
+            let (space, key) = (&approval.space, &approval.key);
+            let file = &state.snapshot.file;
+            state.snapshot.file = Arc::new(file.without_value(space, key, &approval.value));
+        });
+        Ok(())
+    }
+
+    fn write_page(&self, write: PageWrite) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        let mut result = Ok(());
+        self.update(|state| match write.apply(&state.snapshot.file) {
+            Some(file) => {
+                state.snapshot.state = TrustState::Loaded;
+                state.snapshot.file = Arc::new(file);
+            }
+            None => result = Err(TrustWriteError::Changed),
+        });
+        result
     }
 }

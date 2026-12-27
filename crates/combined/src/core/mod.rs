@@ -1,6 +1,7 @@
 //! Daemon core: spaces, attachment logs, ownership and the driver; no I/O.
 
 mod agent_programs;
+mod app_urls;
 mod caller;
 mod canonical;
 mod change_checks;
@@ -23,6 +24,7 @@ mod machine;
 mod names;
 mod note_diagrams;
 mod ownership;
+mod page_trust;
 mod panel_file;
 mod panel_store;
 mod panel_wire;
@@ -51,6 +53,7 @@ mod threads;
 mod tracker;
 mod trust;
 mod watch_pause;
+mod web_pages;
 mod worktree_list;
 
 pub use crate::model::SelectionContext;
@@ -64,6 +67,10 @@ pub use worktree_list::WorktreeTimes;
 pub use agent_programs::{
     agent_program, describe_refusal, dollar, events_refusal, message_box_refusal, typed_text,
     unknown_session_refusal, unseen_refusal, AgentProgram, Dollar, MessageBox, AGENT_PROGRAMS,
+};
+pub use app_urls::{
+    app_url_allowed, app_url_approval, app_url_list, app_url_standing, app_urls_typed,
+    forward_refusal, Forward, Forwards, StreamOut, StreamRefusal, FORWARDS_MAX,
 };
 pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
@@ -142,13 +149,17 @@ pub use note_diagrams::{
     NOTE_SVG_REFUSED,
 };
 pub use ownership::{OwnershipChange, TerminalOwnership};
+pub use page_trust::{
+    page_clicked, page_made, page_narrowed, page_sites_set, page_standing, PageAsk,
+    PageClickRefusal, PageNow, PageRecords, PageStanding,
+};
 pub use panel_file::{
     clip_text, content_file, content_name, created_by_refusal, encode_scratch_meta,
     encode_view_panel, followed_path, panel_file_bound, panel_reply_len, parse_scratch_meta,
     parse_view_panel, valid_idempotency_key, valid_placement, valid_slot, valid_title, ScratchMeta,
     CONTENT_READ_MAX_BYTES, DS_STORE, FOLLOWED_MAX_BYTES, IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE,
-    MERMAID_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE, SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES,
-    SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
+    MERMAID_FILE, PAGE_INDEX_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE, SCRATCH_FILE,
+    SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
     CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, OpenLanding, PanelApiError,
@@ -232,7 +243,7 @@ pub use selection::{
     SelectionTurn, SelectionView, SelectionViewError, SELECTION_VALUE_MAX_BYTES,
 };
 pub use settings_edit::{
-    check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
+    check_setting, edit_app_urls, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
 };
 pub use snippet_source::{
     snippet_args, snippet_entry, snippet_plugin, snippet_reply_whole, SNIPPET_SOURCE,
@@ -277,3 +288,7 @@ pub use trust::{
     EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
 };
 pub use watch_pause::{WatchChanges, WatchPause, WATCH_GRACE};
+pub use web_pages::{
+    page_version, PageMade, VersionFiles, WebPageRefusal, WebPageStatus, WebPages,
+    PAGE_CHANGED_MAX, PAGE_QUIET_MS, PAGE_WAIT_MAX_MS,
+};

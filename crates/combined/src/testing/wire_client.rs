@@ -29,12 +29,14 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// The `space_plugins` messages a watch brings are set aside by default, so a test written
 /// before protocol 12 reads the stream it always read. Read them with
 /// [`WireClient::space_plugins`], or keep them in the stream with
-/// [`WireClient::keep_space_plugins_inline`].
+/// [`WireClient::keep_space_plugins_inline`]. That a space has no app URLs, which a watch brings too,
+/// is left out unless [`WireClient::keep_empty_app_urls`] asks for it.
 pub struct WireClient {
     stream: UnixStream,
     frames: mpsc::Receiver<(Instant, DaemonMessage)>,
     listings: mpsc::Receiver<(Instant, SpacePlugins)>,
     inline: Arc<AtomicBool>,
+    no_app_urls: Arc<AtomicBool>,
 }
 
 impl WireClient {
@@ -46,12 +48,21 @@ impl WireClient {
         let (listing_sender, listings) = mpsc::channel();
         let inline = Arc::new(AtomicBool::new(false));
         let keep_inline = Arc::clone(&inline);
+        let no_app_urls = Arc::new(AtomicBool::new(false));
+        let keep_empty = Arc::clone(&no_app_urls);
         thread::spawn(move || {
             while let Ok(Some(message)) = read_message::<DaemonMessage, _>(&mut reader) {
                 let at = Instant::now();
                 let sent = match message {
                     DaemonMessage::SpacePlugins(listing) if !keep_inline.load(Ordering::SeqCst) => {
                         listing_sender.send((at, listing)).is_ok()
+                    }
+                    DaemonMessage::AppUrls(list)
+                        if list.urls.is_empty()
+                            && list.problem.is_none()
+                            && !keep_empty.load(Ordering::SeqCst) =>
+                    {
+                        true
                     }
                     message => sender.send((at, message)).is_ok(),
                 };
@@ -65,6 +76,7 @@ impl WireClient {
             frames,
             listings,
             inline,
+            no_app_urls,
         }
     }
 
@@ -145,6 +157,11 @@ impl WireClient {
     /// not apart.
     pub fn keep_space_plugins_inline(&self) {
         self.inline.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on the stream also has the `app_urls` that say a space has none.
+    pub fn keep_empty_app_urls(&self) {
+        self.no_app_urls.store(true, Ordering::SeqCst);
     }
 
     /// The next `space_plugins` set aside, or `None` if none arrives within `wait`.

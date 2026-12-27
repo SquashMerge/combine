@@ -516,6 +516,16 @@ describe('paletteEntries', () => {
       expect(find(panels({ tracker: true, focused: null, focusedTile: 'tile-2' }))?.action).toMatchObject({ tile: 'tile-2' });
     });
 
+    it('show_the_web_pages_here', () => {
+      const find = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'show-web');
+      expect(find(panels({ web: true }))).toMatchObject({
+        label: 'Show the web pages here', detail: 'in alpha', action: { kind: 'show-web', space: alpha, tile: 'tile-1' },
+      });
+      expect(find(panels())).toBeUndefined();
+      expect(find(panels({ web: true, editable: false }))).toBeUndefined();
+      expect(find(panels({ web: true, focused: { tile: 'tile-1', panel: '.web' } }))).toBeUndefined();
+    });
+
     it('names a focused terminal tab by its label in the Close panel detail', () => {
       const entries = buildPaletteEntries(
         sample(),

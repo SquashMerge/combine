@@ -21,7 +21,7 @@ trap 'rm -rf "$dir"' EXIT
 start=$(date +%s)
 while :; do
   status=0
-  trellis rules check --format json >"$dir/report.json" 2>"$dir/stderr" || status=$?
+  python3 -I -B "$here/rules_check.py" >"$dir/report.json" 2>"$dir/stderr" || status=$?
   cat "$dir/stderr" >&2
   if [ "$status" -eq 0 ]; then
     python3 -I -B "$here/summary.py" "$dir/report.json" || :

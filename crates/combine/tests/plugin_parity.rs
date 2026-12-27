@@ -1747,6 +1747,51 @@ fn both_encode_trust_json_alike() {
     assert!(cli_after.approval(&h(1)).is_some());
 }
 
+/// Both crates read and write the page records alike, and refuse the same ones in the same words.
+#[test]
+fn both_read_page_records_alike() {
+    let record = |change: &dyn Fn(&mut Value)| {
+        let mut record = json!({
+            "space": "/s", "panel": "p", "folder": "12-34", "origin": "agent",
+            "grant": "changes", "hosts": ["b.example", "a.example"], "version": h(1),
+            "key": h(2), "at_ms": 3
+        });
+        change(&mut record);
+        record
+    };
+    let file = |pages: Vec<Value>| json!({ "version": 1, "pages": pages }).to_string();
+    let same = record(&|_| {});
+    let read = daemon_trust(file(vec![same.clone()]).as_bytes());
+    assert!(read.is_ok(), "{read:?}");
+    for (name, pages) in [
+        ("one record", vec![same.clone()]),
+        ("a repeated page", vec![same.clone(), same]),
+        ("any site", vec![record(&|r| r["hosts"] = json!(["*"]))]),
+        (
+            "a revoked page",
+            vec![record(&|r| r["grant"] = json!("revoked"))],
+        ),
+        (
+            "a bad site",
+            vec![record(&|r| r["hosts"] = json!(["localhost"]))],
+        ),
+        ("a bad grant", vec![record(&|r| r["grant"] = json!("all"))]),
+        (
+            "a bad folder",
+            vec![record(&|r| r["folder"] = json!("a/b"))],
+        ),
+        ("a bad key", vec![record(&|r| r["key"] = json!("k"))]),
+        ("another field", vec![record(&|r| r["x"] = json!(1))]),
+    ] {
+        let text = file(pages);
+        assert_eq!(
+            cli_trust_parse(text.as_bytes()),
+            daemon_trust(text.as_bytes()),
+            "{name}"
+        );
+    }
+}
+
 // --- The plugin store: `combine_cli::plugin_store` and `FsHostTrust` accept the same folders.
 
 const STORE_LOADER: &str = "export default async () => [];";

@@ -71,6 +71,10 @@ pub enum RequestKind {
     /// `end_terminal`, `remove_terminal`, `send_prompt`, `end_subscription`, `act_on_item` and
     /// `paste_image`.
     TerminalAction,
+    /// `save_app_urls`, `approve_app_url` and `start_forward`.
+    AppUrl,
+    /// `page_version` and `read_page_file`.
+    Page,
 }
 
 /// What the writer thread receives.

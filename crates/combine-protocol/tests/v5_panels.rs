@@ -70,6 +70,7 @@ fn entry(state: PanelState, renderer: Renderer) -> PanelSummary {
         lifetime: PanelLifetime::Persistent,
         plugin: None,
         file: None,
+        page: None,
     }
 }
 

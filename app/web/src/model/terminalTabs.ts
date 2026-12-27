@@ -7,6 +7,9 @@ export const ACTIVE_TERMINAL_TAB = '.active-terminal';
 /** The tab that shows the Tracker (#381). Like the active terminal's, a layout tab holds at most one. */
 export const TRACKER_TAB = '.tracker';
 
+/** The tab that holds the space's web pages in a strip of its own (#458). A layout tab holds at most one. */
+export const WEB_TAB = '.web';
+
 const PINNED_PREFIX = '.terminal/';
 const MAX_TAB_ID_BYTES = 256;
 const MAX_INSTANCE_BYTES = 128;
@@ -23,6 +26,7 @@ export type GoneWhy = 'unlisted' | 'other-instance' | 'no-instance';
 export type TerminalTabEntry =
   | { kind: 'follow-active'; terminal: TerminalSummary | null }
   | { kind: 'tracker' }
+  | { kind: 'web' }
   | { kind: 'unknown' }
   | { kind: 'pending'; terminal: TermId }
   | { kind: 'gone'; why: GoneWhy; terminal: TermId }
@@ -68,7 +72,7 @@ export function parseTerminalTabId(id: string): ParsedTerminalTab | null {
   return { instance, terminal };
 }
 
-/** A tab ID that starts with `.` is a terminal tab or the Tracker's, whatever the panel list says. */
+/** A tab ID that starts with `.` is a terminal tab, the Tracker's or the Web tab, whatever the panel list says. */
 export function isTerminalTab(id: string): boolean {
   return id.startsWith('.');
 }
@@ -84,6 +88,7 @@ export function terminalTabEntry(id: string, ctx: TerminalTabsContext): Terminal
     };
   }
   if (id === TRACKER_TAB) return { kind: 'tracker' };
+  if (id === WEB_TAB) return { kind: 'web' };
   const parsed = parseTerminalTabId(id);
   if (parsed === null) return { kind: 'unknown' };
   const { backend } = ctx;
@@ -108,6 +113,8 @@ export function terminalTabLabel(id: string, entry: TerminalTabEntry): string {
       return entry.terminal;
     case 'tracker':
       return 'Tracker';
+    case 'web':
+      return 'Web';
     case 'unknown':
       return id;
   }
@@ -126,6 +133,8 @@ export function terminalTabKind(entry: TerminalTabEntry): string {
       return 'terminal-pending';
     case 'tracker':
       return 'tracker';
+    case 'web':
+      return 'web';
     case 'unknown':
       return 'missing';
   }

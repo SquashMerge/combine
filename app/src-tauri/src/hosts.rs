@@ -1,5 +1,6 @@
 //! Host connections: hosts.json, the SSH bridge, the local socket, the handshake, the host ID check and reconnecting. Nothing here imports Tauri.
 
+pub mod app_urls;
 pub mod attachments;
 pub mod backoff;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod terminal_actions;
 pub mod terminals;
 pub mod text;
 pub mod threads;
+pub mod web_pages;
 
 #[cfg(test)]
 mod testing;

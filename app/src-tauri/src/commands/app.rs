@@ -7,11 +7,14 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
-    clipboard, hosts, layout, look, open_url, panels, plugin_management, quit, space_management,
-    spawn, state, terminal_actions, threads,
+    app_urls, clipboard, hosts, layout, look, open_url, pages, panels, plugin_management, quit,
+    space_management, spawn, state, terminal_actions, threads,
 };
+use crate::forward::service::ForwardQueue;
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
+use crate::pages::apps::AppsService;
+use crate::pages::service::{PagesQueue, PagesService};
 use crate::state::popups::PopupBoxes;
 use crate::state::service::ClientStates;
 
@@ -81,6 +84,20 @@ macro_rules! with_commands {
             threads::send_panel_request,
             threads::save_panel_draft,
             threads::act_on_panel_thread,
+            pages::open_page,
+            pages::place_page,
+            pages::show_page,
+            pages::reload_page,
+            pages::drop_page,
+            pages::clear_page_data,
+            pages::focus_page,
+            pages::focus_app,
+            pages::decide_page,
+            app_urls::save_app_urls,
+            app_urls::approve_app_url,
+            app_urls::open_app_url,
+            app_urls::step_app_url,
+            app_urls::forget_app_url,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
             terminal_actions::send_prompt,
@@ -138,11 +155,24 @@ pub fn run() {
                 .map_err(|e| format!("Combine could not find its data directory: {e}"))?;
             #[cfg(feature = "csp-probe")]
             let data_dir = super::csp_probe::data_dir()?;
+            #[cfg(not(feature = "csp-probe"))]
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .map_err(|e| format!("Combine could not find its cache directory: {e}"))?;
+            #[cfg(feature = "csp-probe")]
+            let cache_dir = data_dir.join("cache");
             let terminal_sink = Arc::new(TauriTerminalSink::default());
+            let page_queue = PagesQueue::default();
+            let forward_queue = ForwardQueue::default();
             let service = HostsService::start_with_management(
                 &data_dir,
                 ServiceDeps::system(
-                    layout::layout_sink(app.handle().clone()),
+                    layout::layout_sink(
+                        app.handle().clone(),
+                        page_queue.hosts(),
+                        forward_queue.hosts(),
+                    ),
                     spawn::spawn_sink(app.handle().clone()),
                     terminal_sink.clone(),
                 ),
@@ -150,6 +180,20 @@ pub fn run() {
                 Some(space_management::sink(app.handle().clone())),
                 Some(plugin_management::sink(app.handle().clone())),
             );
+            app.manage(pages::start(
+                app.handle(),
+                page_queue,
+                service.outbound(),
+                &data_dir,
+                &cache_dir,
+            ));
+            app.manage(app_urls::start(
+                app.handle(),
+                forward_queue,
+                &service,
+                &data_dir,
+                &cache_dir,
+            ));
             app.manage(service);
             app.manage(terminal_sink);
             #[cfg(not(feature = "csp-probe"))]
@@ -169,6 +213,12 @@ pub fn run() {
             if payload.event() == PageLoadEvent::Started {
                 webview.state::<quit::QuitGuard>().page_gone();
                 close_streams(webview.app_handle());
+                if let Some(pages) = webview.app_handle().try_state::<PagesService>() {
+                    pages.app_loaded();
+                }
+                if let Some(apps) = webview.app_handle().try_state::<AppsService>() {
+                    apps.app_loaded();
+                }
             }
         })
         .on_window_event(|window, event| match event {
@@ -186,6 +236,12 @@ pub fn run() {
         .expect("Combine failed to start")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                if let Some(pages) = app.try_state::<PagesService>() {
+                    pages.stop();
+                }
+                if let Some(apps) = app.try_state::<AppsService>() {
+                    apps.stop();
+                }
                 if let Some(service) = app.try_state::<HostsService>() {
                     service.stop();
                 }
@@ -849,7 +905,11 @@ mod tests {
             })
         };
         let call = |body| invoke("detail_modal_call", call_args(body));
-        let sink = layout::TauriLayoutSink(app.handle().clone());
+        let sink = layout::TauriLayoutSink {
+            app: app.handle().clone(),
+            pages: None,
+            ways: None,
+        };
         let state = registration
             .detail_state(DetailModalState {
                 space: watch.space,
