@@ -175,6 +175,12 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # A cold build with debug information fills the hosted runner's disk. Panics still name their
+    # file and line without it.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -221,7 +227,7 @@ jobs:
           path: ${{ env.CARGO_TARGET_DIR }}
           # A dependency update rebuilds much of this tree. Keeping the old artifacts
           # alongside their replacements can exhaust the hosted runner's disk.
-          key: cargo-target-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-target-nodebug-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
 
       - name: "rust: clippy"
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
