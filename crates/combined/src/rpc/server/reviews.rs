@@ -71,17 +71,18 @@ fn shows_something(message: &ChangesReviews) -> bool {
 }
 
 impl Server {
-    /// Runs a view while a local changes panel of its space is watched. True when a view was
-    /// made or dropped.
+    /// Runs a view while a local changes panel of its space's own folder is watched. True when a
+    /// view was made or dropped.
     pub(super) fn sync_reviews(&mut self) -> bool {
         let watched: BTreeSet<SpaceId> = self
             .scheduler
             .changes_panels()
             .filter(|(space, panel, _)| {
-                self.changes_watched(&ChangesKey {
-                    space: (*space).clone(),
-                    panel: (*panel).to_owned(),
-                })
+                !self.scheduler.shows_another_worktree(space, panel)
+                    && self.changes_watched(&ChangesKey {
+                        space: (*space).clone(),
+                        panel: (*panel).to_owned(),
+                    })
             })
             .map(|(space, _, _)| space.clone())
             .collect();

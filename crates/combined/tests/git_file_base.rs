@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use combined::adapters::git::GitLocalChanges;
-use combined::model::{BaseName, ChangesError, FollowedPath};
+use combined::model::{BaseName, ChangesError, ChangesTarget, FollowedPath};
 use combined::ports::{BaseProblem, BaseVersion, Cancel, FileBase, FileProblem, LocalChanges};
 use combined::testing::wait_until;
 use git_support::{alive, Scratch};
@@ -99,7 +99,10 @@ fn the_base_is_the_one_of_local_changes() {
             .adapter()
             .read(
                 scratch.repo.to_str().unwrap(),
-                BaseName::parse(base).unwrap().as_ref(),
+                &ChangesTarget {
+                    worktree: None,
+                    base: BaseName::parse(base).unwrap(),
+                },
                 &Cancel::default(),
             )
             .unwrap();

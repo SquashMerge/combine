@@ -1201,6 +1201,14 @@ export function App({
     [activeTerminals, selected, snapshot],
   );
 
+  // The host's running terminals, whatever space they are in: another worktree is mostly outside this one's folder.
+  const residents = useMemo(
+    () => (snapshot?.hosts.find(({ hostId }) => hostId !== null && hostId === selected?.hostId)?.spaces ?? [])
+      .flatMap(({ terminals }) => terminals.flatMap(({ name, cwd, state }) => (
+        cwd === undefined || state === 'exited' ? [] : [{ name, cwd }]))),
+    [selected?.hostId, snapshot],
+  );
+
   const shownKey = useMemo(() => {
     if (shownLayoutTab === null || restoredTiles === null || selected === null || terminalTabs === null) {
       return null;
@@ -3328,6 +3336,7 @@ export function App({
           pageAttempts={layout.pageAttempts}
           settings={layout.plugins?.settings ?? null}
           reviews={{ announced: layout.reviews, plugins: layout.plugins }}
+          residents={residents}
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}

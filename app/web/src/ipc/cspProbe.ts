@@ -73,6 +73,9 @@ export function withCspProbe(port: PanelPort, win: Window = window): PanelPort {
     openFile: (hostId, space, path, tile) => port.openFile(hostId, space, path, tile),
     listFiles: (hostId, space) => port.listFiles(hostId, space),
     fetchSnippet: (hostId, space, panel, url) => port.fetchSnippet(hostId, space, panel, url),
+    listWorktrees: (hostId, space) => port.listWorktrees(hostId, space),
+    countWorktree: (hostId, space, panel, path, files) => port.countWorktree(hostId, space, panel, path, files),
+    chooseWorktree: (hostId, space, panel, path) => port.chooseWorktree(hostId, space, panel, path),
     fetchFileBase: (hostId, space, panel, known, signal) =>
       port.fetchFileBase(hostId, space, panel, known, signal),
     setSelection: (mutation) => port.setSelection(mutation),

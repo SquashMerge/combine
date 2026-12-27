@@ -24,6 +24,8 @@ import {
   type PanelsEvent,
   type FileBase,
   type SnippetResult,
+  type WorktreeCount,
+  type WorktreeList,
   type ProjectFiles,
   type RenderReport,
   type ScalarValue,
@@ -152,6 +154,16 @@ export interface SnippetSend {
   reject: (cause: unknown) => void;
 }
 
+/** One call about worktrees, left unanswered until the test settles it. */
+export interface WorktreeSend<T> {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  path: string | null;
+  resolve: (result: T) => void;
+  reject: (cause: unknown) => void;
+}
+
 /** One `get_file_base` call, left unanswered until the test settles it. */
 export interface BaseSend {
   hostId: HostId;
@@ -269,6 +281,9 @@ export class MemoryPanelPort implements PanelPort {
   readonly lists: ListSend[] = [];
   readonly bases: BaseSend[] = [];
   readonly snippets: SnippetSend[] = [];
+  readonly worktreeLists: WorktreeSend<WorktreeList>[] = [];
+  readonly worktreeCounts: (WorktreeSend<WorktreeCount> & { files: boolean })[] = [];
+  readonly worktreeChoices: WorktreeSend<void>[] = [];
   /** Answers every `fetchFileBase` at once. */
   autoBase: (() => FileBase) | null = null;
   readonly saves: SaveSend[] = [];
@@ -443,6 +458,24 @@ export class MemoryPanelPort implements PanelPort {
   fetchSnippet(hostId: HostId, space: string, panel: string, url: string): Promise<SnippetResult> {
     return new Promise<SnippetResult>((resolve, reject) => {
       this.snippets.push({ hostId, space, panel, url, resolve, reject });
+    });
+  }
+
+  listWorktrees(hostId: HostId, space: string): Promise<WorktreeList> {
+    return new Promise((resolve, reject) => {
+      this.worktreeLists.push({ hostId, space, panel: '', path: null, resolve, reject });
+    });
+  }
+
+  countWorktree(hostId: HostId, space: string, panel: string, path: string | null, files: boolean): Promise<WorktreeCount> {
+    return new Promise((resolve, reject) => {
+      this.worktreeCounts.push({ hostId, space, panel, path, files, resolve, reject });
+    });
+  }
+
+  chooseWorktree(hostId: HostId, space: string, panel: string, path: string | null): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.worktreeChoices.push({ hostId, space, panel, path, resolve, reject });
     });
   }
 
@@ -677,6 +710,9 @@ export type PanelsFixture = Record<
   | 'fileBaseProblem'
   | 'snippet'
   | 'snippetReview'
+  | 'worktrees'
+  | 'worktreeCount'
+  | 'worktreeChosen'
   | 'settingSaved'
   | 'spacePlugins'
   | 'append'

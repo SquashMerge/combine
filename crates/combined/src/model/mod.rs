@@ -53,8 +53,9 @@ pub use layout::{
     SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB, TRACKER_TAB,
 };
 pub use local_changes::{
-    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint, NotABase,
-    Operation, BASE_MAX_BYTES,
+    BaseName, ChangeStatus, ChangedFile, Changes, ChangesCount, ChangesError, ChangesHead,
+    ChangesTarget, Fingerprint, NotABase, Operation, Worktree, Worktrees, BASE_MAX_BYTES,
+    WORKTREES_MAX, WORKTREE_PATH_MAX_BYTES,
 };
 pub(crate) use names::is_bidi;
 pub use names::{

@@ -178,6 +178,7 @@ fn changes_branch(sp: &SpaceSched) -> Option<Option<String>> {
         .values()
         .filter_map(|panel| panel.last_good.as_ref())
         .filter_map(|good| Some((good.result_id, good.changes.as_deref()?)))
+        .filter(|(_, changes)| changes.head.worktree.is_none())
         .max_by_key(|(result, _)| *result)
         .map(|(_, changes)| changes.head.branch.clone())
 }

@@ -20,6 +20,9 @@ const FILE_ID_MAX_CHARS = 300;
 /** The native records table's site; no View node path is this. */
 export const NATIVE_SITE = 'records';
 
+/** What the paths of the sites of another worktree's changes start with (`<this><subject ID>/`). No View node path does. */
+export const WORKTREE_SITES = '@';
+
 /** The row being read in a table or list, and where it sat in the viewport. */
 export interface RowPlace {
   /** Null when the row has no stable key. */
@@ -225,9 +228,10 @@ function storedPlace({ key, index, offset, left, top, line }: RowPlace): JsonObj
 /**
  * The entry to store for a panel's sites: nothing that is the default, and no site inside a list
  * item, whose path names a row by its position. It is null when there is nothing to say, and when
- * the entry is over `PANEL_VIEW_MAX_CHARS` even without places and filters.
+ * the entry is over `PANEL_VIEW_MAX_CHARS` even without places and filters. The worktrees that aren't
+ * shown (`scope` is of the one that is) go before anything else, the first written first.
  */
-export function serializePanelView(kind: string | null, sites: ReadonlyMap<string, StoredSite>): JsonObject | null {
+export function serializePanelView(kind: string | null, sites: ReadonlyMap<string, StoredSite>, scope = ''): JsonObject | null {
   const parts = emptyDict<JsonObject>();
   for (const [path, { site, table }] of sites) {
     if (path.includes('/items/')) continue;
@@ -250,6 +254,12 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
     value === null || JSON.stringify(value).length <= PANEL_VIEW_MAX_CHARS;
   let out = entry();
   if (fits(out)) return out;
+  for (const path of Object.keys(parts)) {
+    if (!path.startsWith(WORKTREE_SITES) || (scope !== '' && path.startsWith(scope))) continue;
+    delete parts[path];
+    out = entry();
+    if (fits(out)) return out;
+  }
   // Folds and viewed marks go first, so they never push out a place.
   for (const part of Object.values(parts)) dropFolds(part);
   out = entry();

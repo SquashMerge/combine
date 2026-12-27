@@ -69,7 +69,10 @@ pub fn default_parts() -> PanelParts {
 }
 
 #[cfg(not(feature = "test-support"))]
-use crate::model::{BaseName, Changes, ChangesError, Fingerprint, FollowedPath};
+use crate::model::{
+    BaseName, Changes, ChangesCount, ChangesError, ChangesTarget, Fingerprint, FollowedPath,
+    Worktrees,
+};
 #[cfg(not(feature = "test-support"))]
 use crate::ports::{
     Cancel, CommitFile, FileBase, ScratchDir, ScratchListing, StoreError, StoredFile, WriteOutcome,
@@ -137,7 +140,7 @@ impl LocalChanges for NoLocalChanges {
     fn check(
         &self,
         _folder: &str,
-        _base: Option<&BaseName>,
+        _target: &ChangesTarget,
         _cancel: &Cancel,
     ) -> Result<Fingerprint, ChangesError> {
         Err(ChangesError::NoGit)
@@ -146,9 +149,32 @@ impl LocalChanges for NoLocalChanges {
     fn read(
         &self,
         _folder: &str,
-        _base: Option<&BaseName>,
+        _target: &ChangesTarget,
         _cancel: &Cancel,
     ) -> Result<Changes, ChangesError> {
+        Err(ChangesError::NoGit)
+    }
+
+    fn count(
+        &self,
+        _folder: &str,
+        _target: &ChangesTarget,
+        _files: bool,
+        _cancel: &Cancel,
+    ) -> Result<ChangesCount, ChangesError> {
+        Err(ChangesError::NoGit)
+    }
+
+    fn worktrees(&self, _folder: &str, _cancel: &Cancel) -> Result<Worktrees, ChangesError> {
+        Err(ChangesError::NoGit)
+    }
+
+    fn worktree(
+        &self,
+        _folder: &str,
+        _path: &str,
+        _cancel: &Cancel,
+    ) -> Result<Option<String>, ChangesError> {
         Err(ChangesError::NoGit)
     }
 

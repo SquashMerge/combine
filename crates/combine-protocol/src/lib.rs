@@ -40,14 +40,15 @@ mod threads;
 mod tracker;
 
 pub use client::{
-    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ClientMessage,
-    ClosePanel, CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload,
-    Focus, GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult, GetSnippet, Hello,
-    ImageData, ImageFormat, Input, ListFiles, ListTemplates, McpOpen, MutateLayout, OpenFile,
-    PanelPart, PanelRefreshProvenance, PasteImage, PinPanel, RemoveTerminal, ReopenPanel,
-    ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting,
-    SelectionJson, SelectionReason, SendPrompt, SetDisplay, SetSelection, SpawnTerminal,
-    UnwatchLayout, WatchLayout, WatchTerminals, MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
+    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ChooseWorktree,
+    ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent, EndSubscription,
+    EndTerminal, EventPayload, Focus, GetExecutionManifest, GetFileBase, GetKind, GetPanel,
+    GetPanelResult, GetSnippet, Hello, ImageData, ImageFormat, Input, ListFiles, ListTemplates,
+    ListWorktrees, McpOpen, MutateLayout, OpenFile, PanelPart, PanelRefreshProvenance, PasteImage,
+    PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage,
+    RequestPanelRefresh, Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt,
+    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
 pub use client::{
     RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,
@@ -63,7 +64,9 @@ pub use daemon::{
     PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced,
     SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
     SelectionSetOutcome, SettingSaved, Snippet, SnippetFrom, SnippetResult, Spawned, Started,
-    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome, Worktree,
+    WorktreeChosen, WorktreeChosenResult, WorktreeCount, WorktreeCountResult, Worktrees,
+    WorktreesResult,
 };
 pub use daemon::{
     ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome,

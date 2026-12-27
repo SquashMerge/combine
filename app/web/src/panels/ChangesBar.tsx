@@ -9,6 +9,7 @@ import { shownError } from './dataPanelView';
 import { keepTypedBase, typedBase } from './panelViewMemory';
 import './dataPanel.css';
 import type { ReviewsState } from './useBranchReviews';
+import { WorktreePicker, type WorktreesOffer } from './WorktreePicker';
 
 /** Reviews, the threads of the branch's pull request on the files. */
 export interface ReviewsOffer {
@@ -22,6 +23,8 @@ export interface ReviewsOffer {
   /** Reviews the view's manifest; absent where nothing can be approved. */
   approve: (() => void) | undefined;
   open: (url: string) => void;
+  /** The panel shows another worktree, for which the host runs no reviews. */
+  elsewhere?: boolean;
 }
 
 /** What a bar over one file's text says besides (`FileChangesBar.tsx`). */
@@ -60,6 +63,7 @@ export interface ChangesBarProps {
   refresh: (() => Promise<boolean>) | null;
   reviews?: ReviewsOffer | undefined;
   text?: TextOffer | undefined;
+  worktrees?: WorktreesOffer | undefined;
 }
 
 /** The base's setting for automatic. A setting can't be removed, so it is saved as this. */
@@ -101,6 +105,7 @@ export function nameOf(value: ScalarValue, resolved: string | null): string {
   return base === LAST_COMMIT ? 'the last commit' : displayCell(base);
 }
 
+const ELSEWHERE = "Reviews are shown for the space's folder only, not for another worktree.";
 const NO_REVIEW_TYPE = 'No installed plugin shows branch reviews. GitHub 2.3 does.';
 
 /** What the Reviews button reads. */
@@ -139,6 +144,7 @@ type Failure =
  */
 export function ChangesBar({
   hostId, space, panelId, connected, settings, changes, resultId, loadFailed, firstFiles, save, refresh, reviews, text: file,
+  worktrees,
 }: ChangesBarProps) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -149,7 +155,7 @@ export function ChangesBar({
   const [restored] = useState(() => typedBase(hostId, space, panelId));
   const [open, setOpen] = useState<'menu' | 'dialog' | null>(restored === undefined ? null : 'dialog');
   // Reviews' own menu, or its line that nothing can show them. The dialog stays beside either.
-  const [asking, setAsking] = useState<'types' | 'none' | null>(null);
+  const [asking, setAsking] = useState<'types' | 'none' | 'elsewhere' | null>(null);
   const [text, setText] = useState(restored?.text ?? '');
   // What the dialog's save expects: the value it opened over, until a conflict has named another.
   const expected = useRef<{ value: ScalarValue | null } | null>(
@@ -406,7 +412,7 @@ export function ChangesBar({
     </button>
   );
 
-  const opensMenu = reviews !== undefined && (reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1);
+  const opensMenu = reviews !== undefined && reviews.elsewhere !== true && (reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1);
 
   return (
     <div className="changes-bar" ref={root} data-testid="changes-bar"
@@ -418,6 +424,13 @@ export function ChangesBar({
         else closeAsking();
       }}>
       <div className="changes-bar-line">
+        {worktrees !== undefined && (
+          <WorktreePicker {...worktrees} hostId={hostId} space={space} panelId={panelId} connected={connected}
+            onOpen={() => {
+              setOpen((now) => (now === 'menu' ? null : now));
+              setAsking(null);
+            }} />
+        )}
         <button ref={button} type="button" className="changes-base" aria-haspopup="menu" aria-expanded={open === 'menu'}
           aria-disabled={blocked !== null ? 'true' : undefined}
           aria-describedby={blocked === null ? undefined : `${id}-blocked`}
@@ -456,7 +469,7 @@ export function ChangesBar({
             <button ref={reviewsButton} type="button" className="changes-reviews"
               aria-haspopup={opensMenu ? 'menu' : undefined}
               aria-expanded={opensMenu ? asking === 'types' : undefined}
-              aria-disabled={blocked !== null || (reviews.chosen === '' && reviews.types === null) ? 'true' : undefined}
+              aria-disabled={blocked !== null || (reviews.elsewhere !== true && reviews.chosen === '' && reviews.types === null) ? 'true' : undefined}
               title={reviews.state?.kind === 'failed' && reviews.state.reason !== null ? shownError(reviews.state.reason)
                 : reviews.chosen === '' ? 'Show the review threads of this branch\'s pull request on the files' : undefined}
               onClick={() => {
@@ -465,6 +478,7 @@ export function ChangesBar({
                 setReviewsProblem(null);
                 setOpen((now) => (now === 'menu' ? null : now));
                 if (asking !== null) return setAsking(null);
+                if (reviews.elsewhere === true) return setAsking('elsewhere');
                 if (reviews.chosen !== '') return setAsking('types');
                 const types = reviews.types;
                 if (types === null) return;
@@ -527,6 +541,7 @@ export function ChangesBar({
       {file !== undefined && file.sentence !== null && (file.failed || changes === null || shown !== null) && (
         <p className="data-panel-status" role="status">{file.sentence}</p>
       )}
+      {asking === 'elsewhere' && <p className="data-panel-status" role="status">{ELSEWHERE}</p>}
       {asking === 'none' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}
       {reviewsProblem !== null && <p className="data-panel-error" role="alert">{reviewsProblem.text}</p>}
       {open === 'dialog' && (

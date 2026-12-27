@@ -68,6 +68,9 @@ macro_rules! with_commands {
             panels::list_files,
             panels::get_file_base,
             panels::get_snippet,
+            panels::list_worktrees,
+            panels::count_worktree,
+            panels::choose_worktree,
             panels::save_setting,
             panels::set_selection,
             panels::detail_modal_call,
@@ -869,6 +872,7 @@ mod tests {
                             name: "gh".into(),
                             scope: PluginHome::Host {},
                         })),
+                        worktree: None,
                     },
                 }],
             })
@@ -1252,6 +1256,7 @@ mod tests {
                 terminal: Some(TermId("hc:t8".to_string())),
                 reply_to: None,
                 key: Some("0123456789abcdef0123456789abcdef".to_string()),
+                worktree: Some("/tmp/fix-login".to_string()),
             })
         );
         let (request, message) = queued("sendPanelRequest", "answerPanelRequestInvoke");
@@ -1265,6 +1270,7 @@ mod tests {
                 terminal: None,
                 reply_to: Some(9_007_199_254_740_993),
                 key: None,
+                worktree: None,
             })
         );
         let (request, message) = queued("actOnPanelThread", "sendPanelThreadInvoke");

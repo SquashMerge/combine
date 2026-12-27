@@ -12,6 +12,8 @@ import { useCommentCards } from './commentCards';
 /** The threads, as a panel that draws a diff uses them. */
 export interface DiffThreads extends ThreadControls {
   report: (space: SpaceKey, panel: string, drawn: DrawnDiff | null) => void;
+  /** The worktree whose changes the panel shows, null for the space's folder: requests name it. */
+  looksAt: (space: SpaceKey, panel: string, worktree: string | null) => void;
   reach: (space: SpaceKey, panel: string, go: CommentReach) => () => void;
 }
 

@@ -390,6 +390,7 @@ fn ask(request: RequestId, rig: &Rig, panel: &str) -> ClientMessage {
         terminal: Some(rig.term.clone()),
         reply_to: None,
         key: Some("0".repeat(32)),
+        worktree: None,
     })
 }
 

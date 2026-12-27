@@ -480,6 +480,192 @@ impl TryFrom<FlatBaseResult> for FileBaseResult {
     }
 }
 
+/// The worktrees of a space's repository, answering a `list_worktrees` with that `request`. It is
+/// control traffic, as the two answers after it are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktrees {
+    pub request: RequestId,
+    pub result: WorktreesResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    try_from = "FlatWorktreesResult"
+)]
+pub enum WorktreesResult {
+    /// The space's own first, then the newest first, at most 200. `left_out` counts the others:
+    /// older ones, and ones whose folder has a name that can't be sent.
+    List {
+        worktrees: Vec<Worktree>,
+        left_out: u64,
+    },
+    /// Git couldn't list them. `code` matches `[a-z][a-z0-9_]{0,63}`, and `message` is for the
+    /// user.
+    Problem { code: String, message: String },
+}
+
+/// One worktree of a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    /// Its top folder, as git lists it.
+    pub path: String,
+    /// `null` when no branch is checked out.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub branch: Option<String>,
+    /// `null` before the first commit.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub commit: Option<String>,
+    /// When it last changed as far as the daemon knows, in Unix milliseconds: when git last wrote
+    /// its index or its `HEAD`, or a later time a `count_worktree` found.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub changed_ms: Option<u64>,
+    /// The user locked it against removal.
+    pub locked: bool,
+    /// The space's folder is in it.
+    pub own: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorktreesResultTag {
+    List,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatWorktreesResult {
+    #[serde(rename = "type")]
+    tag: WorktreesResultTag,
+    worktrees: Option<Vec<Worktree>>,
+    left_out: Option<u64>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatWorktreesResult> for WorktreesResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatWorktreesResult) -> Result<WorktreesResult, Self::Error> {
+        Ok(match flat.tag {
+            WorktreesResultTag::List => WorktreesResult::List {
+                worktrees: flat.worktrees.ok_or("missing field `worktrees`")?,
+                left_out: flat.left_out.ok_or("missing field `left_out`")?,
+            },
+            WorktreesResultTag::Problem => WorktreesResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// When a worktree last changed and how many files differ in it, answering a `count_worktree` with that `request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCount {
+    pub request: RequestId,
+    pub result: WorktreeCountResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatCountResult")]
+pub enum WorktreeCountResult {
+    /// `files` is how many a local changes panel would list there, against the base of the space;
+    /// `null` when the request didn't ask. `changed_ms` is when a file with uncommitted changes,
+    /// the index or `HEAD` was last written, in Unix milliseconds.
+    Count {
+        files: Option<u64>,
+        changed_ms: Option<u64>,
+    },
+    /// Another request, or the client, stopped it.
+    Stopped,
+    /// As in `worktrees`.
+    Problem { code: String, message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CountResultTag {
+    Count,
+    Stopped,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatCountResult {
+    #[serde(rename = "type")]
+    tag: CountResultTag,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    files: Option<Option<u64>>,
+    changed_ms: Option<u64>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatCountResult> for WorktreeCountResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatCountResult) -> Result<WorktreeCountResult, Self::Error> {
+        Ok(match flat.tag {
+            CountResultTag::Count => WorktreeCountResult::Count {
+                files: flat.files.ok_or("missing field `files`")?,
+                changed_ms: flat.changed_ms,
+            },
+            CountResultTag::Stopped => WorktreeCountResult::Stopped,
+            CountResultTag::Problem => WorktreeCountResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
+/// What became of a `choose_worktree` with that `request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeChosen {
+    pub request: RequestId,
+    pub result: WorktreeChosenResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "FlatChosenResult")]
+pub enum WorktreeChosenResult {
+    /// The panel shows it, or is about to.
+    Chosen,
+    /// The panel shows what it did before. As in `worktrees`.
+    Problem { code: String, message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChosenResultTag {
+    Chosen,
+    Problem,
+}
+
+#[derive(Deserialize)]
+struct FlatChosenResult {
+    #[serde(rename = "type")]
+    tag: ChosenResultTag,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl TryFrom<FlatChosenResult> for WorktreeChosenResult {
+    type Error = &'static str;
+
+    fn try_from(flat: FlatChosenResult) -> Result<WorktreeChosenResult, Self::Error> {
+        Ok(match flat.tag {
+            ChosenResultTag::Chosen => WorktreeChosenResult::Chosen,
+            ChosenResultTag::Problem => WorktreeChosenResult::Problem {
+                code: flat.code.ok_or("missing field `code`")?,
+                message: flat.message.ok_or("missing field `message`")?,
+            },
+        })
+    }
+}
+
 /// The lines a permalink names, answering a `get_snippet` with that `request`. It is control
 /// traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1330,6 +1516,9 @@ pub enum DaemonMessage {
     Files(Files),
     FileBase(FileBase),
     Snippet(Snippet),
+    Worktrees(Worktrees),
+    WorktreeCount(WorktreeCount),
+    WorktreeChosen(WorktreeChosen),
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
     DetailRowSelected(DetailRowSelected),
@@ -1393,6 +1582,9 @@ impl DaemonMessage {
             Self::Files(_) => "files",
             Self::FileBase(_) => "file_base",
             Self::Snippet(_) => "snippet",
+            Self::Worktrees(_) => "worktrees",
+            Self::WorktreeCount(_) => "worktree_count",
+            Self::WorktreeChosen(_) => "worktree_chosen",
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
             Self::DetailRowSelected(_) => "detail_row_selected",

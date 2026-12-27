@@ -1361,6 +1361,7 @@ impl DetailTarget {
                 prev_runnable_input: None,
                 gate: EventGate::default(),
                 emit_bucket: None,
+                worktrees: Vec::new(),
                 projection: ProjectionState::default(),
             },
         }

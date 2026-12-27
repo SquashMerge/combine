@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::project_files::{grouped, FileProblem};
-use crate::model::{BaseName, Changes, ChangesError, Fingerprint, FollowedPath};
+use crate::model::{
+    BaseName, Changes, ChangesCount, ChangesError, ChangesTarget, Fingerprint, FollowedPath,
+    Worktrees,
+};
 
 /// Stops a check or a read from another thread. Its clones are one handle.
 #[derive(Debug, Clone, Default)]
@@ -100,22 +103,46 @@ pub enum CommitFile {
 }
 
 pub trait LocalChanges: Send + Sync {
-    /// A cheap look at `folder`, to tell whether a read would differ. `base` is `None` for the
-    /// automatic one. Blocking, within the adapter's own time limits.
+    /// A cheap look at what `target` names for the space at `folder`, to tell whether a read
+    /// would differ. A worktree must be one of the space's repository now, and is looked at where
+    /// the space's folder is in it. Blocking, within the adapter's own time limits.
     fn check(
         &self,
         folder: &str,
-        base: Option<&BaseName>,
+        target: &ChangesTarget,
         cancel: &Cancel,
     ) -> Result<Fingerprint, ChangesError>;
 
-    /// The whole diff of `folder` against `base`. Blocking, as [`LocalChanges::check`].
+    /// The whole diff of what [`LocalChanges::check`] looks at. Blocking, as that.
     fn read(
         &self,
         folder: &str,
-        base: Option<&BaseName>,
+        target: &ChangesTarget,
         cancel: &Cancel,
     ) -> Result<Changes, ChangesError>;
+
+    /// When the worktree last changed and, with `files`, how many [`LocalChanges::read`] would
+    /// find. Blocking, with a shorter time limit.
+    fn count(
+        &self,
+        folder: &str,
+        target: &ChangesTarget,
+        files: bool,
+        cancel: &Cancel,
+    ) -> Result<ChangesCount, ChangesError>;
+
+    /// The worktrees of the repository `folder` is in: always the one it is in, first, and the
+    /// others in no order. Blocking, as [`LocalChanges::check`].
+    fn worktrees(&self, folder: &str, cancel: &Cancel) -> Result<Worktrees, ChangesError>;
+
+    /// Whether a read of the worktree at `path` could begin: its path as the repository lists it
+    /// now, `None` for the one `folder` is in. Blocking, as [`LocalChanges::check`].
+    fn worktree(
+        &self,
+        folder: &str,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, ChangesError>;
 
     /// `<folder>/<path>` as the base has it, by the path its links lead to now: inside `folder`
     /// and in no `.git`. Its text comes when it has at most `max_bytes` and isn't the blob

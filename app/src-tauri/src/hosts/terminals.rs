@@ -69,6 +69,7 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
         }),
         subscribed: info.subscribed,
         prompt_refusal: info.prompt_refusal.clone(),
+        cwd: info.cwd.clone(),
     }
 }
 
@@ -206,6 +207,7 @@ mod tests {
                         agent: None,
                         subscribed: None,
                         prompt_refusal: None,
+                        cwd: "/work".to_string(),
                     },
                     TerminalSummary {
                         id: TermId("t2".to_string()),
@@ -215,6 +217,7 @@ mod tests {
                         agent: None,
                         subscribed: None,
                         prompt_refusal: None,
+                        cwd: "/work".to_string(),
                     },
                 ],
                 sessions: Vec::new(),

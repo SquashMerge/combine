@@ -5,13 +5,13 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Deserializer};
 
 use crate::client::{
-    validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, Focus, GetExecutionManifest,
-    GetFileBase, GetKind, GetPanel, GetPanelResult, GetSnippet, Hello, ImageData, Input, ListFiles,
-    ListTemplates, McpOpen, MutateLayout, OpenFile, PasteImage, PinPanel, RemoveTerminal,
-    ReopenPanel, ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume,
-    SaveSetting, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout,
-    WatchTerminals,
+    validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ChooseWorktree,
+    ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent, EndSubscription,
+    EndTerminal, Focus, GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult,
+    GetSnippet, Hello, ImageData, Input, ListFiles, ListTemplates, ListWorktrees, McpOpen,
+    MutateLayout, OpenFile, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SendPrompt,
+    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, EventEmitted, ExecutionManifest, Facts,
@@ -19,7 +19,8 @@ use crate::daemon::{
     Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested,
     PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
     SelectionCleared, SelectionSet, SettingSaved, Snippet, Spawned, Started, SubscriptionEnded,
-    Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome, WorktreeChosen, WorktreeCount,
+    Worktrees,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -257,6 +258,9 @@ impl sealed::Sealed for ClientMessage {
                     "list_files" => Self::ListFiles(parse::<ListFiles>(text)?),
                     "get_file_base" => Self::GetFileBase(parse::<GetFileBase>(text)?),
                     "get_snippet" => Self::GetSnippet(parse::<GetSnippet>(text)?),
+                    "list_worktrees" => Self::ListWorktrees(parse::<ListWorktrees>(text)?),
+                    "count_worktree" => Self::CountWorktree(parse::<CountWorktree>(text)?),
+                    "choose_worktree" => Self::ChooseWorktree(parse::<ChooseWorktree>(text)?),
                     "save_setting" => Self::SaveSetting(parse::<SaveSetting>(text)?),
                     "set_selection" => Self::SetSelection(SetSelection::decode(text)?),
                     "select_detail_row" => {
@@ -391,6 +395,9 @@ impl sealed::Sealed for DaemonMessage {
                     "files" => Self::Files(parse::<Files>(text)?),
                     "file_base" => Self::FileBase(parse::<FileBase>(text)?),
                     "snippet" => Self::Snippet(parse::<Snippet>(text)?),
+                    "worktrees" => Self::Worktrees(parse::<Worktrees>(text)?),
+                    "worktree_count" => Self::WorktreeCount(parse::<WorktreeCount>(text)?),
+                    "worktree_chosen" => Self::WorktreeChosen(parse::<WorktreeChosen>(text)?),
                     "setting_saved" => Self::SettingSaved(parse::<SettingSaved>(text)?),
                     "selection_set" => Self::SelectionSet(SelectionSet::decode(text)?),
                     "detail_row_selected" => {

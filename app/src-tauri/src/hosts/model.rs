@@ -367,6 +367,8 @@ pub struct TerminalSummary {
     /// The daemon's reason Describe can't reach the terminal's agent, `null` when it can or
     /// there is no agent. Always serialized.
     pub prompt_refusal: Option<String>,
+    /// The folder it runs in, as the daemon names it.
+    pub cwd: String,
 }
 
 /// A terminal program's self-reported status. The titles and `changed_ms` of the wire's `AgentInfo`
@@ -604,6 +606,7 @@ mod tests {
             agent,
             subscribed,
             prompt_refusal: None,
+            cwd: "/Users/example/src/trellis".to_string(),
         }
     }
 

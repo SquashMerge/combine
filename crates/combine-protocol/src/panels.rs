@@ -179,6 +179,14 @@ pub struct PluginPanel {
         deserialize_with = "crate::codec::deserialize_present"
     )]
     pub source_approval: Option<Box<PluginTarget>>,
+    /// The worktree a local changes panel was made to show, as its `panel.json` names it, also when
+    /// it is gone. Omitted for the space's folder and for every other panel (version 25).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub worktree: Option<Box<str>>,
 }
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";

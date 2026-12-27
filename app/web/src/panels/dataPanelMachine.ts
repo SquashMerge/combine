@@ -350,6 +350,12 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
     return { state: { ...state, plugin: initialPlugin(), meta: null, pendingMeta: null, held: null }, effects };
   }
   if (!state.connected) return { state, effects };
+  const before = newestDrawn(state);
+  if (before !== null && (before.announcement.changes?.worktree ?? null) !== (announcement.changes?.worktree ?? null)) {
+    // Another folder's files never stand under this one's name while its own are fetched.
+    effects.push({ kind: 'clear' });
+    state = { ...state, plugin: initialPlugin(), meta: null, pendingMeta: null, held: null };
+  }
   state = { ...state, plugin: { ...state.plugin, listed: { summary, focused } } };
   const { resultId } = announcement;
   const { session } = state;

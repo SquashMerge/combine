@@ -1,12 +1,13 @@
 #![cfg(feature = "test-support")]
 //! A git that answers from what a test put there, and can hold its reads.
 
+use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::model::{
-    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesHead, Fingerprint,
-    FollowedPath,
+    BaseName, ChangeStatus, ChangedFile, Changes, ChangesCount, ChangesError, ChangesHead,
+    ChangesTarget, Fingerprint, FollowedPath, Worktree, Worktrees,
 };
 use crate::ports::{BaseVersion, Cancel, CommitFile, FileBase, LocalChanges};
 
@@ -38,6 +39,19 @@ struct State {
     in_base: Option<BaseVersion>,
     asks: Vec<BaseAsk>,
     commit_looks: usize,
+    /// The repository's worktrees besides the space's own, each with its files.
+    worktrees: BTreeMap<String, Vec<ChangedFile>>,
+    /// Other names of the folders of worktrees, as links make them.
+    names: BTreeMap<String, String>,
+    /// When a count finds that a worktree changed; at 7 if it isn't here.
+    changed: BTreeMap<String, u64>,
+    /// The worktree of each read begun, in order.
+    read_in: Vec<Option<String>>,
+    lists: usize,
+    /// The paths whose files were counted, as each count began.
+    counts: Vec<String>,
+    /// Counts begun wait, and nothing else does.
+    counts_held: bool,
 }
 
 #[derive(Default)]
@@ -106,6 +120,50 @@ impl FakeLocalChanges {
         self.state().commit_looks
     }
 
+    /// The repository has a worktree at `path`, on a branch of the folder's name, with `files`.
+    pub fn worktree_at(&self, path: &str, files: Vec<ChangedFile>) {
+        let mut state = self.state();
+        state.version += 1;
+        state.worktrees.insert(path.to_owned(), files);
+    }
+
+    /// `name` leads to the folder `path`, which git calls so.
+    pub fn name(&self, name: &str, path: &str) {
+        let names = &mut self.state().names;
+        names.insert(name.to_owned(), path.to_owned());
+    }
+
+    /// Counts find from now on that the worktree at `path` changed at `ms`.
+    pub fn changed_at(&self, path: &str, ms: u64) {
+        self.state().changed.insert(path.to_owned(), ms);
+    }
+
+    /// The worktree at `path` is removed.
+    pub fn remove_worktree(&self, path: &str) {
+        let mut state = self.state();
+        state.version += 1;
+        state.worktrees.remove(path);
+    }
+
+    /// The worktree of each read begun, in order.
+    pub fn read_in(&self) -> Vec<Option<String>> {
+        self.state().read_in.clone()
+    }
+
+    pub fn lists(&self) -> usize {
+        self.state().lists
+    }
+
+    pub fn counts(&self) -> Vec<String> {
+        self.state().counts.clone()
+    }
+
+    /// Whether counts begun from now on wait.
+    pub fn hold_counts(&self, held: bool) {
+        self.state().counts_held = held;
+        self.released.notify_all();
+    }
+
     pub fn checks(&self) -> usize {
         self.state().checks
     }
@@ -150,36 +208,62 @@ impl FakeLocalChanges {
     }
 }
 
+impl State {
+    /// The path git lists for `worktree`, `None` for the space's own.
+    fn listed(&self, folder: &str, worktree: Option<&str>) -> Option<String> {
+        let path = worktree?;
+        let path = self.names.get(path).map_or(path, String::as_str);
+        (path != folder).then(|| path.to_owned())
+    }
+
+    /// The files of what `target` names.
+    fn files_of(
+        &self,
+        folder: &str,
+        target: &ChangesTarget,
+    ) -> Result<Vec<ChangedFile>, ChangesError> {
+        let Some(path) = self.listed(folder, target.worktree.as_deref()) else {
+            return Ok(self.files.clone());
+        };
+        let files = self.worktrees.get(&path);
+        files.cloned().ok_or(ChangesError::WorktreeGone)
+    }
+}
+
 impl LocalChanges for FakeLocalChanges {
     fn check(
         &self,
-        _folder: &str,
-        _base: Option<&BaseName>,
+        folder: &str,
+        target: &ChangesTarget,
         _cancel: &Cancel,
     ) -> Result<Fingerprint, ChangesError> {
         let mut state = self.state();
         state.checks += 1;
         match &state.failure {
             Some(error) => Err(error.clone()),
-            None => Ok(Fingerprint(state.version.to_string())),
+            None => state
+                .files_of(folder, target)
+                .map(|_| Fingerprint(state.version.to_string())),
         }
     }
 
     /// The changes as they were when the read began.
     fn read(
         &self,
-        _folder: &str,
-        base: Option<&BaseName>,
+        folder: &str,
+        target: &ChangesTarget,
         cancel: &Cancel,
     ) -> Result<Changes, ChangesError> {
-        let base = base.map(|base| base.as_str().to_owned());
+        let base = target.base.as_ref().map(|base| base.as_str().to_owned());
         let mut state = self.state();
         state.reads.push(base.clone());
+        state.read_in.push(target.worktree.clone());
         let stops = state.stops;
         let found = match state.failure.as_ref().or(state.read_failure.as_ref()) {
             Some(error) => Err(error.clone()),
-            None => Ok(Changes {
+            None => state.files_of(folder, target).map(|files| Changes {
                 head: ChangesHead {
+                    worktree: state.listed(folder, target.worktree.as_deref()),
                     prefix: String::new(),
                     branch: Some(state.branch.clone().unwrap_or_else(|| "work".to_owned())),
                     commit: Some("1".repeat(40)),
@@ -188,7 +272,7 @@ impl LocalChanges for FakeLocalChanges {
                     doing: None,
                     conflicts: 0,
                 },
-                files: state.files.clone(),
+                files,
                 truncated: false,
                 omitted_new: 0,
                 fingerprint: Fingerprint(state.version.to_string()),
@@ -196,6 +280,75 @@ impl LocalChanges for FakeLocalChanges {
         };
         self.wait(state, stops, cancel)?;
         found
+    }
+
+    fn count(
+        &self,
+        folder: &str,
+        target: &ChangesTarget,
+        wanted: bool,
+        cancel: &Cancel,
+    ) -> Result<ChangesCount, ChangesError> {
+        let mut state = self.state();
+        state
+            .counts
+            .push(target.worktree.clone().unwrap_or_default());
+        while state.counts_held && !cancel.is_cancelled() {
+            state = self
+                .released
+                .wait_timeout(state, Duration::from_millis(5))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if cancel.is_cancelled() {
+            return Err(ChangesError::Cancelled);
+        }
+        state.files_of(folder, target).map(|files| ChangesCount {
+            files: wanted.then_some(files.len() as u64),
+            changed_ms: target
+                .worktree
+                .as_ref()
+                .and_then(|path| state.changed.get(path).copied())
+                .or(Some(7)),
+        })
+    }
+
+    /// The space's own first, and the rest by their paths.
+    fn worktrees(&self, folder: &str, _cancel: &Cancel) -> Result<Worktrees, ChangesError> {
+        let mut state = self.state();
+        state.lists += 1;
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        let one = |path: &str, own| Worktree {
+            path: path.to_owned(),
+            branch: path.rsplit('/').next().map(str::to_owned),
+            commit: Some("1".repeat(40)),
+            changed_ms: Some(5),
+            locked: false,
+            own,
+        };
+        let others = state.worktrees.keys().map(|path| one(path, false));
+        Ok(Worktrees {
+            worktrees: [one(folder, true)].into_iter().chain(others).collect(),
+            left_out: 0,
+        })
+    }
+
+    fn worktree(
+        &self,
+        folder: &str,
+        path: &str,
+        _cancel: &Cancel,
+    ) -> Result<Option<String>, ChangesError> {
+        let state = self.state();
+        let Some(path) = state.listed(folder, Some(path)) else {
+            return Ok(None);
+        };
+        let found = state.worktrees.contains_key(&path);
+        found
+            .then_some(Some(path))
+            .ok_or(ChangesError::WorktreeGone)
     }
 
     /// The base's version as it was when this began; the file isn't looked at.

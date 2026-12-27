@@ -84,7 +84,7 @@ impl GitLocalChanges {
         max_bytes: usize,
         limit: &Limit<'_>,
     ) -> Result<FileBase, ChangesError> {
-        let (repository, partial) = self.open(folder, limit)?;
+        let (repository, partial) = self.open(Path::new(folder), limit)?;
         let (base_name, other) = self.base(&repository, base, limit)?;
         let head = self.commit(&repository, "HEAD", limit)?;
         let base_commit = self.base_commit(
@@ -200,7 +200,7 @@ impl GitLocalChanges {
         max_bytes: usize,
         limit: &Limit<'_>,
     ) -> Result<CommitFile, ChangesError> {
-        let (repository, partial) = self.open(folder, limit)?;
+        let (repository, partial) = self.open(Path::new(folder), limit)?;
         // Only the object of that ID: not one a short ID or a ref of that name leads to.
         if self.commit(&repository, commit, limit)?.as_deref() != Some(commit) {
             return Ok(CommitFile::NoCommit);

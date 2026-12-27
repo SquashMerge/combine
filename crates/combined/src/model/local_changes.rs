@@ -7,9 +7,14 @@ use serde::Serialize;
 /// The most bytes of a typed base.
 pub const BASE_MAX_BYTES: usize = 200;
 
+/// The most bytes of a worktree's path.
+pub const WORKTREE_PATH_MAX_BYTES: usize = 1024;
+/// The most worktrees of one list.
+pub const WORKTREES_MAX: usize = 200;
+
 /// A branch, tag or commit as the user typed it: one git argument, and no option, range,
 /// search or `<rev>:<path>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BaseName(String);
 
 /// Why a typed base isn't one.
@@ -37,6 +42,48 @@ impl BaseName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// What a local changes panel compares, of the repository its space's folder is in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChangesTarget {
+    /// The top folder of the worktree to look at; `None` for the one the space's folder is in.
+    pub worktree: Option<String>,
+    /// `None` for the automatic one.
+    pub base: Option<BaseName>,
+}
+
+/// One worktree of a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    /// Its top folder, as git lists it.
+    pub path: String,
+    /// `None` for a detached `HEAD`.
+    pub branch: Option<String>,
+    /// `None` before the first commit.
+    pub commit: Option<String>,
+    /// When git last wrote its index or its `HEAD`, in Unix milliseconds.
+    pub changed_ms: Option<u64>,
+    pub locked: bool,
+    /// The space's folder is in it.
+    pub own: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Worktrees {
+    /// As git has them: neither sorted nor cut to [`WORKTREES_MAX`], which the times found later decide.
+    pub worktrees: Vec<Worktree>,
+    /// Those whose path can't be shown.
+    pub left_out: u64,
+}
+
+/// How many files differ, and when one of them, the index or `HEAD` was last written, in Unix
+/// milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangesCount {
+    /// `None` when only the time was asked for.
+    pub files: Option<u64>,
+    pub changed_ms: Option<u64>,
 }
 
 /// Equal for two looks at a folder whose diff can't differ.
@@ -67,6 +114,9 @@ pub struct ChangesHead {
     /// The folder's path inside the repository, ending in `/`; empty at its top. The files' paths
     /// start below it.
     pub prefix: String,
+    /// The worktree the files are in, as git lists it; `None` for the one the space's folder is
+    /// in.
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -119,6 +169,14 @@ pub enum ChangesError {
     NoCommonCommit(String),
     NotDownloaded(String),
     CantOpen(String),
+    /// Git lists no worktree there, or its folder is gone.
+    WorktreeGone,
+    /// The `.git` in the worktree's folder leads to another repository, or to none.
+    WorktreeElsewhere,
+    /// Another folder took the worktree's place, or its `.git`'s, while git read it.
+    WorktreeReplaced,
+    /// The worktree doesn't have the folder the space is, named from the repository's top.
+    NoFolderInWorktree(String),
     TookTooLong,
     /// Stopped by the caller; nobody is shown this.
     Cancelled,
@@ -156,6 +214,21 @@ impl fmt::Display for ChangesError {
                  fetch them."
             ),
             ChangesError::CantOpen(path) => write!(f, "Git can't open \"{path}\"."),
+            ChangesError::WorktreeGone => {
+                f.write_str("This worktree is gone. Choose another one.")
+            }
+            ChangesError::WorktreeElsewhere => f.write_str(
+                "This folder isn't a worktree of the space's repository any more. Choose another \
+                 one.",
+            ),
+            ChangesError::WorktreeReplaced => f.write_str(
+                "The folder of this worktree was moved or replaced while it was read. Combine \
+                 looks again by itself.",
+            ),
+            ChangesError::NoFolderInWorktree(folder) => write!(
+                f,
+                "This worktree has no folder \"{folder}\", which is the space's. Choose another one."
+            ),
             ChangesError::TookTooLong => f.write_str("Git took too long."),
             ChangesError::Cancelled | ChangesError::Failed { .. } => {
                 f.write_str("Git couldn't read the changes.")

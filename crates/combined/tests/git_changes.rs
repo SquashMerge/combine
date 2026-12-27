@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use combined::adapters::git::GitLocalChanges;
 use combined::model::{
-    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, FollowedPath, NotABase, Operation,
-    BASE_MAX_BYTES,
+    BaseName, ChangeStatus, ChangedFile, Changes, ChangesError, ChangesTarget, FollowedPath,
+    NotABase, Operation, BASE_MAX_BYTES,
 };
 use combined::ports::{BaseVersion, Cancel, LocalChanges};
 use combined::testing::{wait_until, write_executable};
@@ -28,8 +28,14 @@ const BOUND: Duration = Duration::from_secs(30);
 impl Scratch {
     fn read_folder(&self, folder: &Path, base: &str) -> Result<Changes, ChangesError> {
         let base = BaseName::parse(base).unwrap();
-        self.adapter()
-            .read(folder.to_str().unwrap(), base.as_ref(), &Cancel::default())
+        self.adapter().read(
+            folder.to_str().unwrap(),
+            &ChangesTarget {
+                worktree: None,
+                base,
+            },
+            &Cancel::default(),
+        )
     }
 
     fn read_base(&self, base: &str) -> Result<Changes, ChangesError> {
@@ -42,7 +48,11 @@ impl Scratch {
 
     fn check(&self, folder: &Path, adapter: &GitLocalChanges) -> String {
         adapter
-            .check(folder.to_str().unwrap(), None, &Cancel::default())
+            .check(
+                folder.to_str().unwrap(),
+                &ChangesTarget::default(),
+                &Cancel::default(),
+            )
             .unwrap()
             .0
     }
@@ -655,7 +665,11 @@ fn what_cannot_be_read_is_said() {
     }
 
     let read = |adapter: GitLocalChanges| {
-        adapter.read(scratch.repo.to_str().unwrap(), None, &Cancel::default())
+        adapter.read(
+            scratch.repo.to_str().unwrap(),
+            &ChangesTarget::default(),
+            &Cancel::default(),
+        )
     };
     let mut config = scratch.config();
     config
@@ -769,7 +783,7 @@ fn one_bad_file_doesnt_hide_the_rest() {
     let folder = scratch.repo.to_str().unwrap();
     let changes = scratch
         .with_script(&script, |_| {})
-        .read(folder, None, &Cancel::default())
+        .read(folder, &ChangesTarget::default(), &Cancel::default())
         .unwrap();
     assert_eq!(paths(&changes), ["kept"]);
     assert_eq!(changes.omitted_new, 1);
@@ -799,9 +813,11 @@ fn one_bad_file_doesnt_hide_the_rest() {
         let mut config = scratch.config();
         config.command_limit = Duration::from_secs(2);
         let started = Instant::now();
-        let read = GitLocalChanges::new(config)
-            .unwrap()
-            .read(folder, None, &Cancel::default());
+        let read = GitLocalChanges::new(config).unwrap().read(
+            folder,
+            &ChangesTarget::default(),
+            &Cancel::default(),
+        );
         assert!(started.elapsed() < BOUND);
         assert_eq!(scratch.private_folders(), 0);
         read
@@ -911,8 +927,12 @@ fn marks(mark: &Path) -> Vec<String> {
 fn runs_nothing(scratch: &Scratch, mark: &Path, expected: &[&str]) -> Changes {
     let adapter = scratch.adapter();
     let folder = scratch.repo.to_str().unwrap();
-    adapter.check(folder, None, &Cancel::default()).unwrap();
-    let changes = adapter.read(folder, None, &Cancel::default()).unwrap();
+    adapter
+        .check(folder, &ChangesTarget::default(), &Cancel::default())
+        .unwrap();
+    let changes = adapter
+        .read(folder, &ChangesTarget::default(), &Cancel::default())
+        .unwrap();
     assert_eq!(scratch.base_text("page.md", &adapter), "tracked\n");
     assert_eq!(marks(mark), Vec::<String>::new());
 
@@ -1023,7 +1043,11 @@ fn leaves_it_as_it_was(scratch: &Scratch, shown: &[&str]) {
     let adapter = scratch.adapter();
     scratch.check(&scratch.repo, &adapter);
     let changes = adapter
-        .read(scratch.repo.to_str().unwrap(), None, &Cancel::default())
+        .read(
+            scratch.repo.to_str().unwrap(),
+            &ChangesTarget::default(),
+            &Cancel::default(),
+        )
         .unwrap();
     assert_eq!(paths(&changes), shown);
     assert_eq!(scratch.base_text("page.md", &adapter), "page\n");
@@ -1137,7 +1161,7 @@ fn a_stopped_read_leaves_nothing() {
         let adapter = scratch.with_script(&script, |_| {});
         let cancel = Cancel::default();
         thread::scope(|scope| {
-            let read = scope.spawn(|| adapter.read(&folder, None, &cancel));
+            let read = scope.spawn(|| adapter.read(&folder, &ChangesTarget::default(), &cancel));
             assert!(wait_until(BOUND, || pid_file.exists()));
             assert_eq!(scratch.private_folders(), 1);
             if stop_the_daemon {
@@ -1153,7 +1177,7 @@ fn a_stopped_read_leaves_nothing() {
         assert_eq!(scratch.private_folders(), 0);
         if stop_the_daemon {
             assert_eq!(
-                adapter.check(&folder, None, &Cancel::default()),
+                adapter.check(&folder, &ChangesTarget::default(), &Cancel::default()),
                 Err(ChangesError::Cancelled)
             );
         }
@@ -1163,7 +1187,9 @@ fn a_stopped_read_leaves_nothing() {
     let slow = scratch.with_script(&script, |config| {
         config.command_limit = Duration::from_secs(2);
     });
-    let error = slow.read(&folder, None, &Cancel::default()).unwrap_err();
+    let error = slow
+        .read(&folder, &ChangesTarget::default(), &Cancel::default())
+        .unwrap_err();
     assert_eq!(error, ChangesError::TookTooLong);
     assert_eq!(error.to_string(), "Git took too long.");
     assert_eq!(scratch.private_folders(), 0);
@@ -1251,7 +1277,7 @@ fn a_linked_index_is_not_read() {
     let folder = scratch.repo.to_str().unwrap();
     assert!(scratch
         .adapter()
-        .check(folder, None, &Cancel::default())
+        .check(folder, &ChangesTarget::default(), &Cancel::default())
         .is_err());
     assert_eq!(scratch.private_folders(), 0);
 }

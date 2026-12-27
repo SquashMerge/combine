@@ -47,6 +47,7 @@ fn passage_of(part: TextPart, id: Option<&str>, author: Option<&str>, url: Optio
             subject: Subject {
                 id: "0123456789abcdef".into(),
                 label: "acme/widgets#12".into(),
+                worktree: None,
             },
             part,
             id: id.map(Into::into),

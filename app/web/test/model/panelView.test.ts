@@ -133,6 +133,19 @@ describe('the stored entry', () => {
     expect(serializePanelView('k', sites(2, 10, 'h'.repeat(PANEL_VIEW_MAX_CHARS)))).toBeNull();
   });
 
+  it('drops_the_worktrees_not_shown_first_oldest_first', () => {
+    const viewed = (n: number) => site({ query: 'q'.repeat(1_000), diff: { viewed: Array.from({ length: n }, (_, i) => i.toString(16).padStart(8, '0')) } });
+    const sites = new Map([['', viewed(300)], ['@one/', viewed(500)], ['@two/', viewed(500)], ['@three/', viewed(500)]]);
+    const kept = (scope?: string) => {
+      const entry = serializePanelView('k', sites, scope)!;
+      expect(JSON.stringify(entry).length).toBeLessThanOrEqual(PANEL_VIEW_MAX_CHARS);
+      return Object.keys(entry.sites as JsonObject);
+    };
+    expect(kept('@one/')).toEqual(['', '@one/']);
+    expect(kept()).toEqual(['', '@three/']);
+    expect(parsePanelView(serializePanelView('k', sites, '@one/'))!.sites.get('@one/')!.site.diff!.viewed).toHaveLength(500);
+  });
+
   it('leaves_out_long_keys_and_queries', () => {
     const at = (key: string) => moved({ ...place, key });
     const entry = serializePanelView('k', new Map([

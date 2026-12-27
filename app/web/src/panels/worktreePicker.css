@@ -1,0 +1,125 @@
+/* The worktree a Local changes panel shows, first in its bar, and the menu of the others. */
+.worktree-picker {
+  display: contents;
+}
+
+.worktree-menu {
+  width: 440px;
+  overflow: hidden;
+}
+
+.worktree-filter {
+  flex: none;
+  box-sizing: border-box;
+  width: calc(100% - 16px);
+  min-height: 28px;
+  margin: 8px;
+  padding: 0 8px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.worktree-list {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 0 4px 4px;
+  overflow-y: auto;
+}
+
+.worktree-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px 5px 22px;
+  border-radius: 6px;
+  cursor: default;
+}
+
+.worktree-row:hover,
+.worktree-row[data-active] {
+  background: var(--surface);
+}
+
+.worktree-row[data-active] {
+  outline: 1px solid var(--control-border);
+  outline-offset: -1px;
+}
+
+.worktree-row[aria-selected="true"] {
+  position: relative;
+}
+
+.worktree-row[aria-selected="true"]::before {
+  position: absolute;
+  left: 7px;
+  content: "✓";
+}
+
+/* Without changes, or gone: still there to find. */
+.worktree-row[data-clean] .worktree-line {
+  color: var(--text-muted);
+}
+
+.worktree-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.worktree-name,
+.worktree-folder,
+.worktree-who {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worktree-where {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.worktree-tag {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* In a narrow panel the folder is cut before the names of who is there. */
+.worktree-who {
+  flex: none;
+  max-width: 55%;
+  color: var(--lavender);
+}
+
+.worktree-count,
+.worktree-age {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.worktree-menu > p,
+.worktree-actions,
+.worktree-fresh {
+  flex: none;
+}
+
+.worktree-progress {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.worktree-fresh {
+  margin: 0 8px 4px;
+}
+
+.worktree-actions {
+  display: flex;
+  gap: 8px;
+  padding: 0 8px 8px;
+}

@@ -252,6 +252,15 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 DaemonMessage::SpacePlugins(plugins) => {
                     ("the plugin list".to_string(), plugins.request)
                 }
+                DaemonMessage::Worktrees(list) => {
+                    ("the list of worktrees".to_string(), Some(list.request))
+                }
+                DaemonMessage::WorktreeCount(count) => {
+                    ("the count".to_string(), Some(count.request))
+                }
+                DaemonMessage::WorktreeChosen(chosen) => {
+                    ("the answer".to_string(), Some(chosen.request))
+                }
                 other => (format!("a {} message", other.type_name()), None),
             };
             write_message(
@@ -490,6 +499,22 @@ mod tests {
             written(DaemonMessage::Panels(big)),
             "the panel list",
             RequestId(8),
+        );
+    }
+
+    #[test]
+    fn write_one_names_the_request_of_an_oversize_list_of_worktrees() {
+        let big = combine_protocol::Worktrees {
+            request: RequestId(6),
+            result: combine_protocol::WorktreesResult::Problem {
+                code: "changes_failed".to_string(),
+                message: "\u{1}".repeat(300_000),
+            },
+        };
+        expect_internal(
+            written(DaemonMessage::Worktrees(big)),
+            "the list of worktrees",
+            RequestId(6),
         );
     }
 

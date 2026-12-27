@@ -17,12 +17,13 @@ use futures::stream::FuturesUnordered;
 
 use super::{ConnectionId, Server};
 use crate::core::{
-    add_draft, add_request, answer_question, close_request, comment_sent, edit_draft, finish_send,
-    hold, keyed, oldest_queued, other_program, question_title, release, remove, respond,
-    restore_thread, rewrite_draft, send_drafts, sent_differs, start_text, start_thread_id,
-    started_item, take_prompt, take_start, taken_out, DeliveryFacts, DeliveryView, Hold, HoldFacts,
-    Keyed, PanelApiError, Parts, PromptStart, Responded, Response, ResponsePhase, SendOutcome,
-    SendTicket, ThreadRefusal, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    add_draft, add_request, add_request_in, anchor_worktree, answer_question, close_request,
+    comment_sent, edit_draft, finish_send, hold, keyed, oldest_queued, other_program,
+    question_title, release, remove, respond, restore_thread, rewrite_draft, send_drafts,
+    sent_differs, start_text, start_thread_id, started_item, take_prompt, take_start, taken_out,
+    DeliveryFacts, DeliveryView, Hold, HoldFacts, Keyed, PanelApiError, Parts, PromptStart,
+    Responded, Response, ResponsePhase, SendOutcome, SendTicket, ThreadRefusal, HELD_MAX_AGE_MS,
+    HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
 };
 use crate::mcp_server::{RespondArgs, RespondError};
 use crate::model::{
@@ -841,9 +842,10 @@ impl Server {
             terminal,
             reply_to,
             key: named,
+            worktree,
         } = message;
         let key = (SpaceId(space), panel);
-        let taken = self.take_request(conn, &key, &text, terminal, reply_to, named);
+        let taken = self.take_request(conn, &key, &text, terminal, (reply_to, named), worktree);
         self.answer_thread_call(conn, request, key, taken);
     }
 
@@ -882,8 +884,8 @@ impl Server {
         key: &ThreadKey,
         text: &str,
         terminal: Option<TermId>,
-        reply_to: Option<u64>,
-        named: Option<String>,
+        (reply_to, named): (Option<u64>, Option<String>),
+        worktree: Option<String>,
     ) -> Result<Taken, Refusal> {
         self.check_watched(conn, &key.0)?;
         check_panel_id(key)?;
@@ -900,6 +902,7 @@ impl Server {
             let differs = sent_differs(&self.thread_or_new(key), id, text, None);
             return Ok(Taken::sent(id, differs));
         }
+        self.check_worktree(key, worktree.as_deref())?;
         let agent = terminal
             .clone()
             .map(|terminal| self.thread_agent(&key.0, terminal))
@@ -913,7 +916,8 @@ impl Server {
             }
             None => {
                 let id = self.driver.core_mut().take_id();
-                add_request(&mut thread, id, text, agent, named, now).map_err(refused)?;
+                add_request_in(&mut thread, id, text, agent, named, worktree, now)
+                    .map_err(refused)?;
                 Some(id)
             }
         };
@@ -923,6 +927,21 @@ impl Server {
         }
         self.keep_thread(thread);
         Ok(Taken { id, differs: false })
+    }
+
+    /// An agent is told to work in `worktree` only once git let the panel read it: `panel.json`,
+    /// or another client, can name any folder.
+    fn check_worktree(&self, key: &ThreadKey, worktree: Option<&str>) -> Result<(), Refusal> {
+        let read = |path| self.scheduler.read_worktree(&key.0, &key.1, path);
+        match worktree {
+            Some(path) if !read(path) => Err((
+                ErrorCode::InvalidRequest,
+                "This panel hasn't read the changes of this worktree, so no agent is told to work \
+                 in it. Wait until they show, or choose another worktree."
+                    .to_owned(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn take_draft(
@@ -950,12 +969,14 @@ impl Server {
             (None, Some(anchor)) => {
                 let anchor = model_anchor(*anchor);
                 let named = client_key(named)?;
-                match keyed(&thread, &named) {
-                    Some(Keyed::Sent(id)) => {
-                        let differs = sent_differs(&thread, id, text, Some(&anchor));
-                        return Ok(Taken::sent(id, differs));
-                    }
-                    Some(Keyed::Draft(id)) => {
+                let known = keyed(&thread, &named);
+                if let Some(Keyed::Sent(id)) = known {
+                    let differs = sent_differs(&thread, id, text, Some(&anchor));
+                    return Ok(Taken::sent(id, differs));
+                }
+                self.check_worktree(key, anchor_worktree(&anchor))?;
+                match known.and_then(Keyed::draft) {
+                    Some(id) => {
                         rewrite_draft(&mut thread, id, text, Some(anchor), now).map_err(refused)?;
                         id
                     }
@@ -1329,6 +1350,7 @@ fn wire_item_text(of: &ItemText) -> wire::ItemText {
         subject: wire::Subject {
             id: of.subject.id.clone(),
             label: of.subject.label.clone(),
+            worktree: of.subject.worktree.clone(),
         },
         part: match of.part {
             TextPart::Description => wire::TextPart::Description,
@@ -1364,6 +1386,7 @@ fn wire_diff(diff: &DiffAnchor) -> wire::DiffAnchor {
         subject: diff.subject.as_ref().map(|subject| wire::Subject {
             id: subject.id.clone(),
             label: subject.label.clone(),
+            worktree: subject.worktree.clone(),
         }),
         lost: diff.lost,
         about: diff.about.as_ref().map(|about| wire::AboutThread {
@@ -1434,6 +1457,7 @@ fn model_item_text(of: wire::ItemText) -> ItemText {
         subject: Subject {
             id: of.subject.id,
             label: of.subject.label,
+            worktree: of.subject.worktree,
         },
         part: match of.part {
             wire::TextPart::Description => TextPart::Description,
@@ -1469,6 +1493,7 @@ fn model_diff(diff: wire::DiffAnchor) -> DiffAnchor {
         subject: diff.subject.map(|subject| Subject {
             id: subject.id,
             label: subject.label,
+            worktree: subject.worktree,
         }),
         lost: diff.lost,
         about: diff.about.map(|about| AboutThread {

@@ -20,6 +20,8 @@ import type {
   PanelsEvent,
   FileBase,
   SnippetResult,
+  WorktreeCount,
+  WorktreeList,
   ProjectFiles,
   RenderReport,
   ScalarValue,
@@ -279,6 +281,12 @@ export interface PanelPort {
   listFiles(hostId: HostId, space: string): Promise<ProjectFiles>;
   /** The lines the permalink `url` in a Markdown panel names. */
   fetchSnippet(hostId: HostId, space: string, panel: string, url: string): Promise<SnippetResult>;
+  /** The worktrees of the repository the space is in; rejects with PanelRequestError, whose message is a sentence for the user. */
+  listWorktrees(hostId: HostId, space: string): Promise<WorktreeList>;
+  /** When the worktree at `path` last changed and, with `files`, how many files differ there. A host counts one at a time for a panel, so another call, or one with null, answers this one with `stopped`. */
+  countWorktree(hostId: HostId, space: string, panel: string, path: string | null, files: boolean): Promise<WorktreeCount>;
+  /** Makes a Local changes panel show the worktree at `path`, or the space's folder for null; rejects with PanelRequestError. */
+  chooseWorktree(hostId: HostId, space: string, panel: string, path: string | null): Promise<void>;
   /** What the file panel's file is at the commit its space compares with, its text whole; `same` when that is still the blob `known`. A host is asked for one at a time. Abort stops waiting and asks for no more parts; rejects with PanelRequestError. */
   fetchFileBase(
     hostId: HostId,

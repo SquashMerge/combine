@@ -1,17 +1,18 @@
 //! The git jobs of local changes panels: the checks of the watched folders and the reads the
 //! scheduler orders, and between them the looks at single files that clients ask for. Pure: the
-//! caller runs git, cancels it, and passes the time in.
+//! caller runs git, cancels it, and passes the time in. The counts of the worktree menu run
+//! while nothing else is waiting.
 //!
 //! One job runs at a time, and it holds its place until the caller says its git has ended,
 //! cancelled or not. What a panel shows changes only when a read of it ends, so a change seen by
 //! a check stays unseen, and is found again, until a read has shown it. Panels of one space with
-//! one base share their checks, spaces take turns, and a read that keeps failing on an untouched
+//! one worktree and one base share their checks, spaces take turns, and a read that keeps failing on an untouched
 //! folder is asked for less and less often.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use super::scheduler::RunTicket;
-use crate::model::{BaseName, ChangesError, Fingerprint, Millis, SpaceId};
+use crate::model::{ChangesError, ChangesTarget, Fingerprint, Millis, SpaceId};
 
 /// The wait after a job that took under [`QUICK_MS`].
 const PAUSE_MS: u64 = 2_000;
@@ -34,21 +35,20 @@ pub struct ChangesKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Folder {
     space: SpaceId,
-    base: Option<String>,
+    target: ChangesTarget,
 }
 
 impl Folder {
-    fn new(space: &SpaceId, base: Option<&BaseName>) -> Folder {
+    fn new(space: &SpaceId, target: &ChangesTarget) -> Folder {
         Folder {
             space: space.clone(),
-            base: base.map(|base| base.as_str().to_owned()),
+            target: target.clone(),
         }
     }
 }
 
 #[derive(Debug)]
 struct Watch {
-    base: Option<BaseName>,
     due: Millis,
     /// Why the last check failed.
     failure: Option<ChangesError>,
@@ -72,6 +72,21 @@ pub struct JobTicket(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BaseTicket(pub u64);
 
+/// Names a client's request for the number of files that differ in a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CountTicket(pub u64);
+
+/// What becomes of an ended count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountFate {
+    /// Its number answers the request.
+    Answer(CountTicket),
+    /// Other work took its place: it is made again.
+    Again,
+    /// Nobody waits for it, or it isn't the running job.
+    Drop,
+}
+
 /// What the caller does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeJob {
@@ -79,12 +94,17 @@ pub enum ChangeJob {
     Check {
         ticket: JobTicket,
         space: SpaceId,
-        base: Option<BaseName>,
+        target: ChangesTarget,
     },
     /// Read for the ordered run and answer with [`ChangeJobs::finished`].
     Read { ticket: JobTicket, run: RunTicket },
     /// Look at one file and answer with [`ChangeJobs::base_finished`].
     Base { ticket: JobTicket, base: BaseTicket },
+    /// Count the files of one worktree and answer with [`ChangeJobs::count_finished`].
+    Count {
+        ticket: JobTicket,
+        count: CountTicket,
+    },
     /// An ordered read that is not to start.
     Abandon { run: RunTicket, fate: ReadFate },
 }
@@ -121,7 +141,7 @@ pub enum Ended {
 
 #[derive(Debug)]
 struct Panel {
-    base: Option<BaseName>,
+    target: ChangesTarget,
     watched: bool,
     /// What the last read that ended for it came to.
     shown: Option<Result<Fingerprint, ChangesError>>,
@@ -135,7 +155,7 @@ struct Panel {
 struct Read {
     run: RunTicket,
     key: ChangesKey,
-    base: Option<BaseName>,
+    target: ChangesTarget,
     /// The user or an agent waits for it; no check asked for it.
     asked: bool,
     /// A client has watched the panel since the read was ordered. An agent's read with no
@@ -149,6 +169,14 @@ enum Work {
     Check(Folder),
     Read(Read),
     Base(BaseTicket),
+    Count(Waiting),
+}
+
+/// A count, and how many times it was stopped for something else.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    count: CountTicket,
+    put_off: u32,
 }
 
 #[derive(Debug)]
@@ -169,6 +197,9 @@ pub struct ChangeJobs {
     reads: VecDeque<Read>,
     /// The looks at single files that wait, in the order they were asked for.
     bases: VecDeque<BaseTicket>,
+    /// The counts that wait. One starts only while nothing else is waiting, and makes way for what
+    /// comes: they are for a menu, and the rest is for what a panel shows.
+    counts: VecDeque<Waiting>,
     /// The last job was one of `bases`.
     base_last: bool,
     running: Option<Running>,
@@ -244,24 +275,26 @@ impl Panel {
 }
 
 impl ChangeJobs {
-    /// Every panel that can be read, with its base and whether a client watches it. What is left
+    /// Every panel that can be read, with what it compares and whether a client watches it. What is left
     /// out is forgotten.
     pub fn panels(
         &mut self,
-        panels: impl IntoIterator<Item = (ChangesKey, Option<BaseName>, bool)>,
+        panels: impl IntoIterator<Item = (ChangesKey, ChangesTarget, bool)>,
         now: Millis,
     ) {
         let mut kept = BTreeMap::new();
         let mut folders = BTreeMap::new();
-        for (key, base, watched) in panels {
-            let prior = self.panels.remove(&key).filter(|prior| prior.base == base);
+        for (key, target, watched) in panels {
+            let prior = self
+                .panels
+                .remove(&key)
+                .filter(|prior| prior.target == target);
             let arrived = watched && !prior.as_ref().is_some_and(|prior| prior.watched);
             if watched {
-                let folder = Folder::new(&key.space, base.as_ref());
+                let folder = Folder::new(&key.space, &target);
                 let prior_watch = self.folders.get(&folder);
                 let due = prior_watch.map_or(now, |watch| watch.due);
                 let watch = folders.entry(folder).or_insert_with(|| Watch {
-                    base: base.clone(),
                     due,
                     failure: prior_watch.and_then(|watch| watch.failure.clone()),
                     put_off: prior_watch.map_or(0, |watch| watch.put_off),
@@ -271,7 +304,7 @@ impl ChangeJobs {
                 }
             }
             let mut panel = prior.unwrap_or(Panel {
-                base,
+                target,
                 watched,
                 shown: None,
                 found: None,
@@ -302,7 +335,7 @@ impl ChangeJobs {
                     read.watched |= now;
                     read.unwanted(now).is_some()
                 }
-                Work::Base(_) => false,
+                Work::Base(_) | Work::Count(_) => false,
             };
         }
     }
@@ -314,18 +347,19 @@ impl ChangeJobs {
         &mut self,
         run: RunTicket,
         key: ChangesKey,
-        base: Option<BaseName>,
+        target: ChangesTarget,
         asked: bool,
     ) {
         let watched = self.watched(&key);
         self.reads.push_back(Read {
             run,
             key,
-            base,
+            target,
             asked,
             watched,
             withdrawn: false,
         });
+        self.put_off_count(false);
         if asked
             || self
                 .running
@@ -358,7 +392,7 @@ impl ChangeJobs {
         }
     }
 
-    /// Nobody waits for `run` as it was ordered: its panel closed or moved to another base, a
+    /// Nobody waits for `run` as it was ordered: its panel closed or moved to another worktree or base, a
     /// newer run overtook it, or its space's files are being read again.
     pub fn withdraw(&mut self, run: RunTicket) {
         for read in &mut self.reads {
@@ -378,6 +412,53 @@ impl ChangeJobs {
     /// goes ahead of what else is waiting, but never twice in a row.
     pub fn order_base(&mut self, base: BaseTicket) {
         self.bases.push_back(base);
+        self.put_off_count(true);
+    }
+
+    /// A client asks how many files differ in a worktree.
+    pub fn order_count(&mut self, count: CountTicket) {
+        self.counts.push_back(Waiting { count, put_off: 0 });
+    }
+
+    /// Nobody waits for `count` any more.
+    pub fn withdraw_count(&mut self, count: CountTicket) {
+        self.counts.retain(|waiting| waiting.count != count);
+        if let Some(running) = &mut self.running {
+            running.cancelled |=
+                matches!(running.work, Work::Count(looked) if looked.count == count);
+        }
+    }
+
+    /// Stops a running count, which then waits behind the others, so that a slow one holds up
+    /// none. For a look, one put off too often is left to end: menus ask for their lists at a
+    /// steady pace.
+    fn put_off_count(&mut self, for_look: bool) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if let Work::Count(Waiting { count, put_off }) = running.work {
+            if !running.cancelled && !(for_look && put_off >= PUT_OFF_MAX) {
+                running.cancelled = true;
+                let put_off = put_off.saturating_add(1);
+                self.counts.push_back(Waiting { count, put_off });
+            }
+        }
+    }
+
+    /// The git of the count `ticket` has ended.
+    pub fn count_finished(&mut self, ticket: JobTicket) -> CountFate {
+        let ended = self
+            .running
+            .take_if(|running| running.ticket == ticket && matches!(running.work, Work::Count(_)));
+        match ended.map(|running| (running.work, running.cancelled)) {
+            Some((Work::Count(Waiting { count, .. }), false)) => CountFate::Answer(count),
+            Some((Work::Count(Waiting { count, .. }), true))
+                if self.counts.iter().any(|waiting| waiting.count == count) =>
+            {
+                CountFate::Again
+            }
+            _ => CountFate::Drop,
+        }
     }
 
     /// Nobody waits for `base` any more.
@@ -406,7 +487,7 @@ impl ChangeJobs {
             .iter()
             .filter_map(|running| match &running.work {
                 Work::Read(read) => Some(read),
-                Work::Check(_) | Work::Base(_) => None,
+                Work::Check(_) | Work::Base(_) | Work::Count(_) => None,
             });
         running.chain(&self.reads).map(|read| read.run)
     }
@@ -467,6 +548,22 @@ impl ChangeJobs {
                 return Some(ChangeJob::Base { ticket, base });
             }
         }
+        if !others_wait {
+            // Nothing waits but counts, if they do.
+            let waiting = self.counts.pop_front()?;
+            self.next_ticket += 1;
+            let ticket = JobTicket(self.next_ticket);
+            self.running = Some(Running {
+                ticket,
+                work: Work::Count(waiting),
+                started: now,
+                cancelled: false,
+                in_turn: false,
+            });
+            self.base_last = false;
+            let count = waiting.count;
+            return Some(ChangeJob::Count { ticket, count });
+        }
         let owed = self.read_last.take();
         let turn = self.reads.front().and_then(|read| {
             let asked = self.asked_behind || read.asked;
@@ -490,7 +587,7 @@ impl ChangeJobs {
                 let job = ChangeJob::Check {
                     ticket,
                     space: folder.space.clone(),
-                    base: self.folders.get(&folder)?.base.clone(),
+                    target: folder.target.clone(),
                 };
                 (Work::Check(folder), job)
             }
@@ -533,7 +630,7 @@ impl ChangeJobs {
                 .saturating_add(pause(now.0.saturating_sub(running.started.0))),
         );
         match running.work {
-            Work::Base(_) => Ended::Stale,
+            Work::Base(_) | Work::Count(_) => Ended::Stale,
             Work::Check(folder) => {
                 let mut stale = Vec::new();
                 let mut news = false;
@@ -547,7 +644,7 @@ impl ChangeJobs {
                     }
                     for (key, panel) in &mut self.panels {
                         if panel.watched
-                            && Folder::new(&key.space, panel.base.as_ref()) == folder
+                            && Folder::new(&key.space, &panel.target) == folder
                             && panel.stale(&result, now)
                         {
                             stale.push(key.clone());
@@ -566,7 +663,7 @@ impl ChangeJobs {
                 };
                 if let Some(watch) = self
                     .folders
-                    .get_mut(&Folder::new(&read.key.space, read.base.as_ref()))
+                    .get_mut(&Folder::new(&read.key.space, &read.target))
                 {
                     watch.due = next;
                     watch.put_off = 0;
@@ -574,7 +671,7 @@ impl ChangeJobs {
                 let panel = self
                     .panels
                     .get_mut(&read.key)
-                    .filter(|panel| panel.base == read.base);
+                    .filter(|panel| panel.target == read.target);
                 let news = panel
                     .filter(|_| fate == ReadFate::Publish)
                     .is_some_and(|panel| panel.show(result, now));
@@ -595,7 +692,7 @@ impl ChangeJobs {
         };
         panel.shown = None;
         panel.retry = None;
-        let folder = Folder::new(&key.space, panel.base.as_ref());
+        let folder = Folder::new(&key.space, &panel.target);
         if let Some(watch) = self.folders.get_mut(&folder) {
             watch.due = now;
         }
@@ -611,7 +708,7 @@ impl ChangeJobs {
         if self.running.is_some() {
             return None;
         }
-        if !self.reads.is_empty() || !self.bases.is_empty() {
+        if !self.reads.is_empty() || !self.bases.is_empty() || !self.counts.is_empty() {
             return Some(Millis(0));
         }
         self.folders.values().map(|watch| watch.due).min()

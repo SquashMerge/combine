@@ -5,7 +5,8 @@ use combine_protocol::{
     DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest,
     FileBase, Files, Kind, PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated,
     PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
-    RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved, Snippet,
+    RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved, Snippet, WorktreeChosen,
+    WorktreeCount, Worktrees,
 };
 use serde::Serialize;
 
@@ -166,6 +167,12 @@ pub enum PanelReply {
     FileBase(FileBase),
     /// The daemon said what the lines a permalink names are.
     Snippet(Snippet),
+    /// The daemon listed the worktrees of a space's repository.
+    Worktrees(Worktrees),
+    /// The daemon counted the files that differ in one.
+    WorktreeCount(WorktreeCount),
+    /// The daemon said what became of the choice of one.
+    WorktreeChosen(WorktreeChosen),
     /// The daemon saved a space setting.
     SettingSaved(SettingSaved),
     /// The daemon stored a panel request or an action on a thread.

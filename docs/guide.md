@@ -141,15 +141,19 @@ To follow single events, tick **Specific topics…** and type their names with a
 
 Open a tile's `+` → **Plugin** → **Built-in → Local changes** to see what has changed in the project's files: committed on this branch or not, staged or not, new files included. Files that git ignores aren't shown. The panel follows the folder while you look at it, usually within a few seconds and less often in a large repository. **Refresh** reads it at once. Your place, your folds and your **Viewed** marks stay, but a file that changes loses its mark.
 
-The line at the top says what the files are compared with. Press it to choose:
+The line at the top starts with the folder shown: **Space's folder**, or the branch of another worktree. Agents often work in worktrees of their own. Press it to see all worktrees of the repository, wherever they are, with their folder, the agents and terminals in each, when each last changed and how many files differ. The last changed is on top: the menu looks for the newest edits while it is open, and moves the rows until you point at them or type. Type part of a branch, a folder or an agent's name to find one. Those without changes are dimmed.
+
+The choice is this panel's own, so two Local changes panels can show two worktrees, and the tab says which. An agent can also open one of its own worktree: ask it to. Comments, **Viewed** marks and folds stay with the worktree they were made in, and what you ask an agent there names that folder. If a worktree is removed, the panel says so and keeps your choice until you make another. In a space that is a subfolder of the repository, you see the same subfolder of the other worktree.
+
+Next to it the line says what the files are compared with. Press it to choose:
 
 - **Where the branch began (automatic):** the commit where your branch left the default branch. Combine never fetches, so `origin/main` is as old as your last fetch.
 - **Last commit (uncommitted changes only)**
 - **Another branch or commit…:** type a branch, a tag or a commit. The files are compared with the commit where your branch left it.
 
-The choice is the space setting `git.base`, so every Local changes panel of the space follows it. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters.
+The choice is the space setting `git.base`, so every Local changes panel of the space follows it, whichever worktree it shows. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters.
 
-**Reviews** in that line puts the review comments on your branch's open pull request on the files here. Press it, and approve it the first time; the menu on it turns it off again. A comment sits under the lines it was written on if they are here exactly once, together with the lines just above them and near the same place; otherwise it is at the top of its file, with its code, as **Not in these changes**. With a base you chose yourself, none of those lines may be one the changes add or remove. In a folder below the top of the repository, comments on other folders are counted in the line and not shown. **Address this** works as on a pull request's diff. The panel type behind it, GitHub's **Branch reviews**, can also be opened on its own. The choice is the space setting `git.reviews`.
+**Reviews** in that line puts the review comments on your branch's open pull request on the files here. Press it, and approve it the first time; the menu on it turns it off again. A comment sits under the lines it was written on if they are here exactly once, together with the lines just above them and near the same place; otherwise it is at the top of its file, with its code, as **Not in these changes**. With a base you chose yourself, none of those lines may be one the changes add or remove. In a folder below the top of the repository, comments on other folders are counted in the line and not shown. **Address this** works as on a pull request's diff. The panel type behind it, GitHub's **Branch reviews**, can also be opened on its own. The choice is the space setting `git.reviews`. Reviews are for the space's folder only, not for another worktree.
 
 *Local changes come with the release after 0.1.0.*
 

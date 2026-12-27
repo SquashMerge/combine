@@ -187,6 +187,9 @@ impl Server {
         if self.local.snippets.contains_key(&base) {
             return self.look_at_snippet(ticket, base, now);
         }
+        if self.local.worktrees.contains_key(&base) {
+            return self.look_at_worktrees(ticket, base, now);
+        }
         let call = self.local.bases.get(&base);
         let asked = call.and_then(|call| Some((call, self.base_target(call).ok()?)));
         let Some((call, target)) = asked else {

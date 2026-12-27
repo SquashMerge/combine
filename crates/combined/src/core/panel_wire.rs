@@ -21,7 +21,9 @@ use crate::core::params::ParamLevel;
 use crate::core::plugin_listing::{
     ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
-use crate::core::plugins::{events_param_schema, CHANGES_REFERENCE, EVENTS_REFERENCE};
+use crate::core::plugins::{
+    chosen_worktree, events_param_schema, CHANGES_REFERENCE, EVENTS_REFERENCE,
+};
 use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
@@ -70,6 +72,18 @@ fn summary(
     announcement: Option<&PanelAnnouncement>,
     settings: Option<&HostSettings>,
 ) -> PanelSummary {
+    let mut summary = summary_of(view, announcement, settings);
+    if let Some(plugin) = &mut summary.plugin {
+        plugin.worktree = shown_worktree(&view.file.body, announcement);
+    }
+    summary
+}
+
+fn summary_of(
+    view: &PanelView,
+    announcement: Option<&PanelAnnouncement>,
+    settings: Option<&HostSettings>,
+) -> PanelSummary {
     let (state, error, plugin) = match &view.file.body {
         PanelBody::Static(_) | PanelBody::File(_) => (view.state, failed_error(view), None),
         PanelBody::Plugin(file) => match announcement {
@@ -96,6 +110,7 @@ fn summary(
                     selection_empty: false,
                     failed_generation: None,
                     source_approval: None,
+                    worktree: None,
                 }),
             ),
         },
@@ -151,7 +166,23 @@ fn plugin_panel(announced: &PanelAnnouncement, settings: Option<&HostSettings>) 
             .filter(|_| announced.state == PanelState::Failed)
             .and_then(|settings| announced.sources.as_ref()?.to_review(settings))
             .map(Box::new),
+        worktree: None,
     }
+}
+
+/// The worktree a local changes panel was made to show: the path git lists once it was read, and
+/// before that the name `panel.json` gives. `None` for the one the space's folder is in.
+fn shown_worktree(body: &PanelBody, announced: Option<&PanelAnnouncement>) -> Option<Box<str>> {
+    let PanelBody::Plugin(file) = body else {
+        return None;
+    };
+    let name = chosen_worktree(file)?;
+    let known = announced.and_then(|announced| announced.worktree.as_ref());
+    let listed = match known.filter(|(known, _)| *known == name) {
+        Some((_, listed)) => listed.clone(),
+        None => Some(name),
+    };
+    listed.map(String::into_boxed_str)
 }
 
 impl PanelAnnouncement {
@@ -212,6 +243,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
                 conflicts: changes.head.conflicts,
                 new_files_left_out: changes.new_files_left_out,
                 prefix: changes.head.prefix.clone(),
+                worktree: changes.head.worktree.clone(),
             })
         }),
         later_pages: result.later_pages.clone(),
@@ -219,6 +251,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
             Box::new(combine_protocol::Subject {
                 id: subject.id.clone(),
                 label: subject.label.clone(),
+                worktree: subject.worktree.clone(),
             })
         }),
     }

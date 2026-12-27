@@ -1,10 +1,11 @@
 import { type DecimalU64, type HostId, ModelError, asRecord, parseDecimalU64 } from './ids';
 import { noteRecordBytes } from './logRetention';
-import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
+import { type JsonObject, type RecordsDescriptor, type RecordsResult, displayCell, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
-import type { MarkedText } from './markedText';
+import { type MarkedText, plainText } from './markedText';
 import { type DiffSubject, type PanelThread, parseDiffSubject, parsePanelThread } from './panelThreads';
 import { type PluginTarget, parsePluginTarget } from './pluginManagement';
+import { folderName } from './space';
 import type { SkippedPanel } from './spawn';
 
 export type PanelState =
@@ -54,6 +55,37 @@ export type SnippetResult =
   /** `message` is a sentence for the user. */
   /** `target` is the plugin whose sources the user has yet to approve. */
   | { type: 'problem'; code: string; message: string; target?: PluginTarget };
+
+/** A worktree of the repository a space is in. */
+export interface Worktree {
+  /** What a choice of it sends back. */
+  path: string;
+  /** Null when none is checked out. */
+  branch: string | null;
+  /** Null before the first commit. */
+  commit: string | null;
+  /** When it last changed as far as the host knows; null when it knows nothing. */
+  changedMs: number | null;
+  locked: boolean;
+  /** The one the space's folder is in. */
+  own: boolean;
+}
+
+/** The space's own first, then the newest first; `leftOut` weren't sent for their number. */
+export interface WorktreeList {
+  worktrees: Worktree[];
+  leftOut: number;
+}
+
+/** `message` is a sentence for the user. */
+interface WorktreeProblem { type: 'problem'; code: string; message: string }
+type WorktreesResult = ({ type: 'list' } & WorktreeList) | WorktreeProblem;
+/** `stopped`: another count, or none, was asked for since. */
+export type WorktreeCount =
+  /** `files` is null when only the time was asked for. */
+  | { type: 'count'; files: number | null; changedMs: number | null }
+  | { type: 'stopped' }
+  | WorktreeProblem;
 
 /** A project's Markdown files, by path in the project; `truncated` when a bound left files out, or may have. */
 export interface ProjectFiles {
@@ -118,6 +150,8 @@ export interface ResultChanges {
   newFilesLeftOut: number;
   /** The space's folder inside the repository, ending in `/`; absent at its top. */
   prefix?: string;
+  /** The worktree it was read in; absent for the space's own folder. */
+  worktree?: string;
 }
 
 /** The most later pages the daemon announces for a result. */
@@ -139,6 +173,8 @@ export interface PluginPanel {
   failedGeneration?: DecimalU64;
   /** The plugin with a source not approved on the host, while the panel has failed. */
   sourceApproval?: PluginTarget;
+  /** The worktree a Local changes panel was made to show; absent for the space's folder. */
+  worktree?: string;
 }
 
 /** The currently resolved fill, which need not have produced the last good result. */
@@ -344,6 +380,9 @@ export type PanelsChanged =
   | ({ kind: 'files'; hostId: string; request: DecimalU64; space: string } & ProjectFiles)
   | ({ kind: 'file_base'; hostId: string; request: DecimalU64 } & FileBasePart)
   | { kind: 'snippet'; hostId: string; request: DecimalU64; result: SnippetResult }
+  | { kind: 'worktrees'; hostId: string; request: DecimalU64; result: WorktreesResult }
+  | { kind: 'worktree_count'; hostId: string; request: DecimalU64; result: WorktreeCount }
+  | { kind: 'worktree_chosen'; hostId: string; request: DecimalU64; result: { type: 'chosen' } | WorktreeProblem }
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | {
@@ -855,6 +894,7 @@ function parseChanges(value: unknown, what: string): ResultChanges {
     conflicts: count(r['conflicts'], `${what}.conflicts`),
     newFilesLeftOut: count(r['newFilesLeftOut'], `${what}.newFilesLeftOut`),
     ...(r['prefix'] === undefined ? {} : { prefix: str(r['prefix'], `${what}.prefix`) }),
+    ...(r['worktree'] === undefined ? {} : { worktree: str(r['worktree'], `${what}.worktree`) }),
   };
 }
 
@@ -925,6 +965,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
     selectionEmpty,
     ...(failedGeneration === undefined ? {} : { failedGeneration: parseDecimalU64(failedGeneration) }),
     ...(sourceApproval === undefined ? {} : { sourceApproval: parsePluginTarget(sourceApproval) }),
+    ...(r['worktree'] === undefined ? {} : { worktree: str(r['worktree'], `${what}.worktree`) }),
   };
 }
 
@@ -1330,6 +1371,12 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         request: parseDecimalU64(r['request']),
         result: parseSnippetResult(r['result']),
       };
+    case 'worktrees':
+      return { kind: 'worktrees', hostId, request: parseDecimalU64(r['request']), result: parseWorktrees(r['result']) };
+    case 'worktree_count':
+      return { kind: 'worktree_count', hostId, request: parseDecimalU64(r['request']), result: parseWorktreeCount(r['result']) };
+    case 'worktree_chosen':
+      return { kind: 'worktree_chosen', hostId, request: parseDecimalU64(r['request']), result: parseWorktreeChosen(r['result']) };
     case 'setting_saved':
       return {
         kind: 'setting_saved',
@@ -1410,7 +1457,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "snippet", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "snippet", "worktrees", "worktree_count", "worktree_chosen", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
   }
 }
 
@@ -1418,6 +1465,50 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
 function partOffset(value: unknown, at: string): number {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
   throw new Error(`${at}: expected a byte offset`);
+}
+
+const WORKTREE_AT = 'panels event.result';
+
+const worktreeProblem = (r: Record<string, unknown>): WorktreeProblem => {
+  if (r['type'] !== 'problem') throw new ModelError(`${WORKTREE_AT}.type is not known`);
+  return { type: 'problem', code: str(r['code'], `${WORKTREE_AT}.code`), message: str(r['message'], `${WORKTREE_AT}.message`) };
+};
+
+function parseWorktrees(value: unknown): WorktreesResult {
+  const r = asRecord(value, WORKTREE_AT);
+  if (r['type'] !== 'list') return worktreeProblem(r);
+  return {
+    type: 'list',
+    worktrees: array(r['worktrees'], `${WORKTREE_AT}.worktrees`).map((each, i): Worktree => {
+      const what = `${WORKTREE_AT}.worktrees[${String(i)}]`;
+      const worktree = asRecord(each, what);
+      return {
+        path: str(worktree['path'], `${what}.path`),
+        branch: nullableStr(worktree['branch'], `${what}.branch`),
+        commit: nullableStr(worktree['commit'], `${what}.commit`),
+        changedMs: worktree['changedMs'] === null ? null : count(worktree['changedMs'], `${what}.changedMs`),
+        locked: omittedFalse(worktree['locked'], `${what}.locked`),
+        own: omittedFalse(worktree['own'], `${what}.own`),
+      };
+    }),
+    leftOut: count(r['leftOut'], `${WORKTREE_AT}.leftOut`),
+  };
+}
+
+function parseWorktreeCount(value: unknown): WorktreeCount {
+  const r = asRecord(value, WORKTREE_AT);
+  if (r['type'] === 'stopped') return { type: 'stopped' };
+  if (r['type'] !== 'count') return worktreeProblem(r);
+  return {
+    type: 'count',
+    files: r['files'] === null ? null : count(r['files'], `${WORKTREE_AT}.files`),
+    changedMs: r['changedMs'] === null ? null : count(r['changedMs'], `${WORKTREE_AT}.changedMs`),
+  };
+}
+
+function parseWorktreeChosen(value: unknown): { type: 'chosen' } | WorktreeProblem {
+  const r = asRecord(value, WORKTREE_AT);
+  return r['type'] === 'chosen' ? { type: 'chosen' } : worktreeProblem(r);
 }
 
 function parseSnippetResult(value: unknown): SnippetResult {
@@ -1498,17 +1589,34 @@ export function closedPanelLabel(list: PanelList | null, id: string): string {
   return list?.closedPanels.find((panel) => panel.id === id)?.title ?? id;
 }
 
-/** The listed panel's title, or the ID when it has none or is not listed. */
+/**
+ * What to call the worktree a Local changes panel shows, or null for the space's own folder: its
+ * branch as the newest result has it, else its folder's name.
+ */
+export function worktreeName(plugin: PluginPanel | null | undefined): string | null {
+  if (plugin?.worktree === undefined) return null;
+  const changes = plugin.announcement?.changes;
+  const branch = changes !== undefined && changes.worktree === plugin.worktree ? changes.branch : null;
+  return displayCell(branch ?? folderName(plugin.worktree));
+}
+
+/** The panel's title, or its ID as code when it has none. The worktree it shows follows. */
+export function panelLabelMarked({ id, title, plugin }: PanelSummary): MarkedText {
+  const worktree = worktreeName(plugin);
+  if (worktree === null) return title ?? [{ code: id }];
+  return [title ?? { code: id }, ` · ${worktree}`];
+}
+
+/** The listed panel's title, or the ID when it has none or is not listed. The worktree it shows follows. */
 export function tabLabel(list: PanelList | null, id: string): string {
   const entry = panelEntry(list, id);
-  return entry.kind === 'listed' ? (entry.summary.title ?? id) : id;
+  return entry.kind === 'listed' ? plainText(panelLabelMarked(entry.summary)) : id;
 }
 
 /** `tabLabel`, with a bare panel ID marked as code. */
 export function tabLabelMarked(list: PanelList | null, id: string): MarkedText {
   const entry = panelEntry(list, id);
-  const title = entry.kind === 'listed' ? entry.summary.title : null;
-  return title ?? [{ code: id }];
+  return entry.kind === 'listed' ? panelLabelMarked(entry.summary) : [{ code: id }];
 }
 
 /**
@@ -1544,6 +1652,8 @@ export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
 /** Asking for a file at the base waits for the host's running git, then for its own, each up to 30 s. */
 export const FILE_BASE_TIMEOUT_MS = 90_000;
+/** A count makes way for every read and check of the host's. */
+export const WORKTREE_COUNT_TIMEOUT_MS = 180_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
 type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
@@ -1654,6 +1764,28 @@ export class PanelReplies {
     const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
     if (event.kind === 'snippet') return event.result;
     throw unexpectedReply();
+  }
+
+  /** Resolves with the answer to a `list_worktrees`. The host does one thing with git at a time. */
+  async waitWorktrees(hostId: HostId | string, request: DecimalU64): Promise<WorktreeList> {
+    const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
+    if (event.kind !== 'worktrees') throw unexpectedReply();
+    if (event.result.type === 'problem') throw new PanelRequestError(event.result.code, event.result.message);
+    return { worktrees: event.result.worktrees, leftOut: event.result.leftOut };
+  }
+
+  /** Resolves with the answer to a `count_worktree`, for which the host does everything else first. */
+  async waitWorktreeCount(hostId: HostId | string, request: DecimalU64): Promise<WorktreeCount> {
+    const event = await this.waitEvent(hostId, request, WORKTREE_COUNT_TIMEOUT_MS, WORKTREE_COUNT_TIMEOUT_MS);
+    if (event.kind === 'worktree_count') return event.result;
+    throw unexpectedReply();
+  }
+
+  /** Resolves when a `choose_worktree` is stored. */
+  async waitWorktreeChosen(hostId: HostId | string, request: DecimalU64): Promise<void> {
+    const event = await this.waitEvent(hostId, request, FILE_BASE_TIMEOUT_MS, FILE_BASE_TIMEOUT_MS);
+    if (event.kind !== 'worktree_chosen') throw unexpectedReply();
+    if (event.result.type === 'problem') throw new PanelRequestError(event.result.code, event.result.message);
   }
 
   /** Resolves when a `save_setting` request is answered; `approved` is false when the value was saved but its approval was not recorded. */

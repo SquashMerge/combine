@@ -15,11 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    AboutThread, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend,
-    ErrorCode, ItemText, NoteBlock, Only, OwnerPresence, PanelThread, PanelThreadAction,
-    PartAnchor, PartKind, PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId,
-    Said, SavePanelDraft, SendPanelRequest, Subject, TermId, TextPart, ThreadAction,
-    ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase, WatchTerminals,
+    AboutThread, Anchor, ChooseWorktree, ClientMessage, CreateAndPlace, CreateParams,
+    DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend, ErrorCode, ItemText, NoteBlock,
+    Only, OwnerPresence, PanelSummary, PanelThread, PanelThreadAction, PartAnchor, PartKind,
+    PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said, SavePanelDraft,
+    ScalarValue, SendPanelRequest, Subject, TermId, TextPart, ThreadAction, ThreadDelivery,
+    ThreadHold, ThreadMessage, ThreadPhase, WatchTerminals,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -32,12 +33,13 @@ use combined::model::{AgentState, AgentStatus, PanelBody, SpaceId, TermGroup, Th
 use combined::ports::{CursorRow, StoreError, ThreadStore, WallClock};
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    FakeConfig, FakeMonotonic, FakePrompt, FakeSendAnswer, HeldReceipts, MemoryFileStore,
-    WireClient, ANSWER_WAIT,
+    changed_file, FakeConfig, FakeLocalChanges, FakeMonotonic, FakePrompt, FakeSendAnswer,
+    HeldReceipts, MemoryFileStore, WireClient, ANSWER_WAIT,
 };
 use daemon_support::wait_until;
 use panel_support::{
-    markdown, named, scratch, watch_panels, PanelServer, PanelServerConfig, StallingStore,
+    markdown, named, rewatch_panels, scratch, watch_panels, PanelServer, PanelServerConfig,
+    StallingStore,
 };
 
 /// The agent `app` the tests use: accepted through `extra_verified_apps`.
@@ -86,6 +88,10 @@ fn rig() -> Rig {
 }
 
 fn rig_with(options: ServeOptions) -> Rig {
+    rig_over(options, None)
+}
+
+fn rig_over(options: ServeOptions, git: Option<Arc<FakeLocalChanges>>) -> Rig {
     let store = Arc::new(MemoryFileStore::new());
     let stall = Arc::new(StallingStore::new(Arc::clone(&store)));
     let unused = Arc::new(FakeMonotonic::new(1_000));
@@ -100,6 +106,7 @@ fn rig_with(options: ServeOptions) -> Rig {
             served: Some(stall.clone()),
             unused_clock: Some(unused.clone()),
             receipts: Some(receipts.clone()),
+            local_changes: git.map(|git| git as _),
             ..PanelServerConfig::default()
         },
         backend,
@@ -350,6 +357,28 @@ impl Window {
         terminal: Option<&TermId>,
         reply_to: Option<u64>,
     ) -> Result<Option<u64>, (ErrorCode, String)> {
+        self.send_in(panel, text, terminal, reply_to, None)
+    }
+
+    /// A new request about the changes of `worktree`.
+    fn send_about(
+        &mut self,
+        panel: &str,
+        text: &str,
+        terminal: Option<&TermId>,
+        worktree: Option<&str>,
+    ) -> Result<Option<u64>, (ErrorCode, String)> {
+        self.send_in(panel, text, terminal, None, worktree)
+    }
+
+    fn send_in(
+        &mut self,
+        panel: &str,
+        text: &str,
+        terminal: Option<&TermId>,
+        reply_to: Option<u64>,
+        worktree: Option<&str>,
+    ) -> Result<Option<u64>, (ErrorCode, String)> {
         self.requests += 1;
         let request = self.requests;
         self.client
@@ -361,6 +390,7 @@ impl Window {
                 terminal: terminal.cloned(),
                 reply_to,
                 key: reply_to.is_none().then(new_key),
+                worktree: worktree.map(str::to_owned),
             }));
         self.reply(request)
     }
@@ -428,6 +458,7 @@ impl Window {
                 terminal: None,
                 reply_to: None,
                 key: Some(key.to_owned()),
+                worktree: None,
             })
         };
         self.client.send(&message);
@@ -582,6 +613,132 @@ fn a_request_is_typed_and_pushed_to_every_watcher() {
     assert!(prompts[0].text.starts_with("[combine request]"));
     assert!(prompts[0].text.contains("\"Checks\" (ID \"checks\")"));
     line(&prompts[0], id, "why?");
+}
+
+/// Makes a local changes panel in the main tile that names `worktree`, and answers its ID.
+fn changes_panel(rig: &Rig, client: &mut WireClient, worktree: Option<&str>) -> String {
+    let request = RequestId(700);
+    let params = worktree.map(|path| ("worktree".to_owned(), ScalarValue::String(path.to_owned())));
+    client.send(&ClientMessage::CreateAndPlace(CreateAndPlace {
+        request,
+        space: rig.home.0.clone(),
+        plugin: "combine@1/changes".to_owned(),
+        params: CreateParams(params.into_iter().collect()),
+        title: None,
+        tile: Some("main".to_owned()),
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::PanelCreated(made) if made.request == request => break made.panel,
+            DaemonMessage::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// Waits until the panel's result is of `worktree`.
+fn reads(rig: &Rig, client: &mut WireClient, panel: &str, worktree: &str) {
+    let shown = |entry: &PanelSummary| {
+        let plugin = entry.plugin.as_ref()?;
+        plugin
+            .announcement
+            .as_ref()?
+            .changes
+            .as_ref()?
+            .worktree
+            .clone()
+    };
+    let deadline = Instant::now() + ANSWER_WAIT;
+    for request in 800.. {
+        let (_, panels) = rewatch_panels(client, &rig.home, request);
+        let entry = panels.panels.iter().find(|entry| entry.id == panel);
+        if entry.and_then(shown).as_deref() == Some(worktree) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{entry:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_request_and_a_comment_name_the_worktree_that_was_looked_at() {
+    let git = Arc::new(FakeLocalChanges::default());
+    let files = || vec![changed_file("a.rs", "@@ -0,0 +1 @@\n+a\n")];
+    git.worktree_at("/w/one", files());
+    git.worktree_at("/w/two", files());
+    let rig = rig_over(options(600_000), Some(git.clone()));
+    let mut client = WireClient::open(&rig.server.socket).0;
+    watch_panels(&mut client, &rig.home, 1);
+    let panel = changes_panel(&rig, &mut client, Some("/w/one"));
+    let mut window = rig.window();
+    let ask = |window: &mut Window, text: &str, worktree: Option<&str>| {
+        window.send_about(&panel, text, Some(&rig.term), worktree)
+    };
+    reads(&rig, &mut client, &panel, "/w/one");
+    let id = ask(&mut window, "why?", Some("/w/one")).unwrap().unwrap();
+    window.delivered(&panel, &[Sent]);
+    let within = |path: &str| {
+        format!("[about the git worktree \"{path}\": work in that folder, not in the space's]")
+    };
+    line(&rig.prompts()[0], id, &format!("{} why?", within("/w/one")));
+
+    // Another window's choice, which this one doesn't show yet.
+    client.send(&ClientMessage::ChooseWorktree(ChooseWorktree {
+        request: RequestId(701),
+        space: rig.home.0.clone(),
+        panel: panel.clone(),
+        path: Some("/w/two".to_owned()),
+    }));
+    reads(&rig, &mut client, &panel, "/w/two");
+    let id = ask(&mut window, "fix this", Some("/w/one"));
+    let id = id.unwrap().unwrap();
+    window.delivered(&panel, &[Sent, Sent]);
+    let asked = format!("{} fix this", within("/w/one"));
+    line(&rig.prompts()[1], id, &asked);
+    let id = ask(&mut window, "and here", None).unwrap().unwrap();
+    window.delivered(&panel, &[Sent, Sent, Sent]);
+    line(&rig.prompts()[2], id, "and here");
+
+    let about = |worktree: &str| {
+        let mut anchor = diff_anchor();
+        anchor.subject = Some(Subject {
+            id: "0123456789abcdef".to_owned(),
+            label: "local changes in one".to_owned(),
+            worktree: Some(worktree.to_owned()),
+        });
+        Some(Anchor::Diff(anchor))
+    };
+    let draft = window.save(&panel, None, about("/w/one"), "Rename it");
+    let draft = draft.unwrap().unwrap();
+    window.send_drafts(&panel, &[draft], Some(&rig.term));
+    window.delivered(&panel, &[Sent, Sent, Sent, Sent]);
+    let asked = format!("{} A comment on", within("/w/one"));
+    line(&rig.prompts()[3], draft, &asked);
+
+    // A folder the panel never read, whoever names it.
+    for refused in [
+        ask(&mut window, "and this", Some("/etc")),
+        window.save(&panel, None, about("/etc"), "And this"),
+        window.send_about(PANEL, "and this", Some(&rig.term), Some("/w/one")),
+    ] {
+        let (code, why) = refused.unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidRequest);
+        assert!(why.contains("hasn't read the changes of this worktree"));
+    }
+    rig.stays_at(4);
+}
+
+#[test]
+fn a_folder_only_panel_json_names_is_in_no_prompt() {
+    let git = Arc::new(FakeLocalChanges::default());
+    let rig = rig_over(options(600_000), Some(git));
+    let mut client = WireClient::open(&rig.server.socket).0;
+    watch_panels(&mut client, &rig.home, 1);
+    let panel = changes_panel(&rig, &mut client, Some("/etc"));
+    let mut window = rig.window();
+    let refused = window.send_about(&panel, "why?", Some(&rig.term), Some("/etc"));
+    assert_eq!(refused.unwrap_err().0, ErrorCode::InvalidRequest);
+    rig.stays_at(0);
 }
 
 #[test]
@@ -2136,6 +2293,7 @@ fn passage_of_text() -> PassageAnchor {
             subject: Subject {
                 id: "0123456789abcdef".to_owned(),
                 label: "acme/widgets#12".to_owned(),
+                worktree: None,
             },
             part: TextPart::Comment,
             id: Some("IC_1".to_owned()),

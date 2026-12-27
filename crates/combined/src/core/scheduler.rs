@@ -25,11 +25,12 @@ use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_kinds, list_plugins, ListedKind, SettingsView, SpaceListing};
 use super::plugins::{
-    changes_base_schema, changes_digest, changes_facts, changes_subject, chosen_install,
-    events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_built_in_reference, is_changes_reference, is_events_reference, kind_descriptor,
-    panel_descriptor, resolve, usable_install, Availability, EventDeclaration, EventIndex,
-    EventInstall, LockInput, PluginEventTopics, PluginFacts, Resolved, BASE_SETTING,
+    changes_base_schema, changes_digest, changes_facts, changes_param_schema, changes_subject,
+    changes_worktree, chosen_install, chosen_worktree, events_descriptor, events_facts,
+    events_param_schema, events_params_digest, is_built_in_reference, is_changes_reference,
+    is_events_reference, kind_descriptor, panel_descriptor, resolve, usable_install, Availability,
+    EventDeclaration, EventIndex, EventInstall, LockInput, PluginEventTopics, PluginFacts,
+    Resolved, BASE_SETTING,
 };
 use super::records::{
     paging_of, Descriptor, PagingMode, ResultPage, RunDescriptor, Schema, TABLE_RECORDS_MAX,
@@ -49,9 +50,9 @@ use super::trust::{
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, BaseName, ChangesHead, ContentHash, EventAncestor,
-    EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval, Millis, NotABase, Origin,
-    ParamSchema, PluginLock, PluginPanelFile, Provenance, RefreshAppendRefusal, RefreshPolicy,
+    parse_plugin_lock, parse_space_settings, BaseName, ChangesHead, ChangesTarget, ContentHash,
+    EventAncestor, EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval, Millis,
+    NotABase, Origin, PluginLock, PluginPanelFile, Provenance, RefreshAppendRefusal, RefreshPolicy,
     RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, SpaceSettings, Subject,
 };
 use crate::ports::{
@@ -471,7 +472,7 @@ pub struct ChangesOrder {
     pub ticket: RunTicket,
     pub space: SpaceId,
     pub panel: String,
-    pub base: Option<BaseName>,
+    pub target: ChangesTarget,
     /// The user or an agent waits for it: no check of the folder asked for it.
     pub asked: bool,
     /// Set for a later page of an earlier read.
@@ -741,6 +742,9 @@ pub struct PanelAnnouncement {
     /// The sources the panel's plugin declares, while nothing of the plugin's own stops the
     /// panel.
     pub(crate) sources: Option<PanelSources>,
+    /// The worktree a local changes panel's `panel.json` names, and the one git reads for that
+    /// name: `None` for the one the space's folder is in. Absent before the first read.
+    pub(crate) worktree: Option<(String, Option<String>)>,
 }
 
 /// Why a result can't be handed out.
@@ -928,8 +932,9 @@ enum LaunchKind {
         params_json: String,
         install: Arc<EventInstall>,
     },
-    /// The built-in local changes panel: the server asks git about the space's folder.
-    Changes { base: Option<BaseName> },
+    /// The built-in local changes panel: the server asks git about the space's folder, or the
+    /// same one of another worktree.
+    Changes(ChangesTarget),
     /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
     Projection {
         patterns: Arc<[String]>,
@@ -943,7 +948,7 @@ impl Launch {
     fn on_request(&self) -> bool {
         matches!(
             self.kind,
-            LaunchKind::Loader { .. } | LaunchKind::Changes { .. }
+            LaunchKind::Loader { .. } | LaunchKind::Changes(_)
         )
     }
 }
@@ -1134,9 +1139,38 @@ struct PanelSched {
     emit_bucket: Option<TokenBucket>,
     /// An Events panel's projection: wanted, or being made off the server loop.
     projection: ProjectionState,
+    /// The worktrees a local changes panel's results were read in, the last one last: the name
+    /// `panel.json` gave, and the path git lists for it, `None` for the space's own.
+    worktrees: Vec<(String, Option<String>)>,
 }
 
+/// The most worktrees a local changes panel is remembered to have read.
+const READ_WORKTREES_MAX: usize = 16;
+
 impl PanelSched {
+    /// The path git lists for the worktree `panel.json` calls `name`, once it was read.
+    fn worktree_named(&self, name: &str) -> Option<&Option<String>> {
+        let mut known = self.worktrees.iter();
+        known.find(|(known, _)| known == name).map(|(_, at)| at)
+    }
+
+    /// Notes the worktree the result `good` was read in.
+    fn note_worktree(&mut self, good: &LastGood) {
+        let launch = self.eval.as_ref().and_then(|eval| eval.launch.as_ref());
+        let name = match launch.map(|launch| &launch.kind) {
+            Some(LaunchKind::Changes(target)) => target.worktree.clone(),
+            _ => None,
+        };
+        let (Some(name), Some(changes)) = (name, &good.changes) else {
+            return;
+        };
+        self.worktrees.retain(|(known, _)| *known != name);
+        self.worktrees.push((name, changes.head.worktree.clone()));
+        if self.worktrees.len() > READ_WORKTREES_MAX {
+            self.worktrees.remove(0);
+        }
+    }
+
     fn new(revision: u64, file: PluginPanelFile) -> PanelSched {
         PanelSched {
             revision,
@@ -1156,6 +1190,7 @@ impl PanelSched {
             gate: EventGate::default(),
             emit_bucket: None,
             projection: ProjectionState::default(),
+            worktrees: Vec::new(),
         }
     }
 }
@@ -1365,6 +1400,7 @@ fn subject(effective_input: &str) -> Option<Subject> {
     Some(Subject {
         id,
         label: label.unwrap_or_default(),
+        worktree: None,
     })
 }
 
@@ -1383,14 +1419,15 @@ fn effective_input(
     page: Option<&str>,
 ) -> Option<Arc<str>> {
     let kind = eval.fill.as_ref().map(|kind| kind.kind_hash());
-    // The local changes panel has no manifest: its digest stands for the base, and it follows
+    // The local changes panel has no manifest: its digest stands for what it compares, and it follows
     // no selection.
-    if let Some(LaunchKind::Changes { base }) = eval.launch.as_ref().map(|launch| &launch.kind) {
+    if let Some(LaunchKind::Changes(target)) = eval.launch.as_ref().map(|launch| &launch.kind) {
         let input = json!({
             "revision": revision,
             "digest": eval.hash,
             "kind": kind,
-            "base": base.as_ref().map(BaseName::as_str),
+            "base": target.base.as_ref().map(BaseName::as_str),
+            "worktree": target.worktree,
             "page": page,
         });
         return Some(Arc::from(canonical_json(&input)));
@@ -1955,13 +1992,18 @@ fn evaluate_changes(
 ) -> Evaluation {
     let facts = changes_facts();
     let stopped = |problem| Evaluation::stopped(changes_facts(), None, problem);
-    if let Err(problem) = resolve_params(
-        &ParamSchema::default(),
+    let params = match resolve_params(
+        &changes_param_schema(),
         &file.params,
         SettingsInput::Missing,
     ) {
-        return stopped(problem);
-    }
+        Ok(resolution) => resolution.params,
+        Err(problem) => return stopped(problem),
+    };
+    let worktree = match changes_worktree(&file.params) {
+        Ok(worktree) => worktree,
+        Err(problem) => return stopped(problem),
+    };
     let base = match changes_base(settings) {
         Ok(base) => base,
         Err(problem) => return stopped(problem),
@@ -1972,7 +2014,8 @@ fn evaluate_changes(
             "the built-in diff kind isn't available".to_owned(),
         ));
     };
-    let digest = changes_digest(base.as_ref().map_or("", BaseName::as_str));
+    let target = ChangesTarget { worktree, base };
+    let digest = changes_digest(&target);
     Evaluation {
         pending: false,
         facts,
@@ -1981,12 +2024,12 @@ fn evaluate_changes(
         input: Some(digest),
         launch: Some(Launch {
             descriptor: kind_descriptor("combine", &kind),
-            kind: LaunchKind::Changes { base },
+            kind: LaunchKind::Changes(target),
             triggers: Arc::from([]),
             declared: Arc::from([]),
         }),
         fill: Some(kind),
-        params: Some(Vec::new()),
+        params: Some(params),
         ..Evaluation::pending(String::new())
     }
 }
@@ -4183,10 +4226,11 @@ impl Scheduler {
         }
         if is_changes_reference(&file.reference) {
             resolve_params(
-                &ParamSchema::default(),
+                &changes_param_schema(),
                 &file.params,
                 SettingsInput::Missing,
             )
+            .and_then(|_| changes_worktree(&file.params))
             .map_err(|problem| refuse("params", problem.message))?;
             // Its base is a space setting. A bad one is shown on the panel, where it can be
             // put right, so it refuses nothing here.
@@ -4277,16 +4321,35 @@ impl Scheduler {
         })
     }
 
-    /// The local changes panels that can be read, with the base each compares with.
-    pub fn changes_panels(&self) -> impl Iterator<Item = (&SpaceId, &str, Option<&BaseName>)> {
+    /// The local changes panels that can be read, with what each compares.
+    pub fn changes_panels(&self) -> impl Iterator<Item = (&SpaceId, &str, &ChangesTarget)> {
         self.spaces.iter().flat_map(|(space, sp)| {
             sp.panels.iter().filter_map(move |(panel, entry)| {
                 let eval = entry.eval.as_ref().filter(|eval| eval.runnable())?;
                 match &eval.launch.as_ref()?.kind {
-                    LaunchKind::Changes { base } => Some((space, panel.as_str(), base.as_ref())),
+                    LaunchKind::Changes(target) => Some((space, panel.as_str(), target)),
                     _ => None,
                 }
             })
+        })
+    }
+
+    /// Whether the local changes panel `panel` was made to show another worktree than the one the
+    /// space's folder is in, however its `panel.json` names that one.
+    pub fn shows_another_worktree(&self, space: &SpaceId, panel: &str) -> bool {
+        let entry = self.spaces.get(space).and_then(|sp| sp.panels.get(panel));
+        entry.is_some_and(|entry| {
+            let chosen = chosen_worktree(&entry.file);
+            chosen.is_some_and(|chosen| entry.worktree_named(&chosen) != Some(&None))
+        })
+    }
+
+    /// Whether git let the panel `panel` read the worktree at `path`, as git lists it.
+    pub fn read_worktree(&self, space: &SpaceId, panel: &str, path: &str) -> bool {
+        let entry = self.spaces.get(space).and_then(|sp| sp.panels.get(panel));
+        entry.is_some_and(|entry| {
+            let mut listed = entry.worktrees.iter().map(|(_, listed)| listed.as_deref());
+            listed.any(|listed| listed == Some(path))
         })
     }
 
@@ -5393,7 +5456,7 @@ impl Scheduler {
                         };
                         Some((descriptor.clone(), Arc::clone(patterns), *keep))
                     }
-                    LaunchKind::Loader { .. } | LaunchKind::Changes { .. } => None,
+                    LaunchKind::Loader { .. } | LaunchKind::Changes(_) => None,
                 })
             else {
                 continue;
@@ -5498,7 +5561,7 @@ impl Scheduler {
         self.panel(&key.panel)
             .and_then(|panel| panel.eval.as_ref())
             .and_then(|eval| eval.launch.as_ref())
-            .is_some_and(|launch| matches!(launch.kind, LaunchKind::Changes { .. }))
+            .is_some_and(|launch| matches!(launch.kind, LaunchKind::Changes(_)))
     }
 
     /// How many runs hold one of the engine's permits.
@@ -5584,7 +5647,7 @@ impl Scheduler {
         else {
             return;
         };
-        let (engine, base) = match &launch.kind {
+        let (engine, changes) = match &launch.kind {
             LaunchKind::Loader {
                 loader,
                 allowed_cli,
@@ -5599,9 +5662,9 @@ impl Scheduler {
                     mcp_access.clone(),
                     Arc::clone(install),
                 )),
-                None,
+                ChangesTarget::default(),
             ),
-            LaunchKind::Changes { base } => (None, base.clone()),
+            LaunchKind::Changes(target) => (None, target.clone()),
             LaunchKind::Projection { .. } => return,
         };
         let local = engine.is_none();
@@ -5684,7 +5747,7 @@ impl Scheduler {
                 ticket,
                 space: key.panel.0.clone(),
                 panel: key.panel.1.clone(),
-                base,
+                target: changes,
                 asked: !target.automatic,
                 cursor: page.and_then(|page| page.cursor).map(Arc::from),
                 validation,
@@ -6276,6 +6339,7 @@ impl Scheduler {
                     hash: good.manifest_hash.clone(),
                 })
             });
+            panel.note_worktree(&good);
             panel.last_good = Some(good);
         }
         for key in evict {
@@ -6821,6 +6885,10 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
         sources: eval
             .filter(|eval| eval.problem.is_none())
             .and_then(|eval| eval.sources.clone()),
+        worktree: chosen_worktree(&panel.file).and_then(|name| {
+            let listed = panel.worktree_named(&name)?.clone();
+            Some((name, listed))
+        }),
     }
 }
 

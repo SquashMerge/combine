@@ -537,6 +537,15 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::Snippet(found) => {
                             panel_reply(PanelReply::Snippet(found));
                         }
+                        DaemonMessage::Worktrees(found) => {
+                            panel_reply(PanelReply::Worktrees(found));
+                        }
+                        DaemonMessage::WorktreeCount(count) => {
+                            panel_reply(PanelReply::WorktreeCount(count));
+                        }
+                        DaemonMessage::WorktreeChosen(chosen) => {
+                            panel_reply(PanelReply::WorktreeChosen(chosen));
+                        }
                         DaemonMessage::SettingSaved(saved) => {
                             panel_reply(PanelReply::SettingSaved(saved));
                         }
@@ -1667,6 +1676,7 @@ mod tests {
                     selection_empty: false,
                     failed_generation: None,
                     source_approval: None,
+                    worktree: None,
                 },
             }],
         })

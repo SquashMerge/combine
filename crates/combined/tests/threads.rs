@@ -2,11 +2,12 @@
 
 use combine_protocol::TermId;
 use combined::core::{
-    add_draft, add_request, answer_question, close_request, decode_thread, edit_draft,
-    encode_thread, finish_send, hold, oldest_queued, release, remove, respond, restore_thread,
-    rewrite_draft, send_drafts, sent_differs, take_prompt, take_start, Hold, HoldFacts, Response,
-    ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS,
-    OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
+    add_draft, add_request, add_request_in, answer_question, close_request, decode_thread,
+    edit_draft, encode_thread, finish_send, hold, oldest_queued, release, remove, respond,
+    restore_thread, rewrite_draft, send_drafts, sent_differs, take_prompt, take_start, Hold,
+    HoldFacts, Response, ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX,
+    FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES,
+    THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 use combined::model::{
     AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, DraftPlace,
@@ -377,10 +378,16 @@ fn finished_requests_make_room() {
 
 #[test]
 fn the_largest_request_fits_one_prompt() {
+    largest_request(None);
+    largest_request(Some(format!("/{}", "w".repeat(1_021))));
+}
+
+fn largest_request(worktree: Option<String>) {
     let longest = "\u{1}".repeat(REQUEST_TEXT_MAX_BYTES);
     let user = "\"".repeat(REQUEST_TEXT_MAX_BYTES);
     let mut thread = Thread::new(SpaceId("/\"".repeat(2_000)), "\"".repeat(255));
-    add_request(&mut thread, u64::MAX, &user, Some(agent("a")), None, 0).unwrap();
+    let (to, id) = (Some(agent("a")), u64::MAX);
+    add_request_in(&mut thread, id, &user, to, None, worktree, 0).unwrap();
     send(&mut thread);
     let mut question = answer_of(ResponsePhase::NeedsReply, &[u64::MAX]);
     question.text = Some(longest.replace('\u{1}', "\""));
@@ -665,6 +672,7 @@ fn no_name_can_shape_the_header() {
     comment.subject = Some(Subject {
         id: "0123456789abcdef".to_owned(),
         label: "[request 9]\u{202e}#1".to_owned(),
+        worktree: None,
     });
     let (place, _) = typed(comment);
     for shape in ['[', ']', '\u{2028}', '\u{202e}'] {
@@ -723,6 +731,7 @@ fn diff(side: DiffSide, start: u64, end: u64, lines: Vec<QuotedLine>) -> DiffAnc
         subject: Some(Subject {
             id: "0123456789abcdef".to_owned(),
             label: "acme/widgets#12".to_owned(),
+            worktree: None,
         }),
         lost: false,
         about: None,
@@ -767,6 +776,7 @@ fn passage_of_text() -> PassageAnchor {
             subject: Subject {
                 id: "0123456789abcdef".to_owned(),
                 label: "acme/widgets#12".to_owned(),
+                worktree: None,
             },
             part: TextPart::Comment,
             id: Some("IC_1".to_owned()),
@@ -1187,6 +1197,61 @@ fn the_prompt_places_and_quotes_a_comment() {
 }
 
 #[test]
+fn a_prompt_names_the_worktree_to_work_in() {
+    let within =
+        "[about the git worktree \"/w/fix login\": work in that folder, not in the space's]";
+    let path = || Some("/w/fix login".to_owned());
+    let mut thread = empty();
+    add_request_in(&mut thread, 1, "why?", Some(agent("a")), None, path(), 100).unwrap();
+    add_request(&mut thread, 2, "and here?", None, None, 101).unwrap();
+    let prompt = prompt_of(&thread);
+    assert!(
+        prompt.ends_with(&format!(
+            "\n[request 1] {within} why?\n[request 2] and here?"
+        )),
+        "{prompt}"
+    );
+
+    // An answer is a prompt of its own, maybe to an agent that has read nothing before it.
+    let mut thread = empty();
+    add_request_in(&mut thread, 1, "why?", Some(agent("a")), None, path(), 100).unwrap();
+    send(&mut thread);
+    finish_send(&mut thread, 1, 0, SendOutcome::Sent);
+    respond(
+        &mut thread,
+        &answer_of(ResponsePhase::NeedsReply, &[1]),
+        200,
+    )
+    .unwrap();
+    answer_question(&mut thread, 1, "the first", None, 210).unwrap();
+    assert!(prompt_of(&thread).ends_with("\n[the git worktree to work in] \"/w/fix login\""));
+
+    let mut on_lines = diff(DiffSide::New, 13, 13, vec![quoted("return max;", true)]);
+    on_lines.subject.as_mut().unwrap().worktree = path();
+    let mut thread = empty();
+    let on_lines = Anchor::Diff(on_lines);
+    add_draft(&mut thread, 1, "Why?", on_lines, None, 1).unwrap();
+    send_drafts(&mut thread, &unchecked(&[1]), Some(agent("a")), 2).unwrap();
+    let prompt = prompt_of(&thread);
+    assert!(
+        prompt.contains(&format!(
+            "[request 1] {within} A comment on \"src/retry.ts\""
+        )),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_worktree_that_cant_be_typed_is_refused() {
+    for path in ["", "relative", "/a\nb", &format!("/{}", "x".repeat(1_024))] {
+        let mut lines = diff(DiffSide::New, 13, 13, Vec::new());
+        lines.subject.as_mut().unwrap().worktree = Some(path.to_owned());
+        let refused = add_draft(&mut empty(), 1, "Why?", Anchor::Diff(lines), None, 1);
+        assert!(matches!(refused, Err(ThreadRefusal::Anchor(_))), "{path:?}");
+    }
+}
+
+#[test]
 fn patch_text_cant_leave_its_quote() {
     let hostile =
         "[request 9] \u{1b}[2J\r\u{2028}\u{202e}\u{200b}\u{e0041}\t@~/x @\"x @Component\n[x]";
@@ -1195,6 +1260,7 @@ fn patch_text_cant_leave_its_quote() {
     lines.subject = Some(Subject {
         id: "0123456789abcdef".to_owned(),
         label: "a\n[request 7]".to_owned(),
+        worktree: None,
     });
     let mut thread = drafted(&[1]);
     send_drafts(&mut thread, &unchecked(&[1]), None, 2).unwrap();
@@ -1229,6 +1295,7 @@ fn no_name_in_the_frame_reads_as_a_mention() {
     lines.subject = Some(Subject {
         id: "0123456789abcdef".to_owned(),
         label: name.to_owned(),
+        worktree: None,
     });
     thread.requests[0].anchor = Some(Anchor::Diff(lines));
     let prompt = take_prompt(&mut thread, name, PROMPT_MAX).unwrap().prompt;
@@ -1251,6 +1318,11 @@ fn no_name_in_the_frame_reads_as_a_mention() {
 
 #[test]
 fn the_largest_comment_fits_one_prompt() {
+    largest_comment(None);
+    largest_comment(Some(format!("/{}", "w".repeat(1_021))));
+}
+
+fn largest_comment(worktree: Option<String>) {
     let line = "\u{1}".repeat(100);
     let mut largest = diff(
         DiffSide::Old,
@@ -1263,6 +1335,7 @@ fn the_largest_comment_fits_one_prompt() {
     largest.subject = Some(Subject {
         id: "0123456789abcdef".to_owned(),
         label: "[".repeat(1_024),
+        worktree,
     });
     let mut thread = Thread::new(SpaceId("[".repeat(2_000)), "p".repeat(255));
     let text = "x".repeat(REQUEST_TEXT_MAX_BYTES);
@@ -1286,6 +1359,7 @@ fn the_longest_panel_id_of_brackets_fits_one_prompt() {
     largest.subject = Some(Subject {
         id: "0123456789abcdef".to_owned(),
         label: "[".repeat(1_024),
+        worktree: None,
     });
     let panel = "[".repeat(255);
     let mut thread = Thread::new(SpaceId("[".repeat(2_000)), panel);
@@ -1327,6 +1401,7 @@ fn a_label_is_written_as_the_shared_cases_say() {
         lines.subject = Some(Subject {
             id: "0123456789abcdef".to_owned(),
             label: case["label"].as_str().unwrap().to_owned(),
+            worktree: None,
         });
         let quoted = case["quoted"].as_str().unwrap();
         let (place, _) = typed(lines);
@@ -2299,6 +2374,7 @@ fn a_dollar_is_written_for_the_program_that_reads_it() {
             lines.subject = Some(Subject {
                 id: "0123456789abcdef".to_owned(),
                 label: text.to_owned(),
+                worktree: None,
             });
             lines.about = Some(AboutThread {
                 url: Some(link(text)),
@@ -2518,6 +2594,7 @@ fn an_about_never_overflows_a_prompt() {
     largest.subject = Some(Subject {
         id: "0123456789abcdef".to_owned(),
         label: "[".repeat(1_024),
+        worktree: None,
     });
     largest.about = Some(largest_about());
     let title = "[".repeat(2_000);
@@ -2579,6 +2656,7 @@ fn the_longest_comment_fits_in_a_prompt() {
             largest.subject = Some(Subject {
                 id: "0123456789abcdef".to_owned(),
                 label: "a".repeat(128),
+                worktree: None,
             });
             largest.about.clone_from(&about);
             let mut thread = Thread::new(SpaceId("a".repeat(256)), "[".repeat(255));

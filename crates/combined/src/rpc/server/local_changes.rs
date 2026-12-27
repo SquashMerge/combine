@@ -10,12 +10,14 @@ use tokio::time::Instant;
 
 use super::file_base::{BaseCall, BaseLook};
 use super::snippet::{PanelLinksKept, SnippetCall, SnippetFetch, SnippetLook};
+use super::worktrees::{CountCall, Found, WorktreeCall};
 use super::Server;
 use crate::core::{
-    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, Ended, JobTicket,
-    ReadFate, RecordTypeRegistry, RunTicket, ValidatedScheduledCompletion,
+    BaseTicket, ChangeJob, ChangeJobs, ChangesKey, ChangesOrder, ChangesSummary, CountTicket,
+    Ended, JobTicket, ReadFate, RecordTypeRegistry, RunTicket, ValidatedScheduledCompletion,
+    WorktreeTimes,
 };
-use crate::model::{Changes, ChangesError, Fingerprint, Millis, PanelId, SpaceId};
+use crate::model::{Changes, ChangesCount, ChangesError, Fingerprint, Millis, PanelId, SpaceId};
 use crate::ports::{Cancel, LoaderOutput, LoaderRun, LocalChanges, Trace};
 
 const RECORD_TYPE: &str = "combine/diff@1";
@@ -41,6 +43,15 @@ pub(super) enum LocalDone {
     /// A later page, answered from the kept read.
     Page {
         order: Box<ChangesOrder>,
+    },
+    /// The list of worktrees, or whether one can be shown.
+    Worktrees {
+        ticket: JobTicket,
+        found: Found,
+    },
+    Counted {
+        ticket: JobTicket,
+        result: Result<ChangesCount, ChangesError>,
     },
     /// A file as the base has it.
     Base(Box<BaseLook>),
@@ -140,6 +151,11 @@ pub(super) struct LocalLane {
     /// The `get_snippet` requests git hasn't answered. Their looks take turns with the bases'
     /// under one kind of ticket.
     pub(super) snippets: BTreeMap<BaseTicket, SnippetCall>,
+    /// The `list_worktrees` and `choose_worktree` requests git hasn't answered, under the same
+    /// kind of ticket.
+    pub(super) worktrees: BTreeMap<BaseTicket, WorktreeCall>,
+    pub(super) counts: BTreeMap<CountTicket, CountCall>,
+    pub(super) times: WorktreeTimes,
     pub(super) links: PanelLinksKept,
     /// The last failure of a snippet's look in each space, while it lasts.
     pub(super) snippet_failures: BTreeMap<SpaceId, ChangesError>,
@@ -167,6 +183,9 @@ impl LocalLane {
             bases: BTreeMap::new(),
             next_base: 0,
             snippets: BTreeMap::new(),
+            worktrees: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            times: WorktreeTimes::default(),
             links: PanelLinksKept::default(),
             snippet_failures: BTreeMap::new(),
             fetching: BTreeMap::new(),
@@ -250,13 +269,13 @@ impl Server {
         let panels: Vec<_> = self
             .scheduler
             .changes_panels()
-            .map(|(space, panel, base)| {
+            .map(|(space, panel, target)| {
                 let key = ChangesKey {
                     space: space.clone(),
                     panel: panel.to_owned(),
                 };
                 let watched = self.changes_watched(&key);
-                (key, base.cloned(), watched)
+                (key, target.clone(), watched)
             })
             .collect();
         self.local.jobs.panels(panels, now);
@@ -278,6 +297,7 @@ impl Server {
 
         self.sort_bases(now);
         self.sort_snippets();
+        self.sort_worktrees();
 
         let mut gave_back = false;
         while let Some(job) = self.local.jobs.next(now) {
@@ -285,13 +305,13 @@ impl Server {
                 ChangeJob::Check {
                     ticket,
                     space,
-                    base,
+                    target,
                 } => {
                     let cancel = self.local.started(ticket, now);
                     let port = Arc::clone(&self.local.port);
                     let done = self.local.done.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = port.check(&space.0, base.as_ref(), &cancel);
+                        let result = port.check(&space.0, &target, &cancel);
                         let _ = done.send(LocalDone::Checked {
                             ticket,
                             space,
@@ -307,7 +327,7 @@ impl Server {
                     let port = Arc::clone(&self.local.port);
                     let done = self.local.done.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = port.read(&order.space.0, order.base.as_ref(), &cancel);
+                        let result = port.read(&order.space.0, &order.target, &cancel);
                         let _ = done.send(LocalDone::Read {
                             ticket,
                             order,
@@ -316,6 +336,7 @@ impl Server {
                     });
                 }
                 ChangeJob::Base { ticket, base } => self.look_at_base(ticket, base, now),
+                ChangeJob::Count { ticket, count } => self.count_files(ticket, count, now),
                 ChangeJob::Abandon { run, fate } => {
                     self.local.orders.remove(&run);
                     self.give_back(run, fate, now);
@@ -372,7 +393,7 @@ impl Server {
         };
         self.local
             .jobs
-            .order_read(order.ticket, key, order.base.clone(), order.asked);
+            .order_read(order.ticket, key, order.target.clone(), order.asked);
         self.local.orders.insert(order.ticket, order);
     }
 
@@ -404,6 +425,8 @@ impl Server {
                 result,
             } => self.changes_read(ticket, *order, result, now),
             LocalDone::Page { order } => self.changes_page(*order, now),
+            LocalDone::Worktrees { ticket, found } => self.worktrees_looked(ticket, found, now),
+            LocalDone::Counted { ticket, result } => self.files_counted(ticket, result, now),
             LocalDone::Base(look) => self.base_looked(*look, now),
             LocalDone::Snippet(look) => self.snippet_looked(*look, now),
             LocalDone::Github(fetch) => self.snippet_fetched(*fetch),

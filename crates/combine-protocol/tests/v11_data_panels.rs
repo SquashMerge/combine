@@ -52,6 +52,7 @@ fn plugin_entry() -> PanelSummary {
             selection_empty: false,
             failed_generation: None,
             source_approval: None,
+            worktree: None,
         }),
         file: None,
     }
@@ -112,6 +113,7 @@ fn a_local_changes_announcement_round_trips() {
         conflicts: 2,
         new_files_left_out: 1,
         prefix: "app/".to_string(),
+        worktree: None,
     }));
     assert_eq!(panels.panels, vec![expected]);
     let again = DaemonMessage::Panels(panels).encode().unwrap();

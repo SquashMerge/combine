@@ -53,6 +53,8 @@ const layoutText = (site: SiteView, columns: readonly Column[] | null): string =
 export class PanelSites {
   /** Set by the panel as it renders. */
   pending: Pending = null;
+  /** What the paths of the shown worktree's sites start with, also set by the panel. */
+  scope = '';
 
   private mount = Symbol();
   private stored: ReturnType<typeof parsePanelView> = null;
@@ -152,7 +154,7 @@ export class PanelSites {
       const site = this.read(panel.kind, path);
       if (site !== undefined) sites.set(path, { site, table: layout?.table ?? null });
     }
-    return serializePanelView(panel.kind, sites);
+    return serializePanelView(panel.kind, sites, this.scope);
   }
 
   private take(stored: unknown): void {
