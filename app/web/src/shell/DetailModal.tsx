@@ -10,6 +10,9 @@ import { composing } from '../panels/RequestThread';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import type { ApprovalNames } from './ApprovalSummary';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
+import { ApproveTabsSheet, type SheetTab } from './ApproveTabsSheet';
+import { NAME_MAX } from './ApprovalSummary';
+import { distinctNames } from '../model/approvalSummary';
 import { CloseQuestion, CommentStrip } from './DetailComments';
 import { giveFocusTo } from './dialogFocus';
 import { PopupHandles } from './PopupHandles';
@@ -97,7 +100,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
   const multi = tabs.length > 1;
   const [index, setIndex] = useState(0);
   const [tabStop, setTabStop] = useState(0);
-  const [review, setReview] = useState<{ panel: string; invoker: HTMLButtonElement } | null>(null);
+  const [review, setReview] = useState<{ panel: string; tabs: readonly SheetTab[]; invoker: HTMLButtonElement } | null>(null);
   const [ownsFocus, setOwnsFocus] = useState(false);
   const reviewing = review !== null && views.some((view) => view.panel === review.panel) ? review : null;
   const returnFromReview = useRef<typeof review>(null);
@@ -207,6 +210,25 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
   };
 
   const view = views[index];
+  const tabName = (at: number): string => (pr.current ? ['Detail', 'Checks', 'Diff'][at] : tabs[at]) ?? 'Detail';
+  /** The tabs that wait for the user's approval. */
+  const waiting = (): SheetTab[] => {
+    const told = distinctNames(views.map((_view, at) => tabName(at)), NAME_MAX);
+    return views.flatMap(({ panel, state }, at) => (state === 'untrusted' ? [{ panel, name: told[at]! }] : []));
+  };
+  const approval = reviewing === null ? null : {
+    hostId: scope.hostId, space: scope.space, port,
+    names: {
+      host: names?.host ?? scope.hostId,
+      panel: (panel: string) => views.find((other) => other.panel === panel)?.title || (names?.panel(panel) ?? null),
+      type: (reference: string) => names?.type(reference) ?? null,
+      spaces: names?.spaces ?? [],
+    },
+    onClose: () => {
+      returnFromReview.current = reviewing;
+      setReview(null);
+    },
+  };
   return (
     <>
       <div
@@ -255,14 +277,14 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
           )}
           {multi && (
             <div className="detail-modal-tabs" role="tablist" aria-label="Detail views" data-popup-header>
-              {tabs.map((tab, at) => (
+              {tabs.map((_tab, at) => (
                 <button key={at} ref={(button) => { buttons.current[at] = button; }}
                   type="button" role="tab" id={`${id}-tab-${at}`} aria-controls={`${id}-view-${at}`}
                   aria-selected={at === index} tabIndex={at === tabStop ? 0 : -1}
                   onKeyDown={(event) => moveTab(event, at)}
                   onClick={() => choose(at)}
                 >
-                  {pr.current ? ['Detail', 'Checks', 'Diff'][at] : tab}
+                  {tabName(at)}
                 </button>
               ))}
             </div>
@@ -277,7 +299,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
                 relatedDetail={reviewing === null ? relatedDetail : undefined}
                 comments={comments} commentKey={commentKey} onTouch={keepOpen}
                 {...(onReviewSources === undefined ? {} : { onReviewSources })}
-                onReviewPrivateApprove={(invoker) => setReview({ panel: view.panel, invoker })}
+                onReviewPrivateApprove={(invoker) => setReview({ panel: view.panel, tabs: waiting(), invoker })}
                 {...(openUrlPort === undefined ? {} : { openUrlPort })} />}
             </div>
           ))}
@@ -291,20 +313,9 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
           <PopupHandles onKeyDown={popup.onGripKeyDown} />
         </div>
       </div>
-      {reviewing !== null && (
-        <ApproveSheet hostId={scope.hostId} space={scope.space} panel={reviewing.panel} port={port} detail
-          names={{
-            host: names?.host ?? scope.hostId,
-            panel: (panel) => views.find((view) => view.panel === panel)?.title || (names?.panel(panel) ?? null),
-            type: (reference) => names?.type(reference) ?? null,
-            spaces: names?.spaces ?? [],
-          }}
-          onClose={() => {
-            returnFromReview.current = reviewing;
-            setReview(null);
-          }}
-        />
-      )}
+      {reviewing !== null && approval !== null && (reviewing.tabs.length > 1
+        ? <ApproveTabsSheet {...approval} tabs={reviewing.tabs} />
+        : <ApproveSheet {...approval} panel={reviewing.panel} detail />)}
     </>
   );
 }

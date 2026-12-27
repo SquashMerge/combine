@@ -70,6 +70,7 @@ import {
   focusedTileOf,
   layoutTabLabel,
   panelHolder,
+  panelsInSight,
   resolveShownTab,
   settleShownTab,
   tabPanels,
@@ -3058,7 +3059,10 @@ export function App({
     if (gesture.via === 'enter') enterFence.current = true;
     let sent = false;
     let latest: readonly DetailView[] | undefined;
-    const source = shownLayoutTab === null ? gesture.source : { ...gesture.source, layoutTab: shownLayoutTab.id };
+    const source = shownLayoutTab === null ? gesture.source : {
+      ...gesture.source, layoutTab: shownLayoutTab.id,
+      shownPanels: panelsInSight(shownLayoutTab, restoredTiles?.activeTabs ?? NO_TABS),
+    };
     const owner = panelPort.beginDetail(scope, source, (views) => {
       latest = views;
       if (views.length === 0 && activeDetail.current === owner && relatedSources.current.has(owner)) {

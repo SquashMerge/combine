@@ -1983,6 +1983,9 @@ pub struct IpcDetailRow {
     /// The layout tab the window shows.
     #[serde(default)]
     layout_tab: Option<String>,
+    /// The panels it shows there.
+    #[serde(default)]
+    shown_panels: Option<Vec<String>>,
 }
 
 impl IpcDetailRow {
@@ -2005,6 +2008,7 @@ impl IpcDetailRow {
             self.target_generation.map(|g| g.0),
         );
         message.layout_tab = self.layout_tab;
+        message.shown_panels = self.shown_panels;
         message
     }
 }
@@ -2021,6 +2025,8 @@ pub struct IpcRelatedDetail {
     related: IpcRelatedLocator,
     #[serde(default)]
     layout_tab: Option<String>,
+    #[serde(default)]
+    shown_panels: Option<Vec<String>>,
 }
 
 impl IpcRelatedDetail {
@@ -2045,6 +2051,7 @@ impl IpcRelatedDetail {
             },
         );
         message.layout_tab = self.layout_tab;
+        message.shown_panels = self.shown_panels;
         message
     }
 }
@@ -4091,7 +4098,7 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_gesture_names_the_layout_tab_it_was_made_in() {
+    fn a_detail_gesture_names_the_layout_tab_and_the_panels_shown_at_it() {
         let detail = |extra: Value| {
             let mut json = json!({"token":"t","sourcePanel":"issues","firstResultId":"1"});
             json.as_object_mut()
@@ -4101,22 +4108,27 @@ mod tests {
         };
         let value = || combine_protocol::SelectionJson::new("{}".to_string()).expect("JSON");
         for tab in [Some("lt-1"), None] {
+            let shown = tab.map(|_| vec!["issues".to_owned()]);
             let mut row = json!({"rowResultId":"1","rowIndex":0});
             let mut related = json!({"related":{"list":"detail","index":0}});
             if let Some(tab) = tab {
                 row["layoutTab"] = json!(tab);
                 related["layoutTab"] = json!(tab);
+                row["shownPanels"] = json!(["issues"]);
+                related["shownPanels"] = json!(["issues"]);
             }
             let IpcDetailSelection::Row(row) = detail(row) else {
                 panic!("a row")
             };
             let message = row.message(RequestId(1), "/work".into(), "issue".into(), value());
             assert_eq!(message.layout_tab.as_deref(), tab);
+            assert_eq!(message.shown_panels, shown);
             let IpcDetailSelection::Related(related) = detail(related) else {
                 panic!("a related link")
             };
             let message = related.message(RequestId(1), "/work".into());
             assert_eq!(message.layout_tab.as_deref(), tab);
+            assert_eq!(message.shown_panels, shown);
         }
     }
 

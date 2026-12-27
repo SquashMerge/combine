@@ -1,5 +1,5 @@
 import type { ClientSpaceState } from './clientState';
-import { dictGet, dictWith, dictWithout, emptyDict } from './dict';
+import { type Dict, dictGet, dictWith, dictWithout, emptyDict } from './dict';
 import {
   type LayoutTab, allTiles, firstTileId, layoutTiles, newlyActiveTiles, shownPanel, tabOfTile, tileHolding,
 } from './layout';
@@ -186,6 +186,17 @@ export function cleanTabName(text: string): string | null {
 /** Every panel ID the tab's tiles hold, each once. */
 export function tabPanels(tab: LayoutTab): string[] {
   return [...new Set([...layoutTiles(tab.root).values()].flatMap((tile) => tile.panels))];
+}
+
+/** As many as the daemon takes, and as a space can have. */
+const SHOWN_PANELS_MAX = 100;
+
+/** The data panels the tab shows: each tile's shown one. A panel behind another tab of its tile isn't among them. */
+export function panelsInSight(tab: LayoutTab, activeTabs: Readonly<Dict<string>>): string[] {
+  return [...layoutTiles(tab.root)].flatMap(([id, tile]) => {
+    const shown = shownPanel({ id, ...tile }, activeTabs);
+    return shown === null || isTerminalTab(shown) ? [] : [shown];
+  }).slice(0, SHOWN_PANELS_MAX);
 }
 
 /**

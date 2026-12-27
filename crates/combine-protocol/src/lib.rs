@@ -62,7 +62,7 @@ pub use client::{
 };
 pub use client::{
     RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,
-    SelectRelatedDetail,
+    SelectRelatedDetail, SHOWN_PANELS_MAX,
 };
 pub use codec::WireMessage;
 pub use daemon::{

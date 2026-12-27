@@ -391,8 +391,8 @@ systemctl --user restart combined.service
 
 Panels in a space coordinate through **selection keys** such as `selected_issue` and `selected_pr`, held per client connection and space.
 
-- **With a detail panel placed:** clicking or pressing `Enter` on a row in an issue or pull request list updates every placed detail panel in the space that follows that key, regardless of tile or plugin. For example, clicking a GitHub PR updates placed GitHub **Pull request detail**, **Checks** and **Diff** panels, and updates a placed Jira **Issue detail** panel if it finds a matching Jira key.
-- **Without a detail panel placed (detail popup):** if no placed tab in the layout tab you are looking at follows that selection (inactive panel tabs there count as placed; detail panels in other layout tabs don't), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
+- **With a detail panel in sight:** clicking or pressing `Enter` on a row in an issue or pull request list updates every placed detail panel in the space that follows that key, regardless of tile or plugin. For example, clicking a GitHub PR updates placed GitHub **Pull request detail**, **Checks** and **Diff** panels, and updates a placed Jira **Issue detail** panel if it finds a matching Jira key.
+- **Without a detail panel in sight (detail popup):** if you can't see a detail panel that follows that selection, clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View. A detail panel behind another tab of its tile, or in another layout tab, follows the selection too, but the popup opens all the same:
   - GitHub, Jira and Linear issue lists open that plugin's issue detail.
   - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**. A pull request over GitHub's limit of 20,000 changed lines shows its files 50 at a time, with **Load more**. A file GitHub sends no changes for, such as a binary or very large one, has a link to them. This needs one more approval of the GitHub plugin's sources, which **Plugins…** asks for when you update the plugin.
   - **Comments:** select text on the **Detail** tab, or lines on a pull request's **Diff** tab, and comment as in a panel. The comments stay as drafts in the popup until you press **Send**, which types all of them into the agent you chose, as one message. The answer comes in that agent's terminal. Nothing is posted to GitHub.
@@ -401,7 +401,7 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
   - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
   - **Move and resize:** drag the popup by its header, and its edges or corners to resize it, for example to give a side-by-side diff the whole window. It opens again where you left it. Double-click the header for the standard size. See [Popups](#moving-and-resizing-popups).
   - Dismiss with the × in its corner, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
-  - If the popup says **Needs your approval**, click **Review and approve** right inside the popup.
+  - If the popup says **Needs your approval**, click **Review and approve** right inside the popup. On a pull request's popup one approval covers all the tabs that wait: the sheet names them and says once what they may do. If a tab changed while you were reading, the others are approved and the sheet asks about that one again. The approval counts for this space.
 - Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
 
 ### Moving and resizing popups
@@ -421,7 +421,7 @@ Issue and pull request details include **Detail links** and **Record links** sec
 Each link entry can offer up to two separate controls:
 
 - **Open in browser:** opens an `http://` or `https://` URL in your system browser (Combine's webview never navigates).
-- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If a matching detail panel is placed in the layout tab you are looking at, that panel updates without switching tabs; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
+- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If you can see a matching detail panel, that panel updates; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
 
 ## Approvals and trust
 

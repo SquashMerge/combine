@@ -500,6 +500,8 @@ export interface DetailSource extends DetailRowOrigin {
   targetGeneration?: DecimalU64;
   /** The layout tab the window shows: only a detail panel in it counts as visible. */
   layoutTab?: string;
+  /** The panels it shows there: a detail panel behind another tab of its tile doesn't count. */
+  shownPanels?: readonly string[];
 }
 
 export interface RelatedDetailSource {
@@ -508,6 +510,7 @@ export interface RelatedDetailSource {
   targetGeneration?: DecimalU64;
   related: { list: 'detail' | 'record'; index: number; sourceActivation?: DecimalU64 };
   layoutTab?: string;
+  shownPanels?: readonly string[];
 }
 
 /** What fills Reviews beside the Local changes panels of a space. Without a view or an error there is none. */

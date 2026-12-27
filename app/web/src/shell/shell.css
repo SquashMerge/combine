@@ -1564,6 +1564,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
   border-radius: 8px;
 }
 
+.approve-sheet-tab {
+  display: grid;
+  gap: 8px;
+}
+
+.approve-sheet-tab h3,
 .approve-sheet-attention h3 {
   margin: 0;
   font-size: 14px;
@@ -1579,6 +1585,10 @@ li[data-dimmed="true"] > .terminal-entry .name {
   font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.approve-sheet-body details > .approve-sheet-tab {
+  margin-top: 12px;
 }
 
 /* A panel's request thread (#378), under its panel: it takes what it needs up to half the tile and

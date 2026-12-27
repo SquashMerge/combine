@@ -294,6 +294,47 @@ it('expires at five seconds even when the adopt invoke has not come back', async
   expect(onState).not.toHaveBeenCalled();
 });
 
+it('sends each call once the app has taken the one before, in the order of their IDs', async () => {
+  const { owner, stop } = await openDetail();
+  const { hostId, space } = scope;
+  const taken: ((ack: string) => void)[] = [];
+  invoke.mockClear().mockImplementation(() => new Promise((resolve) => { taken.push(resolve); }));
+  const sent = () => invoke.mock.calls.map(([, { call }]) => [call.callId, call.panel]);
+  const approve = (at: number) => owner.port.approvePanel(hostId, space, `@detail/7/${at}`, 'a'.repeat(64));
+  const given = new AbortController();
+  const first = [approve(0), approve(1)];
+  const dropped = owner.port.fetchKind(hostId, 'b'.repeat(64), given.signal).catch((cause: unknown) => cause);
+  const settled = Promise.allSettled([...first, approve(2)]);
+  await flush();
+  expect(sent()).toEqual([[1, '@detail/7/0']]);
+  taken[0]!('9223372036854775811');
+  await flush();
+  // The daemon hasn't answered the first; the app has only taken it.
+  expect(sent()).toEqual([[1, '@detail/7/0'], [2, '@detail/7/1']]);
+  given.abort();
+  expect(await dropped).toBeInstanceOf(Error);
+  taken[1]!('9223372036854775812');
+  await flush();
+  expect(sent()).toEqual([[1, '@detail/7/0'], [2, '@detail/7/1'], [4, '@detail/7/2']]);
+  owner.retire();
+  expect((await settled).map(({ status }) => status)).toEqual(['rejected', 'rejected', 'rejected']);
+  stop();
+});
+
+it('sends nothing that still waited when the popup ends', async () => {
+  const { owner, stop } = await openDetail();
+  let take!: (ack: string) => void;
+  invoke.mockClear().mockImplementationOnce(() => new Promise((resolve) => { take = resolve; }));
+  const settled = Promise.allSettled([0, 1].map((at) =>
+    owner.port.approvePanel(scope.hostId, scope.space, `@detail/7/${at}`, 'a'.repeat(64))));
+  owner.retire();
+  take('9223372036854775811');
+  await settled;
+  await flush();
+  expect(invoke.mock.calls.map(([, { call }]) => call.type)).toEqual(['approve_panel', 'retire']);
+  stop();
+});
+
 it('only exact disconnects end outstanding private waits; tagged late replies are not public', async () => {
   const { owner, changed, ordinary, stop } = await openDetail();
   const settled = vi.fn();

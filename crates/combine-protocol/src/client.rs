@@ -862,12 +862,31 @@ pub struct SelectDetailRow {
         skip_serializing_if = "Option::is_none"
     )]
     pub layout_tab: Option<String>,
+    /// The panels the clicking window shows, which are the shown tabs of its tiles (version 26):
+    /// only these can count as visible. Without it every panel of `layout_tab` can.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shown_panels: Option<Vec<String>>,
 }
 
-fn validate_layout_tab(tab: Option<&str>) -> Result<(), &'static str> {
-    if tab.is_some_and(|tab| tab.is_empty() || tab.len() > 256 || tab.chars().any(char::is_control))
-    {
+/// How many panels a detail gesture can name as shown: as many as a space can have.
+pub const SHOWN_PANELS_MAX: usize = 100;
+
+fn validate_shown(tab: Option<&str>, panels: Option<&[String]>) -> Result<(), &'static str> {
+    let unnamed =
+        |id: &str, max| id.is_empty() || id.len() > max || id.chars().any(char::is_control);
+    if tab.is_some_and(|tab| unnamed(tab, 256)) {
         return Err("layout_tab must be 1 to 256 bytes with no control character");
+    }
+    if panels.is_some_and(|panels| {
+        panels.len() > SHOWN_PANELS_MAX || panels.iter().any(|panel| unnamed(panel, 255))
+    }) {
+        return Err(
+            "shown_panels must be at most 100 IDs of 1 to 255 bytes with no control character",
+        );
     }
     Ok(())
 }
@@ -903,6 +922,7 @@ impl SelectDetailRow {
             row_index,
             target_generation,
             layout_tab: None,
+            shown_panels: None,
         }
     }
 
@@ -914,7 +934,7 @@ impl SelectDetailRow {
         if self.row_index >= 1000 {
             return Err("row_index must be less than 1000");
         }
-        validate_layout_tab(self.layout_tab.as_deref())
+        validate_shown(self.layout_tab.as_deref(), self.shown_panels.as_deref())
     }
 }
 
@@ -943,6 +963,13 @@ pub struct SelectRelatedDetail {
         skip_serializing_if = "Option::is_none"
     )]
     pub layout_tab: Option<String>,
+    /// As on `SelectDetailRow`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shown_panels: Option<Vec<String>>,
 }
 
 fn related_locator<'de, D: serde::Deserializer<'de>>(
@@ -995,6 +1022,7 @@ impl SelectRelatedDetail {
             target_generation,
             related,
             layout_tab: None,
+            shown_panels: None,
         }
     }
 
@@ -1002,7 +1030,7 @@ impl SelectRelatedDetail {
         if self.related.index >= 32 {
             return Err("related index must be less than 32");
         }
-        validate_layout_tab(self.layout_tab.as_deref())
+        validate_shown(self.layout_tab.as_deref(), self.shown_panels.as_deref())
     }
 }
 

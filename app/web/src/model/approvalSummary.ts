@@ -1,5 +1,6 @@
 import { ExactNumber, type ExactValue, type ParsedManifest, type ParsedRead, jsonText, statusOf } from './approval';
 import type { ExecutionManifest } from './panels';
+import { shownStart } from './visibleText';
 
 /**
  * What the approval sheet says in short sentences, drawn only from the parsed manifest and the reply
@@ -14,10 +15,14 @@ export interface SummaryValue {
   names: string[];
   value: ExactValue;
   source: ValueSource;
+  /** The tabs it is for, where several are approved together and not all of them have it. */
+  tabs?: readonly string[];
+  /** The tabs that give it to a parameter, by its name, where not every tab the row is for does. */
+  nameTabs?: ReadonlyMap<string, readonly string[]>;
 }
 
 /** Combine's own words for a selection it knows, or the key and the kind that sets it. */
-export type Followed = { words: string } | { key: string; kind: string | null };
+export type Followed = ({ words: string } | { key: string; kind: string | null }) & { tabs?: readonly string[] };
 
 export interface ApprovalSummary {
   /** The values of space settings nobody approved yet. */
@@ -125,6 +130,74 @@ export function approvalSummary(execution: ExecutionManifest, manifest: ParsedMa
     follows: manifest.reads.map((read) => followed(read, known)),
     kind: kind === null || known ? null : kind.id.replace('/', `@${kind.major}/`),
   };
+}
+
+/** One of the things approved together: a popup's tab by its name, and what it would run. */
+export interface ApprovalPart {
+  tab: string;
+  execution: ExecutionManifest;
+  manifest: ParsedManifest;
+}
+
+/** What several tabs would run, each thing once. What only some of them have names those. */
+export function mergedSummary(parts: readonly ApprovalPart[]): Omit<ApprovalSummary, 'kind'> {
+  const each = parts.map(({ execution, manifest }) => approvalSummary(execution, manifest));
+  const tabsAt = (at: ReadonlySet<number>) => parts.filter((_part, index) => at.has(index)).map(({ tab }) => tab);
+  function merged<T extends { tabs?: readonly string[] }>(
+    rows: (summary: ApprovalSummary) => readonly T[], key: (row: T) => string,
+    join: (same: readonly { row: T; index: number }[], at: ReadonlySet<number>) => T = ([first]) => first!.row,
+  ): T[] {
+    const found = new Map<string, { row: T; index: number }[]>();
+    for (const [index, summary] of each.entries()) {
+      for (const row of rows(summary)) {
+        const same = found.get(key(row));
+        if (same === undefined) found.set(key(row), [{ row, index }]);
+        else same.push({ row, index });
+      }
+    }
+    return [...found.values()].map((same) => {
+      const at = new Set(same.map(({ index }) => index));
+      const row = join(same, at);
+      return at.size === each.length ? row : { ...row, tabs: tabsAt(at) };
+    });
+  }
+  // A space setting is one thing, whatever each tab's parameter for it is called.
+  const valueKey = ({ names, value, source }: SummaryValue) =>
+    JSON.stringify([source, jsonText(value), ...(source.from === 'setting' ? [] : names)]);
+  // But what it is for in one tab only is said of that tab.
+  const allNames = (same: readonly { row: SummaryValue; index: number }[], at: ReadonlySet<number>): SummaryValue => {
+    const names = [...new Set(same.flatMap(({ row }) => row.names))];
+    const nameTabs = new Map(names.flatMap((name): [string, string[]][] => {
+      const having = new Set(same.filter(({ row }) => row.names.includes(name)).map(({ index }) => index));
+      return having.size === at.size ? [] : [[name, tabsAt(having)]];
+    }));
+    return { ...same[0]!.row, names, ...(nameTabs.size > 0 ? { nameTabs } : {}) };
+  };
+  const defaults = parts.flatMap(({ execution, manifest }) => manifest.params
+    .filter(([name, value]) => statusOf(execution.params, name, value)?.from === 'default')
+    .map(([name, value]) => JSON.stringify([name, jsonText(value)])));
+  return {
+    unapproved: merged((summary) => summary.unapproved, valueKey, allNames),
+    values: merged((summary) => summary.values, valueKey, allNames),
+    defaults: new Set(defaults).size,
+    follows: merged((summary) => summary.follows, (follow) => JSON.stringify(follow)),
+  };
+}
+
+/** The tabs' names as the sheet can tell them apart: numbered when two would be drawn alike in `max` characters. */
+export function distinctNames(names: readonly string[], max: number): readonly string[] {
+  if (new Set(names.map((name) => shownStart(name, max))).size === names.length) return names;
+  return names.map((name, at) => {
+    const start = shownStart(name, max - 20);
+    return `${start}${start === name ? '' : '…'} (tab ${at + 1})`;
+  });
+}
+
+/** Whether the tabs run one copy of one plugin in one space, so that they can be told of together. */
+export function sameInstall(parts: readonly ApprovalPart[]): boolean {
+  const install = ({ manifest: { plugin, space } }: ApprovalPart) =>
+    JSON.stringify([plugin.name, plugin.release, plugin.hash, plugin.scope, space]);
+  return new Set(parts.map(install)).size <= 1;
 }
 
 const wordsOf = (text: string): string[] =>
