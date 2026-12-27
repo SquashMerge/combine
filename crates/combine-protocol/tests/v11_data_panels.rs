@@ -417,6 +417,7 @@ fn the_manifest_reply_needs_every_field() {
         "params",
         "unapproved_settings",
         "also",
+        "every_space",
     ] {
         daemon_detail(&patched(&base, &format!("/{field}"), None));
     }

@@ -84,7 +84,7 @@ fn the_split_side_is_in_this_protocol() {
 }
 
 #[test]
-fn versions_before_26_are_refused_in_both_directions() {
+fn versions_before_27_are_refused_in_both_directions() {
     for older in [19, 20, 21, 22, 23, 24, 25, 26] {
         let hello = control_frame(&format!(r#"{{"type":"hello","protocol_version":{older}}}"#));
         let mut sent = Vec::new();

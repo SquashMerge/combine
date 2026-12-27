@@ -592,6 +592,7 @@ pub struct IpcExecutionManifest {
     pub params: Vec<ManifestParam>,
     pub unapproved_settings: Vec<String>,
     pub also: Vec<String>,
+    pub every_space: bool,
 }
 
 impl From<ExecutionManifest> for IpcExecutionManifest {
@@ -605,6 +606,7 @@ impl From<ExecutionManifest> for IpcExecutionManifest {
             params: manifest.params,
             unapproved_settings: manifest.unapproved_settings,
             also: manifest.also,
+            every_space: manifest.every_space,
         }
     }
 }
@@ -2815,6 +2817,7 @@ mod tests {
             }],
             unapproved_settings: vec!["gh.state".to_string()],
             also: vec!["issues".to_string()],
+            every_space: false,
         }
     }
 

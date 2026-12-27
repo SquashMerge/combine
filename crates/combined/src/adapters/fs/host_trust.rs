@@ -46,8 +46,8 @@ use crate::core::{
 use crate::model::{
     check_loader_files, parse_plugin_manifest_with_events, parse_trust_file, plugin_hash,
     valid_plugin_path, ApprovedPlugin, ManifestApproval, ManifestErrorKind, PluginInstall,
-    PluginManifest, TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval, PLUGIN_BYTES_MAX,
-    PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
+    PluginManifest, PopupApproval, TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval,
+    PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError, ViewCheck,
@@ -333,6 +333,14 @@ impl HostTrust for FsHostTrust {
         result
     }
 
+    fn record_popup(&self, approval: PopupApproval) -> Result<(), TrustWriteError> {
+        let result = self
+            .inner
+            .write_with(|file| Some(file.with_popup(approval)));
+        self.reread();
+        result
+    }
+
     fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
         let result = self
             .inner
@@ -484,7 +492,7 @@ impl Inner {
             lines.insert(summary_at, format!(
                 "{shown} loaded: {} plugin installs ({unavailable} unavailable), {} panel approvals",
                 file.plugins().len(),
-                file.manifests().len()
+                file.manifests().len() + file.popups().len()
             ));
         }
         work.logged = logged;

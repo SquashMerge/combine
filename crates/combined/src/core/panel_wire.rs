@@ -761,6 +761,7 @@ pub fn execution_manifest_reply(
             .collect(),
         unapproved_settings: view.unapproved,
         also: view.also,
+        every_space: view.every_space,
     }
 }
 

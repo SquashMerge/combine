@@ -1119,6 +1119,7 @@ describe('App records modal and approval', () => {
         params: [],
         unapprovedSettings: [],
         also: [],
+        everySpace: false,
       }),
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));

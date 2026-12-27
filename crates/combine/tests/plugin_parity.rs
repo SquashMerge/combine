@@ -1181,6 +1181,7 @@ fn both_grammars_agree() {
             cli_trust::APPROVAL_PANEL_MAX_BYTES,
             daemon::APPROVAL_PANEL_MAX_BYTES,
         ),
+        (cli_trust::POPUP_APPROVALS_MAX, daemon::POPUP_APPROVALS_MAX),
     ];
     for (cli_cap, daemon_cap) in caps {
         assert_eq!(cli_cap, daemon_cap);
@@ -1209,6 +1210,14 @@ fn install_json(scope: &str, name: &str, n: u64) -> Value {
 fn approval_json(n: u64, origin: &str) -> Value {
     json!({ "hash": h(n), "space": "/Users/u/proj", "panel": "issues", "origin": origin, "at_ms": n,
         "settings": { "jira.project": "PROJ", "jira.limit": 5, "jira.on": true } })
+}
+
+fn popups(hashes: &[u64]) -> Value {
+    let one = |n: &u64| {
+        json!({ "plugin": "github", "release": "2.5.0", "panel_type": "pr-detail",
+            "hash": h(*n), "at_ms": n })
+    };
+    hashes.iter().map(one).collect()
 }
 
 fn trust(plugins: Vec<Value>, manifests: Vec<Value>) -> Vec<u8> {
@@ -1257,6 +1266,54 @@ fn trust_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         (
             "manifests not a list",
             trust_with(|v| v["manifests"] = json!("x")),
+        ),
+        (
+            "popup approvals",
+            trust_with(|v| v["popups"] = popups(&[6, 5])),
+        ),
+        (
+            "no popup approvals",
+            trust_with(|v| v["popups"] = json!([])),
+        ),
+        (
+            "popups that aren't a list",
+            trust_with(|v| v["popups"] = json!({})),
+        ),
+        (
+            "a repeated popup approval",
+            trust_with(|v| v["popups"] = popups(&[5, 5])),
+        ),
+        (
+            "1,025 popup approvals",
+            trust_with(|v| v["popups"] = popups(&(0..1_025).collect::<Vec<_>>())),
+        ),
+        (
+            "a popup approval with a space",
+            trust_with(|v| {
+                v["popups"] = popups(&[5]);
+                v["popups"][0]["space"] = json!("/p");
+            }),
+        ),
+        (
+            "a popup approval without a type",
+            trust_with(|v| {
+                v["popups"] = popups(&[5]);
+                v["popups"][0].as_object_mut().unwrap().remove("panel_type");
+            }),
+        ),
+        (
+            "a popup approval of a bad plugin name",
+            trust_with(|v| {
+                v["popups"] = popups(&[5]);
+                v["popups"][0]["plugin"] = json!("GitHub");
+            }),
+        ),
+        (
+            "a popup approval of a bad type name",
+            trust_with(|v| {
+                v["popups"] = popups(&[5]);
+                v["popups"][0]["panel_type"] = json!("a b");
+            }),
         ),
         ("64 installs", trust(many("host", 64), vec![])),
         ("65 installs", trust(many("host", 65), vec![])),

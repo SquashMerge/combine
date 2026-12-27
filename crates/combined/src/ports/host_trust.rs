@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::{
-    ApprovedPlugin, ManifestApproval, PageRecord, PluginInstall, TrustFile, TrustFileError,
-    ValueApproval,
+    ApprovedPlugin, ManifestApproval, PageRecord, PluginInstall, PopupApproval, TrustFile,
+    TrustFileError, ValueApproval,
 };
 
 /// What the last read of trust.json found.
@@ -146,6 +146,10 @@ pub trait HostTrust: Send + Sync {
     /// the snapshot holds them.
     fn record_all(&self, approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError>;
 
+    /// Blocking: adds the approval of a popup View for every space under the file's lock, after
+    /// which the snapshot holds it.
+    fn record_popup(&self, approval: PopupApproval) -> Result<(), TrustWriteError>;
+
     /// Blocking: adds a value approval under the file's lock, after which the snapshot holds it.
     fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError>;
 
@@ -176,6 +180,10 @@ impl HostTrust for NoHostTrust {
     fn on_change(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
 
     fn record_all(&self, _approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError> {
+        Err(TrustWriteError::NoFile)
+    }
+
+    fn record_popup(&self, _approval: PopupApproval) -> Result<(), TrustWriteError> {
         Err(TrustWriteError::NoFile)
     }
 

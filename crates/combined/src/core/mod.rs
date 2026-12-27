@@ -221,7 +221,9 @@ pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
-pub(crate) use scheduler::{is_reviews, DetailRoute, RelatedDetailRef, RelatedDetailRoute};
+pub(crate) use scheduler::{
+    is_reviews, DetailApproval, DetailRoute, RelatedDetailRef, RelatedDetailRoute,
+};
 pub use scheduler::{
     AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ChangesOrder, ChangesSummary,
     ClientView, CreateRefusal, ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus,
@@ -284,9 +286,9 @@ pub use tracker::{
     OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
 };
 pub use trust::{
-    agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,
-    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, UpdateAdds,
-    EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
+    agent_approval, creation_approval, input_hash, popup_approval, user_approval,
+    ExecutionManifest, ManifestKind, ManifestRead, PanelKinds, Problem, ProblemCode, TrustView,
+    UpdateAdds, EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
 };
 pub use watch_pause::{WatchChanges, WatchPause, WATCH_GRACE};
 pub use web_pages::{

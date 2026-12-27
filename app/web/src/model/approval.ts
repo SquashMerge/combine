@@ -537,3 +537,11 @@ export function sheetLines(execution: ExecutionManifest): string[] | null {
   lines.push(`  manifest hash: ${execution.manifestHash}`);
   return lines;
 }
+
+/**
+ * Whether `combine trust approve` can approve what the sheet shows. It finds only panels that are placed,
+ * so for a View of the detail popup it takes one with the same manifest.
+ */
+export function cliCanApprove({ panel, also }: Pick<ExecutionManifest, 'panel' | 'also'>): boolean {
+  return !panel.startsWith('@detail/') || also.some((id) => !id.startsWith('@'));
+}

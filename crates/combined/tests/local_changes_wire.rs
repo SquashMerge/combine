@@ -696,6 +696,8 @@ fn gone(told: &ChangesReviews) -> bool {
 fn approve(world: &mut World) {
     told(world, state_is(PanelState::Untrusted));
     let manifest = world.wait_manifest(REVIEWS_HANDLE);
+    // Only a View of the detail popup is approved for every space.
+    assert!(!manifest.every_space);
     world
         .approve_with(REVIEWS_HANDLE, &manifest.manifest_hash)
         .unwrap();

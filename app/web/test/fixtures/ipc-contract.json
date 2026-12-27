@@ -226,7 +226,8 @@
             "manifest": "{\"version\":1}",
             "params": [{ "name": "state", "value": "open", "from": "setting", "setting": "gh.state" }],
             "unapprovedSettings": ["gh.state"],
-            "also": ["issues"]
+            "also": ["issues"],
+            "everySpace": false
           }
         }
       }

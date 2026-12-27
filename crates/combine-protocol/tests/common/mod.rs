@@ -1059,9 +1059,10 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 ],
                 unapproved_settings: vec![s("jira.project")],
                 also: vec![s("mine")],
+                every_space: false,
             }),
             control_frame(&format!(
-                r#"{{"type":"execution_manifest","request":22,"space":"/Users/me/src/trellis","panel":"issues","manifest_hash":"{HASH}","approved":false,"manifest":"{{\"version\":1}}","params":[{{"name":"project","value":"TRL","from":"setting","setting":"jira.project"}},{{"name":"limit","value":50,"from":"default","setting":null}}],"unapproved_settings":["jira.project"],"also":["mine"]}}"#
+                r#"{{"type":"execution_manifest","request":22,"space":"/Users/me/src/trellis","panel":"issues","manifest_hash":"{HASH}","approved":false,"manifest":"{{\"version\":1}}","params":[{{"name":"project","value":"TRL","from":"setting","setting":"jira.project"}},{{"name":"limit","value":50,"from":"default","setting":null}}],"unapproved_settings":["jira.project"],"also":["mine"],"every_space":false}}"#
             )),
         ),
         (

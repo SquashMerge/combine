@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::adapters::fs::host_trust::check_event_schema;
 use crate::model::{
     parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ManifestApproval, Origin,
-    PluginInstall, Scope, TrustFile, ValueApproval,
+    PluginInstall, PopupApproval, Scope, TrustFile, ValueApproval,
 };
 use crate::ports::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError,
@@ -19,6 +19,7 @@ use crate::ports::{
 struct State {
     snapshot: HostTrustSnapshot,
     recorded: Vec<ManifestApproval>,
+    recorded_popups: Vec<PopupApproval>,
     recorded_values: Vec<ValueApproval>,
     fail_records: bool,
     writes: usize,
@@ -44,6 +45,7 @@ impl FixedHostTrust {
             state: Mutex::new(State {
                 snapshot: HostTrustSnapshot::missing(),
                 recorded: Vec::new(),
+                recorded_popups: Vec::new(),
                 recorded_values: Vec::new(),
                 fail_records: false,
                 writes: 0,
@@ -153,6 +155,16 @@ impl FixedHostTrust {
         self.state().recorded.clone()
     }
 
+    /// The approvals written through [`HostTrust::record_popup`], in order.
+    pub fn recorded_popups(&self) -> Vec<PopupApproval> {
+        self.state().recorded_popups.clone()
+    }
+
+    /// Replaces trust.json's approvals and values, as an edit of the file does. The installs stay.
+    pub fn set_file(&self, file: TrustFile) {
+        self.update(|state| state.snapshot.file = Arc::new(file));
+    }
+
     /// How many times approvals were written, however many each write held.
     pub fn writes(&self) -> usize {
         self.state().writes
@@ -243,6 +255,19 @@ impl HostTrust for FixedHostTrust {
                 state.snapshot.file = Arc::new(state.snapshot.file.with_approval(approval));
             }
             state.snapshot.state = TrustState::Loaded;
+        });
+        Ok(())
+    }
+
+    fn record_popup(&self, approval: PopupApproval) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        self.update(|state| {
+            state.writes += 1;
+            state.recorded_popups.push(approval.clone());
+            state.snapshot.state = TrustState::Loaded;
+            state.snapshot.file = Arc::new(state.snapshot.file.with_popup(approval));
         });
         Ok(())
     }

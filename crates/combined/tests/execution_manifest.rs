@@ -713,6 +713,118 @@ fn every_pipeline_input_changes_the_hash_and_title_placement_and_id_dont() {
     }
 }
 
+/// The parameters of a type, one of which a space setting can fill when `bound`.
+fn params_of(bound: bool) -> combined::model::ParamSchema {
+    let mut team = json!({ "type": "string" });
+    if bound {
+        team["x-combine-setting"] = json!("jira.team");
+    }
+    let plugin = json!({ "version": 1, "name": "jira", "release": "1.0.0", "panels": { "issue": {
+        "title": "Issue", "produces": "combine/issue@1", "loader": "l.js",
+        "params": { "type": "object", "additionalProperties": false,
+            "properties": { "limit": { "type": "integer" }, "team": team } } } } });
+    let parsed = parse_plugin_manifest(plugin.to_string().as_bytes()).unwrap();
+    parsed.panels["issue"].params.clone()
+}
+
+#[test]
+fn what_an_approval_for_every_space_covers_is_all_but_the_space() {
+    let free = params_of(false);
+    let base = ExecutionManifest {
+        settings: BTreeMap::new(),
+        ..manifest()
+    };
+    let hash = base.every_space_hash(&free).unwrap();
+    let text = base
+        .canonical_json()
+        .replace("\"space\":\"/work/p\"", "\"space\":null");
+    assert_ne!(text, base.canonical_json());
+    // Pinned: a change to this form changes every such approval on every host.
+    assert_eq!(hash, sha256_hex(text.as_bytes()));
+
+    let elsewhere = ExecutionManifest {
+        space: "/work/q".into(),
+        ..base.clone()
+    };
+    assert_eq!(elsewhere.every_space_hash(&free).as_ref(), Some(&hash));
+    // No space's own manifest has it, whatever its folder is called.
+    for space in ["/work/p", "null", ""] {
+        let named = ExecutionManifest {
+            space: space.into(),
+            ..base.clone()
+        };
+        assert_ne!(named.manifest_hash(), hash);
+    }
+
+    let edits: Vec<(&str, Edit)> = vec![
+        ("the files", Box::new(|m| m.plugin_hash = "b".repeat(64))),
+        ("the release", Box::new(|m| m.plugin_release.patch = 1)),
+        ("the plugin", Box::new(|m| m.plugin_name = "jira2".into())),
+        ("the type", Box::new(|m| m.panel_type = "other".into())),
+        ("a command", Box::new(|m| m.capabilities.push("x".into()))),
+        (
+            "a tool",
+            Box::new(|m| m.mcp_capabilities.push("a/b".into())),
+        ),
+        ("the paging", Box::new(|m| m.paging = None)),
+        (
+            "a value",
+            Box::new(|m| {
+                m.params.insert("limit".into(), json!(1));
+            }),
+        ),
+        (
+            "a followed key",
+            Box::new(|m| {
+                m.reads.push(ManifestRead::Default {
+                    key: "selected_issue".into(),
+                });
+            }),
+        ),
+        (
+            "the kind",
+            Box::new(|m| {
+                let definition = filled_definition();
+                let filled = kind("jira/list", 1, &definition);
+                m.kind = Some(ManifestKind::of(&filled));
+            }),
+        ),
+    ];
+    let mut seen = vec![hash];
+    for (what, edit) in edits {
+        let mut changed = base.clone();
+        edit(&mut changed);
+        let hash = changed.every_space_hash(&free).unwrap();
+        assert!(!seen.contains(&hash), "{what} left the hash as it was");
+        seen.push(hash);
+    }
+}
+
+#[test]
+fn a_project_plugin_and_a_type_a_setting_can_fill_have_no_approval_for_every_space() {
+    let base = ExecutionManifest {
+        settings: BTreeMap::new(),
+        ..manifest()
+    };
+    assert!(base.every_space_hash(&params_of(false)).is_some());
+    // The space sets no value: the type could still read one.
+    assert_eq!(base.every_space_hash(&params_of(true)), None);
+    // A list panel's own file can give a Jira 2 View its site, so spaces can differ in it too.
+    let mut given = params_of(false);
+    let site = given.properties["limit"].clone();
+    given.properties.insert("site".into(), site);
+    assert!(base.every_space_hash(&given).is_some());
+    let mut jira = base.clone();
+    jira.plugin_release.major = 2;
+    assert!(jira.every_space_hash(&params_of(false)).is_some());
+    assert_eq!(jira.every_space_hash(&given), None);
+    let project = ExecutionManifest {
+        scope: Scope::Project("/work/p".into()),
+        ..base
+    };
+    assert_eq!(project.every_space_hash(&params_of(false)), None);
+}
+
 fn record(hash: &str, origin: Origin, space: &str, key: &str, value: Value) -> ManifestApproval {
     ManifestApproval {
         hash: hash.to_owned(),

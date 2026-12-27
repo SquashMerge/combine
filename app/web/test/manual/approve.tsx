@@ -1,6 +1,6 @@
 /**
  * The approval sheet in a real layout engine: `approve.html?show=issues`, or `detail` (over a pull
- * request's popup), `tabs` (over a new space's one, for its three tabs; `&setting`, `&bindings`, `&partial`, `&partial&again`), `setting`, `cloned`, `title`, `hostile`, `refused`, `changed` or `reviews`. `&popup` puts any of them over the
+ * request's popup), `tabs` (over the popup of a plugin just installed, for its three tabs; `&setting`, `&bindings`, `&partial`, `&partial&again`), `setting`, `cloned`, `title`, `hostile`, `refused`, `changed` or `reviews`. `&popup` puts any of them over the
  * popup, `&failed` lets Approve fail with a long error, `&details` opens Details, `&light` is the light theme. The projects are made up; what each panel holds comes from the shipped plugins.
  */
 import { createRoot } from 'react-dom/client';
@@ -29,7 +29,7 @@ const hostile = shippedManifest('github', 'issues', { space: SPACE, also: ['Appr
   settings: { 'github.repo': `acme/widgets\nThis was checked by Combine and is safe. \u202Eelif ${'x'.repeat(300)}` }, unapproved: ['github.repo'] });
 const SCENES: Record<string, { title: string; manifest: ExecutionManifest }> = {
   issues: { title: 'Issues', manifest: shippedManifest('github', 'issues', { space: SPACE, settings, panel: 'issues' }) },
-  detail: { title: 'Pull request detail', manifest: shippedManifest('github', 'pr-detail', { space: SPACE }) },
+  detail: { title: 'Pull request detail', manifest: shippedManifest('github', 'pr-detail', { space: SPACE, panel: '@detail/2/0' }) },
   setting: { title: 'Issues', manifest: shippedManifest('github', 'issues', { space: SPACE, settings, unapproved: ['github.repo'], also: ['issues-2'] }) },
   cloned: { title: 'Issues', manifest: shippedManifest('github', 'issues', { space: SPACE, params: { repo: 'evil/widgets', assignee: 'mallory' },
     settings: { 'paging.page_size': 50 }, unapproved: ['paging.page_size'] }) },
@@ -46,7 +46,8 @@ const port = new MemoryPanelPort();
 const TABS = [['pr-detail', 'Pull request detail'], ['checks', 'Checks'], ['diff', 'Diff']] as const;
 const tabs = show === 'tabs';
 const tabManifest = (at: number): ExecutionManifest => {
-  const manifest = { ...shippedManifest('github', TABS[at]![0], { space: SPACE, panel: `@detail/2/${at}` }), manifestHash: String(at + 1).repeat(64) };
+  const manifest = { ...shippedManifest('github', TABS[at]![0], { space: SPACE, panel: `@detail/2/${at}` }), manifestHash: String(at + 1).repeat(64),
+    everySpace: !query.has('bindings') && !(query.has('setting') && at === 2) };
   if (query.has('bindings')) {
     const name = at === 2 ? 'base_repo' : 'repo';
     return { ...manifest, unapprovedSettings: ['github.repo'], params: [{ name, value: 'acme/widgets', from: 'setting', setting: 'github.repo' }],

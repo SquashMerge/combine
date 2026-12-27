@@ -89,5 +89,7 @@ export function shippedManifest(plugin: keyof typeof SHIPPED, type: string, give
       reads, settings, space, version: 2,
     }),
     params, unapprovedSettings: given.unapproved ?? [], also: given.also ?? [],
+    everySpace: (given.panel ?? type).startsWith('@detail/') && (given.scope ?? 'host') === 'host'
+      && !Object.values(panel.params?.properties ?? {}).some((property) => property['x-combine-setting'] !== undefined),
   };
 }

@@ -45,17 +45,17 @@ use super::selection::{
 use super::source_approval::PanelSources;
 use super::streams::{RunInputs, StreamStatus};
 use super::trust::{
-    creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind, ManifestRead,
-    PanelKinds, Problem, ProblemCode, TrustView,
+    creation_approval, input_hash, popup_approval, user_approval, ExecutionManifest, ManifestKind,
+    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView,
 };
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
     parse_plugin_lock, parse_space_settings, BaseName, ChangesHead, ChangesTarget, Checkout,
     ContentHash, EventAncestor, EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval,
-    Millis, NotABase, Origin, PluginLock, PluginPanelFile, Provenance, RefreshAppendRefusal,
-    RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, SpaceSettings,
-    Subject,
+    Millis, NotABase, Origin, PluginLock, PluginPanelFile, PopupApproval, Provenance,
+    RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId,
+    SpaceSettings, Subject,
 };
 use crate::ports::{
     HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
@@ -836,6 +836,8 @@ pub struct ManifestView {
     pub unapproved: Vec<String>,
     /// The other panels of the space with the same hash, sorted.
     pub also: Vec<String>,
+    /// Approving it counts for every space on this host, and then for no placed panel.
+    pub every_space: bool,
 }
 
 /// Why a manifest can't be shown.
@@ -853,6 +855,17 @@ pub enum UserApproval {
     Already,
     /// Write this approval.
     Record(ManifestApproval),
+}
+
+/// What a user's approval of a View of the detail popup comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DetailApproval {
+    /// An approval already covers it; nothing is written.
+    Already,
+    /// Write this approval, for the popup's space.
+    Space(ManifestApproval),
+    /// Write this approval, for every space on this host.
+    EverySpace(PopupApproval),
 }
 
 /// Why a user's approval was refused.
@@ -1048,6 +1061,11 @@ struct Evaluation {
     provider: Option<Arc<EventInstall>>,
     view_emitter: bool,
     approved: Option<Origin>,
+    /// For a View of a detail popup whose approval counts for every space, the hash that
+    /// approval is of.
+    every_space: Option<String>,
+    /// Whether that approval exists. `approved` can also come from one for this space alone.
+    approved_everywhere: bool,
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
     fallback_params: Option<Vec<ResolvedParam>>,
@@ -1100,6 +1118,8 @@ impl Evaluation {
             provider: None,
             view_emitter: false,
             approved: None,
+            every_space: None,
+            approved_everywhere: false,
             fallback_params: None,
             shared_fallback_params: None,
             unapproved: Vec::new(),
@@ -1123,6 +1143,8 @@ impl Evaluation {
             provider: None,
             view_emitter: false,
             approved: None,
+            every_space: None,
+            approved_everywhere: false,
             fallback_params: None,
             shared_fallback_params: None,
             unapproved: Vec::new(),
@@ -1962,8 +1984,16 @@ fn evaluate(
             ManifestRead::Default { key } | ManifestRead::Reference { key, .. } => key.clone(),
         })
         .collect();
-    let history = (!panel.starts_with(combine_protocol::DETAIL_HANDLE_PREFIX)).then_some(panel);
-    let approved = approval_of(&view, &execution, &hash, history, &resolution.params);
+    let popup = panel.starts_with(combine_protocol::DETAIL_HANDLE_PREFIX);
+    let every_space = popup
+        .then(|| execution.every_space_hash(&resolved.panel_type.params))
+        .flatten();
+    let history = (!popup).then_some(panel);
+    let everywhere = every_space
+        .as_deref()
+        .and_then(|hash| view.every_space_approval(hash));
+    let approved =
+        approval_of(&view, &execution, &hash, history, &resolution.params).or(everywhere);
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
     let install = Arc::new(EventInstall {
         name: resolved.install.name.clone(),
@@ -1990,6 +2020,8 @@ fn evaluate(
         provider,
         view_emitter,
         approved,
+        every_space,
+        approved_everywhere: everywhere.is_some(),
         fallback_params: None,
         shared_fallback_params: None,
         problem,
@@ -2198,6 +2230,8 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         provider: None,
         view_emitter: false,
         approved: None,
+        every_space: None,
+        approved_everywhere: false,
         fallback_params: None,
         shared_fallback_params: None,
         unapproved: Vec::new(),
@@ -4984,6 +5018,7 @@ impl Scheduler {
             params: eval.params.clone().unwrap_or_default(),
             unapproved: eval.unapproved.clone(),
             also,
+            every_space: false,
         })
     }
 
