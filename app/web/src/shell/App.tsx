@@ -158,7 +158,9 @@ import {
 } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
-import { TrackerSection } from './TrackerSection';
+import { TrackerPopup } from './TrackerPopup';
+import { useItemPresses } from './trackerPresses';
+import { TRACKER_RAIL_STATE, TrackerSection, showWaiting } from './TrackerSection';
 import { type Press, type Presses, useCurrentPress } from './currentPress';
 import type { IntentOutcome } from '../model/layoutQueue';
 import { usePanelPress } from './usePanelPress';
@@ -183,6 +185,8 @@ import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
 import { usePinWhenListed } from './usePinWhenListed';
 import { usePopupPlacements } from './usePopupPlacements';
+import { useTrackerPopup } from './useTrackerPopup';
+import { useTrackerView } from './useTrackerView';
 import './shell.css';
 
 interface AppProps {
@@ -632,6 +636,7 @@ export function App({
   const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
   const threads = usePanelThreads(panelPort, snapshot, lastAgents);
   const [trackerTile, setTrackerTile] = useState(TRACKER_TILE_STATE);
+  const [trackerRail, setTrackerRail] = useState(TRACKER_RAIL_STATE);
   const windowPages = useWebPages(webPagePort, appUrlPort);
   const webPages = windowPages?.pages;
   // Per space, the page its Web tab shows. In memory only.
@@ -1429,6 +1434,7 @@ export function App({
     competeWithDetail();
     focusIntentRef.current?.request.cancel();
   }, [competeWithDetail, endChoices]);
+  const trackerPopup = useTrackerPopup(endEarlierChoices);
   const endTabChoices = useCallback(() => {
     presses.end();
     endEarlierChoices();
@@ -2937,7 +2943,7 @@ export function App({
   const modalFree = panelPort !== undefined && selected !== null && modalLive
     && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined;
   const recordsCandidate = modalFree ? (heldQueued ?? goneSummary ?? modalQueue[0] ?? null) : null;
-  const modalPanel = detail?.claimed === true ? null : recordsCandidate;
+  const modalPanel = detail?.claimed === true || trackerPopup.opened !== null ? null : recordsCandidate;
   const goneShown = modalPanel !== null && modalPanel === goneSummary;
   if (selected !== null && selectedId !== null && modalPanel !== null && !goneShown) {
     modalHeld.current.set(selectedId, modalPanel);
@@ -2978,11 +2984,14 @@ export function App({
     },
   });
 
+  const trackerView = useTrackerView(snapshot?.hosts ?? NO_HOSTS, now, threads?.idleSince);
+  const itemPresses = useItemPresses({ view: trackerView, port: terminalActionPort, openUrlPort, onShowLink: panelPress.onLink });
+
   const modalOpen =
-    detail !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
+    detail !== null || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
     || managementView !== null || pluginsView !== null || quitAsked !== null || webModals > 0;
-  overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
+  overlaysBlockDetail.current = settingsOpen || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
     || shownMovePicker !== null || managementView !== null || pluginsView !== null || quitAsked !== null || webModals > 0;
   const modalOpenRef = useRef(modalOpen);
@@ -3239,23 +3248,17 @@ export function App({
 
   const activeSummary = terminalTabs === null || terminalTabs.activeTerminal === null
     ? null : (terminalTabs.terminals.get(terminalTabs.activeTerminal) ?? null);
-  const trackerProps = terminalActionPort === undefined || openUrlPort === undefined ? null : {
-    hosts: snapshot.hosts,
-    port: terminalActionPort,
-    openUrlPort,
-    onShowTerminal: openFromTracker,
-    onShowSpace: selectSpaceFromRail,
-    onShowQuestion: panelPress.onQuestion,
+  const trackerProps = {
+    view: trackerView,
+    presses: itemPresses,
     goneQuestion: panelPress.gone,
-    onShowLink: panelPress.onLink,
-    idleSince: threads?.idleSince,
     now,
   };
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
     <div className="shell-layers" inert={quitAsked !== null}>
-    <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null || pluginsView !== null} tabIndex={-1}>
+    <div className="shell" ref={shell} inert={detail?.claimed === true || trackerPopup.opened !== null || managementView !== null || pluginsView !== null} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
         selected={selected}
@@ -3273,7 +3276,15 @@ export function App({
         rails={rails}
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
-        tracker={trackerProps === null ? undefined : <TrackerSection {...trackerProps} />}
+        tracker={hasTracker ? (
+          <TrackerSection {...trackerProps} space={selected} onOpen={trackerPopup.openFromRail} state={trackerRail} onState={setTrackerRail} />
+        ) : undefined}
+        waitingIn={hasTracker ? trackerView.waitingIn : undefined}
+        onShowWaiting={(space) => {
+          // As the palette does: they look at the list, so no terminal takes the focus.
+          selectSpaceFromPalette(space);
+          setTrackerRail(showWaiting);
+        }}
         notices={
           <>
             {(spaceManagementPort !== undefined || pluginManagementPort !== undefined) && (
@@ -3362,10 +3373,13 @@ export function App({
           onHoldTab={(tab) => switchLayoutTab(tab, 'hold')}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
-          tracker={trackerProps === null || selected === null ? undefined : (
+          tracker={!hasTracker || selected === null ? undefined : (
             <TrackerTile
               {...trackerProps}
+              onOpen={trackerPopup.openFromTile}
               onShowTerminal={openFromTrackerTile}
+              onShowSpace={selectSpaceFromRail}
+              onShowQuestion={panelPress.onQuestion}
               space={selected}
               selected={activeSummary}
               state={trackerTile}
@@ -3725,6 +3739,25 @@ export function App({
         isOpen={() => pluginsViewRef.current === pluginsView}
         enterHeld={() => enterDown.current}
         onDismiss={dismissPlugins}
+      />
+    )}
+    {trackerPopup.opened !== null && (
+      <TrackerPopup
+        opened={trackerPopup.opened.entry}
+        view={trackerView}
+        presses={itemPresses}
+        placement={popupPlacements.tracker}
+        now={now}
+        onClose={() => trackerPopup.close()}
+        onShowPlace={(place) => {
+          const show = trackerPopup.opened?.from === 'tile' ? openFromTrackerTile : openFromTracker;
+          trackerPopup.close(() => {
+            if (place.kind === 'terminal') show(place.space, place.terminal);
+            else if (place.kind === 'space') selectSpaceFromRail(place.space);
+          });
+        }}
+        onShowQuestion={(row) => trackerPopup.close(() => panelPress.onQuestion(row))}
+        onFollowInto={(row, to) => trackerPopup.close(() => void itemPresses.follow(row, to))}
       />
     )}
     {shownDetail !== null && (

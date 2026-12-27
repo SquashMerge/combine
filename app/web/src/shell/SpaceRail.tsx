@@ -56,6 +56,10 @@ interface SpaceRailProps {
    * Given always or never: the rail's rows are drawn anew when that changes.
    */
   tracker?: ReactNode;
+  /** How much waits for the user in each space, by its ID: the Tracker's own count (`TrackerView.waitingIn`). */
+  waitingIn?: ReadonlyMap<string, number> | undefined;
+  /** Shows what waits in a space in the Tracker. */
+  onShowWaiting?: (space: SpaceKey) => void;
   /** Ends or removes a terminal; only the selected space's rows offer it. */
   onTerminalAction?: (
     space: SpaceKey,
@@ -117,6 +121,8 @@ interface HostSectionProps {
   rail: HostRail;
   onMoveSpaces: SpaceRailProps['onMoveSpaces'];
   onToggleHost: SpaceRailProps['onToggleHost'];
+  waitingIn: SpaceRailProps['waitingIn'];
+  onShowWaiting: SpaceRailProps['onShowWaiting'];
 }
 
 function AttentionParts({ parts }: { parts: readonly AttentionPart[] }) {
@@ -154,6 +160,8 @@ function HostSection({
   rail,
   onMoveSpaces,
   onToggleHost,
+  waitingIn,
+  onShowWaiting,
 }: HostSectionProps) {
   const { connection, hostId } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -263,6 +271,7 @@ function HostSection({
           const name = space.name;
           const isSelected = selected !== null && sameSpace(selected, space.key);
           const readOnly = readOnlySpaces.has(id);
+          const waiting = waitingIn?.get(id) ?? 0;
           const parts =
             live && host.hostId !== null
               ? attentionParts(spaceAttention(space, seen, host.hostId))
@@ -319,6 +328,18 @@ function HostSection({
                     <AttentionParts parts={parts} />
                   </span>
                 )}
+                {waiting > 0 && (
+                  <button
+                    type="button"
+                    className="space-waiting"
+                    title={`${waiting} waiting for you: shows them in the Tracker`}
+                    onClick={() => onShowWaiting?.(space.key)}
+                  >
+                    <StateGlyph shape="flag" />
+                    {waiting}{' '}
+                    <span className="visually-hidden">waiting for you in {name}</span>
+                  </button>
+                )}
                 {isSelected && addTerminal}
               </div>
               {expanded && onSelectTerminal !== undefined && (
@@ -373,6 +394,8 @@ export function SpaceRail({
   seen = NO_SEEN,
   notices,
   tracker,
+  waitingIn,
+  onShowWaiting,
   onTerminalAction,
   busyTerminals,
   onOpenSettings,
@@ -443,6 +466,8 @@ export function SpaceRail({
             rail={(host.hostId === null ? undefined : rails?.get(host.hostId)) ?? NO_RAIL}
             onMoveSpaces={onMoveSpaces}
             onToggleHost={onToggleHost}
+            waitingIn={waitingIn}
+            onShowWaiting={onShowWaiting}
           />
         ))
       )}

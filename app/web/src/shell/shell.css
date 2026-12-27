@@ -421,6 +421,20 @@ nav[aria-label="Spaces"] section[data-connection] > button {
   align-items: center;
 }
 
+/* How much waits for the user in the space (#540); a press shows it in the Tracker. */
+.space-waiting {
+  flex: none;
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 4px;
+  border-color: transparent;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text);
+}
+
 .space-button {
   flex: 1 1 0;
   min-width: 0;

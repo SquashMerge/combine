@@ -128,11 +128,17 @@ async function mountApp(questions: Question[]) {
   return { panels, layoutPort, layout, list, push, answer, hosts };
 }
 
-const row = (number: number) => screen.getByRole('button', { name: new RegExp(`^Question ${number}Question on`) });
-const press = async (number: number) => {
-  fireEvent.mouseDown(row(number), { detail: 1 });
-  fireEvent.click(row(number), { detail: 1 });
+const row = (number: number) => screen.getByRole('button', { name: new RegExp(`^Question: Question ${number} `) });
+const click = async (element: Element) => {
+  fireEvent.mouseDown(element, { detail: 1 });
+  fireEvent.click(element, { detail: 1 });
   await act(async () => {});
+};
+/** From the rail's row, of any space, through its popup. */
+const press = async (number: number) => {
+  await click(screen.getByRole('button', { name: 'All' }));
+  await click(row(number));
+  await click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Answer on the panel' }));
 };
 const answerButton = () => screen.queryByRole('button', { name: 'Answer' });
 const shownSpace = () => document.querySelector('.space-button[aria-current="true"] .space-name')?.textContent;
@@ -323,12 +329,6 @@ describe('a press on a question (#503)', () => {
     const field = typing('half');
     await push('p1', '4');
     expect(document.activeElement).toBe(field);
-  });
-
-  it('keeps the second half of a double click from taking the focus off Answer', async () => {
-    await mountApp([asks(4, 'p1')]);
-    expect(fireEvent.mouseDown(row(4), { detail: 1 })).toBe(true);
-    expect(fireEvent.mouseDown(row(4), { detail: 2 })).toBe(false);
   });
 
   it.each([

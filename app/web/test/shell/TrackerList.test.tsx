@@ -3,10 +3,10 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
 import type { HoldReason } from '../../src/model/panelThreads';
-import { TrackerSection } from '../../src/shell/TrackerSection';
 import { reveal, scrollFor } from '../../src/shell/trackerHold';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
+import { TrackerHarness } from '../support/trackerHarness';
 import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
 import { AGENT, NOW, OWNER, WIDGETS, codex, item, question, startOf, trackerHost } from '../support/trackerItems';
 
@@ -26,7 +26,8 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   const showLink = vi.fn(async (): Promise<string | null> => null);
   let idleSince: (() => number | undefined) | undefined;
   const section = (hosts: HostView[], before: ReactNode = null) => (
-    <>{before}<TrackerSection
+    <>{before}<TrackerHarness
+      in="tile"
       hosts={hosts}
       port={actions}
       openUrlPort={pages}
@@ -35,7 +36,6 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
       onShowQuestion={showQuestion}
       onShowLink={showLink}
       idleSince={idleSince}
-      now={() => NOW}
     /></>
   );
   const view = render(section([trackerHost(tracker, patch)]));
@@ -47,8 +47,9 @@ function mount(tracker: TrackerItem[], patch: Partial<HostView> = {}) {
   };
 }
 
-const tracker = () => screen.queryByRole('region', { name: 'Tracker' });
-const header = () => within(tracker()!).getByRole('button', { name: /^Tracker/ });
+const tracker = () => screen.queryByRole('group', { name: 'Tracker' });
+/** What takes the focus of a row that goes. */
+const header = () => tracker()!;
 const group = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name} \\(`) });
 const row = (title: string) => screen.getByRole('button', { name: title }).closest('li') as HTMLElement;
 const button = (title: string, name: string | RegExp) => within(row(title)).getByRole('button', { name });
@@ -61,90 +62,6 @@ const key = (element: HTMLElement) => {
 };
 const click = (element: HTMLElement) => fireEvent.click(element, { detail: 1 });
 const settle = () => act(async () => {});
-const said = () => screen.getByRole('status').textContent;
-
-describe('it shows when there is something', () => {
-  it('is nothing to see with no items', () => {
-    mount([]);
-    expect(tracker()).toBeNull();
-    expect(document.querySelectorAll('button')).toHaveLength(0);
-  });
-
-  it('says that the newest list could not be sent, with the last one and its actions off, and is never empty then', async () => {
-    const { actions, push } = mount([item(1)], { trackerUnsent: true });
-    expect(tracker()!.textContent).toContain("The newest list of mini couldn't be sent, so what shows may be old.");
-    expect(header().textContent).toContain('1 waiting for you');
-    const done = button('Item 1', /^Done: The newest list/);
-    expect(off(done)).toBe(true);
-    click(done);
-    push([item(1)]);
-    expect(off(button('Item 1', 'Done'))).toBe(false);
-    expect(actions.itemCalls).toEqual([]);
-    push([], { trackerUnsent: true });
-    expect(tracker()!.textContent).toContain("The list of mini couldn't be sent.");
-    push([]);
-    expect(tracker()).toBeNull();
-  });
-
-  it('has the number of items that wait for the user, and the groups that hold any', () => {
-    mount([item(1), item(2), item(3, { status: 'todo' }), item(4, { status: 'in_progress' })]);
-    expect(header().textContent).toBe('▾Tracker2 waiting for you');
-    const names = [...document.querySelectorAll('h3')].map((heading) => heading.textContent);
-    expect(names).toEqual(['▾Waiting for you (2)', '▾To do (1)', '▸In progress (1)']);
-    expect(titles()).toEqual(['Item 1', 'Item 2', 'Item 3']);
-  });
-
-  it('has no number when none waits, and a closed group of what is done', () => {
-    mount([item(1, { status: 'done', doneBy: 'agent' })]);
-    expect(header().textContent).toBe('▾Tracker');
-    expect(titles()).toEqual([]);
-    click(group('Done'));
-    expect(row('Item 1').textContent).toContain('Done by an agent');
-  });
-
-  it('keeps what the user folded when the items go and others come', () => {
-    const { push } = mount([item(1), item(2, { status: 'blocked' })]);
-    click(group('Waiting for you'));
-    click(group('Blocked'));
-    push([]);
-    expect(tracker()).toBeNull();
-    push([item(3), item(4, { status: 'blocked' })]);
-    expect(titles()).toEqual(['Item 4']);
-    click(header());
-    push([item(3), item(5)]);
-    expect(header().getAttribute('aria-expanded')).toBe('false');
-    expect(document.querySelector<HTMLElement>('.tracker-body')?.hidden).toBe(true);
-  });
-});
-
-describe('detail is safe Markdown', () => {
-  const TITLE = 'Review <b>this</b> & [that](https://example.com)';
-  const DETAIL = 'Two **parts**.\n\n<script>alert(1)</script><img src=x onerror=alert(1)>\n\n[the page](https://example.com/plan) [other](javascript:alert(1))';
-
-  it('shows the title as text and the detail without HTML, its links through the browser', async () => {
-    const { pages } = mount([item(1, { title: TITLE, detail: DETAIL })]);
-    expect(titles()).toEqual([TITLE]);
-    expect(document.querySelector('.tracker-detail')).toBeNull();
-    click(screen.getByRole('button', { name: TITLE }));
-    expect((await screen.findByText('parts')).tagName).toBe('STRONG');
-    const detail = document.querySelector('.tracker-detail')!;
-    expect(detail.querySelector('script, img, b')).toBeNull();
-    for (const link of detail.querySelectorAll('a')) fireEvent.click(link);
-    expect(pages.urls).toEqual(['https://example.com/plan']);
-  });
-
-  it('draws a changed detail anew and stays open, with the old text until then', async () => {
-    const { push } = mount([item(1, { detail: 'first' })]);
-    click(screen.getByRole('button', { name: 'Item 1' }));
-    await screen.findByText('first');
-    push([item(1, { detail: 'second' })]);
-    expect(screen.queryByText('first')).not.toBeNull();
-    await screen.findByText('second');
-    expect(screen.queryByText('first')).toBeNull();
-    click(screen.getByRole('button', { name: 'Item 1' }));
-    expect(document.querySelector('.tracker-detail')).toBeNull();
-  });
-});
 
 describe('start says what happens', () => {
   const TODO = item(1, { status: 'todo' });
@@ -225,9 +142,8 @@ describe('start says what happens', () => {
       }, null);
       const since = () => NOW - 10_000;
       render(
-        <TrackerSection
-          hosts={[trackerHost([typed])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} onShowLink={vi.fn()} idleSince={since} now={Date.now}
+        <TrackerHarness
+          in="tile" hosts={[trackerHost([typed])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()} idleSince={since} now={Date.now}
         />,
       );
       expect(row('Item 1').textContent).toContain('Sent to codex');
@@ -342,17 +258,15 @@ describe('only the newest press of a row counts', () => {
     expect(alert()).toContain("Couldn't open");
   });
 
-  it('and goes with its item, as what was open does: another one may get its ID', async () => {
+  it('and goes with its item: another one may get its ID', async () => {
     const { actions, push } = mount([item(1, { detail: 'More' }), item(2)]);
     actions.fail('No reply');
     click(button('Item 1', 'Done'));
     await settle();
-    click(screen.getByRole('button', { name: 'Item 1' }));
     expect(alert()).toBe('No reply');
     push([item(2)]);
     push([item(1, { detail: 'More' }), item(2)]);
     expect(alert()).toBeUndefined();
-    expect(row('Item 1').dataset['open']).toBeUndefined();
   });
 });
 
@@ -370,11 +284,9 @@ it('reads the clock only while there are items', () => {
   }
 });
 
-it('measures only what is in sight of a long list, open details or not', async () => {
-  const many = (title = 'Item 1') => Array.from({ length: 300 }, (_, n) => item(n + 1, { detail: `Text ${n + 1}`, ...(n === 0 ? { title } : {}) }));
+it('measures only what is in sight of a long list', () => {
+  const many = (title = 'Item 1') => Array.from({ length: 300 }, (_, n) => item(n + 1, n === 0 ? { title } : {}));
   const { push } = mount(many());
-  for (const id of [291, 292, 293]) click(screen.getByText(`Item ${id}`));
-  await screen.findByText('Text 293');
   fireEvent.pointerOver(screen.getByText('Item 299'));
   const all = [...document.querySelectorAll('[data-place]')];
   const measured = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
@@ -433,20 +345,17 @@ describe('the second half of a double click', () => {
 
   it('does nothing in the list, whatever is under it by then', async () => {
     const { actions, pages, push, showTerminal } = mount([
-      item(1, { detail: '[a](https://a.example/)', links: [{ url: 'https://b.example/' }] }), item(2, { status: 'todo' }), item(3, { status: 'todo', start: startOf({}) }),
+      item(1, { links: [{ url: 'https://b.example/' }] }), item(2, { status: 'todo' }), item(3, { status: 'todo', start: startOf({}) }),
     ]);
-    click(screen.getByRole('button', { name: 'Item 1' }));
-    const link = await screen.findByRole('link', { name: 'a' });
-    second(link);
     for (const one of [...row('Item 1').querySelectorAll('button'), ...row('Item 2').querySelectorAll('button'), ...row('Item 3').querySelectorAll('button'), group('To do')]) second(one);
     await settle();
     expect([actions.itemCalls, pages.urls, showTerminal.mock.calls]).toEqual([[], [], []]);
-    expect(row('Item 1').hasAttribute('data-open')).toBe(true);
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(titles()).toHaveLength(3);
-    click(link);
+    click(button('Item 1', 'b.example'));
     click(button('Item 2', 'Start'));
     await settle();
-    expect(pages.urls).toEqual(['https://a.example/']);
+    expect(pages.urls).toEqual(['https://b.example/']);
     push([item(1)]);
     // By key every press counts, however soon.
     key(button('Item 1', 'Done'));
@@ -454,25 +363,6 @@ describe('the second half of a double click', () => {
     expect(actions.itemCalls.map(({ item: id, action }) => [id, action.type])).toEqual([['2', 'start'], ['1', 'done']]);
   });
 
-  it('nor on a space the list has made room for', () => {
-    const chosen = vi.fn();
-    render(
-      <nav>
-        <button type="button" onClick={chosen}>space</button>
-        <TrackerSection
-          hosts={[trackerHost([item(1)])]} port={new MemoryTerminalActionPort()} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} onShowLink={vi.fn()} now={() => NOW}
-        />
-      </nav>,
-    );
-    const space = screen.getByRole('button', { name: 'space' });
-    click(header());
-    second(space);
-    expect(chosen).not.toHaveBeenCalled();
-    click(space);
-    second(space);
-    expect(chosen).toHaveBeenCalledTimes(2);
-  });
 });
 
 describe('done moves on', () => {
@@ -496,7 +386,7 @@ describe('done moves on', () => {
     expect(down.defaultPrevented).toBe(true);
   });
 
-  it('goes to the header from the only row', async () => {
+  it('goes to the list from the only row', async () => {
     const { push } = mount([item(1)]);
     key(button('Item 1', 'Done'));
     await settle();
@@ -549,7 +439,7 @@ describe('done moves on', () => {
     expect(document.activeElement).toBe(header());
   });
 
-  it('goes to the header after a press with the pointer on the button that has the focus', async () => {
+  it('goes to the list after a press with the pointer on the button that has the focus', async () => {
     const { push } = mount(three());
     act(() => button('Item 1', 'Done').focus());
     click(button('Item 1', 'Done'));
@@ -607,35 +497,6 @@ it('an offline host has its rows dimmed and their buttons off', () => {
   expect(pages.urls).toEqual(['https://example.com/a']);
 });
 
-it('shows the items of an offline host and counts only the others, as the Dock does', () => {
-  const { hosts } = mount([item(1)]);
-  const studio = (patch: Partial<HostView>) => ({ ...trackerHost([item(1, { title: 'Elsewhere' })], patch), name: 'studio', hostId: HOST_B });
-  hosts([trackerHost([item(1)]), studio({})]);
-  expect(header().textContent).toContain('2 waiting for you');
-  for (const away of [{ connection: DROPPED }, { spacesLive: false }]) {
-    hosts([trackerHost([item(1)]), studio(away)]);
-    expect(header().textContent).toContain('1 waiting for you');
-    expect(row('Elsewhere').dataset['dimmed']).toBe('true');
-    expect(row('Item 1').dataset['dimmed']).toBeUndefined();
-  }
-});
-
-it('the number is announced when it changes, and only then', () => {
-  const { push } = mount([item(1)]);
-  const live = screen.getByRole('status');
-  expect(said()).toBe('');
-  push([item(1), item(2, { status: 'todo' })]);
-  expect(said()).toBe('');
-  push([item(1), item(2)]);
-  expect(said()).toBe('Tracker: 2 waiting for you');
-  push([]);
-  expect(said()).toBe('Tracker: 0 waiting for you');
-  push([item(3)]);
-  expect(said()).toBe('Tracker: 1 waiting for you');
-  // One region throughout: a new one with text in it isn't read out.
-  expect(screen.getByRole('status')).toBe(live);
-});
-
 it('a place that can not be scrolled to is made up for with room', () => {
   expect(scrollFor(40, 100)).toEqual({ scrollTop: 40, above: 0, below: 0 });
   expect(scrollFor(-30, 100)).toEqual({ scrollTop: 0, above: 30, below: 0 });
@@ -660,20 +521,6 @@ describe('what the user points at stays', () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it('when a detail comes to an item opened long before', async () => {
-    const { push } = mount([item(1), item(2)]);
-    click(screen.getByRole('button', { name: 'Item 1' }));
-    fireEvent.pointerOver(done('Item 2'));
-    push([item(1, { detail: 'More' }), item(2)]);
-    await screen.findByText('More');
-    expect(shown).not.toHaveBeenCalled();
-    // What the user opens now is shown.
-    push([item(1), item(2, { detail: 'Much' })]);
-    click(screen.getByRole('button', { name: 'Item 2' }));
-    await screen.findByText('Much');
-    expect(shown.mock.calls.map(([, place]) => place)).toContain(`${HOST_A}:2`);
   });
 
   it('when a refusal or a failed link comes late, but shows it to who is still there', async () => {
@@ -733,144 +580,6 @@ describe('what the user points at stays', () => {
   });
 });
 
-describe('the section keeps its height while the user is in the rail', () => {
-  /** Every row makes the section 50 px taller; jsdom has no layout of its own. */
-  function inRail(tracker: TrackerItem[], port = new MemoryTerminalActionPort()) {
-    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
-      return this.style.height === '' ? this.querySelectorAll('li').length * 50 : Number.parseInt(this.style.height, 10);
-    });
-    const draw = (items: TrackerItem[]) => (
-      <nav>
-        <button type="button">space</button>
-        <TrackerSection
-          hosts={[trackerHost(items)]} port={port} openUrlPort={new MemoryOpenUrlPort()}
-          onShowTerminal={vi.fn()} onShowSpace={vi.fn()} onShowQuestion={vi.fn()} onShowLink={vi.fn()} now={() => NOW}
-        />
-      </nav>
-    );
-    const view = render(draw(tracker));
-    return (items: TrackerItem[]) => view.rerender(draw(items));
-  }
-  const height = () => document.querySelector<HTMLElement>('.tracker-place')!.style.height;
-  const aSpace = () => screen.getByRole('button', { name: 'space' });
-  const rail = () => screen.getByRole('navigation');
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('with the pointer on a space, until it leaves the rail', async () => {
-    const push = inRail([item(1)]);
-    push([item(1), item(2)]);
-    expect(height()).toBe('');
-    fireEvent.pointerOver(aSpace());
-    push([item(1), item(2), item(3)]);
-    expect(height()).toBe('100px');
-    expect(header().textContent).toContain('3 waiting for you');
-    push([]);
-    expect(height()).toBe('100px');
-    act(() => { rail().dispatchEvent(new PointerEvent('pointerleave')); });
-    await settle();
-    expect(height()).toBe('');
-  });
-
-  it('with the focus on a space, until that leaves the rail', async () => {
-    const push = inRail([item(1)]);
-    act(() => aSpace().focus());
-    push([item(1), item(2)]);
-    expect(height()).toBe('50px');
-    act(() => header().focus());
-    await settle();
-    expect(height()).toBe('50px');
-    act(() => header().blur());
-    await settle();
-    expect(height()).toBe('');
-  });
-
-  it('also when a refusal makes a row of the list longer', async () => {
-    const port = new MemoryTerminalActionPort();
-    inRail([item(1), item(2)], port);
-    port.defer();
-    click(button('Item 1', 'Done'));
-    expect(height()).toBe('');
-    fireEvent.pointerOver(button('Item 2', 'Done'));
-    await act(async () => port.reject('No reply'));
-    expect(within(row('Item 1')).getByRole('alert')).toBeTruthy();
-    expect(height()).toBe('100px');
-  });
-
-  it.each(['pointer', 'focus'])('and when the refusal comes while the %s is on a space', async (what) => {
-    const port = new MemoryTerminalActionPort();
-    inRail([item(1)], port);
-    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
-      return this.style.height === '' ? this.textContent!.length : Number.parseInt(this.style.height, 10);
-    });
-    port.defer();
-    click(button('Item 1', 'Done'));
-    if (what === 'focus') act(() => aSpace().focus());
-    else fireEvent.pointerOver(aSpace());
-    const was = document.querySelector<HTMLElement>('.tracker-place')!.offsetHeight;
-    vi.mocked(reveal).mockClear();
-    await act(async () => port.reject('No reply'));
-    expect(height()).toBe(`${was}px`);
-    // The reason is scrolled into sight all the same.
-    expect(vi.mocked(reveal)).toHaveBeenCalledTimes(1);
-  });
-
-  it('also once it is empty, and when an item comes to it then', () => {
-    const push = inRail([item(1), item(2)]);
-    fireEvent.pointerOver(aSpace());
-    push([]);
-    push([item(3)]);
-    expect(height()).toBe('100px');
-  });
-
-  it('not for an open item in a folded tracker', () => {
-    const push = inRail([item(1), item(2), item(3)]);
-    click(screen.getByRole('button', { name: 'Item 1' }));
-    click(header());
-    push([item(1), item(2)]);
-    expect(height()).toBe('');
-  });
-
-  it('nor once the open item in sight has gone and the user is elsewhere', () => {
-    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 20, height: 20 } as DOMRect);
-    const push = inRail([item(1), item(2), item(3)]);
-    click(screen.getByRole('button', { name: 'Item 1' }));
-    push([item(1), item(2)]);
-    expect(height()).toBe('150px');
-    push([]);
-    expect(height()).toBe('');
-  });
-
-  it('knows the pointer again after the list was empty', async () => {
-    const push = inRail([item(1), item(2)]);
-    const rest = new MouseEvent('pointermove', { bubbles: true, clientX: 5, clientY: 9 });
-    fireEvent.pointerOver(button('Item 2', 'Done'));
-    fireEvent(button('Item 2', 'Done'), rest);
-    push([]);
-    const under = vi.fn(() => document.querySelector('.tracker-title'));
-    document.elementFromPoint = under;
-    push([item(1), item(2)]);
-    await settle();
-    expect(under).toHaveBeenCalledWith(5, 9);
-    Reflect.deleteProperty(document, 'elementFromPoint');
-  });
-
-  it('but grows at once for what the user opens in it', () => {
-    const push = inRail([item(1), item(2, { status: 'blocked' })]);
-    fireEvent.pointerOver(aSpace());
-    push([item(1), item(2, { status: 'blocked' }), item(3)]);
-    expect(height()).toBe('50px');
-    click(group('Blocked'));
-    expect(height()).toBe('');
-    push([item(1), item(2, { status: 'blocked' })]);
-    expect(height()).toBe('150px');
-    click(header());
-    expect(height()).toBe('');
-  });
-});
-
 describe('a question an agent waits with (#503)', () => {
   const asked = (patch: Partial<HostView> = {}) => ({ questions: [question(7)], questionsTotal: 1, ...patch });
   const rowButton = () => screen.getByRole('button', { name: /^Question 7/ });
@@ -883,7 +592,6 @@ describe('a question an agent waits with (#503)', () => {
     expect(found.textContent).toBe('Ship <b>now</b>, or [wait](https://example.com)?Question on Release notes · widgets · codex, idle · 1 h');
     expect(within(found.closest('li')!).getAllByRole('button')).toEqual([found]);
     expect(document.querySelector('.tracker-row b, .tracker-row a')).toBeNull();
-    expect(header().textContent).toContain('2 waiting for you');
     expect(group('Waiting for you').textContent).toContain('(2)');
     click(found);
     expect(showQuestion).toHaveBeenCalledTimes(1);
@@ -898,21 +606,16 @@ describe('a question an agent waits with (#503)', () => {
     expect(rowButton().closest('li')!.dataset['dimmed']).toBe('true');
     click(rowButton());
     expect(showQuestion).not.toHaveBeenCalled();
-    expect(header().textContent).not.toContain('waiting for you');
     expect(group('Waiting for you').textContent).toContain('(0)');
   });
 
-  it('is said as the number changes, and takes no focus as it arrives or goes', () => {
-    const { push } = mount([item(1)]);
-    push([item(1)], asked());
-    expect(said()).toBe('Tracker: 2 waiting for you');
-    expect(document.activeElement).toBe(document.body);
-    push([item(1)]);
-    expect(said()).toBe('Tracker: 1 waiting for you');
-    expect(screen.queryByRole('button', { name: /^Question 7/ })).toBeNull();
+  it('keeps the second half of a double click from taking the focus off Answer', () => {
+    mount([], asked());
+    expect(fireEvent.mouseDown(rowButton(), { detail: 1 })).toBe(true);
+    expect(fireEvent.mouseDown(rowButton(), { detail: 2 })).toBe(false);
   });
 
-  it('gives the focus to the header when it was there and is answered', () => {
+  it('gives the focus to the list when it was there and is answered', () => {
     const { push } = mount([item(1)], asked());
     act(() => rowButton().focus());
     push([item(1)]);

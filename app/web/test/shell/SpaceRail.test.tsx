@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { spaceKeyId } from '../../src/model/space';
 import { App } from '../../src/shell/App';
 import { SpaceRail } from '../../src/shell/SpaceRail';
@@ -277,6 +277,25 @@ describe('SpaceRail', () => {
         'check',
       ]);
       expect(badge?.previousElementSibling?.className).toBe('space-button');
+    });
+
+    it('says how much waits for the user beside it, as a button that shows it (#540)', () => {
+      const hosts = snapshot([host('a', HOST_A, connected, [space(HOST_A, '/src/alpha', terminals()), space(HOST_A, '/src/beta')])]);
+      const shown = vi.fn();
+      const chosen = vi.fn();
+      const view = render(
+        <SpaceRail
+          snapshot={hosts} selected={null} port={new MemoryHostsPort(hosts)} onSelect={chosen}
+          waitingIn={new Map([[spaceKeyId({ hostId: HOST_A, path: '/src/alpha' }), 3]])} onShowWaiting={shown}
+        />,
+      );
+      const waiting = within(view.container).getByRole('button', { name: '3 waiting for you in alpha' });
+      expect(waiting.previousElementSibling).toBe(badgeOf(view.container));
+      expect(waiting.querySelector('svg')?.getAttribute('data-glyph')).toBe('flag');
+      expect(view.container.querySelectorAll('.space-waiting')).toHaveLength(1);
+      fireEvent.click(waiting);
+      expect(shown).toHaveBeenCalledWith({ hostId: HOST_A, path: '/src/alpha' });
+      expect(chosen).not.toHaveBeenCalled();
     });
 
     it('no badge without attention or on a host that isn’t live', () => {

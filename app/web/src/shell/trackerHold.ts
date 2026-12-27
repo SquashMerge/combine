@@ -1,5 +1,5 @@
 /**
- * Keeps what the user reads or points at where it is while the Tracker's list changes. In the rail
+ * Keeps what the user points at where it is while the Tracker's list changes. In the rail
  * the section grows upwards, over the spaces, and its rows are pushed down. So while the user is in
  * the rail the section keeps its height, and while they are in the list its row keeps its place; a
  * new row is then found by scrolling.
@@ -56,17 +56,6 @@ export function hold(scroller: HTMLElement, places: Places): void {
 /** Takes away the room `hold` made. */
 export function release(scroller: HTMLElement): void {
   room(scroller, 0, 0);
-}
-
-/** The open row the user may be reading: the first one in sight. */
-export function rowRead(scroller: HTMLElement): string | null {
-  const limits = scroller.getBoundingClientRect();
-  const row = [...scroller.querySelectorAll<HTMLElement>('li[data-open]')].find((open) => {
-    const { top, bottom } = open.getBoundingClientRect();
-    // Strictly: a folded list and its rows are all at 0, and nothing of them is in sight.
-    return bottom > limits.top && top < limits.bottom;
-  });
-  return row?.dataset['place'] ?? null;
 }
 
 /** The part of this name, or with none there the last one in sight: the pointer is then in the room under it. */

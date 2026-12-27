@@ -1,16 +1,16 @@
 /**
- * The Tracker in a tile (#381): the rail's list with a filter over it, and every open group shown.
+ * The Tracker in a tile (#381): each item with its links and buttons, a filter over the list, and every open
+ * group shown. A press on a title opens the same popup as in the rail (#540).
  * The filter and the folds are the window's, so they outlive the tile.
  */
 import { memo, useId, useLayoutEffect, useMemo, useRef } from 'react';
-import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
-import type { HostView, TerminalSummary } from '../model/hosts';
+import type { TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, spaceKeyId } from '../model/space';
-import { type GroupKey, type IdleSince, type PlaceInSpace, type QuestionRow, type TrackerFilter, emptyText, filterTracker } from '../model/tracker';
+import { type GroupKey, type QuestionRow, type TrackerEntry, type TrackerFilter, type TrackerView, emptyText, filterTracker } from '../model/tracker';
 import { TrackerList } from './TrackerList';
 import { release } from './trackerHold';
-import { useTrackerView } from './useTrackerView';
+import type { ItemPresses } from './trackerPresses';
 import './tracker.css';
 
 const OPEN_IN_TILE: ReadonlySet<GroupKey> = new Set<GroupKey>(['waiting_on_operator', 'todo', 'in_progress', 'blocked']);
@@ -53,30 +53,28 @@ function stopSecondHalf(tile: HTMLElement, { detail }: MouseEvent): void {
 }
 
 interface TrackerTileProps {
-  hosts: readonly HostView[];
+  /** Everything there is. */
+  view: TrackerView;
   space: SpaceKey;
   /** The space's active terminal. */
   selected: TerminalSummary | null;
-  port: Pick<TerminalActionPort, 'actOnItem'>;
-  openUrlPort: OpenUrlPort;
+  presses: ItemPresses;
+  onOpen: (entry: TrackerEntry, opener: HTMLElement) => void;
   onShowTerminal: (space: SpaceKey, terminal: TermId) => void;
   onShowSpace: (space: SpaceKey) => void;
   onShowQuestion: (row: QuestionRow) => void;
   goneQuestion?: string | null | undefined;
-  onShowLink: (to: PlaceInSpace) => Promise<string | null>;
   state: TrackerTileState;
   onState: (change: (state: TrackerTileState) => TrackerTileState) => void;
-  idleSince?: IdleSince | undefined;
   now?: (() => number) | undefined;
 }
 
 export const TrackerTile = memo(function TrackerTile({
-  hosts, space, selected, port, openUrlPort, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, onShowLink, state, onState, idleSince, now,
+  view: all, space, selected, presses, onOpen, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, state, onState, now,
 }: TrackerTileProps) {
   const id = useId();
   const { filter, folds } = state;
   const scroller = useRef<HTMLDivElement>(null);
-  const all = useTrackerView(hosts, now, idleSince);
   const agent = selected?.id ?? null;
   const view = useMemo(() => filterTracker(all, filter, { space, agent }), [all, filter, space, agent]);
 
@@ -93,8 +91,9 @@ export const TrackerTile = memo(function TrackerTile({
       className="tracker-tile"
       onClickCapture={(event) => stopSecondHalf(event.currentTarget, event.nativeEvent)}
       onClick={(event) => {
-        // What the line, a question or a link into a space shows takes the tile focus: this tile must not take it back.
-        if (event.target instanceof Element && event.target.closest('button.tracker-line, button.tracker-question, button[data-leads="in"]') !== null) event.stopPropagation();
+        // What the line, a question or a link into a space shows takes the tile focus: this tile must not take
+        // it back. Nor does a title: what its popup leads to goes to the tile that has the focus.
+        if (event.target instanceof Element && event.target.closest('button.tracker-title, button.tracker-line, button.tracker-question, button[data-leads="in"]') !== null) event.stopPropagation();
       }}
     >
       <div className="tracker-filter">
@@ -117,13 +116,12 @@ export const TrackerTile = memo(function TrackerTile({
         <TrackerList
           view={view}
           all={all}
-          port={port}
-          openUrlPort={openUrlPort}
+          presses={presses}
+          onOpen={onOpen}
           onShowTerminal={onShowTerminal}
           onShowSpace={onShowSpace}
           onShowQuestion={onShowQuestion}
           goneQuestion={goneQuestion}
-          onShowLink={onShowLink}
           openAtFirst={OPEN_IN_TILE}
           folds={folds}
           onFold={(status, open) => onState((current) => ({ ...current, folds: new Map(current.folds).set(status, open) }))}

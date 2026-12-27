@@ -223,6 +223,8 @@ describe('App', () => {
         clientStatePort.resolve(HOST_A, defaultClientState());
         clientStatePort.resolve(HOST_B, defaultClientState());
       });
+      // The window may have read the clock before, for what it draws.
+      tick = 1000;
       fireEvent.click(screen.getByRole('button', { name: 'mimir' }));
       expect(clientStatePort.writes[0]).toEqual({ kind: 'last', hostId: HOST_B, spaceId: '/src/mimir', selectedAtMs: '1001' });
       expect(clientStatePort.writes).toHaveLength(2);

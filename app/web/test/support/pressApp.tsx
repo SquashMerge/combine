@@ -109,11 +109,26 @@ export async function mountApp(items: TrackerItem[], tabs = ALPHA_TABS) {
 }
 
 export const button = (name: string | RegExp) => screen.getAllByRole('button', { name })[0]!;
-export const press = async (name: string | RegExp) => {
-  fireEvent.mouseDown(button(name), { detail: 1 });
-  fireEvent.click(button(name), { detail: 1 });
+const click = async (element: Element) => {
+  fireEvent.mouseDown(element, { detail: 1 });
+  fireEvent.click(element, { detail: 1 });
   await act(async () => {});
 };
+/** Opens the popup of the rail's row, of any space, whose links have `name`, and gives that link. */
+export const linkInPopup = async (name: string) => {
+  await click(screen.getByRole('button', { name: 'All' }));
+  for (const row of document.querySelectorAll('.tracker .tracker-open')) {
+    await click(row);
+    const popup = within(screen.getByRole('dialog'));
+    const link = popup.queryByRole('button', { name });
+    if (link !== null) return link;
+    await click(popup.getByRole('button', { name: 'Close' }));
+  }
+  throw new Error(`no row of the rail links to ${name}`);
+};
+/** A press on a link in the popup of its row. */
+export const pressLink = async (name: string) => click(await linkInPopup(name));
+export const press = async (name: string | RegExp) => click(button(name));
 export const alert = () => document.querySelector('.tracker-error')?.textContent;
 export const shownSpace = () => document.querySelector('.space-button[aria-current="true"] .space-name')?.textContent;
 export const shownPanelTab = () => [...document.querySelectorAll('.tile [role="tab"][aria-selected="true"]')].map((tab) => tab.textContent);

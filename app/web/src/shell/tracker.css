@@ -50,6 +50,36 @@
   color: var(--text-muted);
 }
 
+/* The switch between the selected space's items and all of them (#540). */
+.tracker-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 4px;
+  padding-right: 8px;
+}
+
+.tracker-scope {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+.tracker-scope > button {
+  min-height: 24px;
+  padding: 0 6px;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.tracker-scope > button[aria-pressed="true"] {
+  border-color: var(--control-border);
+  background: var(--raised);
+  color: var(--text);
+}
+
 .tracker-count {
   box-sizing: border-box;
   min-width: 18px;
@@ -89,6 +119,71 @@
   align-items: flex-start;
   min-width: 0;
   padding-left: 12px;
+}
+
+/* In the rail a row is one line (#540). */
+.tracker-place .tracker-group > ul {
+  gap: 0;
+}
+
+.tracker-place .tracker-row {
+  padding-left: 0;
+}
+
+.tracker-open {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  text-align: start;
+}
+
+.tracker-open-title {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tracker-open-space {
+  flex: 0 1 auto;
+  max-width: 35%;
+  overflow: hidden;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tracker-open > .tracker-age {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.tracker-open:focus-visible,
+.tracker-elsewhere:focus-visible {
+  outline-offset: -2px;
+}
+
+.tracker-elsewhere {
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--text);
+  text-align: start;
+  text-decoration: underline;
+}
+
+.tracker-place .tracker-body > :is(.tracker-elsewhere, .tracker-none) {
+  margin: 2px 0 8px;
 }
 
 /* In a tile (#381): the filter stays over the list, which scrolls under it. */
@@ -153,10 +248,6 @@
   -webkit-line-clamp: 2;
 }
 
-.tracker-title[aria-expanded="true"] > span {
-  display: inline;
-}
-
 .tracker-line {
   color: var(--text-muted);
 }
@@ -209,6 +300,10 @@
 
 .tracker-row > .tracker-note {
   overflow-wrap: anywhere;
+}
+
+.tracker-popup .tracker-note {
+  color: var(--text-muted);
 }
 
 .tracker-label {
@@ -299,17 +394,9 @@
   margin: 0;
 }
 
-.tracker-row > [id] {
-  box-sizing: border-box;
-  width: 100%;
-}
-
 .tracker-detail {
-  margin: 6px 0 0 8px;
-  padding: 0 8px;
-  border-left: 2px solid var(--raised);
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 14px;
+  line-height: 22px;
   overflow-x: auto;
 }
 
@@ -335,4 +422,71 @@
 .tracker-plain {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* One item or question in full (#540), in the box the other popups have (shell.css). */
+.detail-modal.tracker-popup {
+  width: min(600px, 100%);
+}
+
+.detail-modal.tracker-popup[data-placed] {
+  width: min(600px, 100vw - 24px);
+}
+
+.tracker-popup p {
+  margin: 0;
+}
+
+.tracker-popup > .detail-modal-body {
+  gap: 10px;
+}
+
+.tracker-says:empty {
+  display: none;
+}
+
+.tracker-says {
+  color: var(--text-muted);
+}
+
+.tracker-stands {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.tracker-about {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tracker-about > dt {
+  color: var(--text-muted);
+}
+
+.tracker-about > dd {
+  margin: 0;
+}
+
+.tracker-popup-controls {
+  flex: none;
+  max-height: 45%;
+  padding-top: 8px;
+  border-top: 1px solid var(--raised);
+  overflow-y: auto;
+}
+
+.tracker-popup-controls .tracker-buttons,
+.tracker-popup-controls .tracker-times {
+  padding-left: 0;
+}
+
+.tracker-popup-controls .tracker-error {
+  margin-top: 6px;
+  color: var(--danger);
 }

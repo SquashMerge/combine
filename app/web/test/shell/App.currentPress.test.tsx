@@ -8,7 +8,7 @@ import { PanelRequestError } from '../../src/model/panels';
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, terminalTabId } from '../../src/model/terminalTabs';
 import { HOST_A } from '../support/snapshots';
 import {
-  ALPHA, focusedTile, layoutTab, linking, mountApp, press, settle, shownSpace, split, tile, toPanel,
+  ALPHA, focusedTile, layoutTab, linking, mountApp, press, pressLink, settle, shownSpace, split, tile, toPanel,
 } from '../support/pressApp';
 import { installTerminalDom } from '../support/terminalDom';
 
@@ -69,14 +69,14 @@ interface Way {
 const WAYS: Record<string, Way> = {
   'a link to a panel': {
     link: toPanel('new'), closed: true,
-    ask: () => press('Panel: new'),
+    ask: () => pressLink('Panel: new'),
     reply: ({ panels }) => panels.actions[0]!.resolve(),
     refuse: ({ panels }) => () => panels.actions[0]!.reject(refusal),
   },
-  'a link to a panel in no tile': { link: toPanel('new'), listed: true, ask: () => press('Panel: new'), refuse: noRoom },
+  'a link to a panel in no tile': { link: toPanel('new'), listed: true, ask: () => pressLink('Panel: new'), refuse: noRoom },
   'a link to a file': {
     link: { file: 'new.md' },
-    ask: () => press('new.md'),
+    ask: () => pressLink('new.md'),
     reply: ({ panels }) => panels.opens[0]!.resolve('new'),
     refuse: ({ panels }) => () => panels.opens[0]!.reject(refusal),
   },
@@ -285,8 +285,8 @@ describe('while a press that was moved on from is on its way', () => {
 
   it('two files that land the other way round change nothing', async () => {
     const app = await mountApp([linking(1, { file: 'a.md' }), linking(2, { file: 'b.md' })], TABS);
-    await press('a.md');
-    await press('b.md');
+    await pressLink('a.md');
+    await pressLink('b.md');
     await back();
     await app.layout(holding(['p1', 'p2', 'file-b'], 'file-b'));
     await app.layout(holding(['p1', 'p2', 'file-b', 'file-a'], 'file-a'));
