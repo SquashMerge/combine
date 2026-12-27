@@ -113,6 +113,14 @@ export interface TrackerGroup {
   rows: TrackerEntry[];
 }
 
+/** Whether a host is there, and whether its newest lists are here whole. */
+interface HostLists {
+  name: string;
+  live: boolean;
+  items: boolean;
+  questions: boolean;
+}
+
 export interface TrackerView {
   /** A line for each host whose newest list couldn't be sent: what shows of it is old. */
   unsent: { hostId: HostId | null; text: string }[];
@@ -120,6 +128,8 @@ export interface TrackerView {
   waiting: number;
   /** The same count for each space with any, by its ID. A question its host's list had no room for is in none. */
   waitingIn: ReadonlyMap<string, number>;
+  /** What the absence of a row from a host's lists says. */
+  lists: ReadonlyMap<HostId, HostLists>;
   /** Without the empty ones. */
   groups: TrackerGroup[];
 }
@@ -382,6 +392,12 @@ export function trackerView(
     unsent: hosts.filter((host) => host.trackerUnsent === true).map(unsentText),
     waiting: [...waitingIn.values()].reduce((sum, count) => sum + count, unlisted),
     waitingIn,
+    lists: new Map(hosts.flatMap((host) => (host.hostId === null ? [] : [[host.hostId, {
+      name: host.name,
+      live: actionSessionOf(host) !== null,
+      items: host.trackerUnsent !== true,
+      questions: (host.questionsTotal ?? 0) <= (host.questions?.length ?? 0),
+    }]]))),
     // A number with no row to it still shows, as the Dock counts it.
     groups: groups.filter((group) => group.rows.length > 0 || group.count > 0),
   };
@@ -397,6 +413,18 @@ const unsentText = ({ hostId, name, tracker = [] }: HostView): TrackerView['unse
   hostId,
   text: tracker.length === 0 ? `The list of ${name} couldn't be sent.` : `The newest list of ${name} couldn't be sent, so what shows may be old.`,
 });
+
+/** Why a row that was listed isn't any more. It has gone only where its host is there and sent all it has. */
+export function missingText({ lists }: TrackerView, row: TrackerEntry): string {
+  const list = lists.get(row.hostId);
+  if (list === undefined || !list.live) return `${list?.name ?? row.about.host} is offline. This is how it was.`;
+  if (isQuestion(row)) {
+    return list.questions ? "This question doesn't wait for an answer any more."
+      : `${list.name} has more questions than it can list, so this one isn't shown now. It may still wait for you.`;
+  }
+  return list.items ? "This item isn't in the Tracker any more."
+    : `The newest list of ${list.name} couldn't be sent, so this item isn't shown now. It may still be open.`;
+}
 
 /** What the Tracker in a tile lists: everything, or what belongs to the space or the agent selected. */
 export type TrackerFilter = 'all' | 'space' | 'agent';

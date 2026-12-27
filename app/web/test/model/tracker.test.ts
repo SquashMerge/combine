@@ -57,7 +57,7 @@ describe('the list is read', () => {
   it('takes a host without one as having no items', () => {
     expect(snapshotWith(undefined)?.tracker).toEqual([]);
     expect(snapshotWith('later')?.tracker).toEqual([]);
-    expect(trackerView([host('mini', HOST_A, { kind: 'connected' })], NOW)).toEqual({ unsent: [], waiting: 0, waitingIn: new Map(), groups: [] });
+    expect(trackerView([host('mini', HOST_A, { kind: 'connected' })], NOW)).toMatchObject({ unsent: [], waiting: 0, waitingIn: new Map(), groups: [] });
   });
 
   it('names the hosts whose newest list was too large, and keeps the last one', () => {

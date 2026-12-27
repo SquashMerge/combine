@@ -3,9 +3,9 @@
  * follows the item as it changes and says so when it goes or its host drops; it closes only by the
  * user, or as they go where the item leads.
  */
-import { type MouseEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type MouseEvent, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
-import { type ItemLinkView, type ItemPlace, type QuestionRow, type TrackerEntry, type TrackerRow, type TrackerView, groupLabel, groupOf, isQuestion } from '../model/tracker';
+import { type ItemLinkView, type ItemPlace, type QuestionRow, type TrackerEntry, type TrackerRow, type TrackerView, groupLabel, groupOf, isQuestion, missingText } from '../model/tracker';
 import { StateGlyph } from '../panels/StateGlyph';
 import { TrackerDetail } from '../panels/TrackerDetail';
 import { trapDialogTab } from './ApproveSheet';
@@ -38,22 +38,22 @@ export function TrackerPopup({ opened, view, presses, placement, now = Date.now,
   const popup = usePopupBox('tracker', dialog, placement);
   const backdrop = useBackdropPress(onClose);
 
-  // Once it has gone it stays gone: its ID may come again for another item.
+  // An ID is never given to another item or question, so one that is listed again is the same.
   const found = useMemo(() => view.groups.flatMap(({ rows }) => rows).find(({ key }) => key === opened.key), [view, opened.key]);
   const [last, setLast] = useState(opened);
-  const [gone, setGone] = useState(false);
-  if (found === undefined && !gone) setGone(true);
-  if (found !== undefined && !gone && found !== last) setLast(found);
-  const row = gone ? last : found ?? last;
+  if (found !== undefined && found !== last) setLast(found);
+  const row = found ?? last;
+  const missing = found === undefined;
 
   const [choosing, setChoosing] = useState<Choosing | null>(null);
-  if (choosing !== null && (gone || isQuestion(row) || !canPostpone(row))) setChoosing(null);
+  if (choosing !== null && (missing || isQuestion(row) || !canPostpone(row))) setChoosing(null);
 
-  useLayoutEffect(() => heading.current?.focus(), []);
+  const toTitle = useCallback(() => heading.current?.focus(), []);
+  useLayoutEffect(toTitle, [toTitle]);
   // A button that had the focus and went leaves it in the popup, on nothing that a key acts on.
   const focused = useRef<Element | null>(null);
   useLayoutEffect(() => {
-    if (focused.current?.isConnected === false && document.activeElement === document.body) heading.current?.focus();
+    if (focused.current?.isConnected === false && document.activeElement === document.body) toTitle();
   });
 
   // The second half of the double click that opened the popup presses nothing in it, nor its backdrop.
@@ -77,9 +77,7 @@ export function TrackerPopup({ opened, view, presses, placement, now = Date.now,
 
   const { about, place, offline } = row;
   const status = groupOf(row);
-  const says = gone
-    ? (isQuestion(row) ? "This question doesn't wait for an answer any more." : "This item isn't in the Tracker any more.")
-    : offline === null ? '' : `${offline}. This is how it was.`;
+  const says = missing ? missingText(view, row) : offline === null ? '' : `${offline}. This is how it was.`;
 
   return (
     <div className="confirm-backdrop detail-modal-backdrop" onClickCapture={secondHalf} {...backdrop}>
@@ -108,9 +106,9 @@ export function TrackerPopup({ opened, view, presses, placement, now = Date.now,
           <button type="button" className="popup-close" aria-label="Close" title="Close" onClick={onClose}>×</button>
         </header>
         <p className="tracker-says" role="status">{says}</p>
-        <div className="detail-modal-body" data-dimmed={gone || offline !== null ? 'true' : undefined}>
-          {!gone && <p className="tracker-stands"><StateGlyph shape={STATUS_GLYPHS[status]} />{groupLabel(status)}</p>}
-          {!gone && !isQuestion(row) && <ItemNotes row={row} />}
+        <div className="detail-modal-body" data-dimmed={missing || offline !== null ? 'true' : undefined}>
+          {!missing && <p className="tracker-stands"><StateGlyph shape={STATUS_GLYPHS[status]} />{groupLabel(status)}</p>}
+          {!missing && !isQuestion(row) && <ItemNotes row={row} />}
           <dl className="tracker-about">
             <dt>Space</dt><dd>{about.space}</dd>
             <dt>Host</dt><dd>{about.host}</dd>
@@ -119,9 +117,9 @@ export function TrackerPopup({ opened, view, presses, placement, now = Date.now,
           </dl>
           {isQuestion(row)
             ? <p className="tracker-plain">{row.question.text}</p>
-            : row.item.detail !== null && <TrackerDetail text={row.item.detail} openUrlPort={detailLinks} />}
+            : row.item.detail !== null && <TrackerDetail text={row.item.detail} openUrlPort={detailLinks} links={!missing} onFocusLost={toTitle} />}
         </div>
-        {!gone && (
+        {!missing && (
           <div className="tracker-popup-controls">
             {isQuestion(row) ? (
               <div className="tracker-buttons">
