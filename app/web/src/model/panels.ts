@@ -301,6 +301,8 @@ export interface ExecutionManifest {
   params: ManifestParam[];
   unapprovedSettings: string[];
   also: string[];
+  /** Approving it counts in every space on the host, for the detail popup only. */
+  everySpace: boolean;
 }
 
 export type RenderStatus = 'rendered' | 'render_failed';
@@ -1194,6 +1196,7 @@ function parseExecutionManifest(value: unknown): ExecutionManifest {
     ),
     unapprovedSettings: strings(r['unapprovedSettings'], 'execution manifest.unapprovedSettings'),
     also: strings(r['also'], 'execution manifest.also'),
+    everySpace: bool(r['everySpace'], 'execution manifest.everySpace'),
   };
 }
 

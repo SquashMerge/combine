@@ -98,9 +98,9 @@ pub use thread::{
 pub use time::Millis;
 pub use tracker::{DoneBy, ItemDone, ItemLink, ItemStatus, TrackerItem};
 pub use trust_file::{
-    parse_trust_file, ManifestApproval, Origin, PageGrant, PageRecord, PluginInstall, Scope,
-    TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX,
-    APPROVAL_PANEL_MAX_BYTES, APPROVAL_SETTINGS_MAX, INSTALLS_MAX, PAGE_FOLDER_MAX_BYTES,
-    PAGE_RECORDS_MAX, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES, TRUST_VERSION, VALUE_APPROVALS_MAX,
-    VALUE_APPROVAL_VALUE_MAX_BYTES,
+    parse_trust_file, ManifestApproval, Origin, PageGrant, PageRecord, PluginInstall,
+    PopupApproval, Scope, TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval,
+    APPROVALS_PER_ORIGIN_MAX, APPROVAL_PANEL_MAX_BYTES, APPROVAL_SETTINGS_MAX, INSTALLS_MAX,
+    PAGE_FOLDER_MAX_BYTES, PAGE_RECORDS_MAX, POPUP_APPROVALS_MAX, TRUST_MAX_BYTES,
+    TRUST_PATH_MAX_BYTES, TRUST_VERSION, VALUE_APPROVALS_MAX, VALUE_APPROVAL_VALUE_MAX_BYTES,
 };

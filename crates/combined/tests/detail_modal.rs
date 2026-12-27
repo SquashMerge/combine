@@ -5634,3 +5634,529 @@ fn a_popup_stays_when_a_panel_the_window_did_not_show_comes_and_ends_when_a_show
         }
     }
 }
+
+/// A plugin whose list opens one View of its own in the popup; `edit` changes its plugin.json.
+fn install_inspector(trust: &FixedHostTrust, scope: Scope, edit: impl FnOnce(&mut Value)) {
+    use combined::core::RecordType;
+    let reference = &RecordTypeRegistry::shipped()
+        .unwrap()
+        .schema(RecordType::Issue)
+        .json()["properties"]["ref"];
+    let view = json!({"node":"table","columns":[{"label":"Title","cell":{"node":"text","value":"/title"}}]});
+    let list = json!({"version":1,"title":"Issues","record":"combine/issue@1",
+        "selection":{"sets":"selected_issue","value":"/ref","schema":reference},"view":view});
+    let detail = json!({"version":1,"title":"Inspector","record":"combine/issue@1",
+        "selection":{"reads":"selected_issue"},"view":view});
+    let mut manifest = json!({
+        "version":1,"name":"inspect","release":"1.0.0","kinds":["list","detail"],
+        "detail_panels":[{"source":"list","targets":["detail"]}],
+        "panels":{
+            "list":{"title":"Issues","kind":"inspect@1/list","loader":"l.js"},
+            "detail":{"title":"Inspector","kind":"inspect@1/detail","loader":"l.js"}}
+    });
+    edit(&mut manifest);
+    trust.install(
+        scope,
+        &[
+            ("plugin.json", &manifest.to_string()),
+            ("kinds/list.json", &list.to_string()),
+            ("kinds/detail.json", &detail.to_string()),
+            ("l.js", "export default () => [];"),
+        ],
+    );
+}
+
+/// Gives the inspector's popup View a parameter that a space setting can fill.
+fn read_a_setting(manifest: &mut Value) {
+    manifest["panels"]["detail"]["params"] = json!({"type":"object","additionalProperties":false,
+        "properties":{"team":{"type":"string","x-combine-setting":"inspect.team"}}});
+}
+
+/// A window on one space whose shown list opens the popup.
+struct ListWindow {
+    space: String,
+    client: WireClient,
+    first: ResultAnnouncement,
+    request: u64,
+}
+
+/// The inspector's server, with windows on as many spaces as a test wants.
+struct Spaces {
+    server: PanelServer,
+    engine: HeldLoaderEngine,
+    trust: Arc<FixedHostTrust>,
+}
+
+impl Spaces {
+    fn start() -> Spaces {
+        let trust = Arc::new(FixedHostTrust::new());
+        install_inspector(&trust, Scope::Host, |_| {});
+        let engine = HeldLoaderEngine::new();
+        let server = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(Arc::new(engine.clone())),
+            ..Default::default()
+        });
+        Spaces {
+            server,
+            engine,
+            trust,
+        }
+    }
+
+    /// The folder the space `name` has, made if it isn't there.
+    fn folder(&self, name: &str) -> String {
+        let folder = Path::new(&self.server.space.0).with_file_name(name);
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        folder.to_str().unwrap().to_owned()
+    }
+
+    fn window(&self, name: &str, settings: Value) -> ListWindow {
+        let space = self.folder(name);
+        let id = SpaceId(space.clone());
+        let write = |path: &str, value: Value| {
+            self.server
+                .store
+                .write_outside(&id, path, value.to_string().into_bytes());
+        };
+        write(
+            "panels/list/panel.json",
+            json!({"version":1,"plugin":"inspect@1/list"}),
+        );
+        // The popup's own type as a panel of the layout, behind the list.
+        write(
+            "panels/placed/panel.json",
+            json!({"version":1,"plugin":"inspect@1/detail"}),
+        );
+        write(
+            "layout.json",
+            json!({"version":1,"root":{"type":"tile","id":"main","panels":["list","placed"],"active":"list"}}),
+        );
+        write("settings.json", json!({"version":1,"settings":settings}));
+        self.server.spawn_terminal_in(Path::new(&space));
+        self.server.wait_listed(Path::new(&space));
+        let (mut client, _) = WireClient::open(&self.server.socket);
+        watch(&mut client, &space, 1);
+        let slot = self.engine.runs();
+        let list = source_panel(&client, |panel| panel.manifest_hash.is_some());
+        approve(&mut client, &space, "list", list.manifest_hash.unwrap(), 2);
+        self.lists_next(slot);
+        let first = source_panel(&client, |panel| panel.announcement.is_some())
+            .announcement
+            .unwrap();
+        ListWindow {
+            space,
+            client,
+            first,
+            request: 10,
+        }
+    }
+
+    /// Waits for the load `slot`, a list's, and finishes it with one issue.
+    fn lists_next(&self, slot: usize) {
+        assert!(self.engine.wait_for_runs(slot + 1), "the list runs");
+        held_result(
+            &self.engine,
+            slot,
+            json!({"type":"combine/issue@1",
+                "records":[{"ref":github_ref(7),"title":"A bug","state":"Open","native_state":"open",
+                    "url":"https://example.test/item/7","labels":[],"assignees":[]}]}),
+        );
+    }
+
+    /// Waits for the load `slot` and finishes it with no records.
+    fn runs_next(&self, slot: usize) {
+        assert!(self.engine.wait_for_runs(slot + 1), "the View runs");
+        held_result(
+            &self.engine,
+            slot,
+            json!({"type":"combine/issue@1","records":[]}),
+        );
+    }
+}
+
+impl ListWindow {
+    fn next(&mut self) -> u64 {
+        self.request += 1;
+        self.request
+    }
+
+    /// Opens the popup over the hidden detail panel; what approving its one View covers.
+    fn open(&mut self) -> ExecutionManifest {
+        let id = self.next();
+        let mut row = SelectDetailRow::new(
+            RequestId(id),
+            self.space.clone(),
+            "selected_issue".to_owned(),
+            SelectionJson::new(github_ref(7).to_string()).unwrap(),
+            "list".to_owned(),
+            self.first.result_id,
+            self.first.result_id,
+            0,
+            self.first.target_generation,
+        );
+        row.layout_tab = Some("main".to_owned());
+        row.shown_panels = Some(vec!["list".to_owned()]);
+        self.client.send(&ClientMessage::SelectDetailRow(row));
+        assert_eq!(outcome(&self.client, id), DetailOutcome::Opened);
+        let opened = snapshot(&self.client, id, |state| !state.views.is_empty());
+        let read = self.next();
+        manifest(&mut self.client, &self.space, &opened.views[0].panel, read)
+    }
+
+    fn approve(&mut self, shown: &ExecutionManifest) {
+        let id = self.next();
+        approve(
+            &mut self.client,
+            &self.space,
+            &shown.panel,
+            shown.manifest_hash.clone(),
+            id,
+        );
+    }
+
+    /// Waits until the open popup's View is approved, or isn't; what approving it covers then.
+    fn until(&mut self, handle: &str, approved: bool) -> ExecutionManifest {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            let id = self.next();
+            self.client
+                .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request: RequestId(id),
+                    space: self.space.clone(),
+                    panel: handle.to_owned(),
+                }));
+            // Refused while a change is still being taken in.
+            let read = receive(&self.client, ANSWER_WAIT, |message| match message {
+                DaemonMessage::ExecutionManifest(read) if read.request == RequestId(id) => {
+                    Some(Some(read))
+                }
+                DaemonMessage::Error(error) if error.request == Some(RequestId(id)) => Some(None),
+                _ => None,
+            });
+            if let Some(read) = read.filter(|read| read.approved == approved) {
+                return read;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} approved={approved}",
+                self.space
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn placed(&mut self) -> ExecutionManifest {
+        let id = self.next();
+        manifest(&mut self.client, &self.space, "placed", id)
+    }
+}
+
+/// What trust.json names of its approvals for every space.
+fn popups_of(trust: &FixedHostTrust) -> Vec<(String, String)> {
+    let file = trust.current().file;
+    let popups = file.popups().iter();
+    popups
+        .map(|held| (held.plugin.clone(), held.panel_type.clone()))
+        .collect()
+}
+
+#[test]
+fn one_approval_of_a_popup_view_counts_in_every_space_and_for_no_placed_panel() {
+    let spaces = Spaces::start();
+    let mut a = spaces.window("a", json!({}));
+    let mut waiting = spaces.window("waiting", json!({}));
+    let shown_there = waiting.open();
+    assert!(!shown_there.approved && shown_there.every_space);
+    let shown = a.open();
+    assert!(!shown.approved && shown.every_space);
+    assert_ne!(shown.manifest_hash, shown_there.manifest_hash);
+    assert!(shown.also.is_empty(), "the placed panel isn't covered");
+
+    let slot = spaces.engine.runs();
+    a.approve(&shown);
+    // Both popups run: the one approved, and the one open and waiting in the other space.
+    a.until(&shown.panel, true);
+    waiting.until(&shown_there.panel, true);
+    assert!(spaces.engine.wait_for_runs(slot + 2));
+    let mut ran: Vec<_> = (slot..slot + 2)
+        .map(|at| spaces.engine.run(at).space.unwrap().0)
+        .collect();
+    ran.sort();
+    assert_eq!(ran, [a.space.clone(), waiting.space.clone()]);
+    for at in slot..slot + 2 {
+        spaces.runs_next(at);
+    }
+    assert_eq!(
+        popups_of(&spaces.trust),
+        [("inspect".to_owned(), "detail".to_owned())]
+    );
+    assert!(spaces
+        .trust
+        .recorded()
+        .iter()
+        .all(|record| record.panel == "list"));
+
+    // The other window's own approval, on its way meanwhile, has nothing left to write.
+    waiting.approve(&shown_there);
+    assert_eq!(spaces.trust.recorded_popups().len(), 1);
+
+    // A space first seen after the approval doesn't ask.
+    let mut later = spaces.window("later", json!({}));
+    let slot = spaces.engine.runs();
+    let there = later.open();
+    assert!(there.approved);
+    spaces.runs_next(slot);
+
+    // A panel in a layout asks by itself, in every one of them.
+    for window in [&mut a, &mut waiting, &mut later] {
+        let placed = window.placed();
+        assert!(!placed.approved && !placed.every_space, "{}", window.space);
+    }
+}
+
+#[test]
+fn an_approval_of_one_space_still_counts_there_and_nowhere_else() {
+    // As a file from before holds it, for the popup or for a placed panel; or an agent's.
+    for (panel, origin) in [
+        ("@detail/1/0", Origin::User),
+        ("placed", Origin::User),
+        ("placed", Origin::Agent),
+    ] {
+        let spaces = Spaces::start();
+        let mut a = spaces.window("a", json!({}));
+        let mut b = spaces.window("b", json!({}));
+        let shown = a.open();
+        let there = b.open();
+        let file = spaces.trust.current().file;
+        spaces.trust.set_file(file.with_approval(ManifestApproval {
+            hash: shown.manifest_hash.clone(),
+            space: a.space.clone(),
+            panel: panel.to_owned(),
+            origin,
+            at_ms: 1,
+            settings: BTreeMap::new(),
+        }));
+        a.until(&shown.panel, true);
+        assert!(a.placed().approved, "it is the placed panel's approval too");
+        assert!(popups_of(&spaces.trust).is_empty());
+        b.until(&there.panel, false);
+        b.approve(&there);
+        b.until(&there.panel, true);
+        assert_eq!(popups_of(&spaces.trust).len(), 1);
+        assert!(!b.placed().approved);
+    }
+}
+
+#[test]
+fn an_approval_of_the_space_that_lands_while_the_sheet_is_open_does_not_stand_in_for_every_space() {
+    let spaces = Spaces::start();
+    let mut a = spaces.window("a", json!({}));
+    let shown = a.open();
+    assert!(shown.every_space && !shown.approved);
+    // Another window approves the placed panel, whose manifest is the same.
+    let (mut other, _) = WireClient::open(&spaces.server.socket);
+    watch(&mut other, &a.space, 1);
+    let slot = spaces.engine.runs();
+    approve(
+        &mut other,
+        &a.space,
+        "placed",
+        shown.manifest_hash.clone(),
+        2,
+    );
+    a.until(&shown.panel, true);
+    assert!(popups_of(&spaces.trust).is_empty());
+    assert!(spaces.engine.wait_for_runs(slot + 1));
+
+    a.approve(&shown);
+    assert_eq!(popups_of(&spaces.trust).len(), 1);
+    a.until(&shown.panel, true);
+    // Asked once more it is approved already.
+    a.approve(&shown);
+    assert_eq!(spaces.trust.recorded_popups().len(), 1);
+    for at in slot..spaces.engine.runs() {
+        spaces.runs_next(at);
+    }
+    let mut b = spaces.window("b", json!({}));
+    assert!(b.open().approved);
+}
+
+#[test]
+fn a_view_a_space_setting_can_fill_is_approved_for_its_space_alone() {
+    let spaces = Spaces::start();
+    install_inspector(&spaces.trust, Scope::Host, read_a_setting);
+    let mut unset = spaces.window("unset", json!({}));
+    let mut also_unset = spaces.window("also-unset", json!({}));
+    let mut set = spaces.window("set", json!({"inspect.team":"core"}));
+    let shown = unset.open();
+    assert!(!shown.every_space, "this space gives no value, another can");
+    assert_eq!(shown.also, ["placed"]);
+    unset.approve(&shown);
+    assert!(unset.placed().approved);
+    let there = also_unset.open();
+    assert!(!there.approved && !there.every_space);
+    let there = set.open();
+    assert!(!there.approved && !there.every_space);
+    assert_eq!(there.unapproved_settings, ["inspect.team"]);
+    set.approve(&there);
+    assert!(popups_of(&spaces.trust).is_empty());
+}
+
+#[test]
+fn a_projects_own_plugin_of_that_name_asks_for_its_space() {
+    let spaces = Spaces::start();
+    let mut a = spaces.window("a", json!({}));
+    let shown = a.open();
+    a.approve(&shown);
+    // The same files, so that only the scope tells the two installs apart.
+    let project = Scope::Project(spaces.folder("shadowed"));
+    install_inspector(&spaces.trust, project.clone(), |_| {});
+    let mut shadowed = spaces.window("shadowed", json!({}));
+    let there = shadowed.open();
+    assert!(!there.approved && !there.every_space);
+    shadowed.approve(&there);
+    assert_eq!(popups_of(&spaces.trust).len(), 1, "the host plugin's alone");
+    // Without it the host's plugin is in force there again, and approved.
+    spaces.trust.uninstall(&project, "inspect");
+    let mut again = spaces.window("again", json!({}));
+    assert!(again.open().approved);
+}
+
+#[test]
+fn an_update_asks_again_and_the_same_files_installed_again_do_not() {
+    let spaces = Spaces::start();
+    let mut a = spaces.window("a", json!({}));
+    let mut b = spaces.window("b", json!({}));
+    let first = a.open();
+    let there = b.open();
+    let slot = spaces.engine.runs();
+    a.approve(&first);
+    b.until(&there.panel, true);
+    spaces.runs_next(slot);
+    spaces.runs_next(slot + 1);
+
+    // The files change and nothing else does.
+    install_inspector(&spaces.trust, Scope::Host, |manifest| {
+        manifest["release"] = json!("1.0.1");
+    });
+    let mut c = spaces.window("c", json!({}));
+    let updated = c.open();
+    assert!(!updated.approved && updated.every_space);
+    let slot = spaces.engine.runs();
+    c.approve(&updated);
+    spaces.runs_next(slot);
+    let mut d = spaces.window("d", json!({}));
+    let slot = spaces.engine.runs();
+    assert!(d.open().approved);
+    spaces.runs_next(slot);
+
+    // An update whose View starts to read a setting asks for each space.
+    install_inspector(&spaces.trust, Scope::Host, |manifest| {
+        manifest["release"] = json!("1.0.2");
+        read_a_setting(manifest);
+    });
+    for name in ["e", "f"] {
+        let mut window = spaces.window(name, json!({}));
+        let reads = window.open();
+        assert!(!reads.approved && !reads.every_space, "{name}");
+        let slot = spaces.engine.runs();
+        window.approve(&reads);
+        spaces.runs_next(slot);
+    }
+    assert_eq!(popups_of(&spaces.trust).len(), 2);
+
+    // The first files, uninstalled and installed again: approved before, so nothing asks.
+    spaces.trust.uninstall(&Scope::Host, "inspect");
+    let slot = spaces.engine.runs();
+    install_inspector(&spaces.trust, Scope::Host, |_| {});
+    // The two lists that were approved with these files load again.
+    spaces.lists_next(slot);
+    spaces.lists_next(slot + 1);
+    let mut later = spaces.window("later", json!({}));
+    assert!(later.open().approved);
+}
+
+#[test]
+fn taking_the_record_out_of_the_file_ends_the_approval_in_every_space() {
+    let spaces = Spaces::start();
+    let mut a = spaces.window("a", json!({}));
+    let mut b = spaces.window("b", json!({}));
+    let shown = a.open();
+    let there = b.open();
+    let before = spaces.trust.current().file;
+    a.approve(&shown);
+    a.until(&shown.panel, true);
+    b.until(&there.panel, true);
+    spaces.trust.set_file((*before).clone());
+    a.until(&shown.panel, false);
+    b.until(&there.panel, false);
+}
+
+#[test]
+fn a_popup_approval_that_cannot_be_written_approves_nothing_anywhere() {
+    let spaces = Spaces::start();
+    let mut a = spaces.window("a", json!({}));
+    let shown = a.open();
+    spaces.trust.fail_records(true);
+    let id = a.next();
+    a.client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(id),
+        space: a.space.clone(),
+        panel: shown.panel.clone(),
+        manifest_hash: shown.manifest_hash.clone(),
+    }));
+    receive(&a.client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Error(error) if error.request == Some(RequestId(id)) => {
+            assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
+            Some(())
+        }
+        _ => None,
+    });
+    spaces.trust.fail_records(false);
+    a.until(&shown.panel, false);
+    let mut b = spaces.window("b", json!({}));
+    assert!(!b.open().approved);
+}
+
+#[test]
+fn a_popup_can_hold_views_approved_for_every_space_and_views_approved_for_its_own() {
+    let trust = Arc::new(FixedHostTrust::new());
+    install_variant(&trust, Scope::Host, "github", |manifest| {
+        manifest["panels"]["diff"]["params"] = json!({"type":"object","additionalProperties":false,
+            "properties":{"style":{"type":"string","x-combine-setting":"github.diff_style"}}});
+    });
+    let mut draw = Draw::with_install(
+        trust,
+        "github@2/pull-requests",
+        json!({}),
+        json!({}),
+        github_ref(7),
+        true,
+    );
+    let space = draw.server.space.0.clone();
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    let shown: Vec<_> = (10..)
+        .zip(&opened.views)
+        .map(|(id, view)| manifest(&mut draw.owner, &space, &view.panel, id))
+        .collect();
+    let every: Vec<_> = shown.iter().map(|shown| shown.every_space).collect();
+    assert_eq!(every, [true, true, false]);
+    let asked: Vec<_> = (20..)
+        .zip(&shown)
+        .map(|(id, shown)| (id, shown.panel.as_str(), shown.manifest_hash.as_str()))
+        .collect();
+    let answers = approve_at_once(&mut draw, &asked);
+    assert!(answers.values().all(Option::is_none), "{answers:?}");
+    let mut held = popups_of(&draw.trust);
+    held.sort();
+    assert_eq!(
+        held,
+        [("github", "checks"), ("github", "pr-detail")].map(|(a, b)| (a.to_owned(), b.to_owned()))
+    );
+    let recorded = draw.trust.recorded();
+    let last = recorded.last().unwrap();
+    assert_eq!((&last.panel, &last.space), (&shown[2].panel, &space));
+}

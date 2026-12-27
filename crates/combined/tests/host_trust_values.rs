@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, fs};
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::{
-    parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, Release, Scope,
-    TrustFile, ValueApproval,
+    parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, PopupApproval, Release,
+    Scope, TrustFile, ValueApproval, TRUST_MAX_BYTES,
 };
 use combined::ports::{
     HostTrust, NoHostTrust, TrustState, TrustWriteError, ViewCheck, ViewCheckError, ViewDiagnostic,
@@ -78,6 +78,87 @@ fn record_value_writes_under_the_lock_and_rereads() {
             .at_ms,
         9
     );
+}
+
+#[test]
+fn a_popup_approval_is_written_beside_the_others_and_ends_with_its_record() {
+    let dir = ShortTempDir::new();
+    let trust = open(dir.path());
+    trust
+        .record_value(approval("jira.project", json!("PROJ"), 5))
+        .unwrap();
+    let old = fs::read(dir.path().join("trust.json")).unwrap();
+    let popup = PopupApproval {
+        plugin: "github".to_owned(),
+        release: Release {
+            major: 2,
+            minor: 5,
+            patch: 0,
+        },
+        panel_type: "pr-detail".to_owned(),
+        hash: "a".repeat(64),
+        at_ms: 7,
+    };
+    trust.record_popup(popup.clone()).unwrap();
+    assert_eq!(trust.current().file.popups(), std::slice::from_ref(&popup));
+    assert_eq!(trust.current().file.values().len(), 1);
+    let written = fs::read(dir.path().join("trust.json")).unwrap();
+    assert_eq!(parse_trust_file(&written).unwrap(), *trust.current().file);
+    // The user takes the record out of the file.
+    fs::write(dir.path().join("trust.json"), old).unwrap();
+    trust.reread();
+    assert!(trust.current().file.popups().is_empty());
+    assert_eq!(
+        NoHostTrust.record_popup(popup),
+        Err(TrustWriteError::NoFile)
+    );
+}
+
+#[test]
+fn a_full_file_keeps_the_popup_approval_just_given() {
+    let dir = ShortTempDir::new();
+    // 66 user approvals, with the settings of the last one `short` bytes smaller.
+    let full = |short: usize| {
+        let records: Vec<_> = (0..66)
+            .map(|n| {
+                let mut left = 128_000 - if n == 65 { short } else { 0 };
+                let settings: BTreeMap<_, _> = (0..32)
+                    .map(|i| {
+                        let len = left.min(4_000);
+                        left -= len;
+                        (format!("a.k{i:02}"), "v".repeat(len))
+                    })
+                    .collect();
+                json!({ "hash": format!("{n:064x}"), "space": "/work/p", "panel": "i".repeat(60),
+                    "origin": "user", "at_ms": 1_000 + n, "settings": settings })
+            })
+            .collect();
+        json!({ "version": 1, "manifests": records }).to_string()
+    };
+    let parsed = parse_trust_file(full(128_000).as_bytes()).unwrap();
+    let room = TRUST_MAX_BYTES - parsed.encode().len();
+    assert!((20..128_000).contains(&room), "{room}");
+    let full = parse_trust_file(full(128_000 + 20 - room).as_bytes()).unwrap();
+    assert_eq!(TRUST_MAX_BYTES - full.encode().len(), 20, "nothing fits");
+    let users = full.manifests().len();
+    fs::write(dir.path().join("trust.json"), full.encode()).unwrap();
+    let trust = open(dir.path());
+    let popup = PopupApproval {
+        plugin: "github".to_owned(),
+        release: Release {
+            major: 2,
+            minor: 5,
+            patch: 0,
+        },
+        panel_type: "pr-detail".to_owned(),
+        hash: "f".repeat(64),
+        // The clock runs behind every record of the file.
+        at_ms: 1,
+    };
+    trust.record_popup(popup.clone()).unwrap();
+    let file = trust.current().file;
+    assert_eq!(file.popups(), std::slice::from_ref(&popup));
+    assert_eq!(file.manifests().len(), users - 1);
 }
 
 #[test]

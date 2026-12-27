@@ -668,7 +668,7 @@ function manifest(panel: string): ExecutionManifest {
     manifest: JSON.stringify({ capabilities: { cli: ['github-issue-detail'], mcp: [] }, kind: null, paging: null,
       panel_type: 'issue-detail', params: {}, plugin: { hash: 'cc'.repeat(32), name: 'github', release: '2.2.0', scope: 'host' },
       reads: [], settings: {}, space: scope.space, version: 2 }),
-    params: [], unapprovedSettings: [], also: [],
+    params: [], unapprovedSettings: [], also: [], everySpace: false,
   };
 }
 

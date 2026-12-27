@@ -8,7 +8,7 @@ To install from a release, on macOS or Linux, follow [install.md](install.md); i
 
 | Name | Path | Holds |
 | --- | --- | --- |
-| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, CLI and MCP sources and their approvals; `trust.json`, plugin installs, panel approvals and the web pages that may load; `plugins/`, installed plugin files |
+| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, CLI and MCP sources and their approvals; `trust.json`, plugin installs, panel approvals, detail popups approved for every space, and the web pages that may load; `plugins/`, installed plugin files |
 | `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock` |
 | `<daemon cache>` | `~/Library/Caches/com.squashmerge.combined/` | cached source data (later milestones) |
 | log | `~/Library/Logs/combined.log` | stdout and stderr when run by launchd |
@@ -168,8 +168,9 @@ combine trust revoke <panel> [--project <path>] [--config <path>]
   `outcome` is `done`, `partial`, `unknown` or `refused`. When only part of a change happened, each line describes its own part, and `refused` means that part was not changed. No command, environment name or value is logged.
 - **`trust list` and `trust approve` need the daemon running.** They ask it over the same socket `combine mcp` uses (`--socket`, else the `socket` or `data_dir` of the `daemon.json` in use), one space at a time. With no daemon they exit 2 (`can't reach the Combine daemon`). Without `--project` they cover every space the daemon's terminal list names, so a space with no terminal in it can't be reached until one runs there.
 - **`trust approve <hash>`** shows the execution manifest the daemon hashed, checks that its SHA-256 is the hash, and asks `Approve? [y/N] ` on `/dev/tty`. It exits 2 when no terminal is attached.
+- **Popups approved for every space** are the list `popups` in `trust.json`, each with its plugin, release and panel type. `trust list` doesn't show them. Deleting an entry takes it back in every space, except where `manifests` holds an approval for that space; the running daemon sees the change.
 - **Web pages.** `trust list` ends with the web page approvals saved in `trust.json`, and shows them with no daemon running too. They are what the file says: a page can still ask, because its files or sites changed. `trust revoke <panel>` takes one back by its panel's ID; it needs no daemon and doesn't ask. A running daemon closes the page in every app when it sees the file change: usually within a second, and within 30 when the system reports no change. Name the space with `--project` when two have a page with that ID. The daemon logs `combined: trust space=<space> page=<panel> version=<version> changes=<true|false> origin=user` for an approval and `combined: trust space=<space> page=<panel> revoked origin=user` for a revoke in the app.
-- **Update `combine` and `combined` together.** An older one refuses a `trust.json` that has a web page's record.
+- **Update `combine` and `combined` together.** An older one refuses a `trust.json` that has a web page's record or a popup's approval for every space.
 - **Exit codes.** 0 done or already done; 1 refused, declined or not found; 2 usage, config or IO, no terminal, no daemon, or a refused channel.
 
 ## MCP sources for plugin panels

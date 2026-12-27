@@ -10,7 +10,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::core::params::detail_overrides;
+use crate::core::params::{detail_overrides, list_attributes};
 use crate::core::selection::{NonNullSelectionValue, RefKey, SelectionStore};
 use crate::model::{HostSettings, PluginInstall, PluginRef};
 
@@ -612,11 +612,7 @@ impl Scheduler {
         let settings = settings_input(&sp.settings);
         let resolved = resolve(&entry.file.reference, &space.0, &self.trust.plugins, &lock).ok()?;
         let manifest = &resolved.plugin.manifest;
-        let attributes: &[(&str, &str)] = match (manifest.name.as_str(), manifest.release.major) {
-            ("jira", 2) => &[("site", "jira.site")],
-            ("linear", 1) => &[("workspace", "linear.workspace"), ("team", "linear.team")],
-            _ => &[],
-        };
+        let attributes = list_attributes(&manifest.name, manifest.release.major);
         let (types, attributes) =
             if let Some(explicit) = manifest.detail_panels.get(&resolved.panel_type_name) {
                 (explicit.clone(), &[][..])
@@ -1267,9 +1263,12 @@ impl Scheduler {
         }
         let panel = self.panel(&key).ok_or(ManifestRefusal::NotPluginPanel)?;
         let (eval, manifest, hash) = manifest_of(panel).map_err(ManifestRefusal::NoManifest)?;
+        let every_space = eval.every_space.is_some();
+        // An approval for every space is the popup's alone.
         let also = self
             .spaces
             .get(space)
+            .filter(|_| !every_space)
             .into_iter()
             .flat_map(|sp| &sp.panels)
             .filter(|(_, panel)| {
@@ -1284,6 +1283,7 @@ impl Scheduler {
             params: eval.params.clone().unwrap_or_default(),
             unapproved: eval.unapproved.clone(),
             also,
+            every_space,
         })
     }
 
@@ -1294,7 +1294,7 @@ impl Scheduler {
         id: &str,
         hash: &str,
         wall: u64,
-    ) -> Result<UserApproval, ApproveRefusal> {
+    ) -> Result<DetailApproval, ApproveRefusal> {
         let key = (space.clone(), id.to_owned());
         if !self.detail_ready(&key, owner) {
             return Err(ApproveRefusal::Changed);
@@ -1304,11 +1304,16 @@ impl Scheduler {
         if current != hash {
             return Err(ApproveRefusal::Changed);
         }
-        if eval.approved.is_some() {
-            Ok(UserApproval::Already)
-        } else {
-            Ok(UserApproval::Record(user_approval(manifest, id, wall)))
-        }
+        // An approval for this space alone isn't the one for every space that the user was shown.
+        Ok(match &eval.every_space {
+            Some(hash) if !eval.approved_everywhere => {
+                DetailApproval::EverySpace(popup_approval(manifest, hash, wall))
+            }
+            None if eval.approved.is_none() => {
+                DetailApproval::Space(user_approval(manifest, id, wall))
+            }
+            _ => DetailApproval::Already,
+        })
     }
 }
 

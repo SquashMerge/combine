@@ -6,7 +6,7 @@ import type { HostId } from '../model/ids';
 import { PanelRequestError } from '../model/panels';
 import { shownError } from '../panels/dataPanelView';
 import { type ApprovalNames, AsksAgain, Changed, Data, type SheetPart, Summary, joined } from './ApprovalSummary';
-import { ApprovalDialog, type Shown, errorText, shownOf, useSheetSignal } from './ApproveSheet';
+import { ApprovalDialog, UpdateOr, type Shown, errorText, shownOf, useSheetSignal } from './ApproveSheet';
 
 /** A tab of the popup, by the name it has there. */
 export interface SheetTab {
@@ -137,7 +137,7 @@ export function ApproveTabsSheet({ hostId, space, tabs, names, port, onClose }: 
           {drawn.map(({ panel, name, shown }) => shown?.read != null && (
             <section key={panel} className="approve-sheet-tab">
               <h3><Data value={name} always /></h3>
-              <AsksAgain manifest={shown.read.parsed} />
+              <AsksAgain manifest={shown.read.parsed} everySpace={shown.manifest.everySpace} host={names.host} />
               <pre className="approve-sheet-lines">{shown.read.lines.join('\n')}</pre>
             </section>
           ))}
@@ -172,8 +172,8 @@ function Trouble({ row: { name, shown, unread, outcome }, host }: { row: Row; ho
   if (shown !== null && shown.read === null) {
     return (
       <p role="alert">
-        This app can&apos;t show everything {tab} would run, so it isn&apos;t included. Update Combine, or run{' '}
-        <code>combine trust approve {shown.manifest.manifestHash}</code> on <Data value={host} />.
+        This app can&apos;t show everything {tab} would run, so it isn&apos;t included.{' '}
+        <UpdateOr manifest={shown.manifest} host={host} />
       </p>
     );
   }

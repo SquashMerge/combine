@@ -577,6 +577,7 @@ mod tests {
             params: Vec::new(),
             unapproved_settings: Vec::new(),
             also: Vec::new(),
+            every_space: false,
         };
         expect_internal(
             written(DaemonMessage::ExecutionManifest(big)),

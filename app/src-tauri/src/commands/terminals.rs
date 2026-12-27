@@ -1373,7 +1373,7 @@ mod tests {
             json!({
                 "type": "execution_manifest", "request": 22, "space": space, "panel": "issues",
                 "manifest_hash": "0".repeat(64), "approved": false, "manifest": "{}",
-                "params": [], "unapproved_settings": [], "also": []
+                "params": [], "unapproved_settings": [], "also": [], "every_space": false
             }),
             json!({
                 "type": "panel_approved", "request": 23, "space": space, "panel": "issues",

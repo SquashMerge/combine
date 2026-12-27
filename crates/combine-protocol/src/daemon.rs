@@ -372,7 +372,9 @@ pub struct PanelResultAppend {
 /// `manifest` is the canonical manifest text and `manifest_hash` its hash; `approved` says whether
 /// any approval covers it. `params` are its resolved parameters, `unapproved_settings` the space
 /// settings it reads that no approval covers, and `also` the other panels of the space with the
-/// same hash, sorted. It is control traffic.
+/// same hash, sorted. `every_space` says that approving it counts for every space on this host,
+/// for a View of the detail popup only; a placed panel's counts for its space. It is control
+/// traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionManifest {
     pub request: RequestId,
@@ -384,6 +386,7 @@ pub struct ExecutionManifest {
     pub params: Vec<ManifestParam>,
     pub unapproved_settings: Vec<String>,
     pub also: Vec<String>,
+    pub every_space: bool,
 }
 
 /// The approval is recorded, answering an `approve_panel` with that `request`. It is control

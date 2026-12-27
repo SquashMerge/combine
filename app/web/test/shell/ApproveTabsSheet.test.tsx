@@ -86,6 +86,34 @@ describe('one approval for the tabs of a popup', () => {
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Review and approve' }));
   });
 
+  const runsIn = () => [...[...sheet().querySelectorAll('.approve-sheet-row')]
+    .find((row) => row.querySelector('dt')!.textContent === 'Runs in')!.querySelectorAll('dd > p')].map(({ textContent }) => textContent);
+  const EVERY = 'every space on build-mini, also ones you add later';
+  const RULE = 'This approval counts for this popup in every space on build-mini';
+  const rules = () => [...sheet().querySelectorAll('.approve-sheet-tab')].map(({ textContent }) => textContent!.includes(RULE));
+
+  it('all for every space: says so once, and names no folder it would be limited to', async () => {
+    await ready();
+    expect(runsIn()).toEqual([EVERY]);
+    expect(rules()).toEqual([true, true, true]);
+  });
+
+  it('some for every space and one for its own: says which is which', async () => {
+    const { port } = open();
+    review();
+    await settle(() => port.manifestSends.forEach((send, at) => send.resolve({ ...manifestOf(at), everySpace: at !== 2 })));
+    expect(runsIn()).toEqual([`“Detail” and “Checks”: ${EVERY}`, '“Diff”: only app on build-mini']);
+    expect(rules()).toEqual([true, true, false]);
+  });
+
+  it('none for every space: names the folder, as for a panel', async () => {
+    const { port } = open();
+    review();
+    await settle(() => port.manifestSends.forEach((send, at) => send.resolve(manifestOf(at, { scope: 'project' }))));
+    expect(runsIn()).toEqual(['app on build-mini']);
+    expect(rules()).toEqual([false, false, false]);
+  });
+
   it('opens the same sheet from any tab', () => {
     const { port } = open();
     fireEvent.click(screen.getByRole('tab', { name: 'Diff' }));
@@ -111,6 +139,8 @@ describe('one approval for the tabs of a popup', () => {
     expect(within(sheet()).getByText('Reading what this panel would run…')).toBeTruthy();
     await settle(() => port.manifestSends[0]!.resolve(manifestOf(2)));
     expect(heading()).toBe('Approve “Diff” from the github plugin?');
+    expect(runsIn()).toEqual([EVERY]);
+    expect(sheet().textContent).toContain(RULE);
   });
 
   it('all approved: asks nothing', () => {
@@ -226,7 +256,7 @@ describe('one approval for the tabs of a popup', () => {
     expect(heading()).toBe('Approve “Detail” from the github plugin?');
     expect(alerts()).toEqual([
       "Couldn't read what “Checks” would run, so it isn't included: still being read",
-      `This app can't show everything “Diff” would run, so it isn't included. Update Combine, or run combine trust approve ${hashOf(2)} on build-mini.`,
+      `This app can't show everything “Diff” would run, so it isn't included. Update Combine to approve it.`,
     ]);
     expect(button('Try again')).not.toBeNull();
     press('Approve');

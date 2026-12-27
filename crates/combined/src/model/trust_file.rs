@@ -9,7 +9,9 @@ use serde::Serialize;
 use serde_json::{Number, Value};
 
 use super::agent::json_len;
-use super::plugin_manifest::{valid_plugin_name, valid_settings_key, Release, APP_URL_KEY};
+use super::plugin_manifest::{
+    valid_panel_type, valid_plugin_name, valid_settings_key, Release, APP_URL_KEY,
+};
 use super::strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
 
 /// The one trust.json version.
@@ -24,6 +26,8 @@ pub const APPROVALS_PER_ORIGIN_MAX: usize = 4_096;
 pub const VALUE_APPROVALS_MAX: usize = 4_096;
 /// The most bytes of a value approval's string value, as JSON.
 pub const VALUE_APPROVAL_VALUE_MAX_BYTES: usize = 4_096;
+/// The most approvals of a popup's Views for every space.
+pub const POPUP_APPROVALS_MAX: usize = 1_024;
 /// The most web page records.
 pub const PAGE_RECORDS_MAX: usize = 1_024;
 /// The most bytes of a page folder's identity.
@@ -45,6 +49,7 @@ pub enum TrustFileErrorKind {
     Schema,
     Install,
     Approval,
+    Popup,
     Value,
     Page,
 }
@@ -60,6 +65,7 @@ impl TrustFileErrorKind {
             TrustFileErrorKind::Schema => "schema",
             TrustFileErrorKind::Install => "install",
             TrustFileErrorKind::Approval => "approval",
+            TrustFileErrorKind::Popup => "popup",
             TrustFileErrorKind::Value => "value",
             TrustFileErrorKind::Page => "page",
         }
@@ -145,6 +151,20 @@ pub struct ManifestApproval {
     pub settings: BTreeMap<String, Value>,
 }
 
+/// A user's approval of one View of a plugin's detail popup, for every space on this host. It
+/// covers no panel in a layout and names no space. The rest of the record is for who reads the
+/// file: the hash covers all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupApproval {
+    pub plugin: String,
+    pub release: Release,
+    pub panel_type: String,
+    /// The hash of the View's execution manifest with no space in it. No panel's own manifest
+    /// has this hash.
+    pub hash: String,
+    pub at_ms: u64,
+}
+
 /// One approved settings value: `value` is approved for `key` in `space`, and for nothing else.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueApproval {
@@ -200,6 +220,7 @@ pub struct PageRecord {
 pub struct TrustFile {
     plugins: Vec<PluginInstall>,
     manifests: Vec<ManifestApproval>,
+    popups: Vec<PopupApproval>,
     values: Vec<ValueApproval>,
     pages: Vec<PageRecord>,
 }
@@ -231,6 +252,11 @@ impl TrustFile {
         &self.manifests
     }
 
+    /// The approvals of popup Views for every space, by hash.
+    pub fn popups(&self) -> &[PopupApproval] {
+        &self.popups
+    }
+
     /// The value approvals, by space, key and value.
     pub fn values(&self) -> &[ValueApproval] {
         &self.values
@@ -257,6 +283,7 @@ impl TrustFile {
         self.plugins
             .sort_by(|a, b| install_key(a).cmp(&install_key(b)));
         self.manifests.sort_by(|a, b| a.hash.cmp(&b.hash));
+        self.popups.sort_by(|a, b| a.hash.cmp(&b.hash));
         self.values.sort_by_cached_key(|record| {
             let (space, key, value) = value_key(record);
             (space.to_owned(), key.to_owned(), value)
@@ -288,8 +315,8 @@ impl TrustFile {
     /// The file with `approval` in it. A hash already there leaves the file as it is. Past
     /// [`APPROVALS_PER_ORIGIN_MAX`] records of the origin, the oldest of that origin goes; past
     /// [`TRUST_MAX_BYTES`] of encoding, the oldest agent approval goes, then the oldest value
-    /// approval, then the oldest page record, and the oldest user approval only once none of
-    /// them is left.
+    /// approval, then the oldest page record, then the oldest popup approval, and the oldest
+    /// user approval only once none of them is left.
     pub fn with_approval(&self, approval: ManifestApproval) -> TrustFile {
         if self.approval(&approval.hash).is_some() {
             return self.clone();
@@ -305,6 +332,25 @@ impl TrustFile {
             next.evict_oldest(Some(origin));
         }
         next.shrink();
+        next
+    }
+
+    /// The file with `approval` in it. A hash already there leaves the file as it is. Past
+    /// [`POPUP_APPROVALS_MAX`] records, the oldest other one goes; past [`TRUST_MAX_BYTES`] of
+    /// encoding, records go as [`TrustFile::with_approval`] says, but never this one, however old
+    /// its `at_ms` is.
+    pub fn with_popup(&self, approval: PopupApproval) -> TrustFile {
+        if self.popups.iter().any(|held| held.hash == approval.hash) {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        let kept = approval.hash.clone();
+        next.popups.push(approval);
+        next = next.sorted();
+        while next.popups.len() > POPUP_APPROVALS_MAX {
+            next.evict_oldest_popup(Some(&kept));
+        }
+        next.shrink_but(Some(&kept));
         next
     }
 
@@ -362,8 +408,13 @@ impl TrustFile {
 
     /// The shared shrink rule: while the encoding passes [`TRUST_MAX_BYTES`], the oldest agent
     /// approval goes, then the oldest value approval, then the oldest page record, then the
-    /// oldest user approval.
+    /// oldest popup approval, then the oldest user approval.
     fn shrink(&mut self) {
+        self.shrink_but(None);
+    }
+
+    /// [`TrustFile::shrink`], without dropping the popup approval of the hash `kept`.
+    fn shrink_but(&mut self, kept: Option<&str>) {
         while self.encoded_len_over_max() {
             let has = |origin: Origin| self.manifests.iter().any(|r| r.origin == origin);
             let evicted = if has(Origin::Agent) {
@@ -372,12 +423,31 @@ impl TrustFile {
                 self.evict_oldest_value()
             } else if !self.pages.is_empty() {
                 self.evict_oldest_page()
+            } else if self.evict_oldest_popup(kept) {
+                true
             } else {
                 self.evict_oldest(Some(Origin::User))
             };
             if !evicted {
                 break;
             }
+        }
+    }
+
+    fn evict_oldest_popup(&mut self, kept: Option<&str>) -> bool {
+        let oldest = self
+            .popups
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| kept != Some(record.hash.as_str()))
+            .min_by_key(|(_, record)| record.at_ms)
+            .map(|(at, _)| at);
+        match oldest {
+            Some(at) => {
+                self.popups.remove(at);
+                true
+            }
+            None => false,
         }
     }
 
@@ -467,7 +537,12 @@ impl TrustFile {
                 600 + json_len(&record.space) + json_len(&record.panel) + hosts
             })
             .sum();
-        installs + approvals + values + pages > TRUST_MAX_BYTES
+        let popups: usize = self
+            .popups
+            .iter()
+            .map(|record| 300 + record.plugin.len() + json_len(&record.panel_type))
+            .sum();
+        installs + approvals + popups + values + pages > TRUST_MAX_BYTES
             && self.encode().len() > TRUST_MAX_BYTES
     }
 
@@ -511,6 +586,14 @@ impl TrustFile {
             settings: &'a BTreeMap<String, Value>,
         }
         #[derive(Serialize)]
+        struct Popup<'a> {
+            plugin: &'a str,
+            release: String,
+            panel_type: &'a str,
+            hash: &'a str,
+            at_ms: u64,
+        }
+        #[derive(Serialize)]
         struct ValueRecord<'a> {
             space: &'a str,
             key: &'a str,
@@ -534,6 +617,8 @@ impl TrustFile {
             version: u64,
             plugins: Vec<Install<'a>>,
             manifests: Vec<Approval<'a>>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            popups: Vec<Popup<'a>>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             values: Vec<ValueRecord<'a>>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -566,6 +651,17 @@ impl TrustFile {
                     origin: record.origin.as_str(),
                     at_ms: record.at_ms,
                     settings: &record.settings,
+                })
+                .collect(),
+            popups: self
+                .popups
+                .iter()
+                .map(|record| Popup {
+                    plugin: &record.plugin,
+                    release: record.release.to_string(),
+                    panel_type: &record.panel_type,
+                    hash: &record.hash,
+                    at_ms: record.at_ms,
                 })
                 .collect(),
             values: self
@@ -654,7 +750,7 @@ pub fn parse_trust_file(bytes: &[u8]) -> Result<TrustFile, TrustFileError> {
     if top.iter().any(|(key, _)| {
         !matches!(
             key.as_str(),
-            "version" | "plugins" | "manifests" | "values" | "pages"
+            "version" | "plugins" | "manifests" | "popups" | "values" | "pages"
         )
     }) {
         return Err(fail(
@@ -671,14 +767,17 @@ pub fn parse_trust_file(bytes: &[u8]) -> Result<TrustFile, TrustFileError> {
         }
     };
     let (plugin_items, manifest_items) = (list("plugins")?, list("manifests")?);
+    let popup_items = list("popups")?;
     let (value_items, page_items) = (list("values")?, list("pages")?);
     let plugins = parse_installs(plugin_items)?;
     let manifests = parse_approvals(manifest_items)?;
+    let popups = parse_popups(popup_items)?;
     let values = parse_values(value_items)?;
     let pages = parse_pages(page_items)?;
     Ok(TrustFile {
         plugins,
         manifests,
+        popups,
         values,
         pages,
     }
@@ -901,6 +1000,65 @@ fn parse_approval_settings(
         settings.insert(key.clone(), value);
     }
     Ok(settings)
+}
+
+fn parse_popups(items: &[StrictValue]) -> Result<Vec<PopupApproval>, TrustFileError> {
+    let bad = |detail: String| fail(TrustFileErrorKind::Popup, detail);
+    if items.len() > POPUP_APPROVALS_MAX {
+        return Err(bad(format!(
+            "popups holds more than {POPUP_APPROVALS_MAX} records"
+        )));
+    }
+    const FIELDS: [&str; 5] = ["plugin", "release", "panel_type", "hash", "at_ms"];
+    let mut popups: Vec<PopupApproval> = Vec::with_capacity(items.len());
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        let label = format!("popups[{i}]");
+        let entries = object_fields(
+            item,
+            &FIELDS,
+            &label,
+            TrustFileErrorKind::Popup,
+            "a popup approval",
+        )?;
+        for name in FIELDS {
+            if lookup(entries, name).is_none() {
+                return Err(bad(format!("{label}.{name} is missing")));
+            }
+        }
+        let text = |name: &str| lookup(entries, name).and_then(StrictValue::as_str);
+        let plugin = text("plugin")
+            .filter(|name| valid_plugin_name(name))
+            .ok_or_else(|| bad(format!("{label}.plugin isn't a plugin name")))?;
+        let release = text("release")
+            .and_then(Release::parse)
+            .ok_or_else(|| bad(format!("{label}.release must be MAJOR.MINOR.PATCH")))?;
+        let panel_type = text("panel_type")
+            .filter(|name| valid_panel_type(name))
+            .ok_or_else(|| bad(format!("{label}.panel_type isn't a panel type name")))?;
+        let hash = text("hash")
+            .filter(|hash| is_hash(hash))
+            .ok_or_else(|| bad(format!("{label}.hash must be 64 lowercase hex digits")))?;
+        let at_ms = lookup(entries, "at_ms")
+            .and_then(StrictValue::as_number)
+            .and_then(Number::as_u64)
+            .ok_or_else(|| {
+                bad(format!(
+                    "{label}.at_ms must be a whole number of at least 0"
+                ))
+            })?;
+        if let Some(j) = seen.insert(hash.to_owned(), i) {
+            return Err(bad(format!("{label} repeats popups[{j}]")));
+        }
+        popups.push(PopupApproval {
+            plugin: plugin.to_owned(),
+            release,
+            panel_type: panel_type.to_owned(),
+            hash: hash.to_owned(),
+            at_ms,
+        });
+    }
+    Ok(popups)
 }
 
 fn parse_values(items: &[StrictValue]) -> Result<Vec<ValueApproval>, TrustFileError> {

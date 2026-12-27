@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { KeyboardEvent, ReactNode } from 'react';
 import type { DetailPanelPort } from '../ipc/port';
 import type { HostId } from '../model/ids';
-import { type ParsedManifest, parseManifest, sheetLines } from '../model/approval';
+import { type ParsedManifest, cliCanApprove, parseManifest, sheetLines } from '../model/approval';
 import { type Difference, differences } from '../model/approvalSummary';
 import { type ExecutionManifest, PanelRequestError } from '../model/panels';
 import { isOnTop } from '../panels/RecordSheet';
@@ -122,7 +122,7 @@ export function ApproveSheet({ hostId, space, panel, names, port, onClose, detai
         <Summary parts={[{ tab: '', panel, execution: shown.manifest, manifest: shown.read.parsed }]} names={names} />
         <details key={shown.manifest.manifestHash}>
           <summary>Details: everything this approval covers</summary>
-          <AsksAgain manifest={shown.read.parsed} />
+          <AsksAgain manifest={shown.read.parsed} everySpace={shown.manifest.everySpace} host={names.host} />
           <pre className="approve-sheet-lines">{shown.read.lines.join('\n')}</pre>
         </details>
       </>}
@@ -133,9 +133,8 @@ export function ApproveSheet({ hostId, space, panel, names, port, onClose, detai
         )}
         {shown !== null && shown.read === null && (
           <p role="alert">
-            This app can&apos;t show everything this approval would cover, so you can&apos;t approve it here. Update
-            Combine, or run <code>combine trust approve {shown.manifest.manifestHash}</code> on{' '}
-            <Data value={names.host} />.
+            This app can&apos;t show everything this approval would cover, so you can&apos;t approve it here.{' '}
+            <UpdateOr manifest={shown.manifest} host={names.host} />
           </p>
         )}
         {step.kind === 'approving' && <p role="status">Approving…</p>}
@@ -161,6 +160,12 @@ export function ApproveSheet({ hostId, space, panel, names, port, onClose, detai
       )}
     />
   );
+}
+
+/** What helps with a manifest the app can't show. */
+export function UpdateOr({ manifest, host }: { manifest: ExecutionManifest; host: string }) {
+  if (!cliCanApprove(manifest)) return <>Update Combine to approve it.</>;
+  return <>Update Combine, or run <code>combine trust approve {manifest.manifestHash}</code> on <Data value={host} />.</>;
 }
 
 /** The dialog of both approval sheets: its focus, its keys and its layout. */

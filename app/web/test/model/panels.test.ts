@@ -251,8 +251,11 @@ describe('parsePanelsChanged', () => {
         params: [{ name: 'state', value: 'open', from: 'setting', setting: 'gh.state' }],
         unapprovedSettings: ['gh.state'],
         also: ['issues'],
+        everySpace: false,
       },
     });
+    const { everySpace: _, ...older } = (fixture.manifest as { manifest: Record<string, unknown> }).manifest;
+    expect(() => parsePanelsChanged({ ...(fixture.manifest as object), manifest: older })).toThrow('everySpace');
     expect(parsePanelsChanged(fixture.approved)).toEqual({
       kind: 'approved',
       hostId: 'host-1',

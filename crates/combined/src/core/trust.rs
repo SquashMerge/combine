@@ -10,10 +10,13 @@ use sha2::{Digest, Sha256};
 
 use super::canonical::{canonical_json, sha256_hex};
 use super::kinds::Kind;
-use super::params::{compact_json, ParamLevel, ParamResolution, ResolvedParam};
+use super::params::{compact_json, list_attributes, ParamLevel, ParamResolution, ResolvedParam};
 use super::plugins::Resolved;
 use super::records::PagingMode;
-use crate::model::{ContentHash, KindRef, ManifestApproval, Origin, Release, Scope, TrustFile};
+use crate::model::{
+    ContentHash, KindRef, ManifestApproval, Origin, ParamSchema, PopupApproval, Release, Scope,
+    TrustFile,
+};
 
 /// The one execution manifest version.
 pub const EXECUTION_MANIFEST_VERSION: u64 = 2;
@@ -256,6 +259,11 @@ impl ExecutionManifest {
 
     /// Compact JSON with its keys in byte order at every level.
     pub fn canonical_json(&self) -> String {
+        self.text_in(Some(&self.space))
+    }
+
+    /// The canonical text for `space`, or with `null` in its place for every space.
+    fn text_in(&self, space: Option<&str>) -> String {
         let text = |value: &str| serde_json::to_string(value).unwrap_or_default();
         let labels = |names: &[String]| {
             names
@@ -320,15 +328,33 @@ impl ExecutionManifest {
             text(self.scope.as_str()),
             reads.join(","),
             compact_json(&self.settings),
-            text(&self.space),
+            space.map_or_else(|| "null".to_owned(), text),
             EXECUTION_MANIFEST_VERSION,
         )
     }
 
     /// The lowercase hex SHA-256 of the canonical text.
     pub fn manifest_hash(&self) -> String {
-        ContentHash(Sha256::digest(self.canonical_json().as_bytes()).into()).to_hex()
+        text_hash(&self.canonical_json())
     }
+
+    /// What one approval of this View of a detail popup covers in every space on this host: the
+    /// hash of the canonical text with `null` as its space, which no panel's own manifest has.
+    /// `None` when the approval counts for its space only: the plugin is a project's, or the
+    /// View declares a parameter (`params` is its panel type's) that a space setting or the list
+    /// panel's own file can fill, whether or not either does here. For a given manifest hash the
+    /// answer never changes.
+    pub fn every_space_hash(&self, params: &ParamSchema) -> Option<String> {
+        let passed = list_attributes(&self.plugin_name, self.plugin_release.major);
+        let bound = params.properties.iter().any(|(name, prop)| {
+            prop.setting.is_some() || passed.iter().any(|(given, _)| given == name)
+        });
+        (self.scope == Scope::Host && !bound).then(|| text_hash(&self.text_in(None)))
+    }
+}
+
+fn text_hash(text: &str) -> String {
+    ContentHash(Sha256::digest(text.as_bytes()).into()).to_hex()
 }
 
 /// What an update of a panel's plugin lets the panel do that its approval didn't cover.
@@ -407,6 +433,13 @@ impl TrustView<'_> {
             .filter(|record| record.hash == hash)
             .map(|record| record.origin)
             .min()
+    }
+
+    /// Whether the user approved the popup View with this [`ExecutionManifest::every_space_hash`]
+    /// for every space.
+    pub fn every_space_approval(&self, hash: &str) -> Option<Origin> {
+        let approved = self.file.popups().iter().any(|held| held.hash == hash);
+        approved.then_some(Origin::User)
     }
 
     /// Whether a user approved `value` for `key` in `space`, by an approval of a manifest that
@@ -544,5 +577,17 @@ pub fn user_approval(manifest: &ExecutionManifest, panel: &str, wall_ms: u64) ->
         origin: Origin::User,
         at_ms: wall_ms,
         settings: manifest.settings.clone(),
+    }
+}
+
+/// The approval a user gives a View of a detail popup for every space, by its
+/// [`ExecutionManifest::every_space_hash`].
+pub fn popup_approval(manifest: &ExecutionManifest, hash: &str, wall_ms: u64) -> PopupApproval {
+    PopupApproval {
+        plugin: manifest.plugin_name.clone(),
+        release: manifest.plugin_release,
+        panel_type: manifest.panel_type.clone(),
+        hash: hash.to_owned(),
+        at_ms: wall_ms,
     }
 }

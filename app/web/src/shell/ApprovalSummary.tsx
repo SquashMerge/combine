@@ -230,13 +230,18 @@ export function Summary({ parts, names }: { parts: readonly [SheetPart, ...Sheet
   const { unapproved } = summary;
   const host = <Data value={names.host} />;
   const several = unapproved.length > 1;
+  const everywhere = parts.filter(({ execution }) => execution.everySpace);
+  const here = parts.filter(({ execution }) => !execution.everySpace);
+  const mixed = everywhere.length > 0 && here.length > 0;
+  const tabNames = (some: readonly SheetPart[]) => joined(some.map(({ panel, tab }) => <Data key={panel} value={tab} always />));
   const unnamed = parts.filter(({ panel, manifest }) => !namesItsType(panel, manifest, names));
   const others = [...new Set(parts.flatMap(({ execution }) => execution.also))]
     .filter((other) => !tabs || !parts.some(({ panel }) => panel === other));
   // Reviews has a view for each worktree shown, and is one thing to the user.
   const reviews = parts.some(({ panel }) => isReviewsPanel(panel));
   // The same approval lets it run for them, also where it is another panel's and Reviews is still off.
-  const worktrees = parts.some(({ manifest }) => manifest.kind?.id === 'combine/branch-review');
+  // Not for a popup's tab: it reads the selection, and Reviews takes no type that does.
+  const worktrees = parts.some(({ panel, manifest }) => !panel.startsWith('@detail/') && manifest.kind?.id === 'combine/branch-review');
   const also = others.filter((other) => !isReviewsPanel(other));
   if (!reviews && also.length < others.length) also.push(REVIEWS_PANEL);
   const kinds = parts.flatMap(({ tab, execution, manifest }) => {
@@ -272,12 +277,18 @@ export function Summary({ parts, names }: { parts: readonly [SheetPart, ...Sheet
         <RunsWith {...summary} tabs={tabs} />
         <Row label="Uses"><Uses manifests={parts.map(({ manifest }) => manifest)} host={host} /></Row>
         <Row label="Runs in">
-          <p>
-            <span title={visible(space)}>
-              <Data value={folderName(space, names.spaces)} max={VALUE_MAX} />
-            </span> on {host}
-            {worktrees && ', or in that folder of another worktree that Local changes shows'}
-          </p>
+          {everywhere.length > 0 && (
+            <p>{mixed && <>{tabNames(everywhere)}: </>}every space on {host}, also ones you add later</p>
+          )}
+          {here.length > 0 && (
+            <p>
+              {mixed && <>{tabNames(here)}: only </>}
+              <span title={visible(space)}>
+                <Data value={folderName(space, names.spaces)} max={VALUE_MAX} />
+              </span> on {host}
+              {worktrees && ', or in that folder of another worktree that Local changes shows'}
+            </p>
+          )}
         </Row>
         {also.length > 0 && (
           <Row label="Also approves">
@@ -299,9 +310,13 @@ export function Summary({ parts, names }: { parts: readonly [SheetPart, ...Sheet
 }
 
 /** The daemon's exact rule: only the values of the settings it already reads may differ, each to an approved one. */
-export function AsksAgain({ manifest }: { manifest: ParsedManifest }) {
+export function AsksAgain({ manifest, everySpace, host }: { manifest: ParsedManifest; everySpace: boolean; host: string }) {
   return (
     <p>
+      {everySpace && <>
+        This approval counts for this popup in every space on <Data value={host} />, whichever the text below names. A
+        panel in a layout asks by itself.{' '}
+      </>}
       Combine asks again if anything this approval covers changes.
       {manifest.settings.length > 0 && " If only the value of a space setting listed here changes, and you already approved it or save it in Combine, it doesn't ask."}
       {manifest.reads.length > 0 && " If only the selection changes, it doesn't ask."}

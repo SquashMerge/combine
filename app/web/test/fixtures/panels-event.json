@@ -435,7 +435,8 @@
       ],
       "also": [
         "issues"
-      ]
+      ],
+      "everySpace": false
     }
   },
   "approved": {

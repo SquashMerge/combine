@@ -75,7 +75,7 @@ use crate::core::{
     ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS, LAYOUT_FILE,
     MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
-use crate::core::{is_reviews, DetailRoute, RelatedDetailRef, RelatedDetailRoute};
+use crate::core::{is_reviews, DetailApproval, DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::core::{PanelFolder, SaveEnd, WebPages, WindowShows};
 use crate::mcp_server::{
     id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan, RespondError,
@@ -6016,7 +6016,7 @@ impl Server {
             .scheduler
             .approve_detail(&space, conn, &panel, &hash, wall);
         match approval {
-            Ok(UserApproval::Already) => self.queue_panel_out(
+            Ok(DetailApproval::Already) => self.queue_panel_out(
                 conn,
                 PanelOut::DetailApproved {
                     reply: PanelApproved {
@@ -6028,7 +6028,7 @@ impl Server {
                     activation,
                 },
             ),
-            Ok(UserApproval::Record(approval)) => {
+            Ok(approval) => {
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
@@ -6073,7 +6073,7 @@ impl Server {
         &mut self,
         conn: ConnectionId,
         request: RequestId,
-        approval: crate::model::ManifestApproval,
+        approval: DetailApproval,
     ) {
         let Some(pending) = self
             .conns
@@ -6098,7 +6098,11 @@ impl Server {
                 let _checking = claim.lock().unwrap();
                 fence.claim()
             };
-            let result = entered.then(|| trust.record(approval));
+            let result = entered.then(|| match approval {
+                DetailApproval::Already => Ok(()),
+                DetailApproval::Space(approval) => trust.record(approval),
+                DetailApproval::EverySpace(approval) => trust.record_popup(approval),
+            });
             let _ = done.send(ApprovalDone {
                 conn,
                 request,
@@ -6210,10 +6214,14 @@ impl Server {
                     .approve_detail(&pending.space, conn, &pending.panel, &pending.hash, wall)
                     .map_err(|_| ())
             };
-            if let Ok(UserApproval::Record(approval)) = decision {
-                self.start_detail_write(conn, request, approval);
-                continue;
-            }
+            let already = match decision {
+                Ok(DetailApproval::Already) => true,
+                Ok(approval) => {
+                    self.start_detail_write(conn, request, approval);
+                    continue;
+                }
+                Err(()) => false,
+            };
             let Some(state) = self.conns.get_mut(&conn) else {
                 continue;
             };
@@ -6228,13 +6236,14 @@ impl Server {
                 manifest_hash: pending.hash,
             };
             let activation = pending.activation;
-            let item = match decision {
-                Ok(_) => PanelOut::DetailApproved { reply, activation },
-                Err(()) => PanelOut::DetailApprovalFailed {
+            let item = if already {
+                PanelOut::DetailApproved { reply, activation }
+            } else {
+                PanelOut::DetailApprovalFailed {
                     reply,
                     activation,
                     result: None,
-                },
+                }
             };
             self.queue_panel_out(conn, item);
         }
@@ -16812,9 +16821,28 @@ mod tests {
                 .all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
         }
 
+        /// Whether trust.json holds an approval of the rig's one popup View, whose manifest hash is
+        /// `hash`: for the space, or for every space.
+        fn detail_recorded(rig: &Rig, hash: &str) -> bool {
+            let file = rig.trust.current().file;
+            file.approval(hash).is_some() || !file.popups().is_empty()
+        }
+
         struct GatedApprovalTrust {
             trust: Arc<FixedHostTrust>,
             gate: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        }
+
+        impl GatedApprovalTrust {
+            /// Holds the first write until the test releases it.
+            fn pass_gate(&self) {
+                if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    release
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("the test releases the entered write");
+                }
+            }
         }
 
         impl HostTrust for GatedApprovalTrust {
@@ -16834,13 +16862,16 @@ mod tests {
                 &self,
                 approvals: Vec<crate::model::ManifestApproval>,
             ) -> Result<(), TrustWriteError> {
-                if let Some((entered, release)) = self.gate.lock().unwrap().take() {
-                    let _ = entered.send(());
-                    release
-                        .recv_timeout(Duration::from_secs(2))
-                        .expect("the test releases the entered write");
-                }
+                self.pass_gate();
                 self.trust.record_all(approvals)
+            }
+
+            fn record_popup(
+                &self,
+                approval: crate::model::PopupApproval,
+            ) -> Result<(), TrustWriteError> {
+                self.pass_gate();
+                self.trust.record_popup(approval)
             }
 
             fn record_value(
@@ -16961,7 +16992,7 @@ mod tests {
                             if reply.request == RequestId(4) && reply.panel == panel && reply.manifest_hash == hash
                         )), "{batch:?}");
                     }
-                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), !revoked);
+                    assert_eq!(detail_recorded(&rig, &hash), !revoked);
                 }
             });
         }
@@ -17022,7 +17053,7 @@ mod tests {
                         message, DaemonMessage::Error(error)
                         if error.request == Some(RequestId(5)) && error.code == ErrorCode::UnknownPanel
                     )));
-                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), after_entry);
+                    assert_eq!(detail_recorded(&rig, &hash), after_entry);
                     assert!(rig.orders().iter().all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
                 }
             });
@@ -17155,7 +17186,7 @@ mod tests {
                             assert_eq!(done.result, None, "{case:?}: a worker claimed before the read landed");
                             rig.server.approval_done(done);
                         }
-                        assert!(rig.trust.current().file.approval(&hash).is_none(), "{case:?}");
+                        assert!(!detail_recorded(&rig, &hash), "{case:?}");
                         let pending = &rig.server.conns[&owner].detail.approvals[&RequestId(5)];
                         assert!(!pending.worker, "{case:?}: held, not withdrawn or started");
                         if case == Case::HeldTooLong {
@@ -17222,7 +17253,7 @@ mod tests {
                         )), "{case:?}: {batch:?}");
                     }
                     assert!(rig.server.conns[&owner].detail.approvals.is_empty(), "{case:?}");
-                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), recorded, "{case:?}");
+                    assert_eq!(detail_recorded(&rig, &hash), recorded, "{case:?}");
                 }
             });
         }
@@ -17379,7 +17410,7 @@ mod tests {
                             .await.unwrap().unwrap();
                         assert_eq!(stale.result, None);
                         rig.server.approval_done(stale);
-                        assert!(rig.trust.current().file.approval(&hash).is_none());
+                        assert!(!detail_recorded(&rig, &hash));
                         continue;
                     }
                     // The peer reuses the request ID; the old worker's completion comes first.
@@ -17407,7 +17438,7 @@ mod tests {
                     assert!(batch.iter().all(|message| !matches!(
                         message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
                     )), "{batch:?}");
-                    assert!(rig.trust.current().file.approval(&hash).is_some());
+                    assert!(detail_recorded(&rig, &hash));
                 }
             });
         }
@@ -17479,7 +17510,7 @@ mod tests {
                     !rig.server.conns.contains_key(&owner),
                     "the overflow disconnected the owner"
                 );
-                assert!(rig.trust.current().file.approval(&hash).is_none());
+                assert!(!detail_recorded(&rig, &hash));
             });
         }
 
@@ -17554,7 +17585,7 @@ mod tests {
                     "{batch:?}"
                 );
                 assert!(rig.server.conns[&owner].detail.approvals.is_empty());
-                assert!(rig.trust.current().file.approval(&hash).is_none());
+                assert!(!detail_recorded(&rig, &hash));
             });
         }
 
@@ -17666,7 +17697,7 @@ mod tests {
                     "{batch:?}"
                 );
                 assert!(rig.server.conns[&owner].detail.approvals.is_empty());
-                assert!(rig.trust.current().file.approval(&hash).is_none());
+                assert!(!detail_recorded(&rig, &hash));
             });
         }
 
@@ -17780,7 +17811,7 @@ mod tests {
                         rig.server.flush(rig.server.clock.now());
                         assert_writer_error(&writer.batch(), 6, ErrorCode::ManifestChanged);
                         assert_eq!(
-                            rig.trust.current().file.approval(&hash).is_some(),
+                            detail_recorded(&rig, &hash),
                             after_entry,
                             "an obsolete write that has not entered must not land"
                         );

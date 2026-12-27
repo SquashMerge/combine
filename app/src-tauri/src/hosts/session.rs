@@ -2097,6 +2097,7 @@ mod tests {
                         params: vec![],
                         unapproved_settings: vec![],
                         also: vec![],
+                        every_space: false,
                     })
                 }
                 (3, ClientMessage::ApprovePanel(m)) if m.request == request => {
@@ -3828,6 +3829,7 @@ mod tests {
             params: Vec::new(),
             unapproved_settings: Vec::new(),
             also: Vec::new(),
+            every_space: false,
         };
         write_message(
             &mut rig.daemon,

@@ -401,7 +401,7 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
   - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
   - **Move and resize:** drag the popup by its header, and its edges or corners to resize it, for example to give a side-by-side diff the whole window. It opens again where you left it. Double-click the header for the standard size. See [Popups](#moving-and-resizing-popups).
   - Dismiss with the × in its corner, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
-  - If the popup says **Needs your approval**, click **Review and approve** right inside the popup. On a pull request's popup one approval covers all the tabs that wait: the sheet names them and says once what they may do. If a tab changed while you were reading, the others are approved and the sheet asks about that one again. The approval counts for this space.
+  - If the popup says **Needs your approval**, click **Review and approve** right inside the popup. On a pull request's popup one approval covers all the tabs that wait: the sheet names them and says once what they may do. If a tab changed while you were reading, the others are approved and the sheet asks about that one again. The sheet's **Runs in** says where the approval counts. For GitHub's popup that is every space on the host, also projects you add later, until the plugin changes. For Jira's and Linear's issue popup, which read the space's settings, it is this space.
 - Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
 
 ### Moving and resizing popups
@@ -449,6 +449,7 @@ When a panel runs code or reaches an external tool on your host, Combine enforce
    combine trust list
    combine trust approve <manifest hash>
    ```
+   A panel's approval counts in its space. A **detail popup** is the exception: one approval counts in every space on that host when the plugin is installed for the whole host and the popup takes nothing from the space's settings or the list's own file, as with GitHub's. A project you clone later then opens the popup, and runs the plugin's approved commands in its folder, without asking. To take that back, delete its entry from `popups` in `trust.json` on the host; the popup then asks again in every space, except where you approved it, or a panel with the same setup, for that space alone. Uninstalling the plugin stops the popup too, but installing the same files again doesn't ask.
    After a plugin update, the [Plugins screen](#the-plugins-screen) can approve the panels you already use together.
    The sheet in the app is a summary; its **Details** say exactly when Combine asks again and hold the same text as `combine trust approve`. Approving a panel also approves the space-setting values it reads. It doesn't approve the panel's sources: those need their own approval (1 and 2 above). Combine asks again when the plugin's files or anything else in the manifest changes. If only the value of one of those settings changes, and you already approved it or save it in Combine, it doesn't ask. Selecting something else doesn't ask either. Placing a panel from the picker — or an agent creating one with `create_panel` — auto-approves its initial manifest only when every setting value it reads is already user-approved; otherwise it waits as **Needs your approval**.
 5. **Web pages:** a page an agent makes on a host with `create_panel` may load there, with its later changes, for the sites its `panel.json` names. Any other page, such as one that came with a repository or a copy, waits for you. You approve or stop one in its tile. On the host, `combine trust list` also names the saved approvals of pages, and this takes one back; a running daemon closes the page when it sees the change:
@@ -559,7 +560,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | --- | --- |
 | `<daemon config>/daemon.json` | Optional startup config (`herdr_core_socket`, `data_dir`, `socket`) |
 | `<daemon config>/settings.json` | CLI allowlist, stored MCP servers, and their approvals |
-| `<daemon config>/trust.json` | Installed plugins, panel execution manifest approvals, space-setting value approvals, and the web pages that may load |
+| `<daemon config>/trust.json` | Installed plugins, panel execution manifest approvals, detail popups approved for every space, space-setting value approvals, and the web pages that may load |
 | `<daemon config>/plugins/<hash>/` | Installed plugin files, stored by content hash |
 | `<daemon data>/host.json` | Stable host UUID (written once on first start) |
 | `<daemon data>/combined.sock` | The daemon's Unix socket |

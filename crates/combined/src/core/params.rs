@@ -323,6 +323,16 @@ pub fn resolve_params(
     })
 }
 
+/// The parameters the list panels of the plugin `name` give the Views of their popup, each with the
+/// space setting it stands for. A View gets the value the list panel's own file sets.
+pub(super) fn list_attributes(name: &str, major: u32) -> &'static [(&'static str, &'static str)] {
+    match (name, major) {
+        ("jira", 2) => &[("site", "jira.site")],
+        ("linear", 1) => &[("workspace", "linear.workspace"), ("team", "linear.team")],
+        _ => &[],
+    }
+}
+
 /// Map the required attributes of a same-install detail fill without flattening
 /// setting or default provenance into panel overrides.
 pub(super) fn detail_overrides(

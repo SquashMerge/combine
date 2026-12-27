@@ -33,6 +33,7 @@ function manifest(overrides: Partial<ExecutionManifest> = {}): ExecutionManifest
     params: [{ name: 'limit', value: 50, from: 'default', setting: null }],
     unapprovedSettings: ['jira.site'],
     also: ['q'],
+    everySpace: false,
     ...overrides,
   };
 }
@@ -109,6 +110,17 @@ describe('ApproveSheet', () => {
     expect((approveButton() as HTMLButtonElement).disabled).toBe(true);
     expect(document.querySelector('.approve-sheet-body')).toBeNull();
     expect(screen.getByRole('heading').textContent).toBe('Approve “Work log”?');
+  });
+
+  it('names the CLI command for a View of the popup only when a placed panel has the same manifest', async () => {
+    for (const [also, can] of [[[], false], [['@reviews/branch'], false], [['q'], true]] as const) {
+      const { port } = mount('@detail/1/0', 'Detail');
+      act(() => port.manifestSends[0]?.resolve(manifest({ panel: '@detail/1/0', manifest: '{"version":2}', also: [...also] })));
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent!.includes('combine trust approve')).toBe(can);
+      expect(alert.textContent!.endsWith(can ? 'on build-mini.' : 'Update Combine to approve it.')).toBe(true);
+      cleanup();
+    }
   });
 
   it('Cancel and Escape close it without approving', async () => {
@@ -362,6 +374,9 @@ describe('the summary', () => {
       cleanup();
     }
     expect((await shown(shippedManifest('github', 'issues'))).rows['Runs in']).not.toContain('worktree');
+    cleanup();
+    // A popup's tab of that kind reads the selection, so Reviews never runs by its approval.
+    expect((await shown(shippedManifest('github', 'branch-review'), null, '@detail/2/0')).rows['Runs in']).not.toContain('worktree');
   });
 
   it('names a panel without a title by its reference, and points to Details for what has no words', async () => {

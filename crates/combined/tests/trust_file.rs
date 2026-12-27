@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use combined::model::{
-    parse_trust_file, ManifestApproval, Origin, PluginInstall, Release, Scope, TrustFile,
-    TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, INSTALLS_MAX, VALUE_APPROVALS_MAX,
+    parse_trust_file, ManifestApproval, Origin, PluginInstall, PopupApproval, Release, Scope,
+    TrustFile, TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, INSTALLS_MAX,
+    POPUP_APPROVALS_MAX, TRUST_MAX_BYTES, VALUE_APPROVALS_MAX,
 };
 use serde_json::json;
 
@@ -537,4 +538,168 @@ fn existing_encodings_stay_byte_identical() {
     let reparsed = parse_trust_file(text.as_bytes()).unwrap();
     assert_eq!(reparsed.encode(), text);
     assert!(reparsed.values().is_empty());
+}
+
+fn popup(n: u64, at_ms: u64) -> PopupApproval {
+    PopupApproval {
+        plugin: "github".to_owned(),
+        release: Release {
+            major: 2,
+            minor: 5,
+            patch: 0,
+        },
+        panel_type: "pr-detail".to_owned(),
+        hash: hash(n),
+        at_ms,
+    }
+}
+
+#[test]
+fn popup_approvals_are_added_once_and_encoded_after_the_manifests() {
+    let base = file_of(&[approval(1, Origin::User, 5)]);
+    assert!(
+        !base.encode().contains("popups"),
+        "an old file stays as it is"
+    );
+    let file = base
+        .with_popup(popup(9, 10))
+        .with_popup(popup(2, 20))
+        .with_popup(popup(9, 30))
+        .with_value(value("/work/p", "a.b", json!(1), 1));
+    let at: Vec<_> = file
+        .popups()
+        .iter()
+        .map(|held| (held.hash.clone(), held.at_ms))
+        .collect();
+    assert_eq!(at, [(hash(2), 20), (hash(9), 10)]);
+    let text = file.encode();
+    assert_eq!(parse_trust_file(text.as_bytes()).unwrap(), file);
+    let place = |name: &str| text.find(&format!("\"{name}\"")).unwrap();
+    assert!(place("manifests") < place("popups") && place("popups") < place("values"));
+    let one = json!({ "plugin": "github", "release": "2.5.0", "panel_type": "pr-detail",
+        "hash": hash(2), "at_ms": 20 });
+    let whole: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(whole["popups"][0], one);
+    // The two kinds of approval don't stand in for each other, whatever their hashes.
+    assert!(file.approval(&hash(9)).is_none());
+    assert_eq!(file.manifests().len(), 1);
+}
+
+#[test]
+fn past_the_popup_cap_the_oldest_goes() {
+    let popups: Vec<_> = (0..POPUP_APPROVALS_MAX as u64)
+        .map(|n| {
+            json!({ "plugin": "github", "release": "2.5.0", "panel_type": "pr-detail",
+                "hash": hash(n), "at_ms": 100 + n })
+        })
+        .collect();
+    let text = |popups: &[serde_json::Value]| json!({ "version": 1, "popups": popups }).to_string();
+    let full = parse_trust_file(text(&popups).as_bytes()).unwrap();
+    let next = full.with_popup(popup(5_000, 9_000));
+    assert_eq!(next.popups().len(), POPUP_APPROVALS_MAX);
+    assert!(!next.popups().iter().any(|held| held.hash == hash(0)));
+    assert!(next.popups().iter().any(|held| held.hash == hash(5_000)));
+    // The new one stays although the clock ran behind, and the oldest other one goes.
+    let next = full.with_popup(popup(5_000, 1));
+    assert_eq!(next.popups().len(), POPUP_APPROVALS_MAX);
+    assert!(!next.popups().iter().any(|held| held.hash == hash(0)));
+    assert!(next.popups().iter().any(|held| held.hash == hash(5_000)));
+}
+
+#[test]
+fn a_full_file_sheds_popups_after_values_and_before_the_users_approvals() {
+    let fat = |n: u64, origin, size: usize| ManifestApproval {
+        settings: (0..size.div_ceil(4_000))
+            .map(|i| {
+                let len = (size - i * 4_000).min(4_000);
+                (format!("a.k{i:02}"), json!("v".repeat(len)))
+            })
+            .collect(),
+        ..approval(n, origin, 1_000 + n)
+    };
+    let mut held: Vec<_> = (0..66).map(|n| fat(n, Origin::User, 124_000)).collect();
+    held.push(fat(100, Origin::Agent, 124_000));
+    let file = file_of(&held).with_popup(popup(1, 1)).with_value(value(
+        "/work/p",
+        "a.b",
+        json!("x".repeat(600)),
+        1,
+    ));
+    // Adds a record that is up to 60 bytes too much, so that one eviction is enough.
+    let cost = |n: u64, size: usize| {
+        let one = file_of(&[approval(1, Origin::User, 1)]);
+        let two = one.with_approval(fat(n, Origin::User, size));
+        two.encode().len() - one.encode().len()
+    };
+    let over = |file: &TrustFile, n: u64| {
+        let limit = TRUST_MAX_BYTES + 60 - file.encode().len();
+        let mut size = 128_000.min(limit);
+        while cost(n, size) > limit {
+            size -= ((cost(n, size) - limit) / 2).max(1);
+        }
+        assert!(cost(n, size) > limit - 60, "the record fits");
+        file.with_approval(fat(n, Origin::User, size))
+    };
+    let left = |file: &TrustFile| {
+        let agents = |held: &&ManifestApproval| held.origin == Origin::Agent;
+        let agents = file.manifests().iter().filter(agents).count();
+        let users = file.manifests().len() - agents;
+        (agents, file.values().len(), file.popups().len(), users)
+    };
+    assert_eq!(left(&file), (1, 1, 1, 66));
+    let file = over(&file, 200);
+    assert_eq!(left(&file), (0, 1, 1, 67));
+    let file = over(&file, 201);
+    assert_eq!(left(&file), (0, 0, 1, 68));
+    let file = over(&file, 202);
+    assert_eq!(left(&file), (0, 0, 0, 69));
+    // A popup approval that has no room takes the oldest of the user's others, never itself.
+    for at_ms in [1, 9_000] {
+        let next = file.with_popup(popup(7, at_ms));
+        assert_eq!(left(&next), (0, 0, 1, 68), "{at_ms}");
+        assert!(next.approval(&hash(0)).is_none());
+        assert!(next.encode().len() <= TRUST_MAX_BYTES);
+        let again = next.with_popup(popup(8, at_ms));
+        assert_eq!(again.popups().last().unwrap().hash, hash(8), "{at_ms}");
+    }
+}
+
+#[test]
+fn popups_parse_strictly() {
+    let good = || {
+        json!({ "plugin": "github", "release": "2.5.0", "panel_type": "pr-detail",
+            "hash": hash(1), "at_ms": 1 })
+    };
+    let bad = |items: serde_json::Value| {
+        let text = json!({ "version": 1, "popups": items }).to_string();
+        let error = parse_trust_file(text.as_bytes()).unwrap_err();
+        assert_eq!(error.kind, TrustFileErrorKind::Popup, "{error}");
+        assert_eq!(error.kind.as_str(), "popup");
+        error.detail
+    };
+    for (field, wrong) in [
+        ("plugin", json!("GitHub")),
+        ("release", json!("2.5")),
+        ("panel_type", json!("PR detail")),
+        ("hash", json!("ABC")),
+        ("at_ms", json!(-1)),
+        // Whoever edits the file can't limit a record to a space, or widen a space's.
+        ("space", json!("/work/p")),
+    ] {
+        let mut item = good();
+        item[field] = wrong;
+        bad(json!([item]));
+    }
+    let mut missing = good();
+    missing.as_object_mut().unwrap().remove("panel_type");
+    assert_eq!(bad(json!([missing])), "popups[0].panel_type is missing");
+    assert_eq!(bad(json!([good(), good()])), "popups[1] repeats popups[0]");
+    let many: Vec<_> = (0..=POPUP_APPROVALS_MAX as u64)
+        .map(|n| {
+            let mut item = good();
+            item["hash"] = json!(hash(n));
+            item
+        })
+        .collect();
+    assert_eq!(bad(json!(many)), "popups holds more than 1024 records");
 }
