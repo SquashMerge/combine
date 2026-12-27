@@ -335,7 +335,7 @@ If an installed plugin does not match the pin, its own panels stop with `lockfil
 Remember that approvals are separate:
 
 1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them with **Review sources** in the app, or in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
-2. **Panel execution manifest and space-setting values:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
+2. **Panel execution manifest and space-setting values:** after placing a panel, if it says **Needs your approval** (`untrusted` in the MCP tools), approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
 
 What requires re-approval:
 

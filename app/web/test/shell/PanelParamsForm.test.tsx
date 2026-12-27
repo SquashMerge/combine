@@ -229,7 +229,7 @@ describe('PanelParamsForm', () => {
     expect(port.saves).toHaveLength(1);
     await act(async () => port.saves[0]?.resolve({ approved: false }));
     expect(onBusy).toHaveBeenLastCalledWith(false);
-    expect(screen.getByText(/approval couldn't be recorded/)).toBeTruthy();
+    expect(screen.getByText(/couldn't record your approval/)).toBeTruthy();
   });
 
   it('calls onPlaced with the new panel and Back when idle', async () => {

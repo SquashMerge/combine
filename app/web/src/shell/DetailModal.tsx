@@ -8,6 +8,7 @@ import { createPageAttempts } from '../panels/laterPages';
 import { composing } from '../panels/RequestThread';
 import { forgetUnstoredReviews } from '../renderers/view/diffList';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
+import type { ApprovalNames } from './ApprovalSummary';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
 import { CloseQuestion, CommentStrip } from './DetailComments';
 import { giveFocusTo } from './dialogFocus';
@@ -27,6 +28,8 @@ interface DetailModalProps {
   comments?: DetailCommentsOffer | undefined;
   /** Where the user left the popup. Without it the popup can't be moved. */
   placement?: PopupPlacement;
+  /** What the approval sheet over the popup calls the host and the space's panels. */
+  names?: ApprovalNames;
   /** Claim immediately before moving focus. The activating gesture may have lost the race. */
   claim(): boolean;
   ownerIsLive?(): boolean;
@@ -84,7 +87,7 @@ const DRAWS: Readonly<Record<string, PopupAnchor['type']>> = {
   'combine/issue-detail': 'passage', 'combine/pr-detail': 'passage', 'combine/diff': 'diff',
 };
 
-export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, placement, claim, ownerIsLive, onClose }: DetailModalProps) {
+export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, comments, placement, names, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
   // The next popup starts with the reviewers' threads shown and closed.
@@ -290,6 +293,12 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
       </div>
       {reviewing !== null && (
         <ApproveSheet hostId={scope.hostId} space={scope.space} panel={reviewing.panel} port={port} detail
+          names={{
+            host: names?.host ?? scope.hostId,
+            panel: (panel) => views.find((view) => view.panel === panel)?.title || (names?.panel(panel) ?? null),
+            type: (reference) => names?.type(reference) ?? null,
+            spaces: names?.spaces ?? [],
+          }}
           onClose={() => {
             returnFromReview.current = reviewing;
             setReview(null);

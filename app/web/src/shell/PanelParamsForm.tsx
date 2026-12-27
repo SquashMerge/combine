@@ -378,7 +378,7 @@ export function PanelParamsForm({
           <p className="panel-params-saved" role="status">
             {state.approved
               ? 'Saved for this space'
-              : "Saved, but its approval couldn't be recorded; panels that read it wait for Review and approve."}
+              : "Saved, but Combine couldn't record your approval of it. Panels that use it will ask for one."}
           </p>
         )}
         {state.kind === 'failed' && (

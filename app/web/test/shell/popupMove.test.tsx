@@ -337,11 +337,11 @@ describe('the detail popup, moved', () => {
   it('the approve sheet over it is no part of it: it is inert, and Escape there closes only the sheet', () => {
     const app = mount('detail', { left: 50, top: 60, width: 700, height: 500 });
     fireEvent.click(screen.getByRole('button', { name: 'Review and approve' }));
-    const sheet = screen.getByRole('dialog', { name: 'Approve panel' });
+    const sheet = screen.getByRole('dialog', { name: /^Approve / });
     expect(app.popup.contains(sheet)).toBe(false);
     expect(app.popup.closest('[inert]')).not.toBeNull();
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
-    expect(screen.queryByRole('dialog', { name: 'Approve panel' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull();
     expect(app.onClose).not.toHaveBeenCalled();
     expect(app.shown()).toEqual([50, 60, 700, 500]);
   });

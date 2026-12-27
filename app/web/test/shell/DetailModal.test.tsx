@@ -677,12 +677,12 @@ function untrusted() {
 it('keeps private manifest and approval refusals in the sheet without replaying either action', async () => {
   const modal = await mountNativeDetail({}, 'untrusted');
   fireEvent.click(screen.getByRole('button', { name: 'Review and approve' }));
-  const dialog = screen.getByRole('dialog', { name: 'Approve panel' });
+  const dialog = screen.getByRole('dialog', { name: /^Approve / });
   const sheet = within(dialog);
   const firstRead = [...modal.openingCalls, modal.call('get_execution_manifest', { callId: 1 })];
   expect(invoke.mock.calls).toEqual(firstRead);
   await modal.deliverError('get_execution_manifest', 1);
-  expect(sheet.getByRole('alert').textContent).toBe("Couldn't read the manifest: the detail panel is gone");
+  expect(sheet.getByRole('alert').textContent).toBe("Couldn't read what this panel would run: the detail panel is gone");
   expect(sheet.queryByRole('button', { name: 'Approve' })).toBeNull();
   await advance(60_000);
   expect(invoke.mock.calls).toEqual(firstRead);
@@ -700,8 +700,8 @@ it('keeps private manifest and approval refusals in the sheet without replaying 
   const confirmation = [...retry, modal.call('approve_panel', { callId: 3, manifestHash: shown.manifestHash })];
   expect(invoke.mock.calls).toEqual(confirmation);
   await modal.deliverError('approve_panel', 3);
-  expect(sheet.getByRole('alert').textContent).toBe("The panel's execution manifest changed since it was shown.");
-  expect(sheet.getByRole('button', { name: 'Show the new manifest' })).toBeTruthy();
+  expect(sheet.getByRole('alert').textContent).toBe("This panel changed while you were reading, so nothing was approved.");
+  expect(sheet.getByRole('button', { name: 'Show the new version' })).toBeTruthy();
   await advance(60_000);
   expect(invoke.mock.calls).toEqual(confirmation);
   expect(modal.owner.isLive()).toBe(true);
@@ -715,11 +715,13 @@ it('gives the manifest sheet sole focus, traps Tab and approves exactly the disp
   fireEvent.click(opener);
   expect(modal.port.actions).toHaveLength(0);
   expect(modal.port.manifestSends[0]).toMatchObject({ panel: source.panel, space: scope.space });
-  const sheet = screen.getByRole('dialog', { name: 'Approve panel' });
+  const sheet = screen.getByRole('dialog', { name: /^Approve / });
   expect(document.activeElement).toBe(within(sheet).getByRole('button', { name: 'Cancel' }));
   expect(screen.getByTestId('detail-modal').closest('[inert]')).not.toBeNull();
   await act(async () => modal.port.manifestSends[0]!.resolve(manifest(source.panel)));
   expect(sheet.textContent).toContain(shownHash);
+  // The text that scrolls comes first, so the keyboard can reach it.
+  within(sheet).getByRole('region').focus();
   fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true });
   const approve = within(sheet).getByRole('button', { name: 'Approve' });
   expect(document.activeElement).toBe(approve);
@@ -737,7 +739,7 @@ it('passive retirement while approving neither restores focus nor takes it back 
   await act(async () => modal.port.manifestSends[0]!.resolve(manifest(source.panel)));
   fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
   modal.update([]);
-  expect(screen.queryByRole('dialog', { name: 'Approve panel' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull();
   expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
   expect(document.activeElement).toBe(document.body);
   await act(async () => modal.port.actions[0]!.resolve());
@@ -765,7 +767,7 @@ it('does not return focus if approval success and terminal state are committed i
     modal.update([]);
   });
   expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
-  expect(screen.queryByRole('dialog', { name: 'Approve panel' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: /^Approve / })).toBeNull();
   expect(focus).not.toHaveBeenCalled();
   expect(document.activeElement).toBe(document.body);
 });

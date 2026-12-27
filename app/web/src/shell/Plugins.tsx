@@ -8,6 +8,7 @@ import {
   isPluginFolder, pluginHostTarget,
 } from '../model/pluginManagement';
 import { ManagementFailure } from '../model/spaceManagement';
+import { visible } from '../model/visibleText';
 import { trapDialogTab } from './ApproveSheet';
 import './plugins.css';
 
@@ -17,17 +18,6 @@ import './plugins.css';
  * A source's `command`, `url`, `cwd`, `details` and tool names, a removed source's included, arrive
  * as the terminal prints them, which `visible` leaves unchanged.
  */
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0\u2800]|(?! )\p{Zs}/gu;
-
-/** `value` with its control, direction-changing and blank characters written out. */
-function visible(value: string, multiline = false): string {
-  return value.replace(HIDDEN, (ch) => {
-    if (ch === '\n') return multiline ? ch : '\\n';
-    if (ch === '\r') return '\\r';
-    if (ch === '\t') return '\\t';
-    return `\\u{${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}}`;
-  });
-}
 
 function Host({ value }: { value: string }) {
   return <bdi>{visible(value)}</bdi>;

@@ -284,7 +284,7 @@ For `gh` and `acli`, setup checks a fixed directory rather than your shell's `PA
 
 #### Placing and approving starter panels
 
-Open a tile's `+` → **Plugin** to place a starter panel. Saving a space setting in the picker approves that value; editing `.workspace/settings.json` directly does not (keep existing keys under `settings` when editing by hand). The picker auto-approves a new execution manifest only when every setting value it reads is already approved. Otherwise, click **Review and approve** in the panel (or detail popup) to approve the manifest and its setting values.
+Open a tile's `+` → **Plugin** to place a starter panel. Saving a space setting in the picker approves that value; editing `.workspace/settings.json` directly does not (keep existing keys under `settings` when editing by hand). The picker approves a new panel for you only when every setting value it reads is already approved. Otherwise the panel says **Needs your approval**: click **Review and approve** in it (or in the detail popup). The sheet says in a few lines what the panel runs with, how many commands and tools it may use (open the count to see them) and where it runs. Setting values you haven't approved yet are in a box at the top. Check them, since they may come from the project's files. Approving accepts them too. A value marked "set in this panel's file" may come from the project too. **Details** has the full text, with where each value was set.
 
 #### Linear API key on the daemon
 
@@ -359,7 +359,7 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
   - If Combine can't tell whether a message arrived, it says so. Look in the agent's terminal before you press **Send again**.
   - **Move and resize:** drag the popup by its header, and its edges or corners to resize it, for example to give a side-by-side diff the whole window. It opens again where you left it. Double-click the header for the standard size. See [Popups](#moving-and-resizing-popups).
   - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
-  - If the popup's execution manifest isn't approved yet, click **Review and approve** right inside the popup.
+  - If the popup says **Needs your approval**, click **Review and approve** right inside the popup.
 - Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
 
 ### Moving and resizing popups
@@ -402,12 +402,12 @@ When a panel runs code or reaches an external tool on your host, Combine enforce
    ```
    For HTTPS servers, `settings.json` stores only `bearer_env` (the variable name), never the secret. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
 3. **Plugin installs (the Plugins screen or `combine plugin install <dir>`):** nothing is installed until you confirm a summary of the plugin, its panels and its sources. The command asks `Approve? [y/N]` on `/dev/tty`, and `--show-files` adds every file and its SHA-256 hash (or what changed), panel types, kinds, event declarations and capabilities; reinstalling an unchanged plugin skips the prompt. For the three shipped starters only, the app and `combine plugin setup` install and approve the named sources in one step.
-4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows **Untrusted** and runs nothing. Approve with **Review and approve** in the panel, or on the host:
+4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows **Needs your approval** and runs nothing. Approve with **Review and approve** in the panel, or on the host:
    ```sh
    combine trust list
    combine trust approve <manifest hash>
    ```
-   Approving a panel also approves the space-setting values it reads. Placing a panel from the picker — or an agent creating one with `create_panel` — auto-approves its initial manifest only when every setting value it reads is already user-approved; otherwise it waits as **Untrusted**.
+   The sheet in the app is a summary; its **Details** say exactly when Combine asks again and hold the same text as `combine trust approve`. Approving a panel also approves the space-setting values it reads. It doesn't approve the panel's sources: those need their own approval (1 and 2 above). Combine asks again when the plugin's files or anything else in the manifest changes. If only the value of one of those settings changes, and you already approved it or save it in Combine, it doesn't ask. Selecting something else doesn't ask either. Placing a panel from the picker — or an agent creating one with `create_panel` — auto-approves its initial manifest only when every setting value it reads is already user-approved; otherwise it waits as **Needs your approval**.
 
 ## The agents' MCP server
 
@@ -550,8 +550,8 @@ Start from what you see on screen.
 
 ### On a panel
 
-- **Untrusted** (`This panel's loader isn't approved on this host.`)
-  - **What it means:** the panel's execution manifest hasn't been approved yet, or its plugin, parameters, capabilities or read space settings changed since it was approved.
+- **Needs your approval** (`This panel won't run until you approve it.`; `untrusted` in the MCP tools)
+  - **What it means:** you haven't approved this panel yet, or its plugin, parameters, capabilities or read space settings changed since it was approved.
   - **What to do:** click **Review and approve** in the panel (or detail popup) to inspect and approve it, or run `combine trust list` and `combine trust approve <manifest hash>` on the host.
 - **CLI source not approved** (under **Failed** or **Last run failed**, with `"the loader called a CLI source that isn't approved on this host and didn't catch the refusal"` or `"the CLI source isn't on this host's allowlist or isn't approved…"`; for MCP, `"MCP tool is not approved"`)
   - **What it means:** the loader tried to call a CLI entry or MCP server/tool that isn't allowlisted on the host, hasn't been approved, was revoked, or changed definition since approval.
