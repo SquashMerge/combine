@@ -221,7 +221,7 @@ pub use scheduler::{
     SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
     ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,
     MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESTORE_PAGES_MAX, RESULTS_MAX_BYTES,
-    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS, UPDATED_PANELS_BYTES_MAX,
 };
 pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]
@@ -273,7 +273,7 @@ pub use tracker::{
 };
 pub use trust::{
     agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,
-    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,
-    VALUE_DERIVE_CANDIDATES_MAX,
+    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, UpdateAdds,
+    EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
 };
 pub use watch_pause::{WatchChanges, WatchPause, WATCH_GRACE};

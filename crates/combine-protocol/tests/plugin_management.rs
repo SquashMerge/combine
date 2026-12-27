@@ -27,10 +27,28 @@ fn previews() -> Vec<String> {
     ]
 }
 
+fn approve_panels() -> String {
+    r#"{"type":"approve_panels","panels":[{"space":"/work","panel":"runs","manifest_hash":"dd","approved_hash":"ee"}]}"#
+        .to_owned()
+}
+
+/// The panels an update leaves waiting.
+fn updated_panels() -> String {
+    r#"{"panels":[{"space":"/work","panel":"runs","title":"Runs","manifest_hash":"dd","approved_hash":"ee"}],"more":2,"commands":["gh"],"tools":["linear/save_issue"],"kinds":["github/run"]}"#.to_owned()
+}
+
+fn not_approved(reason: &str) -> String {
+    format!(
+        r#"{{"type":"panels_approved","not_approved":[{{"space":"/work","panel":"runs","reason":"{reason}"}}]}}"#
+    )
+}
+
 fn ops() -> Vec<String> {
     let mut ops = vec![
         r#"{"type":"list"}"#.to_owned(),
         r#"{"type":"confirm","offer":18446744073709551615}"#.to_owned(),
+        approve_panels(),
+        r#"{"type":"approve_panels","panels":[]}"#.to_owned(),
     ];
     ops.extend(
         previews()
@@ -70,12 +88,16 @@ fn uninstall_review(kept: &str, falls_back: &str) -> String {
 }
 
 fn review(offer: &str, review: &str) -> String {
-    format!(r#"{{"type":"review","offer":{offer},"review":{review}}}"#)
+    review_with(offer, review, "null")
+}
+
+fn review_with(offer: &str, review: &str, updated: &str) -> String {
+    format!(r#"{{"type":"review","offer":{offer},"review":{review},"updated_panels":{updated}}}"#)
 }
 
 fn installed(project: &str, copy: &str) -> String {
     format!(
-        r#"{{"target":{PROJECT_TARGET},"release":"1.0.1","project":"{project}","copy":{copy},"update":"1.1.0","needs_approval":[],"needs_approval_count":0}}"#
+        r#"{{"target":{PROJECT_TARGET},"release":"1.0.1","plugin_hash":"cc","project":"{project}","copy":{copy},"update":"1.1.0","needs_approval":[],"needs_approval_count":0,"not_set_up":2,"missing_programs":[{{"name":"acli","sign_in":"acli jira auth login","found":"/usr/local/bin/acli"}},{{"name":"/opt/bin/gh","sign_in":null,"found":null}}],"updated_panels":null}}"#
     )
 }
 
@@ -101,6 +123,17 @@ fn outcomes() -> Vec<String> {
     ] {
         outcomes.push(review("1", &install_review(action, notes)));
     }
+    outcomes.push(review_with(
+        "1",
+        &install_review(r#"{"type":"update","from":"2.2.1"}"#, "[]"),
+        &updated_panels(),
+    ));
+    outcomes.push(listed_result().replace(
+        r#""updated_panels":null"#,
+        &format!(r#""updated_panels":{}"#, updated_panels()),
+    ));
+    outcomes.push(r#"{"type":"panels_approved","not_approved":[]}"#.to_owned());
+    outcomes.extend(["changed", "approval_changed", "gone", "not_ready"].map(not_approved));
     outcomes.push(review("null", &sources_review()));
     for kept in [
         r#"{"type":"known","labels":["gh","linear"]}"#,
@@ -171,7 +204,7 @@ fn helper_request(action: &str) -> String {
 }
 
 fn helper_reply(outcome: &str, digest: &str) -> String {
-    format!(r#"{{"version":{PROTOCOL_VERSION},"outcome":{outcome},"digest":{digest}}}"#)
+    format!(r#"{{"version":{PROTOCOL_VERSION},"outcome":{outcome},"digest":{digest},"copy":null}}"#)
 }
 
 fn assert_client_refused(json: &str) {
@@ -248,8 +281,11 @@ fn every_helper_request_and_reply_round_trips() {
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
     }
     for outcome in outcomes() {
-        for digest in [r#""cc""#, "null"] {
-            let json = helper_reply(&outcome, digest);
+        for json in [
+            helper_reply(&outcome, r#""cc""#),
+            helper_reply(&outcome, "null"),
+            helper_reply(&outcome, "null").replace(r#""copy":null"#, r#""copy":"/share/github""#),
+        ] {
             let reply: PluginHelperReply = serde_json::from_str(&json).expect(&json);
             assert_eq!(serde_json::to_string(&reply).unwrap(), json);
         }
@@ -277,6 +313,10 @@ fn malformed_requests_are_refused() {
         r#"{"type":"confirm","offer":-1}"#,
         r#"{"type":"confirm","offer":18446744073709551616}"#,
         r#"{"type":"confirm","offer":1,"of":{"type":"folder","folder":"/p"}}"#,
+        r#"{"type":"approve_panels"}"#,
+        r#"{"type":"approve_panels","panels":[["/work","runs","dd"]]}"#,
+        r#"{"type":"approve_panels","panels":[{"space":"/work","panel":"runs"}]}"#,
+        r#"{"type":"approve_panels","panels":[{"space":"/work","panel":"runs","manifest_hash":"dd","approved_hash":"ee","origin":"user"}]}"#,
     ] {
         assert_client_refused(&client(op));
     }
@@ -317,6 +357,13 @@ fn malformed_results_are_refused() {
         r#"{"type":"refused","code":"busy"}"#.to_owned(),
         r#"{"type":"refused","code":"busy","message":"try later"}"#.to_owned(),
         r#"{"type":"review","review":{"type":"sources"}}"#.to_owned(),
+        review("1", &sources_review()).replace(r#","updated_panels":null"#, ""),
+        review_with("1", &sources_review(), "[]"),
+        review_with("1", &sources_review(), &updated_panels().replace(r#""more":2,"#, "")),
+        review_with("1", &sources_review(), &updated_panels().replace(r#""title":"Runs","#, "")),
+        r#"{"type":"panels_approved"}"#.to_owned(),
+        not_approved("busy"),
+        listed(&row.replace(r#","updated_panels":null"#, "")),
         review_of(&uninstall_review(r#"{"type":"known"}"#, "null")),
         review_of(&uninstall_review(r#"["gh"]"#, "null")),
         review_of(&install_review(r#"{"type":"update"}"#, "[]")),
@@ -334,6 +381,9 @@ fn malformed_results_are_refused() {
         review_of(&uninstall_review(r#"{"type":"copy_unusable"}"#, "null").replace(r#""refreshes":["listens"],"#, "")),
         listed(&row.replace(r#""update""#, r#""extra":null,"update""#)),
         listed(&row.replace(r#""update":"1.1.0","#, "")),
+        listed(&row.replace(r#""not_set_up":2,"#, "")),
+        listed(&row.replace(r#","sign_in":null"#, "")),
+        listed(&row.replace(r#","found":null"#, "")),
         listed(&row.replace(r#""project":"present""#, r#""project":"gone""#)),
         listed(&row.replace(r#"{"type":"good"}"#, r#"{"type":"good","fix":"repair"}"#)),
         listed(&row.replace(r#"{"type":"good"}"#, r#"{"type":"unusable","fix":"folder"}"#)),
@@ -369,7 +419,8 @@ fn malformed_helper_requests_and_replies_are_refused() {
         helper_reply(r#"{"type":"refused","code":"busy","message":"x"}"#, "null"),
         helper_reply(unknown, r#"null,"extra":null"#),
         format!(r#"{{"version":{PROTOCOL_VERSION},"outcome":{unknown}}}"#),
-        format!(r#"[{PROTOCOL_VERSION},{unknown},null]"#),
+        helper_reply(unknown, "null").replace(r#","copy":null"#, ""),
+        format!(r#"[{PROTOCOL_VERSION},{unknown},null,null]"#),
     ] {
         assert!(
             serde_json::from_str::<PluginHelperReply>(&json).is_err(),
@@ -407,7 +458,12 @@ fn request_strings_have_limits() {
         r#"{{"type":"preview","of":{{"type":"starter","target":{PROJECT_TARGET}}}}}"#
     ));
     let folder = client(r#"{"type":"preview","of":{"type":"folder","folder":"/p"}}"#);
+    let approve = client(&approve_panels());
     for (json, pointer, max) in [
+        (&approve, "/op/panels/0/space", PATH),
+        (&approve, "/op/panels/0/panel", NAME),
+        (&approve, "/op/panels/0/manifest_hash", NAME),
+        (&approve, "/op/panels/0/approved_hash", NAME),
         (&target, "/host_id", NAME),
         (&target, "/op/of/target/name", NAME),
         (&target, "/op/of/target/scope/path", PATH),
@@ -419,6 +475,9 @@ fn request_strings_have_limits() {
         );
         assert_client_refused(&with(json, pointer, long(max + 1)));
     }
+    let panels = |count| repeated(&approve, "/op/panels", None, count);
+    assert!(decode_client(&panels(UPDATED_PANELS_MAX)).is_ok());
+    assert_client_refused(&panels(UPDATED_PANELS_MAX + 1));
 }
 
 /// Holds `field` of `result` to `max` bytes. A value of that size fills the frame's JSON but
@@ -463,12 +522,16 @@ fn result_strings_have_limits() {
     for field in [
         "/installed/0/target/name",
         "/installed/0/release",
+        "/installed/0/plugin_hash",
         "/installed/0/update",
+        "/installed/0/missing_programs/0/sign_in",
         "/starters/0/name",
         "/starters/0/release",
     ] {
         string_limit(&listed, field, NAME);
     }
+    string_limit(&listed, "/installed/0/missing_programs/0/name", PATH);
+    string_limit(&listed, "/installed/0/missing_programs/0/found", PATH);
     let install = full_install_review();
     for field in [
         "/review/release",
@@ -527,25 +590,51 @@ fn result_strings_have_limits() {
 }
 
 #[test]
+fn updated_panels_have_limits() {
+    let review = review_with("1", &sources_review(), &updated_panels());
+    for (field, max) in [
+        ("/panels/0/space", PATH),
+        ("/panels/0/panel", NAME),
+        ("/panels/0/title", NAME),
+        ("/panels/0/manifest_hash", NAME),
+        ("/panels/0/approved_hash", NAME),
+        ("/commands/0", NAME),
+        ("/tools/0", NAME),
+        ("/kinds/0", NAME),
+    ] {
+        string_limit(&review, &format!("/updated_panels{field}"), max);
+    }
+    for (field, max) in [
+        ("/panels", UPDATED_PANELS_MAX),
+        ("/commands", 64),
+        ("/tools", 64),
+        ("/kinds", 32),
+    ] {
+        count_limit(&review, &format!("/updated_panels{field}"), None, max);
+    }
+    let left = not_approved("gone");
+    string_limit(&left, "/not_approved/0/space", PATH);
+    string_limit(&left, "/not_approved/0/panel", NAME);
+    count_limit(&left, "/not_approved", None, UPDATED_PANELS_MAX);
+}
+
+#[test]
 fn result_lists_and_counts_have_limits() {
     let listed = listed_result();
     count_limit(&listed, "/installed", None, 64);
     count_limit(&listed, "/starters", None, 64);
+    count_limit(&listed, "/installed/0/missing_programs", None, 64);
     count_limit(
         &listed,
         "/installed/0/needs_approval",
         Some(json!("gh")),
         NEEDS_APPROVAL_NAMES_MAX,
     );
-    let count = |n: u64| {
-        daemon(&with(
-            &listed,
-            "/installed/0/needs_approval_count",
-            json!(n),
-        ))
-    };
-    assert!(decode_daemon(&count(64)).is_ok());
-    assert_daemon_refused(&count(65));
+    for count in ["needs_approval_count", "not_set_up"] {
+        let count = |n: u64| daemon(&with(&listed, &format!("/installed/0/{count}"), json!(n)));
+        assert!(decode_daemon(&count(64)).is_ok());
+        assert_daemon_refused(&count(65));
+    }
 
     let install = full_install_review();
     for (field, max) in [

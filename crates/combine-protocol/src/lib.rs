@@ -97,12 +97,13 @@ pub use panels::{
     PanelState, PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
 };
 pub use plugin_management::{
-    CopyFix, CopyState, FileChange, InstallAction, InstalledPlugin, KeptSources,
-    PluginHelperAction, PluginHelperReply, PluginHelperRequest, PluginHome, PluginManagement,
-    PluginManagementResult, PluginOp, PluginOutcome, PluginPreview, PluginRefusalCode,
-    PluginReview, PluginTarget, ProjectState, RemovedSource, ReviewFile, ReviewNote, ReviewPanel,
-    SourceKind, SourceReview, SourceState, StarterRow, ToolReview, NEEDS_APPROVAL_NAMES_MAX,
-    PLUGIN_HELPER_REPLY_MAX_BYTES, PLUGIN_HELPER_REQUEST_MAX_BYTES,
+    CopyFix, CopyState, FileChange, InstallAction, InstalledPlugin, KeptSources, MissingProgram,
+    NotApprovedReason, PanelManifest, PanelNotApproved, PluginHelperAction, PluginHelperReply,
+    PluginHelperRequest, PluginHome, PluginManagement, PluginManagementResult, PluginOp,
+    PluginOutcome, PluginPreview, PluginRefusalCode, PluginReview, PluginTarget, ProjectState,
+    RemovedSource, ReviewFile, ReviewNote, ReviewPanel, SourceKind, SourceReview, SourceState,
+    StarterRow, ToolReview, UpdatedPanel, UpdatedPanels, NEEDS_APPROVAL_NAMES_MAX,
+    PLUGIN_HELPER_REPLY_MAX_BYTES, PLUGIN_HELPER_REQUEST_MAX_BYTES, UPDATED_PANELS_MAX,
 };
 pub use plugins::{
     CreateParams, PanelTypeListing, ParamListing, ParamType, PluginAvailability, PluginEntry,

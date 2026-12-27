@@ -3,8 +3,8 @@ import type { PluginManagementPort } from '../ipc/port';
 import type { HostsSnapshot } from '../model/hosts';
 import type { HostId } from '../model/ids';
 import {
-  type InstalledPlugin, type PluginHome, type PluginOutcome, type PluginPreview, type PluginRefusalCode,
-  type PluginReview, type RemovedSource, type SourceReview,
+  type InstalledPlugin, type PanelNotApproved, type PluginHome, type PluginOutcome, type PluginPreview, type PluginRefusalCode,
+  type PluginReview, type PluginTarget, type RemovedSource, type SourceReview, type UpdatedPanels,
   isPluginFolder, pluginHostTarget,
 } from '../model/pluginManagement';
 import { ManagementFailure } from '../model/spaceManagement';
@@ -370,10 +370,15 @@ type Listed = Extract<PluginOutcome, { type: 'listed' }>;
 
 interface Asked {
   serial: number;
-  of: PluginPreview;
+  /** `panels` is the approval of what the list already told, so nothing is read for it. */
+  of: PluginPreview | { type: 'panels'; target: PluginTarget };
   reply:
     | null
-    | { type: 'ready'; offer: Extract<PluginOutcome, { type: 'review' }>['offer']; review: PluginReview }
+    | {
+      type: 'ready'; offer: Extract<PluginOutcome, { type: 'review' }>['offer']; review: PluginReview;
+      updated: UpdatedPanels | null;
+    }
+    | { type: 'panels'; release: string; updated: UpdatedPanels }
     | { type: 'failed'; lines: readonly string[] };
 }
 
@@ -403,6 +408,8 @@ function HostPlugins({
   const [reading, setReading] = useState(false);
   const [asked, setAsked] = useState<Asked | null>(null);
   const [pending, setPending] = useState(false);
+  // Whether the update being reviewed also approves the panels it names. Each review starts without.
+  const [withPanels, setWithPanels] = useState(false);
   const [busy, setBusy] = useState(false);
   const live = useRef(true);
   const serial = useRef(0);
@@ -473,6 +480,7 @@ function HostPlugins({
     const id = ++serial.current;
     heldKey.current = keyHeld;
     setBusy(false);
+    setWithPanels(false);
     setAsked({ serial: id, of, reply: null });
     const current = () => isLive() && !controller.signal.aborted;
     const answer = (reply: Asked['reply']) => setAsked((shown) => shown?.serial === id ? { ...shown, reply } : shown);
@@ -480,8 +488,9 @@ function HostPlugins({
       : `Can't review ${visible(of.target.name)} on ${name}.`;
     port.request(target, { type: 'preview', of }, { signal: controller.signal, isCurrent: current }).then((outcome) => {
       if (!current()) return;
-      if (outcome.type === 'review') answer({ type: 'ready', offer: outcome.offer, review: outcome.review });
-      else if (outcome.type === 'refused') {
+      if (outcome.type === 'review') {
+        answer({ type: 'ready', offer: outcome.offer, review: outcome.review, updated: outcome.updated_panels });
+      } else if (outcome.type === 'refused') {
         // The list may be behind what made the host refuse.
         stale.current = true;
         const lines = refusalLines(name, outcome.code, outcome.message, heading, of.type === 'uninstall');
@@ -501,6 +510,16 @@ function HostPlugins({
 
   const askOn = (of: PluginPreview) => (event: MouseEvent<HTMLButtonElement>) =>
     ask(of, event.currentTarget, event.detail === 0 && enterHeld());
+
+  /** Asks for the approval of the panels an earlier update left waiting, as the list named them. */
+  const askPanels: AskPanels = (target, release, updated) => (event) => {
+    if (!isLive() || confirming.current) return;
+    onNotice(null);
+    opener.current = event.currentTarget;
+    heldKey.current = event.detail === 0 && enterHeld();
+    setBusy(false);
+    setAsked({ serial: ++serial.current, of: { type: 'panels', target }, reply: { type: 'panels', release, updated } });
+  };
 
   function closeReview() {
     reviewRead.current?.abort();
@@ -525,11 +544,17 @@ function HostPlugins({
     load();
   }
 
-  function settled(of: PluginPreview, review: PluginReview, outcome: PluginOutcome) {
+  function settled(of: PluginPreview, review: PluginReview, updated: UpdatedPanels | null, outcome: PluginOutcome) {
     switch (outcome.type) {
       case 'done': {
         const release = outcome.release ?? review.release;
         const [line = '', ...rest] = doneLines(review, release, outcome.guidance);
+        if (updated !== null) {
+          const sources = of.type === 'folder' && outcome.needs_approval;
+          approvePanels(updated, [sources ? `${line} Its sources need your attention.` : line, ...rest],
+            sources ? { type: 'sources', target: review.target } : undefined);
+          return;
+        }
         // A folder install approves nothing. Its source review waits to be asked for, so that it
         // never takes the place of the button just clicked.
         if (of.type === 'folder' && outcome.needs_approval) {
@@ -549,11 +574,63 @@ function HostPlugins({
     }
   }
 
+  /** Whether an error of a sent change leaves open what became of it, and the line that says so. */
+  function doubt(error: unknown): string | null {
+    if (error instanceof ManagementFailure && error.effect !== 'unknown') return null;
+    const lost = (error instanceof ManagementFailure && error.code === 'disconnected') || targetNow() === null;
+    return lost ? unknownText(name) : unclearText(name);
+  }
+
+  /** Approves the panels shown, after `before`, which says what the update did, if there was one. */
+  function approvePanels(updated: UpdatedPanels, before: readonly string[], review?: PluginPreview) {
+    const failed = (lines: readonly string[]) =>
+      finish([...before, ...(before.length > 0 ? ["Its panels weren't approved."] : []), ...lines], true, review);
+    const target = targetNow();
+    if (target === null || !isLive()) {
+      failed([`${name}'s connection changed. The panels still wait for your approval.`]);
+      return;
+    }
+    confirming.current = true;
+    setPending(true);
+    setBusy(false);
+    const settle = () => {
+      confirming.current = false;
+      if (live.current) setPending(false);
+    };
+    const panels = updated.panels.map(({ title: _title, ...panel }) => panel);
+    port.request(target, { type: 'approve_panels', panels }, { isCurrent: () => isLive() }).then((outcome) => {
+      settle();
+      if (outcome.type === 'panels_approved') {
+        const { lines, error } = approvedLines(updated, outcome.not_approved);
+        finish([...before, ...lines], error, review);
+      } else if (outcome.type !== 'refused') {
+        finish([...before, targetNow() === null ? unknownText(name) : unclearText(name)], true, review);
+      } else if (outcome.code === 'busy' && before.length === 0) setBusy(true);
+      else failed(confirmRefusalLines(name, outcome.code, outcome.message, false));
+    }, (error: unknown) => {
+      settle();
+      const line = doubt(error);
+      if (line !== null) finish([...before, line], true, review);
+      else {
+        const refused = error as ManagementFailure;
+        if (refused.code !== 'busy') failed(notSentLines(name, refused));
+        else if (before.length === 0) setBusy(true);
+        else failed([busyText(name)]);
+      }
+    });
+  }
+
   function confirm(event: MouseEvent<HTMLButtonElement>) {
     // Nor the second click of a double click, nor the key that opened the review.
     if (event.detail > 1 || (heldKey.current && event.detail === 0)) return;
-    if (asked?.reply?.type !== 'ready' || asked.reply.offer === null || confirming.current) return;
+    if (confirming.current) return;
+    if (asked?.reply?.type === 'panels') {
+      approvePanels(asked.reply.updated, []);
+      return;
+    }
+    if (asked?.reply?.type !== 'ready' || asked.reply.offer === null || asked.of.type === 'panels') return;
     const { of, reply: { offer, review } } = asked;
+    const updated = withPanels ? asked.reply.updated : null;
     const target = targetNow();
     if (target === null) {
       finish([reconnectedText(name)], true);
@@ -568,14 +645,14 @@ function HostPlugins({
     };
     port.request(target, { type: 'confirm', offer }, { isCurrent: () => isLive() }).then((outcome) => {
       settle();
-      settled(of, review, outcome);
+      settled(of, review, updated, outcome);
     }, (error: unknown) => {
       settle();
-      if (!(error instanceof ManagementFailure) || error.effect === 'unknown') {
-        const lost = (error instanceof ManagementFailure && error.code === 'disconnected') || targetNow() === null;
-        finish([lost ? unknownText(name) : unclearText(name)], true);
-      } else if (error.code === 'busy') setBusy(true);
-      else finish(notSentLines(name, error), true);
+      const line = doubt(error);
+      const refused = error as ManagementFailure;
+      if (line !== null) finish([line], true);
+      else if (refused.code === 'busy') setBusy(true);
+      else finish(notSentLines(name, refused), true);
     });
   }
 
@@ -642,7 +719,7 @@ function HostPlugins({
     };
   }, [asking, offering]);
 
-  const view = asked === null ? null : reviewView(asked, name, pending);
+  const view = asked === null ? null : reviewView(asked, name, pending, { on: withPanels, set: setWithPanels });
   return (
     <Frame
       title={view === null ? 'Plugins' : view.title}
@@ -678,7 +755,7 @@ function HostPlugins({
           <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Plugin list" tabIndex={0}>
             {reading && <p role="status">Reading plugins on <Host value={hostName} />…</p>}
             {listProblem !== null && <Lines lines={listProblem} error />}
-            {list !== null && <PluginList list={list} hostName={hostName} askOn={askOn} />}
+            {list !== null && <PluginList list={list} hostName={hostName} askOn={askOn} askPanels={askPanels} />}
             <FolderForm
               hostName={hostName}
               draft={folder}
@@ -833,9 +910,37 @@ function doneLines(review: PluginReview, release: string, guidance: string | nul
   return guidance === null ? [line] : [line, guidance];
 }
 
-type AskOn = (of: PluginPreview) => (event: MouseEvent<HTMLButtonElement>) => void;
+const NOT_APPROVED = {
+  changed: 'it changed since it was shown.',
+  approval_changed: 'another version was approved since it was shown, so more may be new. Review it again.',
+  gone: "it isn't there any more.", not_ready: "Combine can't read it now.",
+};
 
-function PluginList({ list, hostName, askOn }: { list: Listed; hostName: string; askOn: AskOn }) {
+/** What became of the panels of one approval. */
+function approvedLines(updated: UpdatedPanels, left: readonly PanelNotApproved[]): { lines: string[]; error: boolean } {
+  const all = updated.panels.length;
+  if (left.length === 0) return { lines: [`Approved ${plural(all, 'panel')}.`], error: false };
+  const done = all - left.length;
+  return {
+    lines: [
+      `Approved ${done === 0 ? 'no panel' : `${done} of ${plural(all, 'panel')}`}. Not approved:`,
+      ...left.map(({ space, panel, reason }) => {
+        const title = updated.panels.find((shown) => shown.space === space && shown.panel === panel)?.title ?? panel;
+        return `${visible(title)} · ${visible(space)}: ${NOT_APPROVED[reason]}`;
+      }),
+    ],
+    error: true,
+  };
+}
+
+type AskOn = (of: PluginPreview) => (event: MouseEvent<HTMLButtonElement>) => void;
+type AskPanels = (
+  target: PluginTarget, release: string, updated: UpdatedPanels,
+) => (event: MouseEvent<HTMLButtonElement>) => void;
+
+function PluginList({ list, hostName, askOn, askPanels }: {
+  list: Listed; hostName: string; askOn: AskOn; askPanels: AskPanels;
+}) {
   return (
     <>
       {list.settings_unusable && (
@@ -853,7 +958,8 @@ function PluginList({ list, hostName, askOn }: { list: Listed; hostName: string;
       {list.installed.length === 0 ? <p>No plugins installed.</p> : (
         <ul className="plugins__list" aria-label="Installed plugins">
           {list.installed.map((plugin) => (
-            <PluginRow key={JSON.stringify(plugin.target)} plugin={plugin} hostName={hostName} askOn={askOn} />
+            <PluginRow key={JSON.stringify(plugin.target)} plugin={plugin} hostName={hostName} askOn={askOn}
+              askPanels={askPanels} />
           ))}
         </ul>
       )}
@@ -884,9 +990,12 @@ function StarterItem({ name, release, askOn }: { name: string; release: string; 
   );
 }
 
-function PluginRow({ plugin, hostName, askOn }: { plugin: InstalledPlugin; hostName: string; askOn: AskOn }) {
+function PluginRow({ plugin, hostName, askOn, askPanels }: {
+  plugin: InstalledPlugin; hostName: string; askOn: AskOn; askPanels: AskPanels;
+}) {
   const id = useId();
-  const { target, copy, update, project } = plugin;
+  const { target, copy, update, project, updated_panels: updated } = plugin;
+  const waiting = updated === null ? 0 : updated.panels.length + updated.more;
   const orphan = project === 'missing';
   const action = (label: string, type: 'starter' | 'sources' | 'uninstall') => (
     <button type="button" data-plugins-option="" aria-describedby={id} onClick={askOn({ type, target })}>{label}</button>
@@ -908,16 +1017,47 @@ function PluginRow({ plugin, hostName, askOn }: { plugin: InstalledPlugin; hostN
         </p>
       )}
       {!orphan && update !== null && <p>Version <Host value={update} /> is available.</p>}
+      {!orphan && plugin.missing_programs.map((program) => program.found !== null ? (
+        <p key={program.name} className="plugins__note">
+          <code><Host value={program.name} /></code> isn't there any more, but Combine found{' '}
+          <code><Host value={program.found} /></code>. Use {update !== null ? 'Review update' : 'Review setup'} to run that one.
+        </p>
+      ) : (
+        <p key={program.name} className="plugins__note">
+          Needs <code><Host value={program.name} /></code>, which isn't installed on this host. Install it there
+          {program.sign_in !== null && <>, sign in with <code><Host value={program.sign_in} /></code></>}, then reload the
+          list.
+        </p>
+      ))}
       {!orphan && plugin.needs_approval_count > 0 && (
         <p>
-          Needs your attention: <Names values={plugin.needs_approval} />
-          {unnamed > 0 && ` and ${unnamed} more`}
+          {plural(plugin.needs_approval_count, 'source')}{' '}
+          {plugin.needs_approval_count === 1 ? 'waits' : 'wait'} for your approval: <Names values={plugin.needs_approval} />
+          {unnamed > 0 && ` and ${unnamed} more`}.
+        </p>
+      )}
+      {!orphan && plugin.not_set_up > 0 && (
+        <p>
+          {plural(plugin.not_set_up, 'source')} {plugin.not_set_up === 1 ? "isn't" : "aren't"} set up on this host.{' '}
+          {update !== null ? 'Try Review update first.' : `Review sources says how to add ${plugin.not_set_up === 1 ? 'it' : 'them'}.`}
+        </p>
+      )}
+      {updated !== null && (
+        <p>
+          It was updated, so {plural(waiting, 'panel')} you use {waiting === 1 ? 'asks' : 'ask'} for your approval again.
         </p>
       )}
       <div className="plugins__actions">
+        {updated !== null && (
+          <button type="button" data-plugins-option="" aria-describedby={id} onClick={askPanels(target, plugin.release, updated)}>
+            Approve panels
+          </button>
+        )}
         {!orphan && copy.type === 'unusable' && copy.fix === 'repair' && action('Repair', 'starter')}
         {!orphan && update !== null && action('Review update', 'starter')}
-        {!orphan && plugin.needs_approval_count > 0 && action('Review sources', 'sources')}
+        {!orphan && update === null && plugin.missing_programs.some((program) => program.found !== null)
+          && action('Review setup', 'starter')}
+        {!orphan && plugin.needs_approval_count + plugin.not_set_up > 0 && action('Review sources', 'sources')}
         {action('Uninstall', 'uninstall')}
       </div>
     </li>
@@ -926,18 +1066,21 @@ function PluginRow({ plugin, hostName, askOn }: { plugin: InstalledPlugin; hostN
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
-/** What a click grants: each definition approved, and each tool added to an approved server. */
-function grants(sources: readonly SourceReview[]): string {
+/** What a click grants: each definition approved, each tool added to an approved server, and `panels`. */
+function grants(sources: readonly SourceReview[], panels = 0): string {
   let definitions = 0;
   let tools = 0;
   for (const source of sources) {
     if (source.state === 'add_tools') tools += source.tools.filter((tool) => !tool.approved).length;
     else if (source.state !== 'approved' && source.state !== 'missing') definitions++;
   }
-  return [
+  const parts = [
     ...(definitions > 0 ? [plural(definitions, 'source')] : []),
     ...(tools > 0 ? [plural(tools, 'tool')] : []),
-  ].join(' and ');
+    ...(panels > 0 ? [plural(panels, 'panel')] : []),
+  ];
+  const last = parts.pop() ?? '';
+  return parts.length === 0 ? last : `${parts.join(', ')} and ${last}`;
 }
 
 interface ReviewView {
@@ -949,7 +1092,13 @@ interface ReviewView {
   danger: boolean;
 }
 
-function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): ReviewView {
+/** Whether an update also approves the panels in use. */
+interface PanelChoice {
+  on: boolean;
+  set(on: boolean): void;
+}
+
+function reviewView({ of, reply }: Asked, hostName: string, pending: boolean, choice: PanelChoice): ReviewView {
   const subject = of.type === 'folder' ? 'folder' : visible(of.target.name);
   if (reply === null || reply.type === 'failed') {
     return {
@@ -960,7 +1109,22 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
       danger: false,
     };
   }
-  const { review, offer } = reply;
+  if (reply.type === 'panels') {
+    return {
+      title: <>Approve updated panels of {subject} <Host value={reply.release} />?</>,
+      summary: <p>These panels were approved before. Since then only the plugin was updated.</p>,
+      body: (
+        <>
+          <NewlyAllowed updated={reply.updated} />
+          <p>Panels:</p>
+          <UpdatedList updated={reply.updated} />
+        </>
+      ),
+      confirm: pending ? 'Approving…' : `Approve ${plural(reply.updated.panels.length, 'panel')}`,
+      danger: false,
+    };
+  }
+  const { review, offer, updated } = reply;
   const plugin = <><Host value={review.target.name} /> <Host value={review.release} /></>;
   const offered = (label: string, waiting: string) => offer === null ? null : pending ? waiting : label;
 
@@ -993,7 +1157,7 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
   // A folder install approves no source.
   const installsOnly = of.type === 'folder';
   const action = review.action;
-  const granted = installsOnly ? '' : grants(review.sources);
+  const granted = grants(installsOnly ? [] : review.sources, choice.on ? updated?.panels.length : 0);
   const verb = {
     install: ['Install', 'Installing…'], update: ['Update', 'Updating…'], replace: ['Replace', 'Installing…'],
     repair: ['Repair', 'Repairing…'], up_to_date: ['Approve', 'Approving…'],
@@ -1032,6 +1196,7 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
           </>
         )}
         {review.removed_panels.length > 0 && <p>Removed: <Names values={review.removed_panels} /></p>}
+        {updated !== null && offer !== null && <InUse updated={updated} choice={choice} pending={pending} />}
         {review.sources.length > 0 && (
           <>
             <p>What it runs on {hostName} ({plural(review.sources.length, 'source')}):</p>
@@ -1074,6 +1239,62 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
     confirm: offered(label, verb[1]),
     danger: false,
   };
+}
+
+/** What approving the panels covers that their earlier approvals didn't. */
+function NewlyAllowed({ updated: { commands, tools, kinds } }: { updated: UpdatedPanels }) {
+  if (commands.length + tools.length + kinds.length === 0) {
+    return <p>The update lets them use no new command or tool.</p>;
+  }
+  return (
+    <>
+      <p>New with the update, and covered when you approve the panels:</p>
+      <ul aria-label="New with the update">
+        {commands.length > 0 && <li>CLI sources they can run: <Names values={commands} /></li>}
+        {tools.length > 0 && <li>MCP tools they can call: <Names values={tools} /></li>}
+        {kinds.length > 0 && <li>Changed kinds: <Names values={kinds} /></li>}
+      </ul>
+    </>
+  );
+}
+
+function UpdatedList({ updated: { panels, more } }: { updated: UpdatedPanels }) {
+  return (
+    <>
+      {more > 0 && <p>{more} more {more === 1 ? "isn't included and still asks" : "aren't included and still ask"} for your approval.</p>}
+      <ul aria-label="Panels you already use">
+        {panels.map(({ space, panel, title }) => (
+          <li key={JSON.stringify([space, panel])}><Host value={title} /> · <Host value={space} /></li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** The choice to approve, with an update, the panels it would otherwise make ask again. */
+function InUse({ updated, choice, pending }: { updated: UpdatedPanels; choice: PanelChoice; pending: boolean }) {
+  const count = updated.panels.length;
+  const hint = useId();
+  return (
+    <section className="plugins__source" aria-label="Panels you already use">
+      <NewlyAllowed updated={updated} />
+      <label className="plugins__choice">
+        <input
+          type="checkbox"
+          data-testid="plugins-approve-panels"
+          checked={choice.on}
+          disabled={pending}
+          aria-describedby={hint}
+          onChange={(event) => choice.set(event.target.checked)}
+        />
+        Also approve the {count === 1 ? 'panel' : `${count} panels`} you already use
+      </label>
+      <UpdatedList updated={updated} />
+      <p id={hint} className="plugins__hint">
+        Without this, {count === 1 ? 'it asks' : 'each of them asks'} for your approval after the update.
+      </p>
+    </section>
+  );
 }
 
 /** What an update stops using: a source, or only tools of one it keeps. */

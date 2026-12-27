@@ -139,7 +139,7 @@ The app draws plugin panels in tiles. Direct `produces` panels use the registry 
 These are facts about who approves what.
 
 - A plugin panel runs only once its execution manifest is approved.
-- The user approves in one of two places. In their own terminal, `combine trust list` shows the pending manifests and `combine trust approve <manifest hash>` approves one. In the app, an untrusted panel's header has a Review and approve button: it shows the execution manifest, and the user's Approve sends `approve_panel`, a request of the app and not an MCP tool, with that manifest's hash. The daemon refuses it when the manifest changed since it was shown.
+- The user approves in one of two places. In their own terminal, `combine trust list` shows the pending manifests and `combine trust approve <manifest hash>` approves one. In the app, an untrusted panel's header has a Review and approve button: it shows the execution manifest, and the user's Approve sends `approve_panel`, a request of the app and not an MCP tool, with that manifest's hash. The daemon refuses it when the manifest changed since it was shown. After a plugin update, the user can also approve the panels they already use together, on the app's Plugins screen.
 - Either way, the user's approval also approves every space-settings value the manifest reads.
 - A setting value the user saves in the app (`save_setting`, a client request and not an MCP tool) is a value approval for that key and value. If the daemon can't record the approval, the save still lands and the app is told the value is not approved.
 - A panel stays approved when its manifest, in the same space, differs from an approved one only in setting values the user approved, for the same setting keys.

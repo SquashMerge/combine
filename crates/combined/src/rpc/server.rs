@@ -24,12 +24,13 @@ use combine_protocol::{
     EndTerminal, ErrorCode, ErrorMessage, EventEmitted, GetExecutionManifest, GetKind, GetPanel,
     GetPanelResult, HostId, JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened,
     PageRefusalCode, PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelKind,
-    PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
-    PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement, PluginManagementResult,
-    PluginOutcome, PluginRefusalCode, RecordsJson, RemoveTerminal, RenderStatus, Renderer,
-    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SessionInfo,
-    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
-    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
+    PanelManifest, PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome,
+    PanelReopened, PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement,
+    PluginManagementResult, PluginOp, PluginOutcome, PluginRefusalCode, PluginReview, PluginTarget,
+    RecordsJson, RemoveTerminal, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestId,
+    RequestPage, RequestPanelRefresh, SessionInfo, SpaceManagement, SpaceManagementOp,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, SpacePlugins,
+    SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -72,7 +73,7 @@ use crate::core::{
     StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
     TerminalActions, TerminalList, TopicList, TopicRefusal, UserApproval,
     ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS, LAYOUT_FILE,
-    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
+    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::mcp_server::{
@@ -86,9 +87,9 @@ use crate::model::{
 use crate::ports::{
     space_management_refused, AgentInbox, BackendResult, CallerIdentity, CliSources, DiagramCheck,
     DiagramCheckError, DiagramVerdict, FileChange, FileMark, FollowedChange, HostDirectories,
-    HostTrust, HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
-    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
-    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ProjectFiles,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, LoaderEmission, LoaderEmitError, LoaderEngine,
+    LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun,
+    LoaderView, LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ProjectFiles,
     ReadHostDirectory, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
     SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork, StoreError, TerminalBackend,
     Trace, TrustState, TrustWriteError, WallClock,
@@ -2011,7 +2012,12 @@ pub async fn serve_watched(
     let mut server = Server {
         driver,
         management: ManagementLane::new(host_directories),
-        plugins: PluginLane::new(plugin_host, Arc::clone(&mcp_audit), plugin_offer_ttl),
+        plugins: PluginLane::new(
+            plugin_host,
+            Arc::clone(&host_trust),
+            Arc::clone(&mcp_audit),
+            plugin_offer_ttl,
+        ),
         terminals,
         host_id,
         ids,
@@ -4162,14 +4168,86 @@ impl Server {
         let open = state.management.wire.open.load(Ordering::SeqCst);
         let answered = if state.mcp.is_some() || !open || host_id != self.host_id {
             Some(plugin_management::refused(PluginRefusalCode::Unavailable))
+        } else if let PluginOp::ApprovePanels { panels } = op {
+            self.approve_updated_panels(conn, request, panels)
         } else {
             self.plugins.start(conn, &mut state.plugins, request, op)
+        };
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
         };
         if let Some(result) = answered {
             state
                 .management
                 .replies
                 .push_back(plugin_receipt(request, result));
+        }
+    }
+
+    /// Approves the panels of an update the user accepted, each at the manifest they were shown.
+    /// It needs no watch on the panels' spaces: an offer names panels of all of them.
+    fn approve_updated_panels(
+        &mut self,
+        conn: ConnectionId,
+        request: RequestId,
+        panels: Vec<PanelManifest>,
+    ) -> Option<PluginOutcome> {
+        if self.plugins.busy(&self.conns.get(&conn)?.plugins) {
+            return Some(plugin_management::refused(PluginRefusalCode::Busy));
+        }
+        for asked in &panels {
+            self.sync_scheduler_space(&SpaceId(asked.space.clone()));
+        }
+        let wall = self.wall.now_unix_ms();
+        let (approvals, not_approved) = self.scheduler.approve_updated(panels, wall);
+        let state = self.conns.get_mut(&conn)?;
+        self.plugins
+            .approve(conn, &mut state.plugins, request, approvals, not_approved);
+        None
+    }
+
+    /// Adds what only the daemon knows to a list or the review of an update: the panels the user
+    /// approved before that wait, or would wait, for nothing but the update.
+    fn offer_updated_panels(&mut self, outcome: &mut PluginOutcome, next: Option<LoadedPlugin>) {
+        let dirty: Vec<SpaceId> = self.scheduler_dirty.iter().cloned().collect();
+        for space in &dirty {
+            self.sync_scheduler_space(space);
+        }
+        let titled = |space: &SpaceId, panel: &str| {
+            let (view, _) = self.panels.get(space, panel).ok()?;
+            view.file.title.clone()
+        };
+        let mut room = UPDATED_PANELS_BYTES_MAX;
+        // `hash` is the copy the answer is about, which another window may have replaced since.
+        let mut offer = |target: &PluginTarget, hash: &str, next: Option<&LoadedPlugin>| {
+            let scope = plugin_management::scope_of(target);
+            self.scheduler
+                .updated_panels(&target.name, &scope, hash, next, titled, &mut room)
+        };
+        match outcome {
+            PluginOutcome::Listed { installed, .. } => {
+                for plugin in installed {
+                    plugin.updated_panels = offer(&plugin.target, &plugin.plugin_hash, None);
+                }
+            }
+            PluginOutcome::Review {
+                review,
+                updated_panels,
+                ..
+            } => {
+                *updated_panels = match (&**review, &next) {
+                    (
+                        PluginReview::Install {
+                            target,
+                            plugin_hash,
+                            ..
+                        },
+                        Some(next),
+                    ) => offer(target, plugin_hash, Some(next)),
+                    _ => None,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -4195,7 +4273,8 @@ impl Server {
                 self.mark_plugin_watchers(&space);
             }
         }
-        if let Some((request, result)) = finished.reply {
+        if let Some((request, mut result)) = finished.reply {
+            self.offer_updated_panels(&mut result, finished.next);
             if let Some(state) = self.conns.get_mut(&finished.conn) {
                 state
                     .management
@@ -16521,9 +16600,9 @@ mod tests {
                 self.trust.on_change(wake);
             }
 
-            fn record(
+            fn record_all(
                 &self,
-                approval: crate::model::ManifestApproval,
+                approvals: Vec<crate::model::ManifestApproval>,
             ) -> Result<(), TrustWriteError> {
                 if let Some((entered, release)) = self.gate.lock().unwrap().take() {
                     let _ = entered.send(());
@@ -16531,7 +16610,7 @@ mod tests {
                         .recv_timeout(Duration::from_secs(2))
                         .expect("the test releases the entered write");
                 }
-                self.trust.record(approval)
+                self.trust.record_all(approvals)
             }
 
             fn record_value(

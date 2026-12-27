@@ -248,6 +248,8 @@ Click **Plugins…** in the rail and choose a host. The screen lists the plugins
 - **Install a starter:** click **Review** next to it, read what it runs on the host, then click the install button. The button also names how many sources and tools you're approving.
 - **Install from a folder:** enter the full path of the folder on that host and click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** in the notice that follows (or in the list) to approve them.
 - **Update or repair:** click **Review update** or **Repair** on the plugin. An update marks what is new and lists what the plugin no longer uses; a source it drops keeps its approval, if it has one.
+- **Keep your panels running after an update:** an update makes the plugin's panels ask for your approval again. Tick **Also approve the N panels you already use** in the review to approve them with it. The review names the panels, their folders and anything new they could use. If you updated without it, or with `combine plugin setup`, click **Approve panels** on the plugin. Only panels whose parameters and settings are as you approved them are included; the others ask one by one. So do all of them if `combined` restarted since the update.
+- **Install a missing program:** when a plugin says it needs a program that isn't installed on the host, such as `acli`, install it there, sign in with the command it names, then click **Reload list**. A starter's program is looked for in the same folders as `combine plugin setup` does. If it only moved between them, click **Review setup** to use the new path.
 - **Approve sources:** click **Review sources**. A source that isn't set up on the host has to be added there first; the review says how.
 - **Uninstall:** click **Uninstall** and confirm. Panels you placed stay and show **Plugin missing** (unless a project can fall back to the whole-host copy, which the review says), and sources and approvals are kept. If a project's folder is gone, its plugin is listed as such and you can uninstall it.
 
@@ -418,6 +420,7 @@ When a panel runs code or reaches an external tool on your host, Combine enforce
    combine trust list
    combine trust approve <manifest hash>
    ```
+   After a plugin update, the [Plugins screen](#the-plugins-screen) can approve the panels you already use together.
    The sheet in the app is a summary; its **Details** say exactly when Combine asks again and hold the same text as `combine trust approve`. Approving a panel also approves the space-setting values it reads. It doesn't approve the panel's sources: those need their own approval (1 and 2 above). Combine asks again when the plugin's files or anything else in the manifest changes. If only the value of one of those settings changes, and you already approved it or save it in Combine, it doesn't ask. Selecting something else doesn't ask either. Placing a panel from the picker — or an agent creating one with `create_panel` — auto-approves its initial manifest only when every setting value it reads is already user-approved; otherwise it waits as **Needs your approval**.
 
 ## The agents' MCP server

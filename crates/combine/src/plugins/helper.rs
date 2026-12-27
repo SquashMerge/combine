@@ -31,7 +31,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use combine_protocol::{
-    CopyFix, CopyState, InstalledPlugin, PluginHelperAction, PluginHelperReply,
+    CopyFix, CopyState, InstalledPlugin, MissingProgram, PluginHelperAction, PluginHelperReply,
     PluginHelperRequest, PluginHome, PluginOutcome, PluginPreview, PluginRefusalCode, PluginReview,
     PluginTarget, ProjectState, SourceKind, SourceReview, SourceState, StarterRow,
     NEEDS_APPROVAL_NAMES_MAX, PLUGIN_HELPER_REPLY_MAX_BYTES, PLUGIN_HELPER_REQUEST_MAX_BYTES,
@@ -40,8 +40,8 @@ use combine_protocol::{
 use serde::Deserialize;
 
 use super::setup::{
-    admit, find_programs, host_dirs, Absent, Host, Progress, Proposal, Resource, SourcePlan,
-    Starter, Visibility, RESOURCE_DIR,
+    admit, find_programs, host_dirs, is_executable, Absent, Host, Progress, Proposal, Resource,
+    SourcePlan, Starter, Visibility, RESOURCE_DIR,
 };
 use super::starter_sources::{Program, Sources};
 use super::{
@@ -52,7 +52,7 @@ use crate::approvals::{quote_word, settings_lock_path, SETTINGS_LOCK};
 use crate::host_files;
 use crate::plugin_manifest::{sha256_hex, PluginManifest, Release};
 use crate::plugin_store::PLUGINS_DIR;
-use crate::settings::{self, Settings, SETTINGS_MAX_BYTES};
+use crate::settings::{self, McpLaunch, Settings, SETTINGS_MAX_BYTES};
 use crate::trust_file::{
     parse_trust_file, PluginInstall, Scope, TrustFile, INSTALLS_MAX, TRUST_MAX_BYTES,
 };
@@ -801,60 +801,190 @@ fn project_state(scope: &Scope) -> ProjectState {
     }
 }
 
-fn row(
-    dir: &Path,
-    install: &PluginInstall,
-    shipped: Option<&(Release, String)>,
-    settings: Option<&Settings>,
-) -> InstalledPlugin {
-    let project = project_state(&install.scope);
-    let update = shipped
-        .filter(|(release, _)| *release > install.release && project != ProjectState::Missing)
-        .map(|(release, _)| release.to_string());
-    let copy = read_installed(dir, install);
-    let state = match (&copy, shipped) {
-        (Some(_), Some((release, hash)))
-            if *release == install.release && *hash != install.hash =>
-        {
-            CopyState::Differs {}
+/// What keeps the sources of an installed copy from running, each source under one of them.
+#[derive(Default)]
+struct Needs {
+    approval: Vec<String>,
+    not_set_up: usize,
+    programs: Vec<MissingProgram>,
+}
+
+impl Needs {
+    fn program(&mut self, name: &str, sign_in: Option<&str>, found: Option<&str>) {
+        if !self.programs.iter().any(|program| program.name == name) {
+            self.programs.push(MissingProgram {
+                name: name.to_owned(),
+                sign_in: sign_in.map(str::to_owned),
+                found: found.map(str::to_owned),
+            });
         }
-        (Some(_), _) => CopyState::Good {},
-        (None, Some((release, hash))) if *release == install.release && *hash == install.hash => {
-            CopyState::Unusable {
-                fix: CopyFix::Repair,
+    }
+}
+
+/// What the sources `manifest` declares still need. `shipped` is the starter this copy is, or
+/// can be updated to, and `same` says it is this copy: then approving its sources also adds them.
+/// Neither adds anything while a program it needs is missing, and [`source_grants`] then refuses
+/// the stored sources of the shipped copy too. So `needs` names those only once it would not,
+/// and none while settings.json has no room for them (`full`).
+fn needs(
+    manifest: &PluginManifest,
+    settings: &Settings,
+    shipped: Option<&Resource>,
+    same: bool,
+    full: bool,
+    program_dirs: &[&str],
+) -> Needs {
+    let mut needs = Needs::default();
+    let mut named = BTreeSet::new();
+    let mut waits = |needs: &mut Needs, label: String| {
+        // A CLI and an MCP source of one label are one name here.
+        if named.insert(label.clone()) {
+            needs.approval.push(label);
+        }
+    };
+    let declared = review::declared_sources(manifest, Some(settings));
+    // What the update, or Review sources of the shipped copy, would add.
+    let added = |source: &SourceReview| {
+        let Some(manifest) = shipped.map(|shipped| &shipped.checked.manifest) else {
+            return false;
+        };
+        source.state == SourceState::Missing
+            && match source.kind {
+                SourceKind::Cli => manifest.capabilities.contains(&source.label),
+                SourceKind::Mcp => {
+                    review::declared_tools(manifest).contains_key(source.label.as_str())
+                }
+            }
+    };
+    let wanted = shipped
+        .filter(|_| declared.iter().any(added))
+        .map(|shipped| match same {
+            true => shipped
+                .declarations
+                .programs_of(|label| settings.entry(label).is_none()),
+            false => shipped.declarations.programs(),
+        });
+    let absent = find_programs(wanted.unwrap_or_default(), program_dirs);
+    let absent = absent.err().unwrap_or_default();
+    let refused = same && !absent.is_empty();
+    for Absent { program, .. } in &absent {
+        needs.program(program.name(), Some(program.sign_in()), None);
+    }
+    // The starter's review, which puts the present path in a stored source, needs them all.
+    let starters = shipped.map(|shipped| {
+        let programs = shipped.declarations.programs();
+        (shipped, find_programs(programs, program_dirs))
+    });
+    for source in declared {
+        let program = match source.kind {
+            SourceKind::Cli => settings
+                .entry(&source.label)
+                .map(|entry| entry.program.as_str()),
+            SourceKind::Mcp => {
+                settings
+                    .mcp()
+                    .server(&source.label)
+                    .and_then(|server| match &server.launch {
+                        McpLaunch::Stdio { program, .. } => Some(program.as_str()),
+                        McpLaunch::Http { .. } => None,
+                    })
+            }
+        };
+        let mut moved = false;
+        if let Some(path) = program.filter(|path| !is_executable(Path::new(path))) {
+            let starter = starters.as_ref().and_then(|(shipped, found)| {
+                let cli = |label: &str| source.kind == SourceKind::Cli && label == source.label;
+                let program = shipped.declarations.programs_of(cli).pop_first()?;
+                let same = Path::new(path).file_name() == Some(program.name().as_ref());
+                same.then_some((program, found))
+            });
+            match starter {
+                Some((program, Ok(found))) => {
+                    moved = true;
+                    needs.program(path, None, found.get(&program).map(String::as_str));
+                }
+                Some((_, Err(absent))) => {
+                    for Absent { program, .. } in absent {
+                        needs.program(program.name(), Some(program.sign_in()), None);
+                    }
+                }
+                None => needs.program(path, None, None),
             }
         }
-        (None, _) if update.is_some() => CopyState::Unusable {
+        match source.state {
+            SourceState::Approved => {}
+            SourceState::Missing if !absent.is_empty() && added(&source) => {}
+            SourceState::Missing if !same || full => needs.not_set_up += 1,
+            _ if refused || moved || full => {}
+            _ => waits(&mut needs, source.label),
+        }
+    }
+    needs
+}
+
+fn row(
+    paths: &Paths,
+    install: &PluginInstall,
+    shipped: Option<&Resource>,
+    files: &Documents,
+) -> InstalledPlugin {
+    let project = project_state(&install.scope);
+    let release_of = |shipped: &Resource| shipped.checked.manifest.release;
+    let newer = shipped.filter(|shipped| release_of(shipped) > install.release);
+    let same_release = shipped.filter(|shipped| release_of(shipped) == install.release);
+    let same = same_release.filter(|shipped| shipped.checked.hash == install.hash);
+    let update = newer
+        .filter(|_| project != ProjectState::Missing)
+        .map(|shipped| release_of(shipped).to_string());
+    let copy = read_installed(paths.trust_dir, install);
+    let state = match &copy {
+        Some(_) if same_release.is_some() && same.is_none() => CopyState::Differs {},
+        Some(_) => CopyState::Good {},
+        None if same.is_some() => CopyState::Unusable {
+            fix: CopyFix::Repair,
+        },
+        None if update.is_some() => CopyState::Unusable {
             fix: CopyFix::Update,
         },
-        (None, _) => CopyState::Unusable {
+        None => CopyState::Unusable {
             fix: CopyFix::Reinstall,
         },
     };
-    let mut unapproved: Vec<String> = match (&copy, settings) {
-        (Some(copy), Some(settings)) => review::declared_sources(&copy.manifest, Some(settings))
-            .into_iter()
-            .filter(|source| source.state != SourceState::Approved)
-            .map(|source| source.label)
-            .collect(),
-        _ => Vec::new(),
+    let needs = match (&copy, &files.settings) {
+        (Some(copy), Ok(settings)) => {
+            let full = shipped_sources(paths, install, settings).is_ok_and(|shipped| {
+                let shipped = shipped.as_ref().map(|(sources, _)| sources);
+                let original = files.original_settings();
+                sources::plan(original, settings, &copy.manifest, shipped, false).is_none()
+            });
+            needs(
+                &copy.manifest,
+                settings,
+                same.or(newer),
+                same.is_some(),
+                full,
+                paths.program_dirs,
+            )
+        }
+        _ => Needs::default(),
     };
-    // A CLI and an MCP source of one label are one name here.
-    let mut named = BTreeSet::new();
-    unapproved.retain(|label| named.insert(label.clone()));
-    let count = u32::try_from(unapproved.len()).unwrap_or(u32::MAX);
-    let needs_approval = unapproved
-        .into_iter()
-        .take(NEEDS_APPROVAL_NAMES_MAX)
-        .collect();
+    let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
     InstalledPlugin {
         target: review::target(&install.name, &install.scope),
         release: install.release.to_string(),
+        plugin_hash: install.hash.clone(),
         project,
         copy: state,
         update,
-        needs_approval,
-        needs_approval_count: count,
+        needs_approval_count: count(needs.approval.len()),
+        needs_approval: needs
+            .approval
+            .into_iter()
+            .take(NEEDS_APPROVAL_NAMES_MAX)
+            .collect(),
+        not_set_up: count(needs.not_set_up),
+        missing_programs: needs.programs,
+        updated_panels: None,
     }
 }
 
@@ -865,8 +995,7 @@ fn list(paths: &Paths) -> Result<PluginOutcome, String> {
     for starter in Starter::ALL {
         match Resource::read_at(starter, paths.starters) {
             Ok(resource) => {
-                let release = resource.checked.manifest.release;
-                shipped.insert(starter.name(), (release, resource.checked.hash));
+                shipped.insert(starter.name(), resource);
             }
             Err(_) => starters_missing = true,
         }
@@ -875,21 +1004,14 @@ fn list(paths: &Paths) -> Result<PluginOutcome, String> {
         .trust
         .plugins()
         .iter()
-        .map(|install| {
-            row(
-                paths.trust_dir,
-                install,
-                shipped.get(install.name.as_str()),
-                files.settings.as_ref().ok(),
-            )
-        })
+        .map(|install| row(paths, install, shipped.get(install.name.as_str()), &files))
         .collect();
     let starters = shipped
         .into_iter()
         .filter(|(name, _)| find_install(&files.trust, &Scope::Host, name).is_none())
-        .map(|(name, (release, _))| StarterRow {
+        .map(|(name, resource)| StarterRow {
             name: name.to_owned(),
-            release: release.to_string(),
+            release: resource.checked.manifest.release.to_string(),
         })
         .collect();
     Ok(PluginOutcome::Listed {
@@ -926,13 +1048,26 @@ fn over_limit(outcome: &PluginOutcome) -> Option<String> {
     })
 }
 
+/// The folder an install is read from, for the daemon to read it too.
+fn copy_of(paths: &Paths, of: &PluginPreview) -> Option<String> {
+    match of {
+        PluginPreview::Starter { target } => {
+            let folder = paths.starters.join(&target.name);
+            folder.to_str().map(str::to_owned)
+        }
+        PluginPreview::Folder { folder } => Some(folder.clone()),
+        PluginPreview::Sources { .. } | PluginPreview::Uninstall { .. } => None,
+    }
+}
+
 /// The reply's bytes. A reply the daemon couldn't decode is replaced by one saying why, with
 /// no digest, so there is nothing to confirm.
-fn encode(outcome: PluginOutcome, digest: Option<String>) -> Option<Vec<u8>> {
+fn encode(outcome: PluginOutcome, digest: Option<String>, copy: Option<String>) -> Option<Vec<u8>> {
     let mut reply = PluginHelperReply {
         version: PROTOCOL_VERSION,
         outcome,
         digest,
+        copy,
     };
     let bytes = serde_json::to_vec(&reply).ok()?;
     let replacement = if bytes.len() > PLUGIN_HELPER_REPLY_MAX_BYTES {
@@ -953,6 +1088,7 @@ fn encode(outcome: PluginOutcome, digest: Option<String>) -> Option<Vec<u8>> {
         _ => replacement,
     };
     reply.digest = None;
+    reply.copy = None;
     serde_json::to_vec(&reply).ok()
 }
 
@@ -970,20 +1106,21 @@ pub fn answer(request: &[u8], paths: &Paths) -> Option<Vec<u8>> {
     }
     let Version { version } = serde_json::from_slice(request).ok()?;
     if version != PROTOCOL_VERSION {
-        return encode(code(PluginRefusalCode::UpdateCombine), None);
+        return encode(code(PluginRefusalCode::UpdateCombine), None, None);
     }
     let request: PluginHelperRequest = serde_json::from_slice(request).ok()?;
-    let (outcome, confirm) = match request.action {
-        PluginHelperAction::List {} => (list(paths).unwrap_or_else(refused), None),
+    let (outcome, confirm, copy) = match request.action {
+        PluginHelperAction::List {} => (list(paths).unwrap_or_else(refused), None, None),
         PluginHelperAction::Preview { of } => match build(paths, &of) {
-            Err(message) => (refused(message), None),
+            Err(message) => (refused(message), None, None),
             Ok(built) => {
                 let confirm = built.commit.as_ref().and_then(|_| digest(&of, &built));
                 let review = PluginOutcome::Review {
                     offer: None,
                     review: Box::new(built.review),
+                    updated_panels: None,
                 };
-                (review, confirm)
+                (review, confirm, copy_of(paths, &of))
             }
         },
         // A review that can't be built again, or has nothing left to do, has changed.
@@ -1000,10 +1137,10 @@ pub fn answer(request: &[u8], paths: &Paths) -> Option<Vec<u8>> {
                 }
                 _ => code(PluginRefusalCode::Changed),
             };
-            (outcome, None)
+            (outcome, None, None)
         }
     };
-    encode(outcome, confirm)
+    encode(outcome, confirm, copy)
 }
 
 /// Runs `combine plugin helper` with the config files in `trust_dir`. Returns the exit code: 0
@@ -1073,7 +1210,7 @@ mod tests {
             done(long(PLUGIN_HELPER_REPLY_MAX_BYTES)),
             partial,
         ] {
-            let bytes = encode(outcome, Some("digest".to_owned())).unwrap();
+            let bytes = encode(outcome, Some("digest".to_owned()), None).unwrap();
             let reply: PluginHelperReply = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(reply.outcome, PluginOutcome::Unknown {});
             assert_eq!(reply.digest, None);

@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use combine_cli::trust_file::parse_trust_file;
 use combine_protocol::{
     ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, HostId, InstallAction, KeptSources,
-    LayoutSnapshot, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelState, PanelSummary,
-    PluginHome, PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginRefusalCode,
-    PluginReview, PluginTarget, RequestId, RequestPanelRefresh, SourceState, WatchLayout,
+    LayoutSnapshot, PanelManifest, PanelRefreshProvenance, PanelRefreshRequestedOutcome,
+    PanelState, PanelSummary, PluginHome, PluginManagement, PluginOp, PluginOutcome, PluginPreview,
+    PluginRefusalCode, PluginReview, PluginTarget, RequestId, RequestPanelRefresh, SourceState,
+    WatchLayout,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::adapters::fs::project_dirs::FsProjectDirs;
@@ -271,6 +272,7 @@ impl App {
             PluginOutcome::Review {
                 offer: Some(offer),
                 review,
+                ..
             } => (offer, *review),
             other => panic!("expected a review to confirm, got {other:?}"),
         }
@@ -745,4 +747,61 @@ fn a_reinstall_keeps_panel_approval() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(app.host.approvals(), approvals);
+}
+
+/// The panels in use are named in the review of an update, read from the folder that would be
+/// installed, and one approval afterwards lets them run on.
+#[test]
+fn an_update_and_the_approval_of_the_panels_in_use() {
+    let _one = one_at_a_time();
+    let (mut app, panel) = running_tracker();
+    let folder = app.host.tracker_folder();
+    let manifest = fs::read_to_string(folder.join("plugin.json")).unwrap();
+    fs::write(
+        folder.join("plugin.json"),
+        manifest.replace("1.0.0", "1.1.0"),
+    )
+    .unwrap();
+    let of = folder_preview(&folder);
+    let (offer, updated) = match app.ask(PluginOp::Preview { of }) {
+        PluginOutcome::Review {
+            offer: Some(offer),
+            updated_panels: Some(updated),
+            ..
+        } => (offer, updated),
+        other => panic!("expected the panels in use, got {other:?}"),
+    };
+    assert_eq!(updated.panels.len(), 1);
+    assert_eq!(updated.panels[0].panel, panel);
+    assert_eq!(updated.panels[0].space, app.server.space.0);
+    app.confirm(offer);
+    app.pushed(&panel, |panel| panel.state == PanelState::Untrusted);
+
+    let approvals = app.host.approvals().len();
+    let shown = &updated.panels[0];
+    let approve = PluginOp::ApprovePanels {
+        panels: vec![PanelManifest {
+            space: shown.space.clone(),
+            panel: shown.panel.clone(),
+            manifest_hash: shown.manifest_hash.clone(),
+            approved_hash: shown.approved_hash.clone(),
+        }],
+    };
+    assert_eq!(
+        app.ask(approve),
+        PluginOutcome::PanelsApproved {
+            not_approved: Vec::new()
+        }
+    );
+    let written = app.host.approvals();
+    assert_eq!(written.len(), approvals + 1);
+    // trust.json keeps its approvals in the order of their hashes.
+    let shown = shown.manifest_hash.as_str();
+    assert!(written.iter().any(|approval| approval["hash"] == shown));
+    let deadline = Instant::now() + ANSWER_WAIT;
+    while app.host.runs() < 2 {
+        assert!(Instant::now() < deadline, "the panel didn't run again");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.validated(&panel);
 }

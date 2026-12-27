@@ -272,7 +272,7 @@ pub(super) fn host_dirs() -> Step<&'static [&'static str]> {
     Ok(platform_dirs(platform, |path| fs::metadata(path)))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }

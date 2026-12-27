@@ -182,6 +182,20 @@ it('keeps one waiting read, the newest, behind a waiting commit', async () => {
   await expect(newest).resolves.toEqual(busy);
 });
 
+it('takes a panel approval as the next change, as soon as the commit is answered', async () => {
+  const port = connectedPort();
+  const approve: PluginOp = { type: 'approve_panels', panels: [{ space: '/work', panel: 'p', manifest_hash: 'aa', approved_hash: 'bb' }] };
+  const approved = port.request(target, confirm).then(() => port.request(target, approve));
+  await flush();
+  await expect(port.request(target, approve)).rejects.toMatchObject({ code: 'busy', effect: 'not_sent' });
+  emit(receipt('1', done));
+  await flush();
+  expect(sent()).toEqual([confirm, approve]);
+  await expect(port.request(target, confirm)).rejects.toMatchObject({ code: 'busy' });
+  emit(receipt('2', { type: 'panels_approved', not_approved: [] }));
+  await expect(approved).resolves.toEqual({ type: 'panels_approved', not_approved: [] });
+});
+
 it('gives each host connection its own turn', async () => {
   const port = connectedPort();
   void port.request(target, list);

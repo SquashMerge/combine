@@ -433,9 +433,11 @@ fn list_offers_absent_starters() {
     assert_eq!(
         scene.row("linear"),
         json!({
-            "target": host("linear"), "release": "1.1.0", "project": "not_project",
+            "target": host("linear"), "release": "1.1.0",
+            "plugin_hash": scene.record("linear").hash, "project": "not_project",
             "copy": { "type": "good" }, "update": null, "needs_approval": [],
-            "needs_approval_count": 0
+            "needs_approval_count": 0, "not_set_up": 0, "missing_programs": [],
+            "updated_panels": null
         })
     );
 }
@@ -446,8 +448,9 @@ fn list_offers_an_update() {
     scene.install(&scene.starter_copy("linear", "1.0.0"), None);
     let row = scene.row("linear");
     assert_eq!(row["update"], "1.1.0");
-    assert_eq!(row["needs_approval"], json!(["linear"]));
-    assert_eq!(row["needs_approval_count"], 1);
+    // The server is set up by the update, not by an approval of this copy's sources.
+    assert_eq!(row["needs_approval"], json!([]));
+    assert_eq!(row["not_set_up"], 1);
 
     let of = starter(host("linear"));
     let (review, _) = scene.reviewed(&of);
@@ -665,13 +668,15 @@ fn a_starter_adds_its_missing_source() {
 }
 
 #[test]
-fn a_missing_third_party_source_is_named() {
+fn a_missing_third_party_source_is_counted() {
     let scene = Scene::new();
     let capabilities = json!({ "cli": ["jira-search"], "mcp": ["other/do"] });
     scene.install(&scene.plugin("acme", "1.0.0", capabilities), None);
     let row = scene.row("acme");
-    assert_eq!(row["needs_approval"], json!(["jira-search", "other"]));
-    assert_eq!(row["needs_approval_count"], 2);
+    assert_eq!(row["needs_approval"], json!([]));
+    assert_eq!(row["needs_approval_count"], 0);
+    assert_eq!(row["not_set_up"], 2);
+    assert_eq!(row["missing_programs"], json!([]));
     let review = scene.settled(&sources(host("acme")));
     for label in ["jira-search", "other"] {
         assert_eq!(source(&review, label)["state"], "missing");
@@ -813,6 +818,11 @@ fn one_label_of_both_kinds_is_counted_once() {
     let scene = Scene::new();
     let capabilities = json!({ "cli": ["linear"], "mcp": ["linear/list_issues"] });
     scene.install(&scene.plugin("acme", "1.0.0", capabilities), None);
+    scene.write_settings(&json!({
+        "version": 1, "cli": [cli_entry("linear")],
+        "mcp": { "servers": [{ "label": "linear", "transport": "http",
+            "url": "https://mcp.linear.app/mcp" }] }
+    }));
     let row = scene.row("acme");
     assert_eq!(row["needs_approval"], json!(["linear"]));
     assert_eq!(row["needs_approval_count"], 1);
@@ -837,6 +847,194 @@ fn an_unreadable_store_folder_is_not_called_damaged() {
         "{message}"
     );
     assert!(!message.contains("doesn't hold"), "{message}");
+}
+
+#[test]
+fn a_missing_program_is_named_in_place_of_its_sources() {
+    let acli = json!([{ "name": "acli", "sign_in": "acli jira auth login", "found": null }]);
+    // An older release the starter can update, and the shipped files themselves.
+    for older in [true, false] {
+        let scene = Scene::new();
+        if older {
+            scene.install(&scene.starter_copy("jira", "0.1.0"), None);
+        } else {
+            scene.confirm(&starter(host("jira")));
+            scene.write_settings(&json!({ "version": 1 }));
+        }
+        fs::remove_file(scene.bin().join("acli")).unwrap();
+        let row = scene.row("jira");
+        assert_eq!(row["missing_programs"], acli, "{row}");
+        assert_eq!(row["needs_approval"], json!([]));
+        assert_eq!(row["not_set_up"], 0);
+        // Found again, its sources wait for the update or for an approval.
+        scene.program("acli");
+        let row = scene.row("jira");
+        assert_eq!(row["missing_programs"], json!([]));
+        let waiting = row["needs_approval_count"].as_u64().unwrap() > 0;
+        let not_set_up = row["not_set_up"].as_u64().unwrap() > 0;
+        assert_eq!((waiting, not_set_up), (!older, older), "{row}");
+    }
+}
+
+/// With one source of the shipped copy stored and pending, and the others not stored.
+#[test]
+fn a_row_names_a_source_only_while_its_review_can_approve_it() {
+    for older in [false, true] {
+        let scene = Scene::new();
+        if older {
+            // It also declares a source that the shipped release doesn't.
+            let folder = scene.starter_copy("jira", "0.1.0");
+            let path = folder.join("plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let labels = manifest["capabilities"]["cli"].as_array_mut().unwrap();
+            labels.push(json!("own"));
+            fs::write(&path, manifest.to_string()).unwrap();
+            scene.install(&folder, None);
+        } else {
+            scene.confirm(&starter(host("jira")));
+        }
+        let mut stored = cli_entry("jira-issues");
+        stored["program"] = json!(scene.bin().join("acli"));
+        scene.write_settings(&json!({ "version": 1, "cli": [stored] }));
+        fs::remove_file(scene.bin().join("acli")).unwrap();
+
+        let acli = json!([{ "name": "acli", "sign_in": "acli jira auth login", "found": null }]);
+        let row = scene.row("jira");
+        assert_eq!(row["missing_programs"], acli, "named once");
+        let review = scene.preview(&sources(host("jira")));
+        if older {
+            // Its own copy adds nothing, so the stored one can be approved.
+            assert_eq!(review["outcome"]["type"], "review");
+            assert_eq!(row["needs_approval"], json!(["jira-issues"]));
+            // Installing `acli` sets up the others, but not its own.
+            assert_eq!(row["not_set_up"], 1);
+        } else {
+            assert_eq!(review["outcome"]["type"], "refused");
+            assert_eq!(row["needs_approval"], json!([]));
+            assert_eq!(row["needs_approval_count"], 0);
+            assert_eq!(row["not_set_up"], 0);
+            scene.program("acli");
+            let waiting = &scene.row("jira")["needs_approval"];
+            assert!(waiting.as_array().unwrap().contains(&json!("jira-issues")));
+            scene.reviewed(&sources(host("jira")));
+        }
+    }
+}
+
+/// settings.json holds as many CLI entries as it can, one of them the starter's and pending.
+#[test]
+fn a_row_names_no_source_while_the_settings_have_no_room_for_them() {
+    let scene = Scene::new();
+    scene.confirm(&starter(host("jira")));
+    let mut stored = cli_entry("jira-issues");
+    stored["program"] = json!(scene.bin().join("acli"));
+    let filled = |others: usize| {
+        let others = (0..others).map(|n| cli_entry(&format!("other-{n}")));
+        let cli: Vec<Value> = std::iter::once(stored.clone()).chain(others).collect();
+        json!({ "version": 1, "cli": cli })
+    };
+    scene.write_settings(&filled(63));
+    let refusal = scene.refusal(&sources(host("jira")));
+    assert!(refusal.contains("at most 64 CLI entries"), "{refusal}");
+    let row = scene.row("jira");
+    assert_eq!(row["needs_approval"], json!([]), "{row}");
+    assert_eq!(row["needs_approval_count"], 0);
+    // The review, which the row still leads to, says why.
+    assert!(row["not_set_up"].as_u64().unwrap() > 0, "{row}");
+
+    scene.write_settings(&filled(0));
+    scene.reviewed(&sources(host("jira")));
+    let row = scene.row("jira");
+    assert!(row["needs_approval_count"].as_u64().unwrap() > 1, "{row}");
+    assert_eq!(row["not_set_up"], 0);
+}
+
+/// The starter's sources are stored with a path where its program isn't any more.
+#[test]
+fn a_starters_program_that_moved_is_found_by_its_review() {
+    let scene = Scene::new();
+    let of = starter(host("jira"));
+    scene.confirm(&of);
+    let mut settings = scene.settings_value();
+    for entry in settings["cli"].as_array_mut().unwrap() {
+        let program = entry["program"].as_str().unwrap();
+        if program.ends_with("/acli") {
+            entry["program"] = json!("/no/such/bin/acli");
+        }
+    }
+    scene.write_settings(&settings);
+    let row = scene.row("jira");
+    let now = scene.bin().join("acli");
+    assert_eq!(
+        row["missing_programs"],
+        json!([{ "name": "/no/such/bin/acli", "sign_in": null, "found": now }])
+    );
+    // Approving the stored path would help nothing.
+    assert_eq!(row["needs_approval"], json!([]));
+    assert_eq!(row["not_set_up"], 0);
+
+    // The review needs every program of the starter, so a missing one is named first.
+    fs::remove_file(scene.bin().join("gh")).unwrap();
+    assert_eq!(
+        scene.row("jira")["missing_programs"],
+        json!([{ "name": "gh", "sign_in": "gh auth login", "found": null }])
+    );
+    assert_eq!(scene.preview(&of)["outcome"]["type"], "refused");
+    scene.program("gh");
+
+    let (review, _) = scene.reviewed(&of);
+    assert_eq!(source(&review, "jira-issues")["state"], "replace");
+    scene.confirm(&of);
+    let row = scene.row("jira");
+    assert_eq!(row["missing_programs"], json!([]));
+    assert_eq!(row["needs_approval"], json!([]));
+}
+
+#[test]
+fn a_stored_source_names_the_program_file_that_is_gone() {
+    let scene = Scene::new();
+    let capabilities = json!({ "cli": ["a", "b", "c"], "mcp": ["local/do"] });
+    scene.install(&scene.plugin("acme", "1.0.0", capabilities), None);
+    let gone = "/no/such/tool";
+    let entry = |label: &str| json!({ "label": label, "program": gone, "args": [] });
+    scene.write_settings(&json!({
+        "version": 1, "cli": [entry("a"), entry("b"), cli_entry("c")],
+        "mcp": { "servers": [{ "label": "local", "transport": "stdio",
+            "program": "/no/such/server", "args": [], "cwd": "/" }] }
+    }));
+    let row = scene.row("acme");
+    assert_eq!(
+        row["missing_programs"],
+        json!([{ "name": gone, "sign_in": null, "found": null }, { "name": "/no/such/server", "sign_in": null, "found": null }])
+    );
+    assert_eq!(row["needs_approval"], json!(["a", "b", "c", "local"]));
+    // An approved source still says it.
+    scene.confirm(&sources(host("acme")));
+    let row = scene.row("acme");
+    assert_eq!(row["needs_approval_count"], 0);
+    assert_eq!(row["missing_programs"].as_array().unwrap().len(), 2);
+}
+
+/// A folder that only has a starter's name says nothing about which program its labels run.
+#[test]
+fn another_copy_of_a_starters_release_names_no_program() {
+    let scene = Scene::new();
+    let release = scene.list()["starters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "jira")
+        .unwrap()["release"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let capabilities = json!({ "cli": ["jira-issues"] });
+    scene.install(&scene.plugin("jira", &release, capabilities), None);
+    fs::remove_file(scene.bin().join("acli")).unwrap();
+    let row = scene.row("jira");
+    assert_eq!(row["copy"], json!({ "type": "differs" }));
+    assert_eq!(row["missing_programs"], json!([]));
+    assert_eq!(row["not_set_up"], 1);
 }
 
 fn cli_entry(label: &str) -> Value {
@@ -1957,7 +2155,7 @@ fn the_binary_answers_only_requests() {
             json!({
                 "version": PROTOCOL_VERSION,
                 "outcome": { "type": "refused", "code": "update_combine", "message": null },
-                "digest": null
+                "digest": null, "copy": null
             })
         );
     }

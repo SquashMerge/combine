@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostsSnapshot, HostView } from '../../src/model/hosts';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type {
-  InstalledPlugin, PluginOutcome, PluginReview, PluginTarget, SourceReview,
+  InstalledPlugin, PluginOutcome, PluginReview, PluginTarget, SourceReview, UpdatedPanels,
 } from '../../src/model/pluginManagement';
 import { ManagementFailure } from '../../src/model/spaceManagement';
 import { LATE_CLICK_MS, Plugins, type PluginsOpening } from '../../src/shell/Plugins';
@@ -20,8 +20,9 @@ const hostTarget = (name: string): PluginTarget => ({ name, scope: { type: 'host
 const projectTarget = (name: string): PluginTarget => ({ name, scope: { type: 'project', path: '/path/to/project' } });
 
 const plugin = (name: string, change: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
-  target: hostTarget(name), release: '2.2.1', project: 'not_project', copy: { type: 'good' }, update: null,
-  needs_approval: [], needs_approval_count: 0, ...change,
+  target: hostTarget(name), release: '2.2.1', plugin_hash: 'cc'.repeat(32), project: 'not_project', copy: { type: 'good' }, update: null,
+  needs_approval: [], needs_approval_count: 0, not_set_up: 0, missing_programs: [],
+  updated_panels: null, ...change,
 });
 
 const listed = (change: Partial<Extract<PluginOutcome, { type: 'listed' }>> = {}): PluginOutcome => ({
@@ -53,8 +54,9 @@ const install = (change: Partial<Install> = {}): Install => ({
   ...change,
 });
 
-const review = (body: PluginReview, offer: DecimalU64 | null = OFFER): PluginOutcome =>
-  ({ type: 'review', offer, review: body });
+const review = (
+  body: PluginReview, offer: DecimalU64 | null = OFFER, updated_panels: UpdatedPanels | null = null,
+): PluginOutcome => ({ type: 'review', offer, review: body, updated_panels });
 
 function mount(options: {
   hosts?: HostView[]; initialHost?: HostId | null; initialReview?: PluginsOpening | null;
@@ -140,7 +142,7 @@ describe('the list', () => {
     const rows = [...document.querySelectorAll('[data-plugin]')].map((row) => row.textContent);
     expect(rows[0]).toContain('github 2.2.1 · Whole host');
     expect(rows[0]).toContain('Version 2.3.0 is available.');
-    expect(rows[0]).toContain('Needs your attention: gh, linear and 1 more');
+    expect(rows[0]).toContain('3 sources wait for your approval: gh, linear and 1 more.');
     expect(rows[1]).toContain('linear 2.2.1 · Only /path/to/project');
     expect(rows[1]).toContain("Combine can't check the project folder.");
     expect(rows[1]).toContain('This copy differs from the one that ships with Combine.');
@@ -160,6 +162,54 @@ describe('the list', () => {
     const row = document.querySelector('[data-plugin="github"]') as HTMLElement;
     expect(row.textContent).toContain("The project folder wasn't found.");
     expect(within(row).getAllByRole('button').map((entry) => entry.textContent)).toEqual(['Uninstall']);
+  });
+
+  it('says which program is missing, and names only the sources that wait for an approval', async () => {
+    const screenUnder = mount();
+    const project = { target: projectTarget('gone'), project: 'missing' } as const;
+    const acli = { name: 'acli', sign_in: 'acli jira auth login', found: null };
+    const moved = { name: '/old/acli', sign_in: null, found: '/new/acli' };
+    await screenUnder.answer(listed({
+      installed: [
+        plugin('jira', { missing_programs: [acli] }),
+        plugin('acme', {
+          missing_programs: [{ name: '/opt/a\u202Eb', sign_in: null, found: null }], needs_approval: ['prs'], needs_approval_count: 1,
+        }),
+        plugin('notes', { not_set_up: 1 }),
+        plugin('older', { not_set_up: 2, update: '3.0.0' }),
+        plugin('moved', { missing_programs: [moved] }),
+        plugin('both', { missing_programs: [moved], update: '3.0.0' }),
+        plugin('gone', { ...project, missing_programs: [acli], not_set_up: 1 }),
+      ],
+    }));
+    const row = (name: string) => document.querySelector(`[data-plugin="${name}"]`) as HTMLElement;
+    const lines = (name: string) => [...row(name).querySelectorAll('p')].map((line) => line.textContent);
+    const buttons = (name: string) => within(row(name)).getAllByRole('button').map((entry) => entry.textContent);
+    expect(lines('jira')).toEqual([
+      "Needs acli, which isn't installed on this host. Install it there, sign in with acli jira auth login, then reload the list.",
+    ]);
+    expect(buttons('jira')).toEqual(['Uninstall']);
+    expect(lines('acme')).toEqual([
+      "Needs /opt/a\\u{202E}b, which isn't installed on this host. Install it there, then reload the list.",
+      '1 source waits for your approval: prs.',
+    ]);
+    expect(buttons('acme')).toEqual(['Review sources', 'Uninstall']);
+    expect(lines('notes')).toEqual(["1 source isn't set up on this host. Review sources says how to add it."]);
+    expect(buttons('notes')).toEqual(['Review sources', 'Uninstall']);
+    expect(lines('older')).toEqual([
+      'Version 3.0.0 is available.', "2 sources aren't set up on this host. Try Review update first.",
+    ]);
+    expect(buttons('older')).toEqual(['Review update', 'Review sources', 'Uninstall']);
+    expect(lines('moved')).toEqual([
+      "/old/acli isn't there any more, but Combine found /new/acli. Use Review setup to run that one.",
+    ]);
+    expect(buttons('moved')).toEqual(['Review setup', 'Uninstall']);
+    expect(lines('both')[1]).toContain('Use Review update to run that one.');
+    expect(buttons('both')).toEqual(['Review update', 'Uninstall']);
+    expect(buttons('gone')).toEqual(['Uninstall']);
+    expect(lines('gone')).toHaveLength(1);
+    fireEvent.click(within(row('moved')).getByRole('button', { name: 'Review setup' }), { detail: 1 });
+    expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'starter', target: hostTarget('moved') } });
   });
 
   it('unusable copies', async () => {
@@ -1247,5 +1297,226 @@ describe('the keyboard', () => {
     expect(document.activeElement).toBe(screen.getByTestId('plugins-host'));
     press('Tab', { shiftKey: true });
     expect(document.activeElement).toBe(button('Done'));
+  });
+});
+
+describe('the panels an update makes ask again', () => {
+  const hash = (letter: string) => letter.repeat(64);
+  const updated = (change: Partial<UpdatedPanels> = {}): UpdatedPanels => ({
+    panels: [
+      { space: '/work/site', panel: 'prs', title: 'Pull requests', manifest_hash: hash('a'), approved_hash: hash('e') },
+      { space: '/work/api', panel: 'runs', title: 'Runs', manifest_hash: hash('b'), approved_hash: hash('e') },
+    ],
+    more: 0, commands: [], tools: [], kinds: [], ...change,
+  });
+  const approve = {
+    type: 'approve_panels',
+    panels: [
+      { space: '/work/site', panel: 'prs', manifest_hash: hash('a'), approved_hash: hash('e') },
+      { space: '/work/api', panel: 'runs', manifest_hash: hash('b'), approved_hash: hash('e') },
+    ],
+  };
+  const update = install({
+    target: hostTarget('github'), release: '2.3.0', action: { type: 'update', from: '2.2.1' },
+    sources: [source({ state: 'approved' })],
+  });
+  const updatedDone: PluginOutcome = { type: 'done', release: '2.3.0', guidance: null, needs_approval: false };
+  const choice = () => screen.getByTestId('plugins-approve-panels') as HTMLInputElement;
+
+  async function openUpdate(screenUnder: Mounted, offered: UpdatedPanels | null = updated(), body = update) {
+    await screenUnder.answer(listed());
+    click('Review update');
+    await screenUnder.answer(review(body, OFFER, offered));
+  }
+
+  it('are named with their spaces, and stay as they are unless chosen', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder);
+    expect(choice().checked).toBe(false);
+    expect(choice().labels![0]!.textContent).toBe('Also approve the 2 panels you already use');
+    expect(screen.getByRole('list', { name: 'Panels you already use' }).textContent)
+      .toBe('Pull requests · /work/siteRuns · /work/api');
+    expect(dialogText()).toContain('Without this, each of them asks for your approval after the update.');
+    click('Update');
+    await screenUnder.answer(updatedDone);
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+  });
+
+  it('are approved after the update with the hashes shown, and the button says so', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder);
+    fireEvent.click(choice());
+    click('Update and approve 2 panels');
+    expect(screenUnder.request().op).toEqual({ type: 'confirm', offer: OFFER });
+    await screenUnder.answer(updatedDone);
+    expect(screenUnder.request().op).toEqual(approve);
+    // Nothing closes the review between the two.
+    press('Escape');
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    await screenUnder.answer({ type: 'panels_approved', not_approved: [] });
+    expect(screen.getByText('Installed github 2.3.0.')).toBeTruthy();
+    expect(screen.getByText('Approved 2 panels.')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'approve_panels', 'list']);
+  });
+
+  it('the button counts sources, tools and panels', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder, updated({ panels: updated().panels.slice(0, 1) }), {
+      ...update, sources: [source(), server({ state: 'add_tools' })],
+    });
+    expect(choice().labels![0]!.textContent).toBe('Also approve the panel you already use');
+    fireEvent.click(choice());
+    expect(button('Update and approve 1 source, 2 tools and 1 panel')).toBeTruthy();
+    fireEvent.click(choice());
+    expect(button('Update and approve 1 source and 2 tools')).toBeTruthy();
+  });
+
+  it('what the update newly allows stands above the choice, written out', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder, updated({
+      commands: ['gh\u202E-save'], tools: ['linear/save_issue'], kinds: ['github/pr'], more: 3,
+      panels: [{ space: '/a\nb', panel: 'x', title: 'T\u202Ex', manifest_hash: hash('c'), approved_hash: hash('e') }],
+    }));
+    const added = screen.getByRole('list', { name: 'New with the update' });
+    expect([...added.children].map((row) => row.textContent)).toEqual([
+      'CLI sources they can run: gh\\u{202E}-save', 'MCP tools they can call: linear/save_issue', 'Changed kinds: github/pr',
+    ]);
+    expect(added.compareDocumentPosition(choice()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(dialogText()).toContain('T\\u{202E}x · /a\\nb');
+    // Beside the choice, not below a long list.
+    const more = screen.getByText("3 more aren't included and still ask for your approval.");
+    expect(more.previousElementSibling).toBe(choice().closest('label'));
+  });
+
+  it('a new review starts without the choice, and one that names no panel has none', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder);
+    fireEvent.click(choice());
+    click('Cancel');
+    click('Review update');
+    await screenUnder.answer(review(update, OFFER, updated()));
+    expect(choice().checked).toBe(false);
+    click('Cancel');
+    click('Review update');
+    await screenUnder.answer(review(update));
+    expect(screen.queryByTestId('plugins-approve-panels')).toBeNull();
+  });
+
+  it.each<[string, PluginOutcome]>([
+    ['partial', { type: 'partial', message: 'Half of it.', plugin_changed: true, sources_changed: false }],
+    ['unknown', { type: 'unknown' }],
+    ['refused', { type: 'refused', code: 'changed', message: null }],
+  ])('approves nothing when the update ends %s', async (_name, outcome) => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder);
+    fireEvent.click(choice());
+    click('Update and approve 2 panels');
+    await screenUnder.answer(outcome);
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+  });
+
+  it('names each panel that was left, with the reason', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder, updated({
+      panels: [...updated().panels, { space: '/work/api', panel: 'issues', title: 'Issues', manifest_hash: hash('d'), approved_hash: hash('e') }],
+    }));
+    fireEvent.click(choice());
+    click('Update and approve 3 panels');
+    await screenUnder.answer(updatedDone);
+    await screenUnder.answer({
+      type: 'panels_approved', not_approved: [
+        { space: '/work/site', panel: 'prs', reason: 'changed' }, { space: '/work/api', panel: 'runs', reason: 'approval_changed' },
+      ],
+    });
+    expect([...screen.getByRole('alert').querySelectorAll('p')].map((line) => line.textContent)).toEqual([
+      'Installed github 2.3.0.', 'Approved 1 of 3 panels. Not approved:',
+      'Pull requests · /work/site: it changed since it was shown.', 'Runs · /work/api: another version was approved since it was shown, so more may be new. Review it again.',
+    ]);
+  });
+
+  it.each<[string, PluginOutcome | Error, string[]]>([
+    ['a failed write', { type: 'refused', code: 'refused', message: 'The disk is full.' },
+      ["Its panels weren't approved.", "Can't do that on mini.", 'The disk is full.']],
+    ['a busy host', { type: 'refused', code: 'busy', message: null },
+      ["Its panels weren't approved.", 'Another plugin change is in progress on mini. Try again in a moment.']],
+    ['a lost answer', new ManagementFailure('disconnected', 'unknown', 'gone'),
+      ['Combine lost contact before mini answered. The change may or may not have been made. Check the list.']],
+    ['a changed connection', new ManagementFailure('host_changed', 'not_sent', 'gone'),
+      ["Its panels weren't approved.", "mini's connection changed. Nothing was sent. Review it again."]],
+  ])('says the update was made when the approval meets %s', async (_name, answer, lines) => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder);
+    fireEvent.click(choice());
+    click('Update and approve 2 panels');
+    await screenUnder.answer(updatedDone);
+    if (answer instanceof Error) await screenUnder.fail(answer);
+    else await screenUnder.answer(answer);
+    expect([...screen.getByRole('alert').querySelectorAll('p')].map((line) => line.textContent))
+      .toEqual(['Installed github 2.3.0.', ...lines]);
+  });
+
+  it('a connection lost after the update leaves the panels to the list', async () => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder);
+    fireEvent.click(choice());
+    click('Update and approve 2 panels');
+    const confirm = screenUnder.port.requests.length - 1;
+    screenUnder.push([{ ...mini, connectionNumber: '9' as DecimalU64 }, other]);
+    await screenUnder.answer(updatedDone, confirm);
+    expect(screenUnder.port.ops()).not.toContain('approve_panels');
+    expect(screen.getByRole('alert').textContent)
+      .toBe("Installed github 2.3.0.Its panels weren't approved.mini's connection changed. The panels still wait for your approval.");
+  });
+
+  it('a folder update approves the panels and still offers its sources', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    fireEvent.change(screen.getByTestId('plugins-folder'), { target: { value: '/work/github' } });
+    fireEvent.click(screen.getByTestId('plugins-folder-review'), { detail: 1 });
+    await screenUnder.answer(review({ ...update, sources: [source()] }, OFFER, updated()));
+    fireEvent.click(choice());
+    click('Update and approve 2 panels');
+    await screenUnder.answer({ ...updatedDone, needs_approval: true } as PluginOutcome);
+    await screenUnder.answer({ type: 'panels_approved', not_approved: [] });
+    expect(dialogText()).toContain('Installed github 2.3.0. Its sources need your attention.Approved 2 panels.');
+    expect(screen.getByTestId('plugins-notice-review')).toBeTruthy();
+  });
+
+  it('are offered in the list after an update made without them', async () => {
+    const screenUnder = mount();
+    const waiting = listed({ installed: [plugin('github', { updated_panels: updated({ commands: ['gh-save'] }) })] });
+    await screenUnder.answer(waiting);
+    expect(document.querySelector('[data-plugin]')!.textContent)
+      .toContain('It was updated, so 2 panels you use ask for your approval again.');
+    click('Approve panels');
+    // The list told all there is to show.
+    expect(screenUnder.port.ops()).toEqual(['list']);
+    expect(screen.getByRole('alertdialog', { name: 'Approve updated panels of github 2.2.1?' })).toBeTruthy();
+    expect(document.activeElement).toBe(button('Cancel'));
+    expect(dialogText()).toContain('These panels were approved before. Since then only the plugin was updated.');
+    expect(dialogText()).toContain('CLI sources they can run: gh-save');
+    expect(dialogText()).toContain('Runs · /work/api');
+    click('Cancel');
+    expect(document.activeElement).toBe(button('Approve panels'));
+    click('Approve panels');
+    click('Approve 2 panels');
+    expect(screenUnder.request().op).toEqual(approve);
+    await screenUnder.answer({ type: 'refused', code: 'busy', message: null });
+    expect(screen.getByRole('alert').textContent).toBe('Another plugin change is in progress on mini. Try again in a moment.');
+    click('Approve 2 panels');
+    await screenUnder.answer({ type: 'panels_approved', not_approved: [] });
+    expect(screen.getByText('Approved 2 panels.')).toBeTruthy();
+    expect(screenUnder.port.ops()).toEqual(['list', 'approve_panels', 'approve_panels', 'list']);
+  });
+
+  it('the key that opened the approval cannot give it', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed({ installed: [plugin('github', { updated_panels: updated() })] }));
+    screenUnder.hold(true);
+    fireEvent.click(button('Approve panels'), { detail: 0 });
+    fireEvent.click(button('Approve 2 panels'), { detail: 0 });
+    expect(screenUnder.port.ops()).toEqual(['list']);
   });
 });

@@ -331,6 +331,64 @@ impl ExecutionManifest {
     }
 }
 
+/// What an update of a panel's plugin lets the panel do that its approval didn't cover.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateAdds {
+    /// CLI labels.
+    pub commands: Vec<String>,
+    /// MCP `server/tool` names.
+    pub tools: Vec<String>,
+    /// The filled kind's id, when its contract is another one.
+    pub kind: Option<String>,
+}
+
+impl ExecutionManifest {
+    /// What this manifest adds to the approved one `before`, when an update of the plugin is all
+    /// that sets them apart: its release within the major, its hash, the commands and tools it declares, and the
+    /// contract, record type and paging of the kind the panel fills, if the plugin owns it.
+    /// `None` when the plugin is the same or anything else differs. The comparison is of the
+    /// whole of `before` with only those fields replaced, so a field it doesn't name counts.
+    pub fn updated_from(&self, before: &ExecutionManifest) -> Option<UpdateAdds> {
+        if self.plugin_hash == before.plugin_hash {
+            return None;
+        }
+        // As the resolver has it: another major of the plugin is another install.
+        let owned = |kind: &ManifestKind| {
+            let owner = kind.id.split_once('/').map(|(plugin, _)| plugin);
+            owner == Some(self.plugin_name.as_str()) && kind.major == self.plugin_release.major
+        };
+        let mut same = before.clone();
+        // The major stays: with the plugin and the panel type it is the panel's own reference.
+        same.plugin_release = Release {
+            major: before.plugin_release.major,
+            ..self.plugin_release
+        };
+        same.plugin_hash.clone_from(&self.plugin_hash);
+        same.capabilities.clone_from(&self.capabilities);
+        same.mcp_capabilities.clone_from(&self.mcp_capabilities);
+        let kind = self.kind.as_ref().filter(|kind| owned(kind));
+        if let (Some(old), Some(new)) = (&mut same.kind, kind) {
+            old.contract.clone_from(&new.contract);
+            old.record.clone_from(&new.record);
+            old.paging.clone_from(&new.paging);
+        }
+        if same != *self {
+            return None;
+        }
+        let added = |now: &[String], then: &[String]| {
+            let new = now.iter().filter(|name| !then.contains(name));
+            new.cloned().collect()
+        };
+        Some(UpdateAdds {
+            commands: added(&self.capabilities, &before.capabilities),
+            tools: added(&self.mcp_capabilities, &before.mcp_capabilities),
+            kind: (self.kind != before.kind)
+                .then(|| self.kind.as_ref().map(|kind| kind.id.clone()))
+                .flatten(),
+        })
+    }
+}
+
 /// trust.json together with the approvals the daemon holds in memory until they are written.
 #[derive(Debug, Clone, Copy)]
 pub struct TrustView<'a> {
