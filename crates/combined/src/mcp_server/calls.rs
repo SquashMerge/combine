@@ -2895,6 +2895,7 @@ impl McpServer {
             )
         })?;
         let request = LoaderRequest {
+            checkout: None,
             page: descriptor.paging.as_ref().map(|_| PageContext::default()),
             source,
             params: params.to_owned(),

@@ -221,6 +221,7 @@ pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
+pub(crate) use scheduler::{is_reviews, DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 pub use scheduler::{
     AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ChangesOrder, ChangesSummary,
     ClientView, CreateRefusal, ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus,
@@ -234,7 +235,6 @@ pub use scheduler::{
     MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESTORE_PAGES_MAX, RESULTS_MAX_BYTES,
     SPEC_HOST_RUNS, SPEC_SPACE_RUNS, UPDATED_PANELS_BYTES_MAX,
 };
-pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]
 pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};
 pub(crate) use selection::WindowShows;

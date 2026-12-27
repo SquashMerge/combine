@@ -234,6 +234,7 @@ fn a_loader_waits_on_the_source_pool_not_the_engine() {
                 let space = rig.space.clone();
                 scope.spawn(move || {
                     sources.run(CliCall {
+                        checkout: None,
                         space: Some(space),
                         label: "hold".to_owned(),
                         args: Some(format!(r#"{{"n":{n}}}"#)),

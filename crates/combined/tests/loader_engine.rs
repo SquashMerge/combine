@@ -47,6 +47,7 @@ fn low() -> LoaderLimits {
 
 fn request(source: &str, params: &str) -> LoaderRequest {
     LoaderRequest {
+        checkout: None,
         page: None,
         source: source.to_owned(),
         params: params.to_owned(),

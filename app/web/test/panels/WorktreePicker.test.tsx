@@ -578,12 +578,6 @@ describe('what belongs to a worktree', () => {
     await panel.pull([file(1, 5)]);
     expect(await ask()).toBe(TWO);
   });
-
-  it('runs no reviews for another worktree, and says why', () => {
-    mount({ summary: summaryOf(ONE), reviews: { announced: null, plugins: null } });
-    fireEvent.click(screen.getByRole('button', { name: 'Reviews' }));
-    expect(screen.getByTestId('changes-bar').textContent).toContain("Reviews are shown for the space's folder only, not for another worktree.");
-  });
 });
 
 describe('the parts', () => {

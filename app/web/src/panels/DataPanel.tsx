@@ -12,7 +12,7 @@ import {
   type ChosenIn,
 } from '../model/panels';
 import {
-  BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, EVENTS_REFERENCE, REVIEWS_PANEL, REVIEWS_SETTING,
+  BRANCH_REVIEW_KIND, CHANGES_BASE_SETTING, CHANGES_REFERENCE, EVENTS_REFERENCE, REVIEWS_SETTING,
 } from '../model/builtInPanels';
 import { LogPause } from '../model/logPause';
 import { NATIVE_SITE, WORKTREE_SITES } from '../model/panelView';
@@ -1006,8 +1006,7 @@ function DataPanelInstance({
   useEffect(() => {
     threadStore?.looksAt({ hostId, path: space }, panelId, about);
   }, [threadStore, hostId, space, panelId, about]);
-  // The host runs the space's one view of reviews for its own folder's branch.
-  const chosenReviews = !changesBar || worktree !== null ? ''
+  const chosenReviews = !changesBar ? ''
     : settings === null || settings.state === 'loading' ? null : String(settings.values.get(REVIEWS_SETTING) ?? '');
   const compared = view.content ? drawn?.announcement.changes : undefined;
   // Only the automatic base surely holds nothing of the pull request. The setting is remembered
@@ -1022,7 +1021,10 @@ function DataPanelInstance({
   }
   const automatic = lastBase.value === '' && (lastBase.outdated === undefined || lastBase.outdated !== drawn?.resultId);
   const branch = useBranchReviews(port, hostId, space, reviews?.announced ?? null, connected, chosenReviews, {
-    branch: compared?.branch, listedBranch: listed?.changes?.branch, prefix: compared?.prefix ?? '',
+    worktree, drawnWorktree: compared === undefined ? undefined : compared.worktree ?? null,
+    branch: compared?.branch,
+    listedBranch: (listed?.changes?.worktree ?? null) === worktree ? listed?.changes?.branch : undefined,
+    prefix: compared?.prefix ?? '',
     // The automatic base is `HEAD` where there is nothing else to compare with.
     strict: !automatic || compared?.base === 'HEAD',
   });
@@ -1386,9 +1388,8 @@ function DataPanelInstance({
             types: reviewTypes(reviews.plugins),
             state: branch.state,
             save: (value, expected) => saveSetting(hostId, space, REVIEWS_SETTING, value, expected),
-            approve: onReviewApprove === undefined ? undefined : () => onReviewApprove(REVIEWS_PANEL),
+            approve: onReviewApprove === undefined || branch.panel === null ? undefined : () => onReviewApprove(branch.panel!),
             open: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
-            elsewhere: worktree !== null,
           }}
           worktrees={listWorktrees === undefined || countWorktree === undefined || chooseWorktree === undefined ? undefined : {
             shown: worktree, name: worktreeName(plugin), residents, now,

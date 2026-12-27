@@ -8,7 +8,7 @@ use combine_protocol::{DaemonMessage, ErrorCode, RequestId, SkippedPanel, SpawnS
 use combined::core::{
     ConnectionId, PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT,
 };
-use combined::model::{ContentHash, SpaceId, SpawnSpec};
+use combined::model::{Checkout, ContentHash, SpaceId, SpawnSpec};
 use combined::ports::{
     BackendError, DirListing, DirRefusal, EntryKind, ListedEntry, ProjectDirs, StoreError,
 };
@@ -30,6 +30,10 @@ impl ProjectDirs for Dirs {
             Some(refusal) => Err(refusal.clone()),
             None => Ok(()),
         }
+    }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
     }
 }
 

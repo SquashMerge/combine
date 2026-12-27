@@ -55,8 +55,8 @@ pub use layout::{
 };
 pub use local_changes::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesCount, ChangesError, ChangesHead,
-    ChangesTarget, Fingerprint, NotABase, Operation, Worktree, Worktrees, BASE_MAX_BYTES,
-    WORKTREES_MAX, WORKTREE_PATH_MAX_BYTES,
+    ChangesTarget, Checkout, Fingerprint, LetIn, NotABase, Operation, Worktree, Worktrees,
+    BASE_MAX_BYTES, WORKTREES_MAX, WORKTREE_PATH_MAX_BYTES,
 };
 pub(crate) use names::{draws_nothing, is_bidi};
 pub use names::{

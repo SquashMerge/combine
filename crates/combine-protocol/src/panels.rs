@@ -204,7 +204,11 @@ pub struct PluginPanel {
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";
 pub const DETAIL_TITLE_MAX: usize = 128;
-/// The private view of a space's reviews. It has a slash, so no panel folder can have the name.
+/// What the names of the private views of reviews start with. It has a slash, so no panel folder
+/// can have such a name.
+pub const REVIEWS_HANDLE_PREFIX: &str = "@reviews/";
+/// The private view of the reviews of the branch in a space's own folder. That of another worktree
+/// has a name of its own after the prefix (version 27).
 pub const REVIEWS_HANDLE: &str = "@reviews/branch";
 
 /// A private View identity: positive daemon serial and a zero-based slot.

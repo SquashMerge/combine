@@ -2,12 +2,12 @@
 //! A git that answers from what a test put there, and can hold its reads.
 
 use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::model::{
     BaseName, ChangeStatus, ChangedFile, Changes, ChangesCount, ChangesError, ChangesHead,
-    ChangesTarget, Fingerprint, FollowedPath, Worktree, Worktrees,
+    ChangesTarget, Checkout, Fingerprint, FollowedPath, LetIn, Worktree, Worktrees,
 };
 use crate::ports::{BaseVersion, Cancel, CommitFile, FileBase, LocalChanges};
 
@@ -41,6 +41,11 @@ struct State {
     commit_looks: usize,
     /// The repository's worktrees besides the space's own, each with its files.
     worktrees: BTreeMap<String, Vec<ChangedFile>>,
+    /// The branches checked out in them, `None` where there is none; `work` if it isn't here. The
+    /// space's own folder has the empty path.
+    checkouts: BTreeMap<String, Option<String>>,
+    /// The folder the space is in every worktree, as git's prefix.
+    prefix: String,
     /// Other names of the folders of worktrees, as links make them.
     names: BTreeMap<String, String>,
     /// When a count finds that a worktree changed; at 7 if it isn't here.
@@ -125,6 +130,20 @@ impl FakeLocalChanges {
         let mut state = self.state();
         state.version += 1;
         state.worktrees.insert(path.to_owned(), files);
+    }
+
+    /// `branch` is checked out in the worktree at `path`, the space's own for the empty path;
+    /// without one, a commit alone is.
+    pub fn check_out(&self, path: &str, branch: Option<&str>) {
+        let mut state = self.state();
+        state.version += 1;
+        let branch = branch.map(str::to_owned);
+        state.checkouts.insert(path.to_owned(), branch);
+    }
+
+    /// The space is the subfolder that git's `prefix` names.
+    pub fn in_folder(&self, prefix: &str) {
+        self.state().prefix = prefix.to_owned();
     }
 
     /// `name` leads to the folder `path`, which git calls so.
@@ -216,6 +235,31 @@ impl State {
         (path != folder).then(|| path.to_owned())
     }
 
+    fn branch_in(&self, folder: &str, worktree: Option<&str>) -> Option<String> {
+        let path = self.listed(folder, worktree).unwrap_or_default();
+        match self.checkouts.get(&path) {
+            Some(branch) => branch.clone(),
+            None => Some(self.branch.clone().unwrap_or_else(|| "work".to_owned())),
+        }
+    }
+
+    fn checkout(&self, folder: &str, worktree: Option<&str>) -> Option<Arc<Checkout>> {
+        let branch = self.branch_in(folder, worktree)?;
+        let at = self.listed(folder, worktree);
+        let inside = self.prefix.trim_end_matches('/');
+        Some(Arc::new(Checkout {
+            branch,
+            git_folder: format!("{}/.git", at.as_deref().unwrap_or(folder)).into(),
+            folder: at.map(|path| LetIn {
+                path: match inside {
+                    "" => path,
+                    inside => format!("{path}/{inside}"),
+                },
+                seen: Vec::new(),
+            }),
+        }))
+    }
+
     /// The files of what `target` names.
     fn files_of(
         &self,
@@ -264,13 +308,14 @@ impl LocalChanges for FakeLocalChanges {
             None => state.files_of(folder, target).map(|files| Changes {
                 head: ChangesHead {
                     worktree: state.listed(folder, target.worktree.as_deref()),
-                    prefix: String::new(),
-                    branch: Some(state.branch.clone().unwrap_or_else(|| "work".to_owned())),
+                    prefix: state.prefix.clone(),
+                    branch: state.branch_in(folder, target.worktree.as_deref()),
                     commit: Some("1".repeat(40)),
                     base_name: base.unwrap_or_else(|| "origin/main".to_owned()),
                     base_commit: Some("2".repeat(40)),
                     doing: None,
                     conflicts: 0,
+                    checkout: state.checkout(folder, target.worktree.as_deref()),
                 },
                 files,
                 truncated: false,

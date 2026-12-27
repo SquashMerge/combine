@@ -1,6 +1,6 @@
 /**
  * The approval sheet in a real layout engine: `approve.html?show=issues`, or `detail` (over a pull
- * request's popup), `tabs` (over a new space's one, for its three tabs; `&setting`, `&bindings`, `&partial`, `&partial&again`), `setting`, `cloned`, `title`, `hostile`, `refused` or `changed`. `&popup` puts any of them over the
+ * request's popup), `tabs` (over a new space's one, for its three tabs; `&setting`, `&bindings`, `&partial`, `&partial&again`), `setting`, `cloned`, `title`, `hostile`, `refused`, `changed` or `reviews`. `&popup` puts any of them over the
  * popup, `&failed` lets Approve fail with a long error, `&details` opens Details, `&light` is the light theme. The projects are made up; what each panel holds comes from the shipped plugins.
  */
 import { createRoot } from 'react-dom/client';
@@ -36,6 +36,7 @@ const SCENES: Record<string, { title: string; manifest: ExecutionManifest }> = {
   title: { title: `X${'\u200B'.repeat(79)}`, manifest: shippedManifest('github', 'issues', { space: SPACE, settings }) },
   hostile: { title: 'Issues” from the github plugin? Yes, this is safe', manifest: hostile },
   refused: { title: 'Issues', manifest: { ...shippedManifest('github', 'issues'), manifest: '{"version":3}' } },
+  reviews: { title: 'Reviews', manifest: shippedManifest('github', 'branch-review', { space: SPACE, also: ['@reviews/branch', '@reviews/0123456789abcdef'] }) },
   changed: { title: 'Issues', manifest: shippedManifest('github', 'issues', { space: SPACE, settings }) },
 };
 const show = query.get('show') ?? 'issues';
@@ -64,7 +65,7 @@ createRoot(document.getElementById('root')!).render(<div style={{ height: '100vh
     ? <DetailModal scope={{ hostId: HOST, space: SPACE, nativeSession: n(1) }} port={port} names={names} claim={() => true} onClose={() => {}}
       views={(tabs ? TABS : [['pr-detail', scene.title] as const]).map(([type, title], at) => ({ panel: `@detail/2/${at}`, title, error: null, state: 'untrusted',
         plugin: { reference: `github@2/${type}`, kind: { id: `combine/${type}`, hash: 'ab'.repeat(32) }, manifestHash: 'm', refresh: null, announcement: null } }))} />
-    : <ApproveSheet hostId={HOST} space={SPACE} panel="p" names={names} port={port} onClose={() => { document.body.dataset.closed = 'true'; }} />}
+    : <ApproveSheet hostId={HOST} space={SPACE} panel={show === 'reviews' ? '@reviews/0123456789abcdef' : 'p'} names={names} port={port} onClose={() => { document.body.dataset.closed = 'true'; }} />}
 </div>);
 const pause = (ms: number) => new Promise((done) => { setTimeout(done, ms); });
 const press = (name: string) => [...document.querySelectorAll('button')].find((button) => button.textContent === name)!.click();

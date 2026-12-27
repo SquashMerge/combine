@@ -4659,6 +4659,7 @@ impl Rig {
                     doing: None,
                     conflicts: 0,
                     worktree: None,
+                    checkout: None,
                 },
                 new_files_left_out: 0,
             });

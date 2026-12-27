@@ -4,9 +4,10 @@
 //! folder for a symlink between the check and the later use, as for the file store.
 
 use std::io;
-use std::path::{Component, Path};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
-use crate::model::SpaceId;
+use crate::model::{Checkout, SpaceId};
 use crate::ports::{valid_store_path, DirRefusal, ProjectDirs};
 
 /// Checks project folders with the real filesystem.
@@ -64,4 +65,24 @@ impl ProjectDirs for FsProjectDirs {
             Err(error) => Err(DirRefusal::Unavailable(error.to_string())),
         }
     }
+
+    fn is_checked_out(&self, checkout: &Checkout) -> bool {
+        let seen = checkout.folder.iter().flat_map(|folder| &folder.seen);
+        let same = |(path, id): &(PathBuf, (u64, u64))| {
+            std::fs::symlink_metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == *id)
+        };
+        seen.into_iter().all(same) && names_branch(checkout)
+    }
+}
+
+/// Whether `HEAD` names the branch. In a repository whose refs aren't files it always names
+/// `.invalid`, which tells nothing.
+fn names_branch(checkout: &Checkout) -> bool {
+    let Ok(head) = std::fs::read(checkout.git_folder.join("HEAD")) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&head);
+    head.strip_prefix("ref: refs/heads/")
+        .map(|name| name.trim_end_matches('\n'))
+        .is_some_and(|name| name == checkout.branch || name == ".invalid")
 }

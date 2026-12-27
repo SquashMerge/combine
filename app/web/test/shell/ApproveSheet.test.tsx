@@ -337,13 +337,31 @@ describe('the summary', () => {
   });
 
   it('names the other panels it approves, and what it follows', async () => {
-    const { rows, heading } = await shown(shippedManifest('github', 'branch-review', { also: ['q', 'untitled', '@reviews/branch'] }), null, '@reviews/branch');
-    expect(heading).toBe('Approve Reviews in Local changes from the github plugin?');
+    const { rows } = await shown(shippedManifest('github', 'branch-review', { also: ['q', 'untitled', '@reviews/branch', '@reviews/0123456789abcdef'] }));
+    // Reviews is one thing to the user, however many worktrees it has a view for.
     expect(rows['Also approves']).toBe('3 other panels with the same setup: “Other log”, untitled and Reviews in Local changes');
     cleanup();
     expect((await shown(shippedManifest('github', 'pr-detail'))).rows['Runs with']).toBe('the selected pull request');
     expect(summary()).toContain('Combine may ask again if the plugin changes.');
     expect(rule()).toBe("Combine asks again if anything this approval covers changes. If only the selection changes, it doesn't ask.");
+  });
+
+  it('names Reviews, and the worktrees it also runs in', async () => {
+    for (const panel of ['@reviews/branch', '@reviews/0123456789abcdef']) {
+      const { rows, heading } = await shown(
+        shippedManifest('github', 'branch-review', { also: ['@reviews/branch', '@reviews/0123456789abcdef'] }), null, panel);
+      expect(heading).toBe('Approve Reviews in Local changes from the github plugin?');
+      expect(rows['Also approves']).toBeUndefined();
+      expect(rows['Runs in']).toContain(', or in that folder of another worktree that Local changes shows');
+      cleanup();
+    }
+    // An ordinary panel of that type: the same approval covers Reviews, also before it is turned on.
+    for (const also of [[], ['@reviews/branch']]) {
+      expect((await shown(shippedManifest('github', 'branch-review', { also }))).rows['Runs in'])
+        .toContain(', or in that folder of another worktree that Local changes shows');
+      cleanup();
+    }
+    expect((await shown(shippedManifest('github', 'issues'))).rows['Runs in']).not.toContain('worktree');
   });
 
   it('names a panel without a title by its reference, and points to Details for what has no words', async () => {

@@ -1258,11 +1258,37 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             "changes_reviews",
             DaemonMessage::ChangesReviews(Box::new(ChangesReviews {
                 space: s(SPACE),
+                branch: None,
                 view: None,
                 error: None,
+                worktrees: Vec::new(),
             })),
             control_frame(
-                r#"{"type":"changes_reviews","space":"/Users/me/src/trellis","view":null,"error":null}"#,
+                r#"{"type":"changes_reviews","space":"/Users/me/src/trellis","branch":null,"view":null,"error":null}"#,
+            ),
+        ),
+        (
+            "changes_reviews_of_a_worktree",
+            DaemonMessage::ChangesReviews(Box::new(ChangesReviews {
+                space: s(SPACE),
+                branch: None,
+                view: None,
+                error: None,
+                worktrees: vec![WorktreeReviews {
+                    worktree: s("/Users/me/src/fix"),
+                    branch: None,
+                    view: None,
+                    error: Some(PanelError {
+                        code: s("plugin_unavailable"),
+                        message: s("This worktree is gone."),
+                        line: None,
+                        column: None,
+                        snippet: None,
+                    }),
+                }],
+            })),
+            control_frame(
+                r#"{"type":"changes_reviews","space":"/Users/me/src/trellis","branch":null,"view":null,"error":null,"worktrees":[{"worktree":"/Users/me/src/fix","branch":null,"view":null,"error":{"code":"plugin_unavailable","message":"This worktree is gone.","line":null,"column":null,"snippet":null}}]}"#,
             ),
         ),
         (

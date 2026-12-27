@@ -6,11 +6,13 @@ import type { PanelPort } from '../../src/ipc/port';
 import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { resolveLook } from '../../src/model/look';
-import type { PanelSummary, Worktree, WorktreeCount } from '../../src/model/panels';
+import branchKind from '../../../../crates/combined/src/core/kinds/branch-review.json';
+import { type ChangesReviews, type PanelSummary, type Worktree, type WorktreeCount } from '../../src/model/panels';
 import { DataPanel } from '../../src/panels/DataPanel';
 import type { PageAttempts } from '../../src/panels/laterPages';
 import { applyLookToRoot } from '../../src/shell/applyLook';
 import { file } from '../support/diffPanel';
+import { thread } from '../support/reviewThreads';
 import { CHANGES_PANEL, DIFF_KIND, changesAnnouncement, changesPage, changesSummary } from '../support/localChanges';
 
 const QUERY = new URLSearchParams(location.search);
@@ -39,12 +41,40 @@ const gone = QUERY.has('gone');
 const shown = gone ? '/home/ann/projects/bakery-old-idea' : trees[2]!.path;
 /** Every list after the first leaves three of the others out. */
 const cut = QUERY.has('cut');
+/**
+ * What Reviews says of the worktree: `?reviews=shown`, `empty`, `detached`, `approval`, `gone` or `full`.
+ */
+const reviews = QUERY.get('reviews');
+const TYPE = 'github@2/branch-review';
+const REVIEWS_KIND = 'b4'.repeat(32);
+const refusal = reviews === 'full'
+  ? 'Reviews are shown for 4 other worktrees of a space at a time. Close the Local changes panel of one to see them here.'
+  : reviews === 'gone' ? 'This worktree is gone, so there are no reviews to show.' : null;
+const announced: ChangesReviews | null = reviews === null || reviews === 'detached' ? null : {
+  space: '/s', branch: null, view: null, error: null,
+  worktrees: [{
+    worktree: shown,
+    branch: refusal === null ? trees[2]!.branch : null,
+    error: refusal === null ? null : { code: 'plugin_unavailable', message: refusal, line: null, column: null, snippet: null },
+    view: refusal !== null ? null : {
+      panel: '@reviews/0123456789abcdef', title: 'Reviews', state: reviews === 'approval' ? 'untrusted' : 'validated', error: null,
+      plugin: {
+        reference: TYPE, kind: { id: 'combine/branch-review', hash: REVIEWS_KIND }, refresh: null, manifestHash: 'm',
+        announcement: reviews === 'approval' ? null : changesAnnouncement('20'),
+      },
+    },
+  }],
+};
+const threads = reviews === 'empty' ? [] : [{
+  path: 'src/file-1.ts', status: 'Modified', additions: 0, deletions: 0, patch: '', threads: { items: [thread('a', 9)], total: 1 },
+}];
 let lists = 0;
 let ended: (() => void) | undefined;
 const port = {
   onPanelsEvent: async () => () => undefined,
-  fetchResult: async () => changesPage('/s', '10', [file(1, 14), file(2, 30)]),
-  fetchKind: async () => DIFF_KIND,
+  fetchResult: async (_host: HostId, _space: string, panel: string) => (panel === CHANGES_PANEL
+    ? changesPage('/s', '10', [file(1, 14), file(2, 30)]) : changesPage('/s', '20', threads as never)),
+  fetchKind: async (_host: HostId, hash: string) => (hash === REVIEWS_KIND ? branchKind : DIFF_KIND),
   requestPanelRefresh: () => new Promise(() => undefined),
   saveSetting: () => new Promise(() => undefined),
   reportRender: async () => true,
@@ -70,7 +100,7 @@ const port = {
   }),
 } as unknown as PanelPort;
 
-const announcement = gone ? null : changesAnnouncement('10', { worktree: shown, branch: trees[2]!.branch });
+const announcement = gone ? null : changesAnnouncement('10', { worktree: shown, branch: reviews === 'detached' ? null : trees[2]!.branch });
 const base = changesSummary(announcement);
 const summary = {
   ...base, plugin: { ...base.plugin!, worktree: shown },
@@ -89,8 +119,8 @@ createRoot(document.getElementById('root')!).render(
   <div className="tile" style={{ width: Number(QUERY.get('width') ?? 860), height: Number(QUERY.get('height') ?? 620) }}>
     <div className="tile-content" style={{ height: '100%' }}>
       <DataPanel hostId={'h' as HostId} space="/s" panelId={CHANGES_PANEL} focused session={1} nativeSession={'7' as DecimalU64}
-        port={port} pageAttempts={attempts} connected settings={{ state: 'loaded', values: new Map(), reason: null }} storedView={null}
-        reviews={{ announced: null, plugins: null }} residents={residents} entry={{ kind: 'listed', summary }} />
+        port={port} pageAttempts={attempts} connected settings={{ state: 'loaded', values: new Map(reviews === null ? [] : [['git.reviews', TYPE]]), reason: null }} storedView={null}
+        reviews={{ announced, plugins: null }} onReviewApprove={() => undefined} residents={residents} entry={{ kind: 'listed', summary }} />
     </div>
   </div>,
 );

@@ -17,14 +17,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    BaseName, Changes, ChangesCount, ChangesError, ChangesHead, ChangesTarget, ContentHash,
-    Fingerprint, FollowedPath, Operation, Worktrees,
+    BaseName, Changes, ChangesCount, ChangesError, ChangesHead, ChangesTarget, Checkout,
+    ContentHash, Fingerprint, FollowedPath, Operation, Worktrees,
 };
 use crate::ports::{Cancel, CommitFile, FileBase, LocalChanges};
 
@@ -475,6 +475,18 @@ impl GitLocalChanges {
             .zip(&repository.states)
             .find(|(_, at)| at.symlink_metadata().is_ok())
             .map(|((_, operation), _)| *operation);
+        let folder = admitted.as_ref().map(Admitted::let_in);
+        let git_folder = repository.index.parent().unwrap_or(&repository.common);
+        let checkout = status.branch.clone().and_then(|branch| {
+            Some(Arc::new(Checkout {
+                branch,
+                git_folder: git_folder.to_path_buf(),
+                folder: match folder {
+                    Some(folder) => Some(folder?),
+                    None => None,
+                },
+            }))
+        });
         let head = ChangesHead {
             branch: status.branch.clone(),
             commit: status.commit.clone(),
@@ -484,11 +496,17 @@ impl GitLocalChanges {
             conflicts: status.conflicts,
             prefix: lossy(&repository.prefix),
             worktree,
+            checkout,
         };
         // Another worktree may be the same but for its path, when a link leads to it now.
         for part in [&head.branch, &head.commit, &other, &head.worktree] {
             hash.update(part.as_deref().unwrap_or_default());
             hash.update([0]);
+        }
+        // Or the same but for the folder itself, made anew.
+        for (_, (device, inode)) in admitted.iter().flat_map(|admitted| &admitted.0) {
+            hash.update(device.to_be_bytes());
+            hash.update(inode.to_be_bytes());
         }
         hash.update(&head.base_name);
         hash.update([0, head.doing.map_or(0, |doing| doing as u8 + 1)]);

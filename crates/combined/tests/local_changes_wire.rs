@@ -16,10 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ChangesReviews, ChooseWorktree, ClientMessage, ClosePanel, DaemonMessage, ErrorCode,
-    GetPanelResult, PanelRefreshProvenance, PanelState, PanelSummary, RequestId, RequestPage,
-    RequestPanelRefresh, ResultAnnouncement, ResultMark, SendPanelRequest, UnwatchLayout,
-    REVIEWS_HANDLE,
+    ChangesReviews, ChooseWorktree, ClientMessage, ClosePanel, DaemonMessage, DetailModalView,
+    ErrorCode, GetPanelResult, PanelRefreshProvenance, PanelState, PanelSummary, RequestId,
+    RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultMark, SendPanelRequest,
+    UnwatchLayout, WorktreeReviews, REVIEWS_HANDLE, REVIEWS_HANDLE_PREFIX,
 };
 use combined::adapters::git::{default_programs, GitConfig, GitLocalChanges};
 use combined::model::{parse_trust_file, ChangeStatus, ChangedFile, ChangesError, Scope};
@@ -709,9 +709,11 @@ fn answer(world: &World, run: usize, path: &str) -> ChangesReviews {
 }
 
 fn reviewed_paths(world: &mut World, told: &ChangesReviews) -> Vec<String> {
-    let result = world
-        .result(REVIEWS_HANDLE, result_of(told).unwrap())
-        .unwrap();
+    paths_of(world, REVIEWS_HANDLE, result_of(told).unwrap())
+}
+
+fn paths_of(world: &mut World, handle: &str, result_id: u64) -> Vec<String> {
+    let result = world.result(handle, result_id).unwrap();
     let value: Value = serde_json::from_str(result.result.as_str()).unwrap();
     value["records"]
         .as_array()
@@ -841,47 +843,296 @@ fn closing_the_panel_stops_reviews() {
     no_more_runs(&world, 1);
 }
 
-/// Reviews are of the branch in the space's folder, so they are read only for a panel of it.
-#[test]
-fn another_worktree_has_no_reviews() {
-    const OTHER: &str = "/elsewhere/other";
+const OTHER: &str = "/elsewhere/other";
+
+fn choose(world: &mut World, panel: &str, path: Option<&str>) {
+    let request = world.request();
+    world
+        .client
+        .send(&ClientMessage::ChooseWorktree(ChooseWorktree {
+            request,
+            space: world.space.0.clone(),
+            panel: panel.to_owned(),
+            path: path.map(str::to_owned),
+        }));
+}
+
+/// What `told` says of the worktree at `path`.
+fn of<'a>(told: &'a ChangesReviews, path: &str) -> Option<&'a WorktreeReviews> {
+    told.worktrees.iter().find(|one| one.worktree == path)
+}
+
+fn view_of<'a>(told: &'a ChangesReviews, path: &str) -> Option<&'a DetailModalView> {
+    of(told, path)?.view.as_ref()
+}
+
+fn result_in(told: &ChangesReviews, path: &str) -> Option<u64> {
+    let view = view_of(told, path)?;
+    Some(view.plugin.announcement.as_ref()?.result_id)
+}
+
+/// Why the worktree at `path` has no view.
+fn refused(told: &ChangesReviews, path: &str) -> Option<String> {
+    let one = of(told, path).filter(|one| one.view.is_none())?;
+    Some(one.error.as_ref()?.message.clone())
+}
+
+/// The folder the `run`th load's commands start in, once it arrived.
+fn folder_of(world: &World, run: usize) -> Option<String> {
+    assert!(world.engine.wait_for_runs(run + 1), "run {run}");
+    let checkout = world.engine.run(run).request.checkout.unwrap();
+    checkout.path().map(str::to_owned)
+}
+
+/// The paths of the shown reviews of the worktree at `path`.
+fn paths_in(world: &mut World, told: &ChangesReviews, path: &str) -> Vec<String> {
+    let handle = view_of(told, path).unwrap().panel.clone();
+    paths_of(world, &handle, result_in(told, path).unwrap())
+}
+
+/// [`running`], with `local` showing the worktree at `OTHER`, whose reviews show `other.rs`. That
+/// was run 1.
+fn elsewhere() -> (Arc<FakeLocalChanges>, World, ChangesReviews) {
     let (git, mut world, _) = running();
-    git.worktree_at(OTHER, file("other.rs"));
-    let show = |world: &mut World, path: Option<&str>| {
-        let request = world.request();
-        world
-            .client
-            .send(&ClientMessage::ChooseWorktree(ChooseWorktree {
-                request,
-                space: world.space.0.clone(),
-                panel: "local".to_owned(),
-                path: path.map(str::to_owned),
-            }));
-    };
-    show(&mut world, Some(OTHER));
-    told(&world, gone);
-    no_more_runs(&world, 1);
-    show(&mut world, None);
+    git.worktree_at(OTHER, file("changed.rs"));
+    choose(&mut world, "local", Some(OTHER));
+    assert_eq!(folder_of(&world, 1).as_deref(), Some(OTHER));
+    world.finish(1, &review("other.rs"));
+    let shown = told(&world, |told| result_in(told, OTHER).is_some());
+    (git, world, shown)
+}
+
+#[test]
+fn another_worktree_has_reviews_of_its_own() {
+    let (_git, mut world, shown) = elsewhere();
+    // The view of the space's folder went when nobody looked at it, and no approval was asked.
+    assert!(gone(&shown));
+    assert_eq!(folder_of(&world, 0), None);
+    let branch = |told: &ChangesReviews| of(told, OTHER).unwrap().branch.clone();
+    assert_eq!(branch(&shown).as_deref(), Some("work"));
+    let view = view_of(&shown, OTHER).unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert!(view.panel.starts_with(REVIEWS_HANDLE_PREFIX));
+    assert_ne!(view.panel, REVIEWS_HANDLE);
+    assert_eq!(paths_in(&mut world, &shown, OTHER), ["other.rs"]);
+
+    // Closed, nobody looks at it.
+    let handle = view.panel.clone();
+    close(&mut world, "local");
+    told(&world, |told| gone(told) && told.worktrees.is_empty());
+    let asked = world.result(&handle, result_in(&shown, OTHER).unwrap());
+    assert_eq!(asked.unwrap_err().code, ErrorCode::UnknownPanel);
+    no_more_runs(&world, 2);
+}
+
+#[test]
+fn the_folder_and_two_worktrees_have_reviews_side_by_side() {
+    const THIRD: &str = "/elsewhere/third";
+    let (git, mut world, first) = running();
+    for path in [OTHER, THIRD] {
+        git.worktree_at(path, file("changed.rs"));
+    }
+    for (id, path) in [("one", OTHER), ("two", THIRD), ("three", THIRD)] {
+        place(&mut world, id);
+        entry_of(&mut world, id, |entry| announcement(entry).is_some());
+        choose(&mut world, id, Some(path));
+    }
+    // Two panels of one worktree share its view.
+    assert!(world.engine.wait_for_runs(3));
+    no_more_runs(&world, 3);
+    let mut folders: Vec<_> = (1..3).map(|run| folder_of(&world, run).unwrap()).collect();
+    for (run, folder) in folders.iter().enumerate() {
+        world.finish(run + 1, &review(&format!("{}.rs", &folder[11..])));
+    }
+    let shown = told(&world, |told| {
+        result_in(told, OTHER).is_some() && result_in(told, THIRD).is_some()
+    });
+    folders.sort();
+    assert_eq!(folders, [OTHER, THIRD]);
+    assert_eq!(result_of(&shown), result_of(&first));
+    assert_eq!(reviewed_paths(&mut world, &shown), ["a.rs"]);
+    assert_eq!(paths_in(&mut world, &shown, OTHER), ["other.rs"]);
+    assert_eq!(paths_in(&mut world, &shown, THIRD), ["third.rs"]);
+
+    // One of the two closes: the other still looks at the worktree.
+    close(&mut world, "two");
+    no_more_runs(&world, 3);
+    close(&mut world, "one");
+    let left = told(&world, |told| of(told, OTHER).is_none());
+    assert!(result_in(&left, THIRD).is_some() && has_result(&left));
+}
+
+#[test]
+fn a_late_answer_is_never_another_worktrees() {
+    let (git, mut world, _) = running();
+    git.worktree_at(OTHER, file("changed.rs"));
+    choose(&mut world, "local", Some(OTHER));
+    assert_eq!(folder_of(&world, 1).as_deref(), Some(OTHER));
+    // Back to the folder while the worktree's run is going; its answer comes after.
+    choose(&mut world, "local", None);
+    assert_eq!(folder_of(&world, 2), None);
+    world.finish(1, &review("other.rs"));
     // The first read of the folder tells its branch, which starts the view anew.
     let deadline = Instant::now() + ANSWER_WAIT;
-    let mut finished = 1;
+    let mut finished = 2;
     let shown = loop {
         assert!(Instant::now() < deadline, "no reviews");
         while finished < world.engine.runs() {
-            world.finish(finished, &review("b.rs"));
+            world.finish(finished, &review("own.rs"));
             finished += 1;
         }
         let shown = world.next(&world.client, Duration::from_millis(50), |message| {
             let DaemonMessage::ChangesReviews(told) = message else {
                 return None;
             };
+            assert_eq!(result_in(told, OTHER), None);
             has_result(told).then(|| (**told).clone())
         });
         if let Some(shown) = shown {
             break shown;
         }
     };
-    assert_eq!(reviewed_paths(&mut world, &shown), ["b.rs"]);
+    assert!(shown.worktrees.is_empty());
+    assert_eq!(reviewed_paths(&mut world, &shown), ["own.rs"]);
+}
+
+#[test]
+fn a_branch_switch_in_a_worktree_drops_its_old_threads() {
+    let (git, mut world, shown) = elsewhere();
+    git.check_out(OTHER, Some("next"));
+    assert_eq!(folder_of(&world, 2).as_deref(), Some(OTHER));
+    // The new branch's view keeps the name, so an open approval sheet stays about it.
+    let next = told(&world, |told| result_in(told, OTHER).is_none());
+    let handle = |told: &ChangesReviews| view_of(told, OTHER).unwrap().panel.clone();
+    assert_eq!(handle(&next), handle(&shown));
+    world.finish(2, &review("next.rs"));
+    let shown = told(&world, |told| result_in(told, OTHER).is_some());
+    assert_eq!(paths_in(&mut world, &shown, OTHER), ["next.rs"]);
+}
+
+#[test]
+fn a_folder_without_a_branch_asks_for_no_reviews() {
+    let (git, mut world, _) = elsewhere();
+    git.check_out(OTHER, None);
+    told(&world, |told| of(told, OTHER).is_none());
+    no_more_runs(&world, 2);
+    git.check_out("", None);
+    choose(&mut world, "local", None);
+    entry_of(&mut world, "local", |entry| {
+        entry.plugin.as_ref().unwrap().worktree.is_none() && announcement(entry).is_some()
+    });
+    let runs = world.engine.runs();
+    thread::sleep(plugin_support::QUIET);
+    assert_eq!(world.engine.runs(), runs);
+    git.check_out("", Some("work"));
+    assert!(world.engine.wait_for_runs(runs + 1));
+}
+
+#[test]
+fn a_removed_worktree_says_so_until_it_is_back() {
+    let (git, mut world, _) = elsewhere();
+    git.remove_worktree(OTHER);
+    let told_gone = told(&world, |told| refused(told, OTHER).is_some());
+    assert_eq!(
+        refused(&told_gone, OTHER).unwrap(),
+        "This worktree is gone, so there are no reviews to show."
+    );
+    no_more_runs(&world, 2);
+    git.worktree_at(OTHER, file("changed.rs"));
+    world.refresh("local");
+    assert_eq!(folder_of(&world, 2).as_deref(), Some(OTHER));
+    world.finish(2, &review("back.rs"));
+    let shown = told(&world, |told| result_in(told, OTHER).is_some());
+    assert_eq!(paths_in(&mut world, &shown, OTHER), ["back.rs"]);
+}
+
+#[test]
+fn a_space_has_reviews_of_at_most_four_other_worktrees() {
+    let (git, mut world, _) = running();
+    let path = |index: usize| format!("/elsewhere/tree-{index}");
+    // The last by path comes first, and keeps its view.
+    for (run, index) in [5, 1, 2, 3].into_iter().enumerate() {
+        git.worktree_at(&path(index), file("changed.rs"));
+        let id = format!("p{index}");
+        place(&mut world, &id);
+        entry_of(&mut world, &id, |entry| announcement(entry).is_some());
+        choose(&mut world, &id, Some(&path(index)));
+        assert_eq!(folder_of(&world, run + 1), Some(path(index)));
+        world.finish(run + 1, &review("theirs.rs"));
+    }
+    git.worktree_at(&path(4), file("changed.rs"));
+    choose(&mut world, "local", Some(&path(4)));
+    let full = told(&world, |told| refused(told, &path(4)).is_some());
+    let why = refused(&full, &path(4)).unwrap();
+    assert!(
+        why.starts_with("Reviews are shown for 4 other worktrees of a space at a time."),
+        "{why}"
+    );
+    assert!([1, 2, 3, 5]
+        .iter()
+        .all(|index| view_of(&full, &path(*index)).is_some()));
+    no_more_runs(&world, 5);
+    close(&mut world, "p5");
+    assert_eq!(folder_of(&world, 5), Some(path(4)));
+}
+
+#[test]
+fn a_refresh_covers_the_worktrees_reviews() {
+    let (_git, mut world, first) = elsewhere();
+    world.refresh("local");
+    assert_eq!(folder_of(&world, 2).as_deref(), Some(OTHER));
+    world.finish(2, &review("again.rs"));
+    let shown = told(&world, |told| {
+        result_in(told, OTHER).is_some() && result_in(told, OTHER) != result_in(&first, OTHER)
+    });
+    assert_eq!(paths_in(&mut world, &shown, OTHER), ["again.rs"]);
+}
+
+#[test]
+fn one_approval_covers_every_worktree() {
+    let git = scripted("a.rs");
+    git.worktree_at(OTHER, file("changed.rs"));
+    let mut world = reviewing(&git);
+    entry_of(&mut world, "local", |entry| announcement(entry).is_some());
+    choose(&mut world, "local", Some(OTHER));
+    set_reviews(&world, "reviewer@1/mine");
+    let asked = told(&world, |told| {
+        view_of(told, OTHER).is_some_and(|view| view.state == PanelState::Untrusted)
+    });
+    no_more_runs(&world, 0);
+    // Approved for the worktree's view, it holds for that of the space's folder too.
+    let handle = view_of(&asked, OTHER).unwrap().panel.clone();
+    let manifest = world.wait_manifest(&handle);
+    world
+        .approve_with(&handle, &manifest.manifest_hash)
+        .unwrap();
+    assert_eq!(folder_of(&world, 0).as_deref(), Some(OTHER));
+    choose(&mut world, "local", None);
+    assert_eq!(folder_of(&world, 1), None);
+    assert_eq!(
+        world.wait_manifest(REVIEWS_HANDLE).manifest_hash,
+        manifest.manifest_hash
+    );
+}
+
+#[test]
+fn a_space_in_a_subfolder_asks_in_that_folder_of_the_worktree() {
+    let (git, mut world, _) = running();
+    git.in_folder("app/web/");
+    git.worktree_at(OTHER, file("changed.rs"));
+    choose(&mut world, "local", Some(OTHER));
+    assert_eq!(
+        folder_of(&world, 1).as_deref(),
+        Some("/elsewhere/other/app/web")
+    );
+}
+
+#[test]
+fn clearing_the_setting_ends_the_worktrees_reviews() {
+    let (_git, world, _) = elsewhere();
+    set_reviews(&world, "");
+    told(&world, |told| gone(told) && told.worktrees.is_empty());
+    no_more_runs(&world, 2);
 }
 
 #[test]
@@ -1145,19 +1396,96 @@ fn a_branch_switch_drops_the_old_threads() {
 }
 
 #[test]
-fn a_view_runs_again_once_the_branch_is_known() {
+fn a_view_waits_until_the_branch_is_known() {
     let git = scripted("a.rs");
     git.fail_reads(Some(ChangesError::TookTooLong));
     let mut world = reviewing(&git);
     set_reviews(&world, "reviewer@1/mine");
-    approve(&mut world);
-    assert!(world.engine.wait_for_runs(1));
+    let unread = told(&world, |told| told.error.is_some());
+    assert_eq!(
+        unread.error.unwrap().message,
+        "The changes here can't be read, so the reviews aren't either."
+    );
+    assert!(unread.view.is_none() && unread.branch.is_none());
     // The folder can be read now, and names its branch for the first time.
     git.fail_reads(None);
-    assert!(world.engine.wait_for_runs(2));
-    world.finish(0, &review("old.rs"));
-    let shown = answer(&world, 1, "new.rs");
+    approve(&mut world);
+    let shown = answer(&world, 0, "new.rs");
+    assert_eq!(shown.branch.as_deref(), Some("work"));
     assert_eq!(reviewed_paths(&mut world, &shown), ["new.rs"]);
+}
+
+#[test]
+fn a_worktree_that_is_not_let_in_any_more_ends_its_reviews() {
+    for error in [
+        ChangesError::NoFolderInWorktree("app".to_owned()),
+        ChangesError::WorktreeElsewhere,
+        ChangesError::WorktreeReplaced,
+    ] {
+        let (git, mut world, shown) = elsewhere();
+        let handle = view_of(&shown, OTHER).unwrap().panel.clone();
+        git.fail_reads(Some(error));
+        world.refresh("local");
+        let ended = told(&world, |told| refused(told, OTHER).is_some());
+        assert!(refused(&ended, OTHER)
+            .unwrap()
+            .starts_with("The changes here can't be read"));
+        let asked = world.result(&handle, result_in(&shown, OTHER).unwrap());
+        assert_eq!(asked.unwrap_err().code, ErrorCode::UnknownPanel);
+        let runs = world.engine.runs();
+        no_more_runs(&world, runs);
+        git.fail_reads(None);
+        world.refresh("local");
+        told(&world, |told| view_of(told, OTHER).is_some());
+        assert!(world.engine.wait_for_runs(runs + 1));
+    }
+}
+
+#[test]
+fn a_read_that_only_failed_keeps_a_worktrees_reviews() {
+    let (git, mut world, shown) = elsewhere();
+    git.fail_reads(Some(ChangesError::TookTooLong));
+    let reads = git.reads().len();
+    world.refresh("local");
+    wait_for("the changes were asked for", || git.reads().len() > reads);
+    entry_of(&mut world, "local", |entry| entry.error.is_some());
+    let still = told(&world, |told| of(told, OTHER).is_some());
+    assert_eq!(result_in(&still, OTHER), result_in(&shown, OTHER));
+}
+
+#[test]
+fn two_panels_of_a_worktree_are_told_which_branch_the_reviews_are_of() {
+    let (git, mut world, _) = elsewhere();
+    place(&mut world, "second");
+    entry_of(&mut world, "second", |entry| announcement(entry).is_some());
+    choose(&mut world, "second", Some(OTHER));
+    entry_of(&mut world, "second", |entry| {
+        entry.plugin.as_ref().unwrap().worktree.is_some() && announcement(entry).is_some()
+    });
+    git.check_out(OTHER, Some("next"));
+    // Whichever panel reads the switch first, the view says `next`, and has only its own result.
+    let mut finished = 2;
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let shown = loop {
+        assert!(Instant::now() < deadline, "no reviews");
+        while finished < world.engine.runs() {
+            let run = world.engine.run(finished).request.checkout.unwrap();
+            world.finish(finished, &review(&format!("{}.rs", run.branch)));
+            finished += 1;
+        }
+        let shown = world.next(&world.client, Duration::from_millis(50), |message| {
+            let DaemonMessage::ChangesReviews(told) = message else {
+                return None;
+            };
+            let there = of(told, OTHER)?;
+            (there.branch.as_deref() == Some("next") && result_in(told, OTHER).is_some())
+                .then(|| (**told).clone())
+        });
+        if let Some(shown) = shown {
+            break shown;
+        }
+    };
+    assert_eq!(paths_in(&mut world, &shown, OTHER), ["next.rs"]);
 }
 
 #[test]

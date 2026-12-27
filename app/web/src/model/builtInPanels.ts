@@ -65,8 +65,13 @@ export const CHANGES_BASE_SETTING = 'git.base';
 export const REVIEWS_SETTING = 'git.reviews';
 /** The kind a panel type fills to show a branch's review threads. */
 export const BRANCH_REVIEW_KIND = 'combine@1/branch-review';
-/** The handle of a space's private view of them. */
+/** The name of the private view behind Reviews for a space's own folder. */
 export const REVIEWS_PANEL = '@reviews/branch';
+/**
+ * Whether a panel's name is that of a private view behind Reviews in Local changes. The daemon makes one
+ * for the space's folder and one for each other worktree shown. No panel folder can have such a name.
+ */
+export const isReviewsPanel = (id: string): boolean => id.startsWith('@reviews/');
 
 /** Whether `reference` is a panel that comes with Combine, which no plugin has to provide. */
 export function isBuiltInPanel(reference: string): boolean {

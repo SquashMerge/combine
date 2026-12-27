@@ -23,8 +23,6 @@ export interface ReviewsOffer {
   /** Reviews the view's manifest; absent where nothing can be approved. */
   approve: (() => void) | undefined;
   open: (url: string) => void;
-  /** The panel shows another worktree, for which the host runs no reviews. */
-  elsewhere?: boolean;
 }
 
 /** What a bar over one file's text says besides (`FileChangesBar.tsx`). */
@@ -105,7 +103,6 @@ export function nameOf(value: ScalarValue, resolved: string | null): string {
   return base === LAST_COMMIT ? 'the last commit' : displayCell(base);
 }
 
-const ELSEWHERE = "Reviews are shown for the space's folder only, not for another worktree.";
 const NO_REVIEW_TYPE = 'No installed plugin shows branch reviews. GitHub 2.3 does.';
 
 /** What the Reviews button reads. */
@@ -115,9 +112,22 @@ function reviewsLabelOf(state: ReviewsState | null): string {
     case 'reading': return 'Reviews: reading…';
     case 'approval': return 'Reviews need your approval';
     case 'failed': return 'Couldn\'t load reviews';
+    case 'detached': return 'Reviews: no branch checked out';
+    case 'empty': return 'Reviews: no pull request or comments';
     case 'shown':
       if (state.open > 0) return `Reviews: ${state.open.toLocaleString('en-US')} open`;
       return state.partial ? 'Reviews: none open in those loaded' : 'Reviews: none open';
+  }
+}
+
+/** What the button's tooltip adds to that. */
+function reviewsTitleOf({ state, chosen }: ReviewsOffer): string | undefined {
+  switch (state?.kind) {
+    case 'failed': return state.reason === null ? undefined : shownError(state.reason);
+    case 'detached': return 'A commit is checked out here, not a branch, so there is no pull request to show the reviews of.';
+    case 'empty':
+      return `There is no open pull request for ${state.branch === null ? 'this branch' : displayCell(state.branch)}, or nobody has commented on its files.`;
+    default: return chosen === '' ? 'Show the review threads of this branch\'s pull request on the files' : undefined;
   }
 }
 
@@ -155,7 +165,7 @@ export function ChangesBar({
   const [restored] = useState(() => typedBase(hostId, space, panelId));
   const [open, setOpen] = useState<'menu' | 'dialog' | null>(restored === undefined ? null : 'dialog');
   // Reviews' own menu, or its line that nothing can show them. The dialog stays beside either.
-  const [asking, setAsking] = useState<'types' | 'none' | 'elsewhere' | null>(null);
+  const [asking, setAsking] = useState<'types' | 'none' | null>(null);
   const [text, setText] = useState(restored?.text ?? '');
   // What the dialog's save expects: the value it opened over, until a conflict has named another.
   const expected = useRef<{ value: ScalarValue | null } | null>(
@@ -412,7 +422,7 @@ export function ChangesBar({
     </button>
   );
 
-  const opensMenu = reviews !== undefined && reviews.elsewhere !== true && (reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1);
+  const opensMenu = reviews !== undefined && (reviews.chosen !== '' || (reviews.types?.length ?? 0) > 1);
 
   return (
     <div className="changes-bar" ref={root} data-testid="changes-bar"
@@ -469,16 +479,14 @@ export function ChangesBar({
             <button ref={reviewsButton} type="button" className="changes-reviews"
               aria-haspopup={opensMenu ? 'menu' : undefined}
               aria-expanded={opensMenu ? asking === 'types' : undefined}
-              aria-disabled={blocked !== null || (reviews.elsewhere !== true && reviews.chosen === '' && reviews.types === null) ? 'true' : undefined}
-              title={reviews.state?.kind === 'failed' && reviews.state.reason !== null ? shownError(reviews.state.reason)
-                : reviews.chosen === '' ? 'Show the review threads of this branch\'s pull request on the files' : undefined}
+              aria-disabled={blocked !== null || (reviews.chosen === '' && reviews.types === null) ? 'true' : undefined}
+              title={reviewsTitleOf(reviews)}
               onClick={() => {
                 if (blocked !== null || saving) return;
                 setFailure(null);
                 setReviewsProblem(null);
                 setOpen((now) => (now === 'menu' ? null : now));
                 if (asking !== null) return setAsking(null);
-                if (reviews.elsewhere === true) return setAsking('elsewhere');
                 if (reviews.chosen !== '') return setAsking('types');
                 const types = reviews.types;
                 if (types === null) return;
@@ -541,7 +549,6 @@ export function ChangesBar({
       {file !== undefined && file.sentence !== null && (file.failed || changes === null || shown !== null) && (
         <p className="data-panel-status" role="status">{file.sentence}</p>
       )}
-      {asking === 'elsewhere' && <p className="data-panel-status" role="status">{ELSEWHERE}</p>}
       {asking === 'none' && <p className="data-panel-status" role="status">{NO_REVIEW_TYPE}</p>}
       {reviewsProblem !== null && <p className="data-panel-error" role="alert">{reviewsProblem.text}</p>}
       {open === 'dialog' && (

@@ -20,7 +20,7 @@ use combined::core::{
     SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
     SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
 };
-use combined::model::{parse_host_settings, EntryState, McpServer, SpaceId};
+use combined::model::{parse_host_settings, Checkout, EntryState, LetIn, McpServer, SpaceId};
 use combined::ports::{
     ApprovedMcp, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, CommandEnd,
     CommandFailure, DirRefusal, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal,
@@ -51,6 +51,10 @@ impl ProjectDirs for Dirs {
         } else {
             Ok(())
         }
+    }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
     }
 }
 
@@ -144,6 +148,7 @@ fn rig() -> Rig {
 
 fn call(label: &str, args: Option<&str>, budget_ms: u64) -> CliCall {
     CliCall {
+        checkout: None,
         space: Some(SpaceId("/work".to_owned())),
         label: label.to_owned(),
         args: args.map(str::to_owned),
@@ -844,6 +849,196 @@ fn a_cancelled_fetch_never_caches_a_late_success() {
     assert_eq!(text_of(&next), "fresh");
 }
 
+/// `call`, about `branch` as it is checked out in the folder of another worktree.
+fn call_on(folder: &str, branch: &str, label: &str) -> CliCall {
+    CliCall {
+        checkout: Some(Arc::new(Checkout {
+            branch: branch.to_owned(),
+            git_folder: format!("{folder}/.git").into(),
+            folder: Some(LetIn {
+                path: folder.to_owned(),
+                seen: Vec::new(),
+            }),
+        })),
+        ..call(label, None, 60_000)
+    }
+}
+
+fn call_in(folder: &str, label: &str) -> CliCall {
+    call_on(folder, "work", label)
+}
+
+#[test]
+fn a_call_in_another_worktree_shares_nothing_with_the_spaces_own() {
+    let rig = rig();
+    let own = || call("plain", None, 60_000);
+    let one = || call_in("/trees/one", "plain");
+    assert_eq!(text_of(&run_one(&rig, own(), ok("own"))), "own");
+    // The same command, but not the same answer.
+    assert_eq!(text_of(&run_one(&rig, one(), ok("one"))), "one");
+    assert_eq!(rig.runner.command(0).cwd, "/work");
+    assert_eq!(rig.runner.command(1).cwd, "/trees/one");
+    for (cached, text) in [(own(), "own"), (one(), "one")] {
+        let answer = rig.broker.run(cached);
+        assert_eq!(
+            (text_of(&answer).as_str(), outcome_of(&answer)),
+            (text, "cached")
+        );
+    }
+    // A failure in one makes the others wait for nothing.
+    let failed = || CommandEnd::Failed(CommandFailure::Status(1));
+    let answer = run_one(&rig, call_in("/trees/two", "plain"), failed());
+    assert_eq!(error_of(&answer).code, CliErrorCode::SourceFailed);
+    let answer = rig.broker.run(call_in("/trees/two", "plain"));
+    assert_eq!(error_of(&answer).code, CliErrorCode::RateLimited);
+    let answer = run_one(&rig, call_in("/trees/three", "plain"), ok("three"));
+    assert_eq!(text_of(&answer), "three");
+}
+
+#[test]
+fn calls_in_two_worktrees_at_once_are_two_commands() {
+    let rig = rig();
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let one = scope.spawn(|| rig.broker.run(call_in("/trees/one", "plain")));
+        assert!(rig.runner.wait_for_starts(1));
+        let two = scope.spawn(|| rig.broker.run(call_in("/trees/two", "plain")));
+        assert!(rig.runner.wait_for_starts(2));
+        rig.runner.finish(0, ok("one"));
+        rig.runner.finish(1, ok("two"));
+        assert_eq!(text_of(&one.join().unwrap()), "one");
+        assert_eq!(text_of(&two.join().unwrap()), "two");
+    });
+}
+
+/// A disk where the worktree `/trees/gone` is no more.
+struct WithoutGone;
+
+impl ProjectDirs for WithoutGone {
+    fn check_dir(&self, root: &SpaceId, _relative: &str) -> Result<(), DirRefusal> {
+        if root.0 == "/trees/gone" {
+            return Err(DirRefusal::Missing);
+        }
+        Ok(())
+    }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_worktree_that_is_gone_runs_nothing() {
+    let rig = rig_built(
+        entries(),
+        |_| Arc::new(WithoutGone),
+        None,
+        SourceLimits::default(),
+    );
+    let answer = rig.broker.run(call_in("/trees/gone", "plain"));
+    let message = "plain: the worktree's folder can't be used, so the command didn't run";
+    assert_summary(&answer, CliErrorCode::SourceFailed, message, "failed");
+    assert_eq!(rig.runner.starts(), 0);
+}
+
+/// A disk where the branch `now` is checked out everywhere.
+struct OnBranch(Mutex<&'static str>);
+
+impl OnBranch {
+    fn rig(branch: &'static str) -> (Arc<OnBranch>, Rig) {
+        let disk = Arc::new(OnBranch(Mutex::new(branch)));
+        let dirs = disk.clone();
+        let rig = rig_built(entries(), |_| dirs, None, SourceLimits::default());
+        (disk, rig)
+    }
+
+    fn switch(&self, branch: &'static str) {
+        *self.0.lock().unwrap() = branch;
+    }
+}
+
+impl ProjectDirs for OnBranch {
+    fn check_dir(&self, _root: &SpaceId, _relative: &str) -> Result<(), DirRefusal> {
+        Ok(())
+    }
+
+    fn is_checked_out(&self, checkout: &Checkout) -> bool {
+        *self.0.lock().unwrap() == checkout.branch
+    }
+}
+
+const MOVED: &str =
+    "plain: another branch is checked out there now, or the worktree was moved or replaced";
+
+#[test]
+fn a_switch_during_a_lookup_drops_its_answer_and_the_new_branch_asks_again() {
+    let (disk, rig) = OnBranch::rig("old");
+    let on = |branch: &str| call_on("/trees/one", branch, "plain");
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let old = scope.spawn(|| rig.broker.run(on("old")));
+        assert!(rig.runner.wait_for_starts(1));
+        disk.switch("new");
+        // It doesn't join the one under way.
+        let new = scope.spawn(|| rig.broker.run(on("new")));
+        assert!(rig.runner.wait_for_starts(2));
+        rig.runner.finish(0, ok("whose?"));
+        rig.runner.finish(1, ok("new"));
+        assert_summary(
+            &old.join().unwrap(),
+            CliErrorCode::SourceFailed,
+            MOVED,
+            "failed",
+        );
+        assert_eq!(text_of(&new.join().unwrap()), "new");
+    });
+    // What is known of the new branch isn't told of the old one, which runs nothing.
+    let answer = rig.broker.run(on("old"));
+    assert_summary(&answer, CliErrorCode::SourceFailed, MOVED, "failed");
+    assert_eq!(rig.runner.starts(), 2);
+    // Back on it, the dropped answer is no failure to wait for.
+    disk.switch("old");
+    assert_eq!(text_of(&run_one(&rig, on("old"), ok("old"))), "old");
+}
+
+#[test]
+fn a_switch_while_it_waits_for_a_permit_starts_nothing() {
+    let (disk, rig) = OnBranch::rig("old");
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let held = hold_eight(&rig, scope, 10);
+        let waiter = scope.spawn(|| rig.broker.run(call_on("/trees/one", "old", "plain")));
+        assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
+        disk.switch("new");
+        for i in 0..SOURCE_PERMITS {
+            rig.runner.finish(i, ok("x"));
+        }
+        for handle in held {
+            handle.join().unwrap();
+        }
+        assert_summary(
+            &waiter.join().unwrap(),
+            CliErrorCode::SourceFailed,
+            MOVED,
+            "failed",
+        );
+    });
+    assert_eq!(rig.runner.starts(), SOURCE_PERMITS);
+    // The permit it took is free again.
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let first = rig.runner.starts();
+        let held = hold_eight(&rig, scope, 20);
+        assert!(rig.runner.wait_for_starts(first + SOURCE_PERMITS));
+        for i in 0..SOURCE_PERMITS {
+            rig.runner.finish(first + i, ok("x"));
+        }
+        for handle in held {
+            handle.join().unwrap();
+        }
+    });
+}
+
 #[test]
 fn a_success_resets_the_backoff() {
     let rig = rig();
@@ -1272,6 +1467,10 @@ impl ProjectDirs for SlowDirs {
         self.clock.advance(self.ms);
         Ok(())
     }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
+    }
 }
 
 #[test]
@@ -1408,6 +1607,10 @@ impl ProjectDirs for GateDirs {
             .unwrap()
             .recv_timeout(Duration::from_secs(10));
         Ok(())
+    }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
     }
 }
 

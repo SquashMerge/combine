@@ -29,7 +29,7 @@ use crate::core::{
     classify_trigger_topic, on_answer, select_recent, OnAnswer, TriggerClass, PANEL_ERROR_TEXT_MAX,
     POINTER_MAX_BYTES, TOPIC_MAX_BYTES,
 };
-use crate::model::{cut_json, json_len, EventCursor, SpaceId};
+use crate::model::{cut_json, json_len, Checkout, EventCursor, SpaceId};
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEmission,
     LoaderEmitError, LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest,
@@ -940,6 +940,7 @@ struct HostRecord {
 struct SourceHost {
     sources: Arc<dyn CliSources>,
     space: Option<SpaceId>,
+    checkout: Option<Arc<Checkout>>,
     /// The labels the run may call; `None` filters nothing.
     allowed: Option<Arc<BTreeSet<String>>>,
     mcp: Option<McpHostSources>,
@@ -1036,6 +1037,7 @@ impl SourceHost {
         } else {
             self.sources.run(CliCall {
                 space: self.space.clone(),
+                checkout: self.checkout.clone(),
                 label,
                 args: (!args.is_empty()).then_some(args),
                 budget_ms: left_ms.saturating_sub(RUN_MARGIN_MS),
@@ -1578,6 +1580,7 @@ impl IsolateState {
         let host = SourceHost {
             sources: Arc::clone(sources),
             space,
+            checkout: request.checkout.clone(),
             allowed: request
                 .allowed_cli
                 .as_ref()
@@ -1782,6 +1785,7 @@ mod tests {
 
     fn request(source: &str) -> LoaderRequest {
         LoaderRequest {
+            checkout: None,
             page: None,
             source: source.to_owned(),
             params: "{}".to_owned(),
@@ -1930,6 +1934,7 @@ mod tests {
                 }
             });
             let request = LoaderRequest {
+                checkout: None,
                 record_schema: order.record_schema(),
                 page: order.page.clone(),
                 ..request(source)
@@ -2314,6 +2319,7 @@ mod tests {
                 LoaderPreflight::BareArray
             });
             let request = LoaderRequest {
+                checkout: None,
                 record_schema: order.record_schema(),
                 ..request("export default () => [{x:1}]")
             };
@@ -2337,6 +2343,7 @@ mod tests {
             let mut state = IsolateState::new(low());
             let (_, order) = dispatch(OWN, "{}", "");
             let request = LoaderRequest {
+                checkout: None,
                 record_schema: order.record_schema(),
                 ..request(GOOD)
             };
@@ -2860,6 +2867,7 @@ export default async function load(ctx) { return value; }"#,
         ];
         for selection in selections {
             let request = LoaderRequest {
+                checkout: None,
                 page: None,
                 selection: selection.clone(),
                 mcp_access: McpAccess::Denied,
@@ -2950,6 +2958,7 @@ export default async function load(ctx) { return value; }"#,
     ) -> LoaderOutput {
         let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
         let request = LoaderRequest {
+            checkout: None,
             page: None,
             record_schema,
             mcp_access: McpAccess::Denied,
@@ -3074,6 +3083,7 @@ export default async function load(ctx) { return value; }"#,
         let mut state = IsolateState::new(low());
         let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
         let request = LoaderRequest {
+            checkout: None,
             page: None,
             record_schema: Some(kind_schema()),
             mcp_access: McpAccess::Denied,
@@ -3271,6 +3281,7 @@ export default async function load(ctx) { return value; }"#,
             },
         ] {
             let request = LoaderRequest {
+                checkout: None,
                 page: None,
                 record_schema: Some(schema),
                 mcp_access: McpAccess::Denied,

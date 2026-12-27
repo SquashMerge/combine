@@ -650,6 +650,7 @@ fn a_call_held_to_one_definition_runs_no_other() {
         wall: Arc::new(SystemWallClock),
     });
     let call = CliCall {
+        checkout: None,
         space: Some(SpaceId(gh.dir.path().display().to_string())),
         label: "github-file".to_owned(),
         args: Some(

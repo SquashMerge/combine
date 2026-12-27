@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::sources::StreamCliRunner;
 use combined::core::{line_text, sample_lines_json};
-use combined::model::SpaceId;
+use combined::model::{Checkout, SpaceId};
 use combined::ports::{
     DirRefusal, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner,
     StreamSink, STREAM_LINE_READ_MAX_BYTES,
@@ -412,6 +412,10 @@ impl ProjectDirs for GateDirs {
         let _ = self.entered.lock().unwrap().send(());
         let _ = self.release.lock().unwrap().recv_timeout(BOUND);
         Ok(())
+    }
+
+    fn is_checked_out(&self, _checkout: &Checkout) -> bool {
+        true
     }
 }
 

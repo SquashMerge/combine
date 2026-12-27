@@ -1155,8 +1155,10 @@ mod tests {
             }),
             DaemonMessage::ChangesReviews(Box::new(combine_protocol::ChangesReviews {
                 space: "/background".into(),
+                branch: None,
                 view: None,
                 error: None,
+                worktrees: Vec::new(),
             })),
         ];
         for message in &messages {

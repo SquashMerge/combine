@@ -927,6 +927,7 @@ mod v2_startup {
                 .unwrap();
             let engine = timeout(WAIT, engine).await.unwrap().unwrap();
             let run = engine.run(LoaderRequest {
+                checkout: None,
                 source: "export default () => [];".into(),
                 params: "{}".into(),
                 selection: None,

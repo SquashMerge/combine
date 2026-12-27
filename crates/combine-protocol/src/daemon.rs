@@ -959,14 +959,36 @@ impl DetailRowSelected {
     }
 }
 
-/// What fills Reviews beside the Local changes panels of the watched space, sent after each watch
-/// that has one and on each change. Without a `view` or an `error` there is none.
+/// What fills Reviews beside the Local changes panels of the watched space, sent whole after each
+/// watch that has any and on each change. Without a `view` or an `error` the space's own folder has
+/// none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangesReviews {
     pub space: String,
+    /// The branch `view` and its result are of; `None` without one (version 27).
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub branch: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub view: Option<crate::panels::DetailModalView>,
-    /// `git.reviews` names nothing that could be run.
+    /// `git.reviews` names nothing that could be run, or the folder's changes can't be read.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub error: Option<crate::panels::PanelError>,
+    /// Those of the other worktrees that watched panels show, by path (version 27).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<WorktreeReviews>,
+}
+
+/// What fills Reviews beside the panels that show the worktree at `worktree`, as the entries of
+/// `panels` name it. Exactly one of `view` and `error` is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeReviews {
+    pub worktree: String,
+    /// The branch `view` and its result are of; `None` without one.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub branch: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub view: Option<crate::panels::DetailModalView>,
+    /// `git.reviews` names nothing that could be run, or the worktree can't have a view now.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub error: Option<crate::panels::PanelError>,
 }

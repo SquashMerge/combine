@@ -12,7 +12,7 @@ use super::process::{End, Limit};
 use super::program::{os, Private};
 use super::{failed, halted, index, GitLocalChanges, Repository};
 use crate::model::{
-    BaseName, ChangesCount, ChangesError, ChangesTarget, Worktree, Worktrees,
+    BaseName, ChangesCount, ChangesError, ChangesTarget, LetIn, Worktree, Worktrees,
     WORKTREE_PATH_MAX_BYTES,
 };
 
@@ -118,7 +118,7 @@ fn millis(about: &fs::Metadata) -> Option<u64> {
 /// Another worktree as it was let in: its folder, its `.git`, the folder that leads to and the
 /// space's folder in it, each by device and inode. Git finds them again by their paths at every
 /// command.
-pub(super) struct Admitted(Vec<(PathBuf, (u64, u64))>);
+pub(super) struct Admitted(pub(super) Vec<(PathBuf, (u64, u64))>);
 
 /// A repository, whether it is a partial clone, and the other worktree that was
 /// entered, by git's path.
@@ -133,6 +133,15 @@ impl Admitted {
     fn note(paths: [&Path; 4]) -> Option<Admitted> {
         let noted = paths.map(|path| Some((path.to_path_buf(), identity(path)?)));
         Some(Admitted(noted.into_iter().collect::<Option<_>>()?))
+    }
+
+    /// For commands that run there later; the last of them is the space's folder.
+    pub(super) fn let_in(&self) -> Option<LetIn> {
+        let (folder, _) = self.0.last()?;
+        Some(LetIn {
+            path: folder.to_str()?.to_owned(),
+            seen: self.0.clone(),
+        })
     }
 
     /// Whether the paths still lead where they did, asked once git has ended: what it wrote is

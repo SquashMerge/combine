@@ -75,8 +75,8 @@ pub use daemon::{
     SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
     SelectionSetOutcome, SettingSaved, Snippet, SnippetFrom, SnippetResult, Spawned, Started,
     SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome, Worktree,
-    WorktreeChosen, WorktreeChosenResult, WorktreeCount, WorktreeCountResult, Worktrees,
-    WorktreesResult,
+    WorktreeChosen, WorktreeChosenResult, WorktreeCount, WorktreeCountResult, WorktreeReviews,
+    Worktrees, WorktreesResult,
 };
 pub use daemon::{
     ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome,
@@ -107,6 +107,7 @@ pub use pages::{
 };
 pub use panels::{
     detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX, REVIEWS_HANDLE,
+    REVIEWS_HANDLE_PREFIX,
 };
 pub use panels::{
     ClosedPanel, CreatedBy, FollowedFile, PanelError, PanelKind, PanelLifetime, PanelRefresh,

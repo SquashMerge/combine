@@ -1363,6 +1363,8 @@ impl DetailTarget {
                 gate: EventGate::default(),
                 emit_bucket: None,
                 worktrees: Vec::new(),
+                failed_in: None,
+                checkout: None,
                 projection: ProjectionState::default(),
             },
         }

@@ -40,7 +40,9 @@ const listed = (...plugins: PluginEntry[]): SpacePlugins => ({ space: SPACE, plu
 
 const view = (resultId: string | null, over: Partial<NonNullable<ChangesReviews['view']>> = {}, errors = 0): ChangesReviews => ({
   space: SPACE,
+  branch: 'topic',
   error: null,
+  worktrees: [],
   view: {
     panel: HANDLE, title: 'Reviews', state: 'validated', error: null,
     plugin: {
@@ -62,8 +64,8 @@ const on = (id: string, text: string, resolved = false) => {
 const theirs = (path: string, ...items: ReturnType<typeof on>[]) =>
   reviewed({ path, status: 'Modified', additions: 0, deletions: 0, patch: '' }, items) as unknown as JsonObject;
 
-const reviewsContent = (resultId: string, records: JsonObject[]): PanelResultContent => ({
-  space: SPACE, panel: HANDLE, resultId: resultId as DecimalU64, descriptorHash: 'h', kindHash: KIND_HASH,
+const reviewsContent = (panel: string, resultId: string, records: JsonObject[]): PanelResultContent => ({
+  space: SPACE, panel, resultId: resultId as DecimalU64, descriptorHash: 'h', kindHash: KIND_HASH,
   descriptor: parseDescriptor({ record_type: 'combine/diff@1' })!,
   result: parseResult({ records })!, appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
 });
@@ -80,7 +82,10 @@ interface Shown {
   announced: ChangesReviews | null;
   plugins: SpacePlugins | null;
   connected: boolean;
-  branch: string;
+  branch: string | null;
+  /** The worktree chosen for the panel, and the one its result is of. */
+  worktree: string | undefined;
+  readIn: string | undefined;
   prefix: string;
   localId: string;
   /** `git.base`, and the base the result names. */
@@ -95,7 +100,7 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
   const approve = vi.fn();
   let shown: Shown = {
     chosen: TYPE, announced: null, plugins: listed(entry('github', 'Branch reviews')), connected: true,
-    branch: 'topic', prefix: '', localId: '10', base: undefined, compared: 'origin/main', ...over,
+    branch: 'topic', worktree: undefined, readIn: undefined, prefix: '', localId: '10', base: undefined, compared: 'origin/main', ...over,
   };
   let summary = changesSummary(changesAnnouncement('10'));
   const pageAttempts = {
@@ -105,7 +110,9 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
   const element = () => {
     summary = changesSummary(changesAnnouncement(shown.localId, {
       branch: shown.branch, base: shown.compared, ...(shown.prefix === '' ? {} : { prefix: shown.prefix }),
+      ...(shown.readIn === undefined ? {} : { worktree: shown.readIn }),
     }));
+    if (shown.worktree !== undefined) summary = { ...summary, plugin: { ...summary.plugin!, worktree: shown.worktree } };
     const props: DataPanelProps = {
       hostId: HOST, space: SPACE, panelId: CHANGES_PANEL, focused: false, session: 1, nativeSession: '7' as DecimalU64,
       port, pageAttempts, connected: shown.connected, settings: shown.connected ? settings(shown.chosen, shown.base) : null, storedView: null,
@@ -116,7 +123,7 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
     return <DataPanel {...props} />;
   };
   const rendered = render(element());
-  const sends = () => port.resultSends.filter(({ panel }) => panel === HANDLE);
+  const sends = () => port.resultSends.filter(({ panel }) => panel.startsWith('@reviews/'));
   const harness = {
     port,
     opened,
@@ -142,7 +149,7 @@ function mount(over: Partial<Shown> = {}, truncated = false) {
       const send = sends().at(-1)!;
       await act(async () => {
         port.kindSends.filter(({ hash }) => hash === KIND_HASH).at(-1)!.resolve(branchKind as unknown as JsonObject);
-        send.resolve(reviewsContent(send.resultId, records));
+        send.resolve(reviewsContent(send.panel, send.resultId, records));
       });
       settle(layout);
     },
@@ -268,7 +275,7 @@ describe('the bar says how the view is, and none of it touches the diff', () => 
     const panel = mount();
     await panel.local();
     expect(button('Reviews: reading…')).toBeTruthy();
-    panel.show({ announced: { space: SPACE, view: null, error: { code: 'x', message: 'names no panel type', line: null, column: null, snippet: null } } });
+    panel.show({ announced: { space: SPACE, branch: null, view: null, worktrees: [], error: { code: 'x', message: 'names no panel type', line: null, column: null, snippet: null } } });
     expect(button('Couldn\'t load reviews').title).toBe('names no panel type');
     panel.show({ announced: view(null, { state: 'failed', error: { code: 'x', message: 'gh is signed out', line: null, column: null, snippet: null } }) });
     expect(button('Couldn\'t load reviews').title).toBe('gh is signed out');
@@ -312,8 +319,130 @@ describe('the bar says how the view is, and none of it touches the diff', () => 
     cleanup();
     vi.restoreAllMocks();
     await drawn([]);
-    expect(button('Reviews: none open')).toBeTruthy();
+    expect(button('Reviews: no pull request or comments').title)
+      .toBe('There is no open pull request for topic, or nobody has commented on its files.');
     expect(bar().queryByRole('button', { name: /Pull request/ })).toBeNull();
+  });
+});
+
+describe('a panel that shows another worktree', () => {
+  const OTHER = '/trees/fix-login';
+  const OTHER_HANDLE = '@reviews/0123456789abcdef';
+  const problem = (message: string) => ({ code: 'plugin_unavailable', message, line: null, column: null, snippet: null });
+  /** What the host says of the space's folder, and of `OTHER` on `branch`. */
+  const beside = (own: ChangesReviews, theirs: ChangesReviews | null, branch = 'fix'): ChangesReviews => ({
+    ...own,
+    worktrees: theirs === null ? [] : [{
+      worktree: OTHER, branch, error: theirs.error, view: theirs.view === null ? null : { ...theirs.view, panel: OTHER_HANDLE },
+    }],
+  });
+  const there = { worktree: OTHER, readIn: OTHER, branch: 'fix' };
+
+  it('has the threads of that worktree\'s view, not the folder\'s', async () => {
+    const panel = await drawn(undefined, { ...there, announced: beside(view('20'), view('30')) });
+    expect(panel.sends().map(({ panel: handle, resultId }) => [handle, resultId])).toEqual([[OTHER_HANDLE, '30']]);
+    expect(card()).toBeTruthy();
+    expect(button('Reviews: 1 open')).toBeTruthy();
+  });
+
+  it('waits for a view of its own while the host has only the folder\'s', async () => {
+    const panel = mount({ ...there, announced: view('20') });
+    await panel.local();
+    expect(button('Reviews: reading…')).toBeTruthy();
+    expect(panel.sends()).toEqual([]);
+  });
+
+  it('draws none of the folder\'s threads while it is switched to, and none of its own once it is back', async () => {
+    const panel = await drawn();
+    // Chosen, and the folder's changes are still drawn.
+    panel.show({ worktree: OTHER });
+    expect(card()).toBeNull();
+    // The worktree's threads come before its changes.
+    panel.show({ announced: beside(view('20'), view('30')) });
+    await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+    panel.show({ readIn: OTHER, branch: 'fix', localId: '11' });
+    const send = await waitFor(() => {
+      const found = panel.port.resultSends.find(({ resultId }) => resultId === '11');
+      expect(found).toBeDefined();
+      return found!;
+    });
+    await act(async () => send.resolve(changesPage(SPACE, send.resultId, [file(1, 20)])));
+    await act(async () => panel.port.kindSends.filter(({ hash }) => hash !== KIND_HASH).at(-1)!.resolve(DIFF_KIND));
+    await waitFor(() => expect(card()).toBeTruthy());
+    panel.show({ worktree: undefined });
+    expect(card()).toBeNull();
+  });
+
+  it('drops an answer that comes after the switch', async () => {
+    const panel = mount({ announced: beside(view('20'), view('30')) });
+    await panel.local();
+    const late = panel.sends()[0]!;
+    panel.show({ worktree: OTHER });
+    await act(async () => {
+      panel.port.kindSends.filter(({ hash }) => hash === KIND_HASH).forEach((send) => send.resolve(branchKind as unknown as JsonObject));
+      late.resolve(reviewsContent(HANDLE, '20', [theirs('src/file-1.ts', on('a', 'line 9'))]));
+    });
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+  });
+
+  it('approves the view it has', async () => {
+    const panel = mount({ ...there, announced: beside(view('20'), view(null, { state: 'untrusted' })) });
+    await panel.local();
+    fireEvent.click(button('Review and approve'));
+    expect(panel.approve).toHaveBeenCalledWith(OTHER_HANDLE);
+  });
+
+  it.each([undefined, OTHER])('says that no branch is checked out in %s', async (worktree) => {
+    const panel = mount({ worktree, readIn: worktree, branch: null });
+    await panel.local();
+    expect(button('Reviews: no branch checked out').title)
+      .toBe('A commit is checked out here, not a branch, so there is no pull request to show the reviews of.');
+  });
+
+  it('says that its branch has no pull request or comments', async () => {
+    await drawn([], { ...there, announced: beside(view('20'), view('30')) });
+    expect(button('Reviews: no pull request or comments').title)
+      .toBe('There is no open pull request for fix, or nobody has commented on its files.');
+  });
+
+  it.each(['This worktree is gone, so there are no reviews to show.', 'Reviews are shown for 4 other worktrees'])(
+    'says why it has none: %s', async (message) => {
+      const panel = await drawn(undefined, { ...there, announced: beside(view('20'), view('30')) });
+      panel.show({ announced: { ...view('20'), worktrees: [{ worktree: OTHER, branch: null, view: null, error: problem(message) }] } });
+      expect(card()).toBeNull();
+      expect(button('Couldn\'t load reviews').title).toBe(message);
+    });
+
+  it('draws nothing of a branch that another panel of the worktree read first', async () => {
+    // Two panels of one worktree, which only the newer read of saw the switch from `fix` to `next`.
+    const slow = await drawn(undefined, { ...there, announced: beside(view('20'), view('30')) });
+    expect(card()).toBeTruthy();
+    slow.show({ announced: beside(view('20'), view('31'), 'next') });
+    await slow.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    expect(card()).toBeNull();
+    expect(button('Reviews: reading…')).toBeTruthy();
+  });
+
+  it('draws the reviews of the branch it read before another panel of the worktree', async () => {
+    const quick = mount({ ...there, branch: 'next', announced: beside(view('20'), view('31'), 'next') });
+    await quick.local();
+    await quick.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
+    expect(card()).toBeTruthy();
+  });
+
+  it('keeps its threads while the host is away', async () => {
+    const panel = await drawn(undefined, { ...there, announced: beside(view('20'), view('30')) });
+    panel.show({ connected: false, announced: null });
+    expect(card()).toBeTruthy();
+    panel.show({ connected: true, announced: view('20') });
+    expect(card()).toBeTruthy();
+    panel.show({ announced: beside(view('20'), view(null)) });
+    panel.show({ announced: beside(view('20'), view('31')) });
+    await panel.theirs([]);
+    expect(card()).toBeNull();
   });
 });
 
@@ -363,7 +492,7 @@ describe('the threads follow the view', () => {
   it.each([
     ['a result with an error', view('21', {}, 1)],
     ['a view that failed', view('20', { state: 'failed', error: { code: 'x', message: 'no', line: null, column: null, snippet: null } })],
-    ['a setting that names nothing', { space: SPACE, view: null, error: { code: 'x', message: 'no', line: null, column: null, snippet: null } }],
+    ['a setting that names nothing', { space: SPACE, branch: null, view: null, worktrees: [], error: { code: 'x', message: 'no', line: null, column: null, snippet: null } }],
   ] as [string, ChangesReviews][])('%s takes them too', async (_, announced) => {
     const panel = await drawn();
     panel.show({ announced });
@@ -395,7 +524,7 @@ describe('the threads follow the view', () => {
     expect(button('Reviews: reading…')).toBeTruthy();
     // The new branch's view reads the same: it is drawn all the same.
     panel.show({ announced: view(null) });
-    panel.show({ announced: view('40') });
+    panel.show({ announced: { ...view('40'), branch: 'next' } });
     await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
     expect(card()).toBeTruthy();
   });
@@ -404,7 +533,7 @@ describe('the threads follow the view', () => {
     const panel = await drawn();
     panel.show({ branch: 'next', localId: '11' });
     panel.show({ announced: view(null) });
-    panel.show({ announced: view('40') });
+    panel.show({ announced: { ...view('40'), branch: 'next' } });
     await panel.theirs([theirs('src/file-1.ts', on('a', 'line 9'))]);
     // The old branch's changes are still the ones drawn.
     expect(card()).toBeNull();
