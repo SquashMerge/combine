@@ -1415,6 +1415,7 @@ enum Wake {
     Housekeeping,
     WatchRetry,
     ThreadStored(ThreadKey),
+    AnswerStored(Option<(ThreadKey, u64)>),
     /// A step of looking at a terminal whose messages are held for its menu or draft.
     Looked(TermId, Look),
     AppStream(StreamNote),
@@ -2049,6 +2050,7 @@ pub async fn serve_watched(
     let mut watch_retry =
         tokio::time::interval_at(Instant::now() + options.watch_retry, options.watch_retry);
     watch_retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let tracker = KeptTracker::load(tracker, wall_clock.now_unix_ms(), driver.core_mut());
     let mut server = Server {
         driver,
         management: ManagementLane::new(host_directories),
@@ -2095,7 +2097,7 @@ pub async fn serve_watched(
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
         threads: Threads::load(threads),
-        tracker: KeptTracker::load(tracker, wall_clock.now_unix_ms()),
+        tracker,
         questions: KeptQuestions::default(),
         image_puts: FuturesUnordered::new(),
         image_pastes_open: 0,
@@ -3549,6 +3551,7 @@ impl Server {
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(key) = self.threads.recoveries.next(), if !self.threads.recoveries.is_empty() => Wake::ThreadStored(key),
+                Some(answer) = self.threads.answers.next(), if !self.threads.answers.is_empty() => Wake::AnswerStored(answer),
                 Some((terminal, look)) = self.threads.looks.next(), if !self.threads.looks.is_empty() => Wake::Looked(terminal, look),
                 Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
@@ -3662,6 +3665,8 @@ impl Server {
                 }
                 Wake::Delivered(ticket, result) => self.delivered(ticket, result),
                 Wake::ThreadStored(key) => self.thread_recovered(&key),
+                Wake::AnswerStored(Some((key, request))) => self.answer_stored(&key, request),
+                Wake::AnswerStored(None) => {}
                 Wake::Looked(terminal, look) => self.looked(terminal, look),
                 Wake::SubscribeChecked(done) => self.subscribe_checked(done),
                 Wake::ImagePut(done) => self.image_put_done(done),
@@ -4108,6 +4113,7 @@ impl Server {
                         self.panel_thread_action(conn, action)
                     }
                     ClientMessage::ActOnItem(act) => self.act_on_item(conn, act),
+                    ClientMessage::AnswerQuestion(answer) => self.answer_question(conn, answer),
                     ClientMessage::PageVersion(ask) => self.page_version(conn, ask),
                     ClientMessage::ReadPageFile(ask) => self.read_page_file(conn, ask),
                     ClientMessage::ApprovePage(ask) => self.approve_page(conn, ask),

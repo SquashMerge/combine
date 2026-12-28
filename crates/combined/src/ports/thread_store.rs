@@ -16,8 +16,9 @@ pub trait ThreadStore: Send + Sync {
     /// Whether the writes asked for this panel before have reached the disk, once they have
     /// been tried.
     fn stored(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, bool>;
-    /// Resolves once no write of this panel is waiting to be tried again.
-    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, ()>;
+    /// Resolves once no write of this panel is waiting to be tried again, or to
+    /// `false` when the store writes no more.
+    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, bool>;
 }
 
 /// Keeps nothing.
@@ -36,7 +37,7 @@ impl ThreadStore for NoThreadStore {
         future::ready(true).boxed()
     }
 
-    fn recovered(&self, _space: &SpaceId, _panel: &str) -> BoxFuture<'static, ()> {
-        future::ready(()).boxed()
+    fn recovered(&self, _space: &SpaceId, _panel: &str) -> BoxFuture<'static, bool> {
+        future::ready(true).boxed()
     }
 }

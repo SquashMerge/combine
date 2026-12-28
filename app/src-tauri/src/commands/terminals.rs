@@ -191,6 +191,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::Tracker(_)
             | DaemonMessage::Questions(_)
             | DaemonMessage::ItemSet(_)
+            | DaemonMessage::QuestionAnswered(_)
             | DaemonMessage::ImagePasted(_)
             | DaemonMessage::SubscriptionEnded(_)
             | DaemonMessage::McpOpened(_)

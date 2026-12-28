@@ -14,7 +14,7 @@ use combine_protocol::{
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::text::{display_text, is_blank, whole_text};
+use super::text::{display_text, is_blank, lines_text, whole_text};
 use super::threads::{program, IpcPanelThread};
 
 /// A `u64` that serializes as its canonical decimal string.
@@ -150,15 +150,19 @@ pub struct HostView {
 }
 
 /// A request of a panel's thread that an agent answered with a question. `space` and `panel` cross
-/// unchanged; the title and the text are made safe to show on one line.
+/// unchanged; the title is made safe to show on one line, and the text with its lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionView {
     pub space: String,
     pub panel: String,
     pub request: DecimalU64,
+    /// Which of the request's questions it is: an answer names both.
+    pub asking: u64,
     pub title: Option<String>,
     pub text: String,
+    /// The host had no room for all of `text`.
+    pub cut: bool,
     pub asked_ms: u64,
     pub agent: Option<ItemOwnerView>,
     pub closed: bool,
@@ -170,8 +174,10 @@ impl From<Question> for QuestionView {
             space: question.space,
             panel: question.panel,
             request: DecimalU64(question.request),
+            asking: question.asking,
             title: panel_title(question.title),
-            text: whole_text(&question.text),
+            text: lines_text(&question.text),
+            cut: question.cut,
             asked_ms: question.asked_ms,
             agent: question.agent.map(Into::into),
             closed: question.closed,
@@ -194,11 +200,17 @@ pub struct TrackerItemView {
     pub written_ms: u64,
     pub checked_ms: u64,
     pub status_ms: u64,
+    /// Which time it waited for the user last: an answer names it.
+    pub wait: Option<DecimalU64>,
     pub done_by: Option<ItemDoneBy>,
     /// Until when the user has put it off, also once that time has passed.
     pub postponed_until_ms: Option<u64>,
     /// The user's Start of the item, while it has one.
     pub start: Option<IpcPanelThread>,
+    /// The user's answer to it, while it has one.
+    pub answer: Option<IpcPanelThread>,
+    /// The `wait` that `answer` is for.
+    pub answer_to: Option<DecimalU64>,
 }
 
 /// The agent that registered an item. `app` is trimmed, and empty when it named none.
@@ -250,9 +262,12 @@ impl From<TrackerItem> for TrackerItemView {
             written_ms: item.written_ms,
             checked_ms: item.checked_ms,
             status_ms: item.status_ms,
+            wait: item.wait.map(DecimalU64),
             done_by: item.done_by,
             postponed_until_ms: item.postponed_until_ms,
             start: item.start.map(Into::into),
+            answer: item.answer.map(Into::into),
+            answer_to: item.answer_to.map(DecimalU64),
         }
     }
 }
@@ -628,9 +643,12 @@ mod tests {
             written_ms: 1_700_000_000_000,
             checked_ms: 1_700_000_000_000,
             status_ms: 1_700_000_000_000,
+            wait: (status == ItemStatus::WaitingOnOperator).then_some(MIDDLE + 2),
             done_by: None,
             postponed_until_ms: None,
             start: None,
+            answer: None,
+            answer_to: None,
         };
         let start = PanelThread {
             agent: Some(ThreadAgent {
@@ -698,8 +716,10 @@ mod tests {
             space: "/Users/example/src/trellis".to_string(),
             panel: "plan".to_string(),
             request,
+            asking: 1,
             title: title.map(str::to_string),
             text: "Retry three or five times?".to_string(),
+            cut: false,
             asked_ms: 1_700_000_000_000,
             agent: Some(ItemOwner {
                 terminal: TermId("hc:t8".to_string()),
@@ -720,13 +740,17 @@ mod tests {
                 space: "/a".to_string(),
                 panel: "plan".to_string(),
                 request: 1,
+                asking: 1,
                 title: Some(blank.to_string()),
-                text: "Which?".to_string(),
+                text: "Which?\n\n- one\n- \u{202E}two".to_string(),
+                cut: true,
                 asked_ms: 1,
                 agent: None,
                 closed: false,
             });
             assert_eq!(shown.title, None, "{blank:?}");
+            assert_eq!(shown.text, "Which?\n\n- one\n-  two");
+            assert!(shown.cut);
             let link = |title: Option<&str>| ItemLink::Panel {
                 id: "plan".to_string(),
                 title: title.map(str::to_string),
@@ -756,9 +780,12 @@ mod tests {
             written_ms: 1,
             checked_ms: 1,
             status_ms: 1,
+            wait: None,
             done_by: None,
             postponed_until_ms: None,
             start: None,
+            answer: None,
+            answer_to: None,
         });
         assert_eq!(shown.title, format!("{long} end"));
         assert_eq!(shown.owner.expect("an owner").app, "codex");

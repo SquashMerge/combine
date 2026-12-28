@@ -201,8 +201,8 @@ pub use plugins::{
     LockInput, PluginEventTopics, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use questions::{
-    open_questions, question_title, short_line, OpenQuestion, QUESTIONS_MAX, QUESTION_TEXT_BYTES,
-    QUESTION_TITLE_BYTES,
+    cut_text, open_questions, question_title, short_line, OpenQuestion, QUESTIONS_MAX,
+    QUESTION_CUTS, QUESTION_TITLE_BYTES,
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,
@@ -279,16 +279,16 @@ pub use threads::{
     add_draft, add_request, add_request_in, anchor_worktree, answer_question, close_request,
     comment_sent, decode_thread, edit_draft, encode_thread, finish_send, hold, is_worktree_path,
     keyed, oldest_queued, other_program, release, remove, respond, restore_thread, rewrite_draft,
-    send_drafts, sent_differs, take_prompt, take_start, taken_out, Batch, Hold, HoldFacts, Keyed,
-    Parts, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal, DRAFTS_MAX,
-    FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
+    send_drafts, sent_differs, take_answer, take_prompt, take_start, taken_out, Batch, Hold,
+    HoldFacts, Keyed, Parts, Responded, Response, ResponsePhase, SendOutcome, ThreadRefusal,
+    DRAFTS_MAX, FINISHED_REQUESTS_MAX, HELD_MAX_AGE_MS, HIDDEN_THREADS_MAX, HIDDEN_THREAD_MS,
     OPEN_REQUESTS_MAX, REQUEST_TEXT_MAX_BYTES, THREAD_AGENT_MAX_BYTES, THREAD_MAX_BYTES,
 };
 pub use tracker::{
-    decode_items, encode_items, start_text, start_thread_id, started_item, AgentItem, ItemCall,
-    ItemFields, Tracker, TrackerCall, TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS,
-    ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX, ITEM_LINK_MAX_BYTES, ITEM_TITLE_MAX_BYTES,
-    OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
+    decode_items, encode_items, start_text, user_message, AgentItem, ItemCall, ItemFields,
+    ItemThread, Tracker, TrackerCall, TrackerRefusal, ANSWER_CUTS, DONE_ITEMS_MAX,
+    DONE_ITEM_MAX_AGE_MS, ITEM_DETAIL_MAX_BYTES, ITEM_LINKS_MAX, ITEM_LINK_MAX_BYTES,
+    ITEM_TITLE_MAX_BYTES, OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
 };
 pub use trust::{
     agent_approval, creation_approval, input_hash, popup_approval, user_approval,

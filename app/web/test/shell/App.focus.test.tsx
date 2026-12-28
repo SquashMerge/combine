@@ -11,8 +11,10 @@ import { type FakeXterm, fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
+import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import {
   MemoryTerminalPort,
   type MemoryTerminalStream,
@@ -25,6 +27,7 @@ import {
 } from '../support/memoryTerminalPort';
 import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { item } from '../support/trackerItems';
 
 // Selecting a space or a terminal puts the keyboard focus in the terminal (#295), and nothing
 // automatic ever does.
@@ -89,7 +92,8 @@ async function mountApp({
   state = stored(),
   layout = followActive(ALPHA),
   withSpawn = false,
-}: { hosts?: HostsSnapshot; state?: ClientState; layout?: LayoutSnapshot; withSpawn?: boolean } = {}): Promise<Mounted> {
+  withTracker = false,
+}: { withTracker?: boolean; hosts?: HostsSnapshot; state?: ClientState; layout?: LayoutSnapshot; withSpawn?: boolean } = {}): Promise<Mounted> {
   const hostsPort = new MemoryHostsPort(hosts);
   const layoutPort = new MemoryLayoutPort();
   const terminalPort = new MemoryTerminalPort();
@@ -104,6 +108,7 @@ async function mountApp({
       newTileId={() => 't-new'}
       now={() => 9}
       {...(withSpawn ? { spawnPort: new MemorySpawnPort(INSTANCE), panelPort: new MemoryPanelPort() } : {})}
+      {...(withTracker ? { terminalActionPort: new MemoryTerminalActionPort(), openUrlPort: new MemoryOpenUrlPort() } : {})}
     />,
   );
   await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
@@ -182,6 +187,28 @@ describe('App focus on a user choice (#295)', () => {
     expect(instance.focused).toBe(true);
     // DOM focus sends `focus`: the viewer the user just chose becomes herdr-core's active one.
     expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+
+  it.each([[false], [true]])("the terminal of a space whose number was pressed takes no focus from its popup, however late (the space clicked first: %s)", async (first) => {
+    const hosts = hostsOf();
+    hosts.hosts[0]!.tracker = [item(1, { space: BETA })];
+    const { layoutPort, terminalPort, fake } = await mountApp({ hosts, withTracker: true });
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    if (first) await clickSpace('beta');
+    const number = screen.getByRole('button', { name: '1 waiting for you in beta' });
+    act(() => number.focus());
+    pointerClick(number);
+    const title = within(screen.getByRole('dialog')).getByRole('heading', { level: 2 });
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    const instance = await goLive(fake, stream, 8);
+    expect(document.activeElement).toBe(title);
+    fireEvent.keyDown(title, { key: 'Escape' });
+    await act(async () => {});
+    expect(document.activeElement).toBe(number);
+    expect([instance.focused, stream.commands('focus')]).toEqual([false, []]);
   });
 
   it('clicking the selected space focuses its live terminal at once', async () => {

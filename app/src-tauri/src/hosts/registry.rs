@@ -590,9 +590,12 @@ mod tests {
             written_ms: 1,
             checked_ms: 1,
             status_ms: 1,
+            wait: None,
             done_by: None,
             postponed_until_ms: None,
             start: None,
+            answer: None,
+            answer_to: None,
         };
         let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];
         let mut registry = HostRegistry::new(config(None), hosts);

@@ -4,20 +4,23 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_app::hosts::attachments::{StreamDelivery, StreamId, TerminalSink};
 use combine_app::hosts::config::Transport;
 use combine_app::hosts::dock::badge_count;
 use combine_app::hosts::local::{LocalSocketConnector, SocketGuardEnv};
-use combine_app::hosts::model::{ConnectionState, HostsSnapshot};
+use combine_app::hosts::model::{ConnectionState, ExpectedSession, HostsSnapshot};
+use combine_app::hosts::outbound::RequestKind;
 use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
 use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
+use combine_app::hosts::terminal_actions::TerminalActionReply;
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, HostId, LayoutSnapshot, Renderer, RequestId,
-    SendPanelRequest, WatchLayout,
+    AnswerQuestion, ClientMessage, DaemonMessage, ErrorCode, HostId, LayoutSnapshot,
+    QuestionAnswered, Renderer, RequestId, SendPanelRequest, WatchLayout,
 };
 use combined::core::{PanelCreate, ResponsePhase};
 use combined::mcp_server::RespondArgs;
@@ -28,12 +31,15 @@ use support::{write_hosts, PanelDaemon, ScratchDir};
 const HOST: &str = "00000000-0000-4000-8000-000000000503";
 const DEADLINE: Duration = Duration::from_secs(30);
 
-struct Quiet;
+struct Quiet(Mutex<Sender<TerminalActionReply>>);
 
 impl LayoutSink for Quiet {
     fn layout(&self, _: &HostId, _: Option<RequestId>, _: LayoutSnapshot) {}
     fn layout_error(&self, _: &HostId, _: RequestId, _: ErrorCode, _: String) {}
     fn layout_disconnected(&self, _: &HostId) {}
+    fn terminal_action_reply(&self, _: &HostId, reply: TerminalActionReply) {
+        let _ = self.0.lock().expect("the replies").send(reply);
+    }
 }
 impl SpawnSink for Quiet {
     fn spawn_reply(&self, _: &HostId, _: SpawnReply) {}
@@ -69,7 +75,8 @@ fn a_question_reaches_the_snapshot_and_the_dock_until_the_host_drops() {
         &client_dir,
         serde_json::json!([{ "name": "core", "socket": daemon.checked_socket() }]),
     );
-    let sink = Arc::new(Quiet);
+    let (replied, replies) = mpsc::channel();
+    let sink = Arc::new(Quiet(Mutex::new(replied)));
     let mut deps = ServiceDeps::system(sink.clone(), sink.clone(), sink.clone());
     deps.connector_for = Box::new(|host| match &host.transport {
         Transport::Local { socket } => Arc::new(LocalSocketConnector::new(
@@ -136,7 +143,7 @@ fn a_question_reaches_the_snapshot_and_the_dock_until_the_host_drops() {
         panel: "plan".to_string(),
         requests: vec![request],
         phase: ResponsePhase::NeedsReply,
-        text: Some("Which?".to_string()),
+        text: Some("Which?\n\n- one\n- two".to_string()),
         by: Some(term.clone()),
     };
     wait("the answer to be taken", || {
@@ -154,9 +161,45 @@ fn a_question_reaches_the_snapshot_and_the_dock_until_the_host_drops() {
     );
     assert_eq!(
         (question.title.as_deref(), question.text.as_str()),
-        (Some("Plan"), "Which?")
+        (Some("Plan"), "Which?\n\n- one\n- two")
     );
     assert_eq!(badge_count(&snapshot).count(0), 1);
+
+    // Answered from the snapshot alone, it goes; asked again it is back.
+    let host = &snapshot.hosts[0];
+    let expected = ExpectedSession {
+        connection_number: host.connection_number,
+        instance: host.backend.clone().expect("a backend").instance,
+    };
+    let answer = |id| {
+        ClientMessage::AnswerQuestion(AnswerQuestion {
+            request: id,
+            space: question.space.clone(),
+            panel: question.panel.clone(),
+            question: question.request.0,
+            asking: question.asking,
+            terminal: question.agent.as_ref().expect("an agent").terminal.clone(),
+            text: "One".to_string(),
+        })
+    };
+    let host_id = HostId(HOST.to_string());
+    let kind = RequestKind::TerminalAction;
+    let sent = service.send_in_session(&host_id, &expected, kind, answer);
+    let sent = sent.expect("sent");
+    let done = TerminalActionReply::QuestionAnswered(QuestionAnswered { request: sent });
+    assert_eq!(replies.recv_timeout(DEADLINE), Ok(done));
+    wait("the question to go", || {
+        service.snapshot().hosts[0].questions_total == 0
+    });
+    wait("the answer to be typed", || {
+        daemon.control.prompts().len() == 2
+    });
+    wait("the next answer to be taken", || {
+        daemon.panels().respond(&space, asks.clone()).is_ok()
+    });
+    wait("the next question", || {
+        service.snapshot().hosts[0].questions_total == 1
+    });
 
     // A dropped host keeps what it said, and counts for nothing.
     daemon.stop();

@@ -294,7 +294,7 @@ describe('SpaceRail', () => {
       expect(waiting.querySelector('svg')?.getAttribute('data-glyph')).toBe('flag');
       expect(view.container.querySelectorAll('.space-waiting')).toHaveLength(1);
       fireEvent.click(waiting);
-      expect(shown).toHaveBeenCalledWith({ hostId: HOST_A, path: '/src/alpha' });
+      expect(shown).toHaveBeenCalledWith({ hostId: HOST_A, path: '/src/alpha' }, waiting);
       expect(chosen).not.toHaveBeenCalled();
     });
 

@@ -23,6 +23,17 @@ export interface ItemCall {
   expected: ActionSession;
 }
 
+export interface QuestionCall {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  question: DecimalU64;
+  asking: number;
+  terminal: TermId;
+  text: string;
+  expected: ActionSession;
+}
+
 interface Deferred {
   resolve: () => void;
   reject: (error: Error) => void;
@@ -33,6 +44,7 @@ type Script = { kind: 'ok' } | { kind: 'error'; error: Error } | { kind: 'defer'
 export class MemoryTerminalActionPort implements TerminalActionPort {
   readonly calls: TerminalActionCall[] = [];
   readonly itemCalls: ItemCall[] = [];
+  readonly questionCalls: QuestionCall[] = [];
   private script: Script = { kind: 'ok' };
   private readonly pending: Deferred[] = [];
   private ended = true;
@@ -91,6 +103,11 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
 
   actOnItem(hostId: HostId, item: DecimalU64, action: ItemAction, expected: ActionSession): Promise<void> {
     this.itemCalls.push({ hostId, item, action, expected });
+    return this.answer();
+  }
+
+  answerQuestion(hostId: HostId, space: string, panel: string, question: DecimalU64, asking: number, terminal: TermId, text: string, expected: ActionSession): Promise<void> {
+    this.questionCalls.push({ hostId, space, panel, question, asking, terminal, text, expected });
     return this.answer();
   }
 

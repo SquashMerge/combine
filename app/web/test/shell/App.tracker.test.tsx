@@ -255,7 +255,7 @@ describe('the number on a space (#540)', () => {
     expect([number('alpha'), number('widgets')]).toEqual([null, null]);
   });
 
-  it('selects the space and shows its items, however the Tracker was left, with the focus where it is', async () => {
+  it('selects the space, shows its items, however the Tracker was left, and opens what has waited longest', async () => {
     const { actions } = await mountApp(ITEMS);
     click(inTracker('All'));
     click(inTracker(/^Waiting for you/));
@@ -268,9 +268,17 @@ describe('the number on a space (#540)', () => {
     expect(inTracker(/^Tracker/).getAttribute('aria-expanded')).toBe('true');
     expect(inTracker('This space').getAttribute('aria-pressed')).toBe('true');
     expect(lines()).toEqual(['Item 1', 'Item 2', 'Item 4']);
+    const popup = screen.getByRole('dialog');
+    expect(within(popup).getByRole('heading', { level: 2 })).toBe(document.activeElement);
+    expect(document.activeElement!.textContent).toBe('Item 1');
+    expect(popup.textContent).toContain('1 of 2');
+    click(within(popup).getByRole('button', { name: 'Next' }));
+    fireEvent.change(within(popup).getByRole('textbox'), { target: { value: 'Five' } });
+    click(within(popup).getByRole('button', { name: 'Send answer' }));
+    await act(async () => {});
+    expect(actions.itemCalls.map(({ item: id, action }) => [id, action])).toEqual([['2', { type: 'answer', terminal: AGENT, wait: '77', text: 'Five' }]]);
+    click(within(popup).getByRole('button', { name: 'Close' }));
     expect(document.activeElement).toBe(pressed);
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(actions.itemCalls).toEqual([]);
   });
 
   it('leaves the focus on the space when it goes at 0', async () => {
@@ -285,12 +293,12 @@ describe('the number on a space (#540)', () => {
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'widgets' }));
   });
 
-  it('and the second half of a double click on it opens no item', async () => {
+  it('and the second half of a double click on it opens no other item', async () => {
     await mountApp(ITEMS);
     click(number('widgets')!);
     await act(async () => {});
-    fireEvent.click(inTracker(/^Item 1/), { detail: 2 });
-    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(inTracker(/^Item 2/), { detail: 2 });
+    expect(within(screen.getByRole('dialog')).getByRole('heading', { level: 2 }).textContent).toBe('Item 1');
   });
 });
 

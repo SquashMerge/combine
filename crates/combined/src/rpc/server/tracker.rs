@@ -1,21 +1,24 @@
 //! The Tracker on the server: what agents and the user do to its items, whether their owners are
 //! there, and the list every client is sent. What may happen to an item is `core::tracker`; a Start
-//! is a request thread (`threads`).
+//! and the user's answer are request threads (`threads`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use combine_protocol::{
     self as wire, ActOnItem, DaemonMessage, ErrorCode, ErrorMessage, ItemAction, ItemSet, TermId,
+    WireMessage as _,
 };
 
 use super::threads::Refusal;
 use super::{ConnState, ConnectionId, Server};
 use crate::core::{
-    other_program, AgentItem, IdSource, ItemCall, PanelApiError, TerminalList, Tracker,
-    TrackerCall, TrackerRefusal,
+    cut_text, oldest_queued, other_program, user_message, AgentItem, IdSource, ItemCall,
+    ItemThread, PanelApiError, TerminalList, Tracker, TrackerCall, TrackerRefusal, ANSWER_CUTS,
 };
-use crate::model::{DoneBy, ItemLink, ItemStatus, SpaceId, TermState, ThreadAgent, TrackerItem};
+use crate::model::{
+    Delivery, DoneBy, ItemLink, ItemStatus, SpaceId, TermState, Thread, ThreadAgent, TrackerItem,
+};
 use crate::ports::{NoTrackerStore, TrackerStore};
 
 /// Whether the owner of an item can be told something. Computed, never stored.
@@ -35,9 +38,20 @@ pub(super) struct KeptTracker {
 }
 
 impl KeptTracker {
-    pub(super) fn load(store: Arc<dyn TrackerStore>, now_ms: u64) -> KeptTracker {
+    pub(super) fn load(
+        store: Arc<dyn TrackerStore>,
+        now_ms: u64,
+        ids: &mut dyn IdSource,
+    ) -> KeptTracker {
+        let mut tracker = Tracker::new(store.load(), now_ms);
+        let before = tracker.items().to_vec();
+        // A file of protocol 28 has no `wait`.
+        tracker.name_waits(ids);
+        if tracker.items() != before {
+            store.put(tracker.items());
+        }
         KeptTracker {
-            tracker: Tracker::new(store.load(), now_ms),
+            tracker,
             store,
             presence: BTreeMap::new(),
         }
@@ -57,23 +71,24 @@ impl KeptTracker {
         self.tracker.raise();
     }
 
-    /// Whether the item still waits for `agent`, its owner, to be told to start it.
-    pub(super) fn awaits_start(
-        &self,
-        space: &SpaceId,
-        id: u64,
-        agent: Option<&ThreadAgent>,
-        told: bool,
-    ) -> bool {
-        self.tracker.items().iter().any(|item| {
-            item.id == id
-                && item.space == *space
-                && item.status == ItemStatus::Todo
-                // A postponed item keeps only a Start that has nothing left to type.
-                && (told || item.postponed_until_ms.is_none())
+    /// Whether the item still has a place for its Start or answer, whose agent is its owner.
+    pub(super) fn awaits(&self, space: &SpaceId, what: ItemThread, thread: &Thread) -> bool {
+        self.item(what.item()).is_some_and(|item| {
+            item.space == *space
+                && what.stands(item, thread)
+                // A postponed item keeps only one that has nothing left to type.
+                && (oldest_queued(thread).is_none() || item.postponed_until_ms.is_none())
                 && item.owner.is_some()
-                && item.owner.as_ref() == agent
+                && item.owner == thread.agent
         })
+    }
+
+    pub(super) fn item(&self, id: u64) -> Option<&TrackerItem> {
+        self.tracker.items().iter().find(|item| item.id == id)
+    }
+
+    pub(super) fn answered(&mut self, id: u64, wait: u64, now_ms: u64) {
+        self.change(|tracker| tracker.answered(id, wait, now_ms));
     }
 
     /// Lets the store go, which waits for its last write.
@@ -122,12 +137,15 @@ impl Server {
         let view = self.delivery.view();
         let instance = self.backend_instance();
         let items = kept.tracker.items().iter().map(|item| {
-            let start = self.start_message(item, &view, &instance);
-            wire_item(item, kept.presence.get(&item.id).copied(), start)
+            let told = |what| self.item_message(what, &item.space, &view, &instance);
+            wire::TrackerItem {
+                start: told(ItemThread::Start(item.id)),
+                answer: told(ItemThread::Answer(item.id)),
+                answer_to: self.threads.answer_to(item),
+                ..wire_item(item, kept.presence.get(&item.id).copied())
+            }
         });
-        DaemonMessage::Tracker(wire::Tracker {
-            items: Some(items.collect()),
-        })
+        fitted(items.collect())
     }
 
     /// An agent's call. `by` is its terminal, only when proven.
@@ -137,14 +155,17 @@ impl Server {
         by: Option<TermId>,
         call: TrackerCall,
     ) -> Result<AgentItem, TrackerRefusal> {
-        self.with_items(space, by, |tracker, ids, item_call| {
+        let done = self.with_items(space, by, |tracker, ids, item_call| {
             let item = match call {
                 TrackerCall::Add { key, fields } => tracker.add(item_call, ids, key, fields),
                 TrackerCall::Update { id, fields } => tracker.update(item_call, id, fields),
                 TrackerCall::Remove { id } => tracker.remove(item_call, id),
             };
             item.map(|item| told(item, item_call.caller))
-        })
+        });
+        // At once: another call may come before the next pass.
+        self.drop_withdrawn_items();
+        done
     }
 
     /// The items of a space, for an agent there.
@@ -176,12 +197,14 @@ impl Server {
             terminals,
             driver,
             panels,
+            threads,
             ..
         } = self;
         let item_call = ItemCall {
             space,
             caller: caller.as_ref(),
             owner_here: &|owner| presence(terminals, &instance, space, owner) == Presence::Here,
+            heard: &|item| threads.heard(item),
             panel: &|id| match panels.get(space, id)? {
                 (view, _) if view.state == wire::PanelState::Removed => {
                     Err(PanelApiError::Removed { id: view.id })
@@ -190,7 +213,12 @@ impl Server {
             },
             now_ms,
         };
-        tracker.change(|tracker| run(tracker, driver.core_mut(), item_call))
+        tracker.change(|tracker| {
+            let ids = driver.core_mut();
+            let answer = run(tracker, ids, item_call);
+            tracker.name_waits(ids);
+            answer
+        })
     }
 
     pub(super) fn act_on_item(&mut self, conn: ConnectionId, message: ActOnItem) {
@@ -199,35 +227,56 @@ impl Server {
             item,
             action,
         } = message;
-        let watching = self.conns.get(&conn).is_some_and(|state| state.watching);
+        let watching = self.check_watching(conn);
         let now_ms = self.wall.now_unix_ms();
         let done = match action {
-            _ if !watching => Err((
-                ErrorCode::InvalidRequest,
-                "the connection doesn't watch terminals".to_owned(),
-            )),
+            _ if watching.is_err() => watching,
             ItemAction::Done => self
                 .tracker
                 .change(|tracker| tracker.finish(item, now_ms))
-                .map(drop)
-                .map_err(refused),
-            ItemAction::Reopen => self
-                .tracker
-                .change(|tracker| tracker.reopen(item, now_ms))
-                .map(drop)
-                .map_err(refused),
+                .map_err(refused)
+                // At once: a Reopen may come before the next pass.
+                .map(|known| self.drop_item_thread(ItemThread::Answer(item), &known.space)),
+            ItemAction::Reopen => {
+                let ids = self.driver.core_mut();
+                let reopen = |tracker: &mut Tracker| {
+                    let done = tracker.reopen(item, now_ms);
+                    tracker.name_waits(ids);
+                    done
+                };
+                self.tracker.change(reopen).map(drop).map_err(refused)
+            }
             ItemAction::Start {
                 terminal,
                 postponed_until_ms,
             } => self.start_item(item, terminal, postponed_until_ms),
             ItemAction::DropStart => self
                 .listed(item)
-                .map(|known| self.drop_start(item, &known.space)),
+                .map(|known| self.drop_item_thread(ItemThread::Start(item), &known.space)),
+            ItemAction::Answer {
+                terminal,
+                wait,
+                text,
+                postponed_until_ms,
+            } => self.answer_item(item, terminal, wait, &text, postponed_until_ms),
+            ItemAction::SendAnswerAgain {
+                terminal,
+                answer,
+                postponed_until_ms,
+            } => self.send_answer_again(item, terminal, answer, postponed_until_ms),
+            ItemAction::DropAnswer { answer } => self.listed(item).map(|known| {
+                if self.threads.answer_named(&known, answer).is_some() {
+                    self.drop_item_thread(ItemThread::Answer(item), &known.space);
+                }
+            }),
             ItemAction::Postpone { until_ms } => self
                 .tracker
                 .change(|tracker| tracker.postpone(item, until_ms, now_ms))
                 .map_err(refused)
-                .map(|known| self.withdraw_start(item, &known.space)),
+                .map(|known| {
+                    self.withdraw_item_thread(ItemThread::Start(item), &known.space);
+                    self.withdraw_item_thread(ItemThread::Answer(item), &known.space);
+                }),
             ItemAction::BringBack => self.bring_back(item, now_ms),
         };
         let answer = match done {
@@ -250,21 +299,80 @@ impl Server {
     }
 
     fn listed(&self, id: u64) -> Result<TrackerItem, Refusal> {
-        let mut items = self.tracker.tracker.items().iter();
-        items
-            .find(|item| item.id == id)
+        self.tracker
+            .item(id)
             .cloned()
             .ok_or_else(|| refused(TrackerRefusal::UnknownItem(id)))
     }
 
-    /// Only the owner is told, and only while it is the agent the user saw in `terminal`.
     fn start_item(&mut self, id: u64, terminal: TermId, seen: Option<u64>) -> Result<(), Refusal> {
         let item = self.listed(id)?;
-        let refused = |why: &str| (ErrorCode::InvalidRequest, why.to_owned());
         if item.status != ItemStatus::Todo {
-            return Err(refused("The item isn't a to-do any more"));
+            let why = "The item isn't a to-do any more".to_owned();
+            return Err((ErrorCode::InvalidRequest, why));
         }
-        // A Start from before a Postpone mustn't undo it.
+        let owner = self.owner_to_tell(&item, terminal, seen)?;
+        // One that is due can be started; the daemon doesn't know which are.
+        self.bring_back(id, self.wall.now_unix_ms())?;
+        self.press_start(id, &item.space, owner)
+    }
+
+    fn answer_item(
+        &mut self,
+        id: u64,
+        terminal: TermId,
+        wait: u64,
+        text: &str,
+        seen: Option<u64>,
+    ) -> Result<(), Refusal> {
+        let item = self.listed(id)?;
+        // A second press, or one made again after a lost reply.
+        if self.threads.has_answer(&item, wait, text) {
+            return Ok(());
+        }
+        let refused = |why: &str| Err((ErrorCode::InvalidRequest, why.to_owned()));
+        if item.status != ItemStatus::WaitingOnOperator {
+            return refused("The item doesn't wait for you any more");
+        }
+        if item.wait != Some(wait) {
+            return refused("The item asks something else now. Read it before you answer.");
+        }
+        let owner = self.owner_to_tell(&item, terminal, seen)?;
+        self.press_answer(&item, owner, text)?;
+        self.bring_back(id, self.wall.now_unix_ms())
+    }
+
+    /// Whatever the agent has done with the item meanwhile, the answer stays the one to what it was
+    /// written for.
+    fn send_answer_again(
+        &mut self,
+        id: u64,
+        terminal: TermId,
+        answer: u64,
+        seen: Option<u64>,
+    ) -> Result<(), Refusal> {
+        let item = self.listed(id)?;
+        let Some(thread) = self.threads.answer_named(&item, answer).cloned() else {
+            let why = "That answer isn't there any more, so nothing was sent.".to_owned();
+            return Err((ErrorCode::InvalidRequest, why));
+        };
+        if user_message(&thread).is_some_and(|(_, delivery)| delivery == Delivery::Sent) {
+            return Ok(());
+        }
+        let owner = self.owner_to_tell(&item, terminal, seen)?;
+        self.press_again(thread, answer, owner)?;
+        self.bring_back(id, self.wall.now_unix_ms())
+    }
+
+    /// Only the owner is told, and only while it is the agent the user saw in `terminal`.
+    fn owner_to_tell(
+        &self,
+        item: &TrackerItem,
+        terminal: TermId,
+        seen: Option<u64>,
+    ) -> Result<ThreadAgent, Refusal> {
+        let refused = |why: &str| (ErrorCode::InvalidRequest, why.to_owned());
+        // One from before a Postpone mustn't undo it.
         if item
             .postponed_until_ms
             .is_some_and(|until| seen != Some(until))
@@ -274,16 +382,43 @@ impl Server {
         let changed = || refused("The item's agent has changed");
         let owner = item
             .owner
+            .clone()
             .filter(|owner| owner.terminal == terminal)
             .ok_or_else(changed)?;
         let agent = self.thread_agent(&item.space, terminal)?;
         if agent != owner {
             return Err(changed());
         }
-        // One that is due can be started; the daemon doesn't know which are.
-        self.bring_back(id, self.wall.now_unix_ms())?;
-        self.press_start(id, &item.space, owner)
+        Ok(owner)
     }
+}
+
+/// The list as one frame carries it: the answers' texts give way when it is too long.
+fn fitted(mut items: Vec<wire::TrackerItem>) -> DaemonMessage {
+    for max in ANSWER_CUTS {
+        if items.iter().all(|item| item.answer.is_none()) {
+            break;
+        }
+        let message = DaemonMessage::Tracker(wire::Tracker { items: Some(items) });
+        if message.encode().is_ok() {
+            return message;
+        }
+        let DaemonMessage::Tracker(wire::Tracker { items: Some(list) }) = message else {
+            unreachable!("built above");
+        };
+        items = list;
+        let messages = items
+            .iter_mut()
+            .filter_map(|item| item.answer.as_mut())
+            .flat_map(|answer| &mut answer.requests)
+            .flat_map(|request| &mut request.messages);
+        for message in messages {
+            if let wire::ThreadMessage::User { text, .. } = message {
+                *text = cut_text(text, max).unwrap_or_else(|| std::mem::take(text));
+            }
+        }
+    }
+    DaemonMessage::Tracker(wire::Tracker { items: Some(items) })
 }
 
 fn told(item: TrackerItem, caller: Option<&ThreadAgent>) -> AgentItem {
@@ -325,12 +460,9 @@ pub(super) fn presence(
     }
 }
 
-/// The item as clients see it. One without a presence yet has its owner gone.
-fn wire_item(
-    item: &TrackerItem,
-    presence: Option<Presence>,
-    start: Option<wire::PanelThread>,
-) -> wire::TrackerItem {
+/// The item as clients see it, without its Start and answer. One without a presence yet has its
+/// owner gone.
+fn wire_item(item: &TrackerItem, presence: Option<Presence>) -> wire::TrackerItem {
     wire::TrackerItem {
         id: item.id,
         space: item.space.0.clone(),
@@ -359,12 +491,15 @@ fn wire_item(
         written_ms: item.written_ms,
         checked_ms: item.checked_ms,
         status_ms: item.status_ms,
+        wait: item.wait,
         postponed_until_ms: item.postponed_until_ms,
         done_by: item.done.map(|done| match done.by {
             DoneBy::Agent => wire::ItemDoneBy::Agent,
             DoneBy::User => wire::ItemDoneBy::User,
         }),
-        start,
+        start: None,
+        answer: None,
+        answer_to: None,
     }
 }
 
@@ -386,14 +521,15 @@ mod tests {
     use super::super::threads::wire_thread;
     use super::*;
     use crate::core::{
-        add_request, encode_items, start_text, start_thread_id, take_start, Hold, DONE_ITEMS_MAX,
-        OPEN_ITEMS_HOST_MAX, TRACKER_MAX_BYTES,
+        add_request, encode_items, start_text, take_start, Hold, DONE_ITEMS_MAX,
+        OPEN_ITEMS_HOST_MAX, REQUEST_TEXT_MAX_BYTES, TRACKER_MAX_BYTES,
     };
     use crate::model::{ItemDone, Thread, APP_MAX_BYTES};
-    use combine_protocol::{WireMessage as _, MAX_FRAME_LEN};
+    use combine_protocol::MAX_FRAME_LEN;
 
     /// As full as the store may be of items without an owner, when each then gets one, which isn't
-    /// measured, and each open one a Start: the list still fits a frame.
+    /// measured, and each open one a Start, or an answer as long as may be of characters that take
+    /// twice their room: the list still fits a frame, with all of every item.
     #[test]
     fn the_fullest_list_fits_a_frame() {
         let app = "a".repeat(APP_MAX_BYTES);
@@ -421,6 +557,7 @@ mod tests {
                 written_ms: u64::MAX,
                 checked_ms: u64::MAX,
                 status_ms: u64::MAX,
+                wait: None,
                 postponed_until_ms: None,
                 done: done.then_some(ItemDone {
                     by: DoneBy::Agent,
@@ -436,12 +573,12 @@ mod tests {
         items[0].title = "t".repeat(left + 1);
         assert_eq!(encode_items(&items).len(), TRACKER_MAX_BYTES);
 
-        let start = || {
-            let mut thread = Thread::new(space.clone(), start_thread_id(u64::MAX));
+        let sent = |text: &str| {
+            let mut thread = Thread::new(space.clone(), ItemThread::Start(u64::MAX).panel_id());
             add_request(
                 &mut thread,
                 u64::MAX,
-                &start_text(u64::MAX),
+                text,
                 Some(owner.clone()),
                 None,
                 u64::MAX,
@@ -450,18 +587,43 @@ mod tests {
             take_start(&mut thread).unwrap();
             wire_thread(&thread, Some(Hold::OtherProgram), Some(app.clone()), "")
         };
-        let items = items
-            .into_iter()
-            .map(|mut item| {
-                item.owner = Some(owner.clone());
-                item.postponed_until_ms = item.done.is_none().then_some(u64::MAX);
-                let start = item.done.is_none().then(&start);
-                wire_item(&item, Some(Presence::OtherProgram), start)
-            })
-            .collect();
-        let frame = DaemonMessage::Tracker(wire::Tracker { items: Some(items) }).encode();
-        let size = frame.expect("the list is larger than a frame").len();
-        // Room for fields still to come.
-        assert!(size + 32 * 1024 <= MAX_FRAME_LEN as usize, "{size}");
+        let start = sent(&start_text(u64::MAX));
+        let answer = sent(&"\"".repeat(REQUEST_TEXT_MAX_BYTES));
+        let list = |answered: bool| -> Vec<wire::TrackerItem> {
+            let items = items.iter().cloned();
+            items
+                .map(|mut item| {
+                    item.owner = Some(owner.clone());
+                    item.wait = Some(u64::MAX);
+                    let open = item.done.is_none();
+                    item.postponed_until_ms = open.then_some(u64::MAX);
+                    let sent = open.then_some(if answered { &answer } else { &start });
+                    let mut item = wire_item(&item, Some(Presence::OtherProgram));
+                    let place = if answered {
+                        &mut item.answer
+                    } else {
+                        &mut item.start
+                    };
+                    *place = sent.cloned();
+                    item.answer_to = item.answer.is_some().then_some(u64::MAX);
+                    item
+                })
+                .collect()
+        };
+        for answered in [false, true] {
+            let message = fitted(list(answered));
+            let frame = message.encode();
+            let size = frame.expect("the list is larger than a frame").len();
+            // Room for fields still to come.
+            assert!(size + 12 * 1024 <= MAX_FRAME_LEN as usize, "{size}");
+        }
+
+        // A few fit whole.
+        let mut few = list(true);
+        few[3..].iter_mut().for_each(|item| item.answer = None);
+        let whole = DaemonMessage::Tracker(wire::Tracker {
+            items: Some(few.clone()),
+        });
+        assert_eq!(fitted(few), whole);
     }
 }

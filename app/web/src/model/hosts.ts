@@ -111,21 +111,32 @@ export interface TrackerItem {
   checkedMs: number;
   /** Since when it has its status. */
   statusMs: number;
+  /** Which time it waited for the user last: an answer names it. Another each time an agent asks anew. */
+  wait: DecimalU64 | null;
   doneBy: 'agent' | 'user' | null;
   /** Until when the user has put it off, also once that time has passed. */
   postponedUntilMs: number | null;
   /** The user's Start of the item, while it has one. */
   start: PanelThread | null;
+  /** The user's answer to it, while it has one. */
+  answer: PanelThread | null;
+  /** The `wait` that `answer` is for: another than the item's once the item has asked anew. */
+  answerTo: DecimalU64 | null;
 }
 
-/** A request of a panel's thread that an agent answered with a question. The title and the text are one safe line. */
+/** A request of a panel's thread that an agent answered with a question. The title is one safe line. */
 export interface Question {
   /** The space's path on the question's host. */
   space: string;
   panel: string;
   request: DecimalU64;
+  /** Which of the request's questions it is: an answer names both. */
+  asking: number;
   title: string | null;
+  /** The whole question, with its lines. */
   text: string;
+  /** The host had no room for all of `text`. */
+  cut: boolean;
   askedMs: number;
   /** The agent an answer goes to. */
   agent: ItemOwner | null;
@@ -325,6 +336,13 @@ function timeMs(value: unknown, what: string): number {
   return value;
 }
 
+function placeIn(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a place in a list`);
+  }
+  return value;
+}
+
 function parseOwner(value: unknown, what = 'item.owner'): ItemOwner | null {
   if (value === null) return null;
   const r = asRecord(value, what);
@@ -358,9 +376,12 @@ function parseItem(value: unknown): TrackerItem {
     writtenMs: timeMs(r['writtenMs'], 'item.writtenMs'),
     checkedMs: timeMs(r['checkedMs'], 'item.checkedMs'),
     statusMs: timeMs(r['statusMs'], 'item.statusMs'),
+    wait: r['wait'] === null ? null : parseDecimalU64(r['wait']),
     doneBy: r['doneBy'] === null ? null : oneOf(['agent', 'user'], r['doneBy'], 'item.doneBy'),
     postponedUntilMs: shownTime(r['postponedUntilMs']),
     start: r['start'] === null ? null : parsePanelThread(r['start']),
+    answer: r['answer'] === null ? null : parsePanelThread(r['answer']),
+    answerTo: r['answerTo'] === null ? null : parseDecimalU64(r['answerTo']),
   };
 }
 
@@ -382,8 +403,10 @@ function parseQuestion(value: unknown): Question {
     space: str(r['space'], 'question.space'),
     panel: str(r['panel'], 'question.panel'),
     request: parseDecimalU64(r['request']),
+    asking: placeIn(r['asking'], 'question.asking'),
     title: nullableStr(r['title'], 'question.title'),
     text: str(r['text'], 'question.text'),
+    cut: bool(r['cut'], 'question.cut'),
     askedMs: timeMs(r['askedMs'], 'question.askedMs'),
     agent: parseOwner(r['agent'], 'question.agent'),
     closed: bool(r['closed'], 'question.closed'),

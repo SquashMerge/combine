@@ -13,8 +13,8 @@ use super::questions::question_title;
 use super::threads::{unparsed, Versioned};
 use crate::core::{valid_idempotency_key, valid_url, IDEMPOTENCY_KEY_MAX_BYTES};
 use crate::model::{
-    is_bidi, DoneBy, FollowedPathRefusal, ItemDone, ItemLink, ItemStatus, SpaceId, ThreadAgent,
-    TrackerItem,
+    is_bidi, Delivery, DoneBy, FollowedPathRefusal, ItemDone, ItemLink, ItemStatus, SpaceId,
+    Thread, ThreadAgent, ThreadMessage, TrackerItem,
 };
 
 pub const ITEM_TITLE_MAX_BYTES: usize = 200;
@@ -30,6 +30,9 @@ pub const DONE_ITEM_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const TRACKER_MAX_BYTES: usize = 800 * 1024;
 const VERSION: u32 = 1;
 const START_THREAD: &str = ".item/";
+const ANSWER_THREAD: &str = ".answer/";
+/// The most of each answer's text, tried in turn while the list doesn't fit a frame.
+pub const ANSWER_CUTS: [usize; 6] = [4_096, 2_048, 1_024, 512, 256, 128];
 
 /// The items of every space of the host. A refused call changes no item, except that done ones
 /// past their time are dropped by any call.
@@ -82,6 +85,9 @@ pub struct ItemCall<'a> {
     pub caller: Option<&'a ThreadAgent>,
     /// Whether an item's owner is still in the space, in the same program.
     pub owner_here: &'a dyn Fn(&ThreadAgent) -> bool,
+    /// Whether the user's answer to what an item asks now was handed over, so that its owner may
+    /// have read it.
+    pub heard: &'a dyn Fn(&TrackerItem) -> bool,
     /// The title of a panel the space has, or why a link can't lead to it.
     pub panel: &'a dyn Fn(&str) -> Result<Option<String>, PanelApiError>,
     pub now_ms: u64,
@@ -148,6 +154,16 @@ impl Tracker {
         self.revision
     }
 
+    /// Gives a number to each time an item waits for the user that has none yet.
+    pub fn name_waits(&mut self, ids: &mut dyn IdSource) {
+        let unnamed = |item: &&mut TrackerItem| {
+            item.status == ItemStatus::WaitingOnOperator && item.wait.is_none()
+        };
+        for item in self.items.iter_mut().filter(unnamed) {
+            item.wait = Some(ids.take_id());
+        }
+    }
+
     /// Something about the items that isn't kept here changed, which clients must see too.
     pub fn raise(&mut self) {
         self.revision += 1;
@@ -199,6 +215,7 @@ impl Tracker {
             written_ms: call.now_ms,
             checked_ms: call.now_ms,
             status_ms: call.now_ms,
+            wait: None,
             postponed_until_ms: None,
             done: None,
         };
@@ -252,6 +269,10 @@ impl Tracker {
         }
         let grew = text_len(&item) > text_len(before);
         if let Some(status) = fields.status {
+            // It asks again although it was answered: it needs something else.
+            if status == ItemStatus::WaitingOnOperator && (call.heard)(before) {
+                item.wait = None;
+            }
             set_status(&mut item, status, DoneBy::Agent, call.now_ms);
         }
         if item != *before {
@@ -260,8 +281,9 @@ impl Tracker {
         item.checked_ms = call.now_ms;
         if let Some(caller) = call.caller {
             let kept = item.owner.as_ref().is_some_and(call.owner_here);
-            if !kept {
+            if !kept && item.owner.as_ref() != Some(caller) {
                 item.owner = Some(caller.clone());
+                item.wait = None;
             }
         }
         let mut items = self.items.clone();
@@ -347,6 +369,18 @@ impl Tracker {
         Ok(self.items[at].clone())
     }
 
+    /// The owner was told the user's answer to what the item asked at `wait`. If that is what it
+    /// still waits for, it waits no longer.
+    pub fn answered(&mut self, id: u64, wait: u64, now_ms: u64) {
+        let waits = |item: &&mut TrackerItem| {
+            item.id == id && item.status == ItemStatus::WaitingOnOperator && item.wait == Some(wait)
+        };
+        if let Some(item) = self.items.iter_mut().find(waits) {
+            set_status(item, ItemStatus::InProgress, DoneBy::User, now_ms);
+            self.revision += 1;
+        }
+    }
+
     fn find(&self, id: u64) -> Result<usize, TrackerRefusal> {
         self.items
             .iter()
@@ -400,14 +434,65 @@ pub fn start_text(item: u64) -> String {
     )
 }
 
-/// The panel ID a Start's request thread is kept under. No panel's ID starts with a dot.
-pub fn start_thread_id(item: u64) -> String {
-    format!("{START_THREAD}{item}")
+/// What the user sends an item's owner. Each is a request thread of its own, kept under a panel ID
+/// that says which it is: no panel's ID starts with a dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemThread {
+    Start(u64),
+    Answer(u64),
 }
 
-/// The item whose Start is kept under this panel ID, if it is one.
-pub fn started_item(panel: &str) -> Option<u64> {
-    panel.strip_prefix(START_THREAD)?.parse().ok()
+impl ItemThread {
+    pub fn panel_id(self) -> String {
+        match self {
+            ItemThread::Start(item) => format!("{START_THREAD}{item}"),
+            ItemThread::Answer(item) => format!("{ANSWER_THREAD}{item}"),
+        }
+    }
+
+    /// `None` for a panel's own thread.
+    pub fn of(panel: &str) -> Option<ItemThread> {
+        let item = |prefix| panel.strip_prefix(prefix)?.parse().ok();
+        item(START_THREAD)
+            .map(ItemThread::Start)
+            .or_else(|| item(ANSWER_THREAD).map(ItemThread::Answer))
+    }
+
+    pub fn item(self) -> u64 {
+        match self {
+            ItemThread::Start(item) | ItemThread::Answer(item) => item,
+        }
+    }
+
+    /// Whether the item's status still has a place for it.
+    pub fn stands(self, item: &TrackerItem, thread: &Thread) -> bool {
+        let status = item.status;
+        if matches!(self, ItemThread::Start(_)) {
+            return status == ItemStatus::Todo;
+        }
+        match user_message(thread) {
+            _ if matches!(status, ItemStatus::Todo | ItemStatus::Done) => false,
+            // The user's words aren't lost when the agent goes on by itself meanwhile.
+            Some((_, Delivery::Queued | Delivery::Sending)) => true,
+            // Once an agent may have read it, only while the item asks nothing else.
+            _ if thread.wait != item.wait => false,
+            Some((_, Delivery::Unsure)) => status == ItemStatus::WaitingOnOperator,
+            // Until `Tracker::answered` has run it still waits.
+            Some((_, Delivery::Sent)) => matches!(
+                status,
+                ItemStatus::InProgress | ItemStatus::WaitingOnOperator
+            ),
+            None => false,
+        }
+    }
+}
+
+/// The one message of an item's thread.
+pub fn user_message(thread: &Thread) -> Option<(&str, Delivery)> {
+    match thread.requests.first()?.messages.first()? {
+        ThreadMessage::User { text, delivery, .. } => Some((text, *delivery)),
+        ThreadMessage::Agent { .. } => None,
+    }
 }
 
 /// Where the app lists a status.
@@ -431,6 +516,9 @@ fn set_status(item: &mut TrackerItem, status: ItemStatus, by: DoneBy, now_ms: u6
     });
     item.status = status;
     item.status_ms = now_ms;
+    if status == ItemStatus::WaitingOnOperator {
+        item.wait = None;
+    }
     if status == ItemStatus::Done {
         item.postponed_until_ms = None;
     }

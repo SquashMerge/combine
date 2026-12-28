@@ -164,6 +164,6 @@ pub use threads::{
     ThreadOrigin, ThreadPhase, ThreadReplyKind, ThreadRequest,
 };
 pub use tracker::{
-    ActOnItem, ItemAction, ItemDoneBy, ItemLink, ItemOwner, ItemSet, ItemStatus, OwnerPresence,
-    Question, Questions, Tracker, TrackerItem, MAX_TIME_MS,
+    ActOnItem, AnswerQuestion, ItemAction, ItemDoneBy, ItemLink, ItemOwner, ItemSet, ItemStatus,
+    OwnerPresence, Question, QuestionAnswered, Questions, Tracker, TrackerItem, MAX_TIME_MS,
 };

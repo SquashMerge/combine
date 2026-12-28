@@ -21,7 +21,7 @@ const SET: &str = r#"{"type":"item_set","request":7,"item":41}"#;
 const EMPTY: &str = r#"{"type":"tracker","items":[]}"#;
 /// The list doesn't fit a frame.
 const UNSENT: &str = r#"{"type":"tracker","items":null}"#;
-const LIST: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Split the tests","status":"todo","detail":"Why","links":[{"url":"https://example.com/1"},{"panel":{"id":"plan","title":"The plan"}},{"panel":{"id":"p-7","title":null}},{"file":"docs/plan.md"}],"owner":{"terminal":"hc:t8","app":"codex","presence":"other_program"},"written_ms":1,"checked_ms":2,"status_ms":1,"done_by":null,"postponed_until_ms":9,"start":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"other_program","requests":[],"other_app":"claude-code","drafts":[]}},{"id":42,"space":"/work","title":"Pick a name","status":"done","detail":null,"links":[],"owner":null,"written_ms":1,"checked_ms":1,"status_ms":3,"done_by":"user","postponed_until_ms":null,"start":null}]}"#;
+const LIST: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Split the tests","status":"todo","detail":"Why","links":[{"url":"https://example.com/1"},{"panel":{"id":"plan","title":"The plan"}},{"panel":{"id":"p-7","title":null}},{"file":"docs/plan.md"}],"owner":{"terminal":"hc:t8","app":"codex","presence":"other_program"},"written_ms":1,"checked_ms":2,"status_ms":1,"wait":null,"done_by":null,"postponed_until_ms":9,"start":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":"other_program","requests":[],"other_app":"claude-code","drafts":[]},"answer":null,"answer_to":null},{"id":42,"space":"/work","title":"Pick a name","status":"done","detail":null,"links":[],"owner":null,"written_ms":1,"checked_ms":1,"status_ms":3,"wait":43,"done_by":"user","postponed_until_ms":null,"start":null,"answer":null,"answer_to":null}]}"#;
 
 fn list() -> DaemonMessage {
     let terminal = TermId("hc:t8".into());
@@ -51,6 +51,7 @@ fn list() -> DaemonMessage {
         written_ms: 1,
         checked_ms: 2,
         status_ms: 1,
+        wait: None,
         done_by: None,
         postponed_until_ms: Some(9),
         start: Some(PanelThread {
@@ -63,6 +64,8 @@ fn list() -> DaemonMessage {
             other_app: Some("claude-code".into()),
             drafts: Vec::new(),
         }),
+        answer: None,
+        answer_to: None,
     };
     let second = TrackerItem {
         id: 42,
@@ -73,6 +76,7 @@ fn list() -> DaemonMessage {
         owner: None,
         checked_ms: 1,
         status_ms: 3,
+        wait: Some(43),
         done_by: Some(ItemDoneBy::User),
         postponed_until_ms: None,
         start: None,
@@ -167,7 +171,9 @@ fn malformed_ones_are_refused() {
         (EMPTY.replace(r#","items":[]"#, ""), "items"),
         (LIST.replace(r#""owner":null,"#, ""), "owner"),
         (LIST.replace(r#""detail":null,"#, ""), "detail"),
-        (LIST.replace(r#","start":null"#, ""), "start"),
+        (LIST.replace(r#""start":null,"#, ""), "start"),
+        (LIST.replace(r#","answer":null"#, ""), "answer"),
+        (LIST.replace(r#","answer_to":null"#, ""), "answer_to"),
         (
             LIST.replace(r#""postponed_until_ms":null,"#, ""),
             "postponed_until_ms",
@@ -193,15 +199,17 @@ fn an_oversized_list_is_refused() {
 
 #[test]
 fn the_questions_round_trip() {
-    let json = r#"{"type":"questions","total":101,"questions":[{"space":"/work","panel":"plan","request":7,"title":null,"text":"Which?","asked_ms":3,"agent":{"terminal":"hc:t8","app":"codex","presence":"here"},"closed":true}]}"#;
+    let json = r#"{"type":"questions","total":101,"questions":[{"space":"/work","panel":"plan","request":7,"asking":1,"title":null,"text":"Which?","cut":false,"asked_ms":3,"agent":{"terminal":"hc:t8","app":"codex","presence":"here"},"closed":true}]}"#;
     let message = DaemonMessage::Questions(Questions {
         total: 101,
         questions: vec![Question {
             space: "/work".into(),
             panel: "plan".into(),
             request: 7,
+            asking: 1,
             title: None,
             text: "Which?".into(),
+            cut: false,
             asked_ms: 3,
             agent: Some(ItemOwner {
                 terminal: TermId("hc:t8".into()),

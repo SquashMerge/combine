@@ -36,7 +36,7 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, agent, space, terminal } from '../support/snapshots';
-import { AGENT, MINUTE, NOW, OWNER, WIDGETS, item, question, startOf, trackerHost } from '../support/trackerItems';
+import { AGENT, MINUTE, NOW, OWNER, WIDGETS, answerOf, item, question, startOf, trackerHost } from '../support/trackerItems';
 
 const QUERY = new URLSearchParams(location.search);
 const LONG = 'Decide whether the retry change goes in before the release, or waits until the loader tests that fail now and then have been split and run twenty times';
@@ -50,6 +50,9 @@ const TERMINALS = [
 const SPACES = [space(HOST_A, WIDGETS, TERMINALS), ...['gadgets', 'site', 'tools'].map((name) => space(HOST_A, `/src/${name}`))];
 
 const ONE = [item(1, { title: 'Review the retry change before I merge', links: PULL, owner: claude, detail: DETAIL })];
+/** As long as a detail can be: 2,000 bytes. */
+const WHOLE = Array.from({ length: 12 }, (_, n) => `**Option ${n + 1}.** The retry waits twice as long each time, up to a minute, and then gives up with the last error. It costs one more setting, and the loader tests take longer.`).join('\n\n').slice(0, 2000);
+const sent = { agent: { terminal: AGENT, app: 'Claude' } };
 const todo = (id: number, patch: Partial<TrackerItem> = {}) => item(id, { status: 'todo', title: `Split the loader tests, part ${id}`, owner: claude, ...patch });
 const MANY = [
   ...ONE,
@@ -71,6 +74,18 @@ const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; 
     },
   },
   one: { items: ONE },
+  answer: { items: [
+    item(1, { title: 'Decide how the retry change should end', owner: claude, detail: WHOLE, links: PULL }),
+    item(2, { title: LONG, owner: claude, detail: WHOLE, links: [...PULL, { panel: { id: 'plan', title: 'Retry plan' } }, { file: 'docs/retry.md' }] }),
+    item(3, { title: 'Pick a name', owner: claude }),
+  ] },
+  answerOff: { items: [item(1, { title: 'Decide how the retry change should end', owner: { ...claude, presence: 'gone' }, detail: WHOLE })] },
+  answered: { items: [
+    item(1, { title: 'Held', owner: claude, answer: answerOf('queued', 'Take option 3.\nAnd say so in the notes.', { ...sent, hold: 'blocked' }) }),
+    item(2, { title: 'Unsure', owner: claude, answer: answerOf('unsure', 'Take option 3.\nAnd say so in the notes.', sent) }),
+    item(3, { title: 'Sent', status: 'in_progress', owner: claude, answer: answerOf('sent', 'Take option 3.\nAnd say so in the notes.', sent) }),
+  ], open: ['In progress'] },
+  asked: { items: [], patch: { questions: [question(1, { text: `Which one?\n\n${WHOLE}`, agent: claude, cut: true })], questionsTotal: 1 } },
   elsewhere: { items: ONE.map((each) => ({ ...each, space: '/src/gadgets' })) },
   spread: { items: [
     ...MANY, ...['gadgets', 'site'].map((name, n) => item(50 + n, { title: `Say how the ${name} page should look`, space: `/src/${name}`, owner: claude })),
@@ -105,6 +120,9 @@ const SCENES: Record<string, { items: TrackerItem[]; patch?: Partial<HostView>; 
   done: { items: [item(1, { status: 'done', doneBy: 'user', owner: claude }), item(2, { status: 'done', doneBy: 'agent', owner: claude })], open: ['Done'] },
 };
 
+const [boxWidth, boxHeight] = QUERY.get('box')?.split('x').map(Number) ?? [];
+const BOX = boxWidth === undefined || boxHeight === undefined ? undefined : { left: 300, top: 40, width: boxWidth, height: boxHeight };
+
 const root = createRoot(document.getElementById('root')!);
 const actions = new MemoryTerminalActionPort();
 const pages = new MemoryOpenUrlPort();
@@ -112,7 +130,7 @@ const hostsPort = new MemoryHostsPort({ revision: '0' as never, config: { path: 
 const none = () => {};
 const noPanel = async () => "The panel \"Retry plan\" isn't there any more";
 
-let port: Pick<MemoryTerminalActionPort, 'actOnItem'> = actions;
+let port: Pick<MemoryTerminalActionPort, 'actOnItem' | 'answerQuestion'> = actions;
 /** Stands still, but for the `postpone` scene, where an item comes due while one looks. */
 let clock = () => NOW;
 let select: (key: { path: string }) => void = none;
@@ -123,7 +141,7 @@ function draw(items: TrackerItem[], patch: Partial<HostView> = {}, more = false)
   if (more) hosts.push({ ...trackerHost([item(1, { title: 'Say which release this goes in', owner: claude })]), name: 'studio', hostId: HOST_B });
   flushSync(() => root.render(
     <TrackerHarness
-      key="rail" in="rail" hosts={hosts} port={port} openUrlPort={open} onShowLink={noPanel} now={clock}
+      key="rail" in="rail" box={BOX} hosts={hosts} port={port} openUrlPort={open} onShowLink={noPanel} now={clock}
       rail={(section, view, asked) => (
         <div className="shell">
           <SpaceRail
@@ -336,6 +354,13 @@ async function scene(name: string): Promise<void> {
   }
   // `&then=gone` and `&then=away`: what becomes of the item while its popup is open.
   await settle();
+  // `&type=…` writes an answer, and `&box=360x400` gives the popup that size.
+  const field = document.querySelector<HTMLTextAreaElement>('.tracker-answer textarea');
+  const typed = QUERY.get('type');
+  if (field !== null && typed !== null) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, typed);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }
   if (QUERY.get('then') === 'gone') draw([], {}, chosen.hosts);
   if (QUERY.get('then') === 'away') draw(chosen.items, { ...chosen.patch, connection: { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 } }, chosen.hosts);
   await settle();
@@ -366,6 +391,7 @@ function live(name: string): void {
   }
   open = { openUrl: async (url) => { log.push(`url:${url}`); } };
   port = {
+    answerQuestion: async () => {},
     actOnItem: (_host, id, action) => {
       log.push(action.type === 'postpone' ? `postpone:${id}:${Math.round((action.until_ms - clock()) / 1000)}` : `${action.type}:${id}`);
       // An answer over a slow line, and a refusal.

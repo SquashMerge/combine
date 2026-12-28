@@ -35,7 +35,7 @@ export const POPUP_MARGIN = 12;
 export const POPUP_MIN: Readonly<Record<PopupKind, Size>> = {
   detail: { width: 360, height: 300 },
   records: { width: 400, height: 400 },
-  tracker: { width: 320, height: 260 },
+  tracker: { width: 560, height: 400 },
 };
 
 /** How far an arrow key moves or resizes, and with Shift. */

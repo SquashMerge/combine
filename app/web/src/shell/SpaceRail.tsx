@@ -59,8 +59,8 @@ interface SpaceRailProps {
   tracker?: ReactNode;
   /** How much waits for the user in each space, by its ID: the Tracker's own count (`TrackerView.waitingIn`). */
   waitingIn?: ReadonlyMap<string, number> | undefined;
-  /** Shows what waits in a space in the Tracker. */
-  onShowWaiting?: (space: SpaceKey) => void;
+  /** Shows what waits in a space; `opener` is the button pressed. */
+  onShowWaiting?: (space: SpaceKey, opener: HTMLElement) => void;
   /** Ends or removes a terminal; only the selected space's rows offer it. */
   onTerminalAction?: (
     space: SpaceKey,
@@ -350,8 +350,9 @@ function HostSection({
                   <button
                     type="button"
                     className="space-waiting"
-                    title={`${waiting} waiting for you: shows them in the Tracker`}
-                    onClick={() => onShowWaiting?.(space.key)}
+                    aria-haspopup="dialog"
+                    title={`${waiting} waiting for you: shows what has waited longest`}
+                    onClick={(event) => onShowWaiting?.(space.key, event.currentTarget)}
                   >
                     <StateGlyph shape="flag" />
                     {waiting}{' '}

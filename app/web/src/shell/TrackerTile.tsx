@@ -64,13 +64,14 @@ interface TrackerTileProps {
   onShowSpace: (space: SpaceKey) => void;
   onShowQuestion: (row: QuestionRow) => void;
   goneQuestion?: string | null | undefined;
+  answerErrors?: ReadonlyMap<string, string> | undefined;
   state: TrackerTileState;
   onState: (change: (state: TrackerTileState) => TrackerTileState) => void;
   now?: (() => number) | undefined;
 }
 
 export const TrackerTile = memo(function TrackerTile({
-  view: all, space, selected, presses, onOpen, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, state, onState, now,
+  view: all, space, selected, presses, onOpen, onShowTerminal, onShowSpace, onShowQuestion, goneQuestion, answerErrors, state, onState, now,
 }: TrackerTileProps) {
   const id = useId();
   const { filter, folds } = state;
@@ -122,6 +123,7 @@ export const TrackerTile = memo(function TrackerTile({
           onShowSpace={onShowSpace}
           onShowQuestion={onShowQuestion}
           goneQuestion={goneQuestion}
+          answerErrors={answerErrors}
           openAtFirst={OPEN_IN_TILE}
           folds={folds}
           onFold={(status, open) => onState((current) => ({ ...current, folds: new Map(current.folds).set(status, open) }))}

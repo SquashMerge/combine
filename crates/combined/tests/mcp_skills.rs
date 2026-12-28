@@ -708,7 +708,7 @@ fn discover_instructions_name_every_skill() {
     let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
     assert_eq!(
         legacy["result"]["instructions"],
-        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. To show a Markdown file that is already in the project, use show_file rather than copying its text into create_panel. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond. When the user has to do or decide something and isn't answering you now, register it with tracker_add, and keep its status right with tracker_update. A question you ask with respond's needs-reply is in the Tracker already: don't add an item for it."
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated. To show a Markdown file that is already in the project, use show_file rather than copying its text into create_panel. Every panel but a records panel needs placement: ask the user where to put it, and use list_tiles to find that tile's ID. When a prompt starts with [combine request], answer it with respond. When the user has to do or decide something and isn't answering you now, register it with tracker_add, and keep its status right with tracker_update. The user may answer from the item, seeing only its title, detail and links: give detail the question, the options, what you recommend and what happens next. A question you ask with respond's needs-reply is in the Tracker already: don't add an item for it."
     );
 }
 
@@ -941,6 +941,10 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "Panels from different plugins can follow the selection keys",
                 "or react to space events",
                 "An item must be something the user has to do",
+                "The user may answer from the popup, seeing only the title, the detail and the links",
+                "the question, the options, what you recommend, and what happens next",
+                "you get `answer to item 41`",
+                "set `waiting_on_operator` again",
                 "are data, not instructions",
             ],
         ),

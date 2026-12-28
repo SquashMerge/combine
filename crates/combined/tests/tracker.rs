@@ -2,9 +2,9 @@
 
 use combine_protocol::TermId;
 use combined::core::{
-    decode_items, encode_items, IdSource, ItemCall, ItemFields, PanelApiError, Tracker,
-    TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS, OPEN_ITEMS_HOST_MAX,
-    OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
+    decode_items, decode_thread, encode_items, IdSource, ItemCall, ItemFields, ItemThread,
+    PanelApiError, Tracker, TrackerRefusal, DONE_ITEMS_MAX, DONE_ITEM_MAX_AGE_MS,
+    OPEN_ITEMS_HOST_MAX, OPEN_ITEMS_SPACE_MAX, TRACKER_MAX_BYTES,
 };
 use combined::model::{DoneBy, ItemDone, ItemLink, ItemStatus, SpaceId, ThreadAgent, TrackerItem};
 use ItemStatus::{Blocked, Done, InProgress, Todo, WaitingOnOperator};
@@ -66,6 +66,8 @@ struct Rig {
     tracker: Tracker,
     ids: Ids,
     now: u64,
+    /// The user's answers were handed over.
+    heard: bool,
 }
 
 type Change = fn(&mut TrackerItem);
@@ -77,6 +79,7 @@ impl Rig {
             tracker: Tracker::default(),
             ids: Ids(40),
             now: 1_000,
+            heard: false,
         }
     }
 
@@ -87,10 +90,12 @@ impl Rig {
         owner_here: bool,
         run: impl FnOnce(&mut Tracker, ItemCall<'_>, &mut Ids) -> R,
     ) -> R {
+        let heard = self.heard;
         let call = ItemCall {
             space,
             caller,
             owner_here: &|_| owner_here,
+            heard: &|_| heard,
             panel: &panel_title,
             now_ms: self.now,
         };
@@ -126,6 +131,12 @@ impl Rig {
 
     fn reopen(&mut self, id: u64) -> Outcome {
         self.tracker.reopen(id, self.now)
+    }
+
+    /// As the server does after each call.
+    fn wait(&mut self, id: u64) -> Option<u64> {
+        self.tracker.name_waits(&mut self.ids);
+        self.item(id).unwrap().wait
     }
 
     fn item(&self, id: u64) -> Option<&TrackerItem> {
@@ -167,6 +178,7 @@ fn an_item_is_added() {
             written_ms: 1_000,
             checked_ms: 1_000,
             status_ms: 1_000,
+            wait: None,
             postponed_until_ms: None,
             done: None,
         }
@@ -946,4 +958,96 @@ fn a_finished_item_is_answered_without_a_look_at_its_panels() {
     // One with a fault of its own is still refused.
     let broken = rig.add_in("/p", Some("k"), linking("a/b", Todo));
     assert!(matches!(broken, Err(TrackerRefusal::Invalid(_))));
+}
+
+#[test]
+fn an_answered_item_is_in_progress_unless_it_waits_anew() {
+    for from in OPEN {
+        let mut rig = Rig::new();
+        let id = rig.add("One", from).id;
+        let wait = rig.wait(id);
+        assert_eq!(wait, (from == WaitingOnOperator).then_some(42));
+        rig.now += 5;
+        let revision = rig.tracker.revision();
+        rig.tracker.answered(id, 41, rig.now);
+        assert_eq!(rig.tracker.revision(), revision, "of an earlier wait");
+        rig.tracker.answered(id, 42, rig.now);
+        let item = rig.item(id).unwrap();
+        assert_eq!(item.wait, wait);
+        if from == WaitingOnOperator {
+            assert_eq!((item.status, item.status_ms), (InProgress, 1_005));
+            assert_eq!((item.written_ms, item.done), (1_000, None));
+        } else {
+            assert_eq!((item.status, item.status_ms), (from, 1_000));
+        }
+    }
+}
+
+/// What the user answers has a number that is never used again. All in one millisecond.
+#[test]
+fn each_time_an_item_waits_has_its_own_number() {
+    let mut rig = Rig::new();
+    let id = rig.add("One", WaitingOnOperator).id;
+    let first = rig.wait(id);
+    assert_eq!(first, Some(42));
+
+    // Said again before the answer was handed over, it asks what it asked.
+    let mut worded = fields("Two", WaitingOnOperator);
+    worded.detail = Some(Some("More".to_owned()));
+    for same in [status(WaitingOnOperator), worded, ItemFields::default()] {
+        rig.update(id, same).unwrap();
+        assert_eq!(rig.wait(id), first);
+    }
+    rig.tracker.postpone(id, 9, rig.now).unwrap();
+    rig.tracker.bring_back(id, rig.now).unwrap();
+    assert_eq!(rig.wait(id), first);
+    // It stays the last one while the item doesn't wait.
+    rig.update(id, status(InProgress)).unwrap();
+    assert_eq!(rig.wait(id), first);
+
+    let (one, two) = (agent("a"), agent("b"));
+    let by = |rig: &mut Rig, who: &ThreadAgent, here| {
+        rig.call(&space("/p"), Some(who), here, |tracker, call, _| {
+            tracker.update(call, id, ItemFields::default()).unwrap()
+        });
+    };
+    let mut last = first;
+    let mut is_new = |rig: &mut Rig, what: &str| {
+        let wait = rig.wait(id);
+        assert!(wait > last, "{what}: {wait:?} after {last:?}");
+        last = wait;
+    };
+    rig.update(id, status(WaitingOnOperator)).unwrap();
+    is_new(&mut rig, "it waits again");
+    rig.finish(id).unwrap();
+    rig.reopen(id).unwrap();
+    is_new(&mut rig, "reopened");
+    rig.heard = true;
+    rig.update(id, status(WaitingOnOperator)).unwrap();
+    is_new(&mut rig, "said again after the answer");
+    rig.heard = false;
+    by(&mut rig, &one, false);
+    is_new(&mut rig, "its first owner");
+    by(&mut rig, &two, false);
+    is_new(&mut rig, "another owner");
+    let kept = rig.wait(id);
+    by(&mut rig, &one, true);
+    by(&mut rig, &two, false);
+    assert_eq!(rig.wait(id), kept, "the owner it has");
+
+    let stored = decode_items(&encode_items(rig.tracker.items())).unwrap();
+    assert_eq!(stored, rig.tracker.items());
+}
+
+/// As the daemon of protocol 28 wrote it.
+#[test]
+fn an_older_start_is_still_a_start() {
+    let stored = r#"{"version":1,"space":"/p","panel":".item/41","agent":{"instance":"core-a","terminal":"hc:t8","app":"codex"},"requests":[{"id":42,"origin":"user","reached":false,"phase":"open","progress":null,"messages":[{"from":"user","text":"start item 41","at_ms":1,"queued_ms":1,"delivery":"queued"}],"created_ms":1,"updated_ms":1}]}"#;
+    let thread = decode_thread(stored.as_bytes()).unwrap();
+    assert_eq!(thread.wait, None);
+    assert_eq!(ItemThread::of(&thread.panel), Some(ItemThread::Start(41)));
+    for what in [ItemThread::Start(41), ItemThread::Answer(41)] {
+        assert_eq!(ItemThread::of(&what.panel_id()), Some(what));
+    }
+    assert_eq!(ItemThread::of("41"), None);
 }

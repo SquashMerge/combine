@@ -23,9 +23,12 @@ export function item(id: number, patch: Partial<TrackerItem> = {}): TrackerItem 
     writtenMs: NOW - 120 * MINUTE,
     checkedMs: NOW - 12 * MINUTE,
     statusMs: NOW - 120 * MINUTE + id,
+    wait: '77' as DecimalU64,
     doneBy: null,
     postponedUntilMs: null,
     start: null,
+    answer: null,
+    answerTo: patch.answer === undefined || patch.answer === null ? null : patch.wait ?? ('77' as DecimalU64),
     ...patch,
   };
 }
@@ -36,8 +39,10 @@ export function question(number: number, patch: Partial<Question> = {}): Questio
     space: WIDGETS,
     panel: 'notes',
     request: String(number) as DecimalU64,
+    asking: 1,
     title: 'Release notes',
     text: `Question ${number}`,
+    cut: false,
     askedMs: NOW - 120 * MINUTE + number,
     agent: OWNER,
     closed: false,
@@ -61,6 +66,10 @@ export function startOf(patch: Partial<PanelRequest>, thread: Partial<PanelThrea
   };
   return { agent: { terminal: AGENT, app: 'codex' }, hold: null, otherApp: null, requests: [request], drafts: [], ...thread };
 }
+
+/** The user's answer to an item, as far as it got. */
+export const answerOf = (delivery: 'queued' | 'sending' | 'sent' | 'unsure', text = 'Five times', thread: Partial<PanelThread> = {}): PanelThread =>
+  startOf({ messages: [{ from: 'user', text, atMs: NOW, queuedMs: NOW, delivery }] }, thread);
 
 export const codex = terminal(AGENT, 'codex', 'codex', 'running', agent('idle'));
 

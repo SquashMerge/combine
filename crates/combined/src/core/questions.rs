@@ -1,20 +1,24 @@
 //! The questions that wait for the user: the requests an agent answered with `needs-reply` and the
 //! user hasn't answered (SPEC.md, "Questions").
 
+use super::threads::last_question;
 use super::tracker::shows;
-use crate::model::{is_bidi, ReplyKind, RequestPhase, Thread, ThreadMessage};
+use crate::model::{is_bidi, RequestPhase, Thread, ThreadMessage};
 
 /// The questions one message carries at most.
 pub const QUESTIONS_MAX: usize = 100;
-/// What is kept of a panel's title and of a question's text, in bytes.
+/// What is kept of a panel's title, in bytes.
 pub const QUESTION_TITLE_BYTES: usize = 200;
-pub const QUESTION_TEXT_BYTES: usize = 300;
+/// The most of each question's text, tried in turn while the questions don't fit one message.
+pub const QUESTION_CUTS: [usize; 5] = [4_096, 2_048, 1_024, 512, 300];
 
 /// One request that waits for the user's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenQuestion {
     pub request: u64,
-    /// What the agent asked, as one line.
+    /// Which of the request's questions, by `last_question`.
+    pub asking: u64,
+    /// What the agent asked, all of it.
     pub text: String,
     pub asked_ms: u64,
 }
@@ -25,23 +29,15 @@ pub fn open_questions(thread: &Thread) -> impl Iterator<Item = OpenQuestion> + '
         .iter()
         .filter(|request| request.phase == RequestPhase::Waiting)
         .filter_map(|request| {
-            let asked = request
-                .messages
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    ThreadMessage::Agent {
-                        text,
-                        at_ms,
-                        kind: ReplyKind::Question,
-                        ..
-                    } => Some((text, *at_ms)),
-                    _ => None,
-                });
-            asked.map(|(text, asked_ms)| OpenQuestion {
+            let at = last_question(request)?;
+            let ThreadMessage::Agent { text, at_ms, .. } = &request.messages[at] else {
+                return None;
+            };
+            Some(OpenQuestion {
                 request: request.id,
-                text: short_line(text, QUESTION_TEXT_BYTES),
-                asked_ms,
+                asking: at as u64,
+                text: text.clone(),
+                asked_ms: *at_ms,
             })
         })
 }
@@ -51,6 +47,18 @@ pub fn open_questions(thread: &Thread) -> impl Iterator<Item = OpenQuestion> + '
 pub fn question_title(title: &str) -> Option<String> {
     let line = short_line(&title.replace(is_bidi, " "), QUESTION_TITLE_BYTES);
     shows(&line).then_some(line)
+}
+
+/// The start of `text` with `…`, at most `max` bytes together; `None` when all of it fits.
+pub fn cut_text(text: &str, max: usize) -> Option<String> {
+    if text.len() <= max {
+        return None;
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}…", &text[..end]))
 }
 
 /// `text` as one line of at most `max` bytes: each run of white space and control characters is

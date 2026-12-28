@@ -12,7 +12,7 @@ export interface ItemPress {
   statusMs: number;
   out: boolean;
   error: string | null;
-  /** How the item's Start or its postponement stood when it was pressed: once that changes, the error is old. */
+  /** How the item's Start, its answer or its postponement stood when it was pressed: once that changes, the error is old. */
   stood?: string;
 }
 
@@ -32,7 +32,7 @@ interface Newest {
   page: number;
 }
 
-const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.start, item.postponedUntilMs]);
+const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.wait, item.start, item.answer, item.postponedUntilMs]);
 
 /** The same map if it holds nothing but `keys`. */
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlyMap<string, unknown>): ReadonlyMap<string, T> =>

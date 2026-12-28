@@ -70,6 +70,8 @@ describe('createTauriTerminalActionPort', () => {
               ? 'subscription_ended'
               : command === 'act_on_item'
                 ? 'item_set'
+                : command === 'answer_question'
+                  ? 'question_answered'
                 : 'removed';
       queueMicrotask(() => reply({ ...fixture[kind], request: '6' }));
       return '6';
@@ -85,6 +87,9 @@ describe('createTauriTerminalActionPort', () => {
       } else if (command === 'act_on_item') {
         const a = spec.args as { hostId: HostId; item: DecimalU64; action: ItemAction; expected: typeof SESSION };
         await port.actOnItem(a.hostId, a.item, a.action, a.expected);
+      } else if (command === 'answer_question') {
+        const a = spec.args as { hostId: HostId; space: string; panel: string; question: DecimalU64; asking: number; terminal: TermId; text: string; expected: typeof SESSION };
+        await port.answerQuestion(a.hostId, a.space, a.panel, a.question, a.asking, a.terminal, a.text, a.expected);
       } else {
         const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
         const call = command === 'end_terminal' ? port.endTerminal : port.removeTerminal;
@@ -94,6 +99,7 @@ describe('createTauriTerminalActionPort', () => {
     }
     expect(Object.keys(args.commands).sort()).toEqual([
       'act_on_item',
+      'answer_question',
       'end_subscription',
       'end_terminal',
       'remove_terminal',
@@ -212,6 +218,22 @@ describe('createTauriTerminalActionPort', () => {
     });
     answer(fixture['ended']);
     await expect(done()).rejects.toMatchObject({ code: null, message: 'Unexpected reply from the host.' });
+  });
+
+  it('answer_question resolves on question_answered, rejects with a refusal, and takes no other reply', async () => {
+    const answer = (payload: Record<string, unknown> | undefined) =>
+      invoke.mockImplementationOnce(async () => {
+        reply({ ...payload, request: '18' });
+        return '18';
+      });
+    const port = createTauriTerminalActionPort();
+    const send = () => port.answerQuestion(hostId, '/work', 'plan', '4' as DecimalU64, 1, terminal, 'Five', SESSION);
+    answer(fixture['question_answered']);
+    await expect(send()).resolves.toBeUndefined();
+    answer({ ...fixture['error'], code: 'invalid_request', message: 'That question was already answered' });
+    await expect(send()).rejects.toMatchObject({ code: 'invalid_request', message: 'That question was already answered' });
+    answer(fixture['item_set']);
+    await expect(send()).rejects.toMatchObject({ code: null, message: 'Unexpected reply from the host.' });
   });
 
   it('a prompt waits 100 s for its reply and says so', async () => {

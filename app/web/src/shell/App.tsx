@@ -88,6 +88,7 @@ import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, vie
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget, trackerOption, webOption } from '../model/tileChooser';
+import { waitingRows } from '../model/tracker';
 import {
   type ActionSession,
   type SubscriptionTarget,
@@ -186,6 +187,7 @@ import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
 import { usePinWhenListed } from './usePinWhenListed';
 import { usePopupPlacements } from './usePopupPlacements';
+import { useTrackerAnswers } from './useTrackerAnswers';
 import { useTrackerPopup } from './useTrackerPopup';
 import { useTrackerView } from './useTrackerView';
 import './shell.css';
@@ -2990,6 +2992,7 @@ export function App({
 
   const trackerView = useTrackerView(snapshot?.hosts ?? NO_HOSTS, now, threads?.idleSince);
   const itemPresses = useItemPresses({ view: trackerView, port: terminalActionPort, openUrlPort, onShowLink: panelPress.onLink });
+  const { answers, errors: answerErrors } = useTrackerAnswers({ view: trackerView, shown: trackerPopup.opened?.entry.key ?? null, port: terminalActionPort });
 
   const modalOpen =
     detail !== null || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
@@ -3256,6 +3259,7 @@ export function App({
     view: trackerView,
     presses: itemPresses,
     goneQuestion: panelPress.gone,
+    answerErrors,
     now,
   };
 
@@ -3284,10 +3288,12 @@ export function App({
           <TrackerSection {...trackerProps} space={selected} onOpen={trackerPopup.openFromRail} state={trackerRail} onState={setTrackerRail} />
         ) : undefined}
         waitingIn={hasTracker ? trackerView.waitingIn : undefined}
-        onShowWaiting={(space) => {
-          // As the palette does: they look at the list, so no terminal takes the focus.
+        onShowWaiting={(space, opener) => {
+          // As the palette does: they look at what waits, so no terminal takes the focus.
           selectSpaceFromPalette(space);
           setTrackerRail(showWaiting);
+          const first = waitingRows(trackerView, space)[0];
+          if (first !== undefined) trackerPopup.openWaiting(space, first, opener);
         }}
         notices={
           <>
@@ -3750,6 +3756,9 @@ export function App({
         opened={trackerPopup.opened.entry}
         view={trackerView}
         presses={itemPresses}
+        answers={answers}
+        through={trackerPopup.opened.through}
+        onStep={trackerPopup.step}
         placement={popupPlacements.tracker}
         now={now}
         onClose={() => trackerPopup.close()}
