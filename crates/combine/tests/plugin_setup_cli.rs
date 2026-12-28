@@ -37,7 +37,14 @@ fn copied_cli_has_no_cwd_fallback() {
     let bin = scratch.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let exe = bin.join("combine");
-    fs::copy(CLI, &exe).unwrap();
+    // Copied by another process: on Linux a program can't start while any process has its file
+    // open for writing, and the other test here forks (as `testing::write_executable` says).
+    let copied = Command::new("/usr/bin/install")
+        .args(["-m", "755", CLI])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(copied.success(), "install: {copied}");
     let cwd = scratch.path().join("elsewhere");
     let plausible = cwd.join("combine-starters/linear");
     fs::create_dir_all(&plausible).unwrap();
