@@ -80,7 +80,7 @@ export function TrackerPopup({ opened, view, presses, placement, now = Date.now,
   const says = missing ? missingText(view, row) : offline === null ? '' : `${offline}. This is how it was.`;
 
   return (
-    <div className="confirm-backdrop detail-modal-backdrop" onClickCapture={secondHalf} {...backdrop}>
+    <div className="confirm-backdrop detail-modal-backdrop" onClickCapture={secondHalf} onDoubleClickCapture={secondHalf} {...backdrop}>
       <div
         ref={dialog}
         className="detail-modal tracker-popup"

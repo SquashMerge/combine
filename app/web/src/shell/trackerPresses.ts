@@ -49,7 +49,7 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
   const [presses, setPresses] = useState<ReadonlyMap<string, ItemPress>>(new Map());
   const calls = useRef(0);
   const newestOf = useRef<ReadonlyMap<string, Newest>>(new Map());
-  // What the user pressed goes with its item: an ID may come again for another one.
+  // What the user pressed goes with its item.
   const items = useMemo(() => new Map(view.groups.flatMap(({ rows }) => itemRows(rows).map((row) => [row.key, row.item] as const))), [view]);
   const [known, setKnown] = useState(items);
   if (known !== items) {
