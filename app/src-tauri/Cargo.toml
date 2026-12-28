@@ -15,7 +15,7 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 # The hashes a web page's files are kept by (src/pages/).
 sha2 = "=0.11.3"
-tauri = { version = "=2.13.0", features = [] }
+tauri = { version = "=2.13.1", features = [] }
 url = "=2.5.9"
 
 # Ctrl+V's clipboard read in a terminal tile (SPEC, Terminal panel behavior): NSPasteboard through
@@ -37,10 +37,10 @@ combined = { path = "../../crates/combined", version = "=0.2.0", features = ["te
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 regex = "=1.13.2"
 # The made-up sites pages_mac reaches are https, with a certificate it makes.
-rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12"] }
 # The mock runtime, for the terminal commands' argument test. A dev-dependency feature, so the
 # shipped build doesn't have it.
-tauri = { version = "=2.13.0", features = ["test"] }
+tauri = { version = "=2.13.1", features = ["test"] }
 
 # Real WebKit views need the main thread, so it brings a harness of its own.
 [[test]]
