@@ -9,7 +9,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    CreatedBy, JsonRpcMessage, PageHosts, PanelError, PanelState, RenderStatus, Renderer,
+    CreatedBy, JsonRpcMessage, PageHosts, PageTask, PanelError, PanelState, RenderStatus, Renderer,
     SubscriptionDelivery, TermId,
 };
 use serde::{Deserialize, Serialize};
@@ -1720,6 +1720,7 @@ impl McpServer {
             Err((error, panel)) => return refused(error, panel),
         };
         let page = call.page.clone();
+        let with_text = !matches!(call.task, PageTask::Read { text: false, .. });
         let named = name_of(&page);
         let mut done = match ask_page(call, api, closed, self.options.poll) {
             Some(Ok(done)) => done,
@@ -1741,7 +1742,7 @@ impl McpServer {
         );
         // The page's words take more room as JSON in JSON than their limits count.
         loop {
-            let text = answer_text(&page, &done);
+            let text = answer_text(&page, &done, with_text);
             let result = picture_result(&text, done.picture.as_deref(), era);
             if fits(Some(id), &result) || !done.report.shorten() {
                 return Some(result);

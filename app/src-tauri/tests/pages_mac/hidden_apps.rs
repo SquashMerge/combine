@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::app::{hidden_apps, host, App, Copies};
 use super::apps::{self, url, Dev, Here};
-use super::drives::copy;
+use super::drives::{copy, read_all};
 use super::support::app_urls::{check_out, free};
 use super::through;
 
@@ -279,7 +279,7 @@ pub fn an_idle_hidden_page_frees_its_ports(app: &App, dir: &Path) {
     rig.closed("nobody uses it");
     drop(TcpListener::bind(("127.0.0.1", rig.port)).expect("the user's program gets the port"));
     let target = PageTarget::Test;
-    run(3, PageTask::Read { target });
+    run(3, read_all(target));
     let why = PageRefusal::NoCopy;
     assert_eq!(rig.copies.answer(app, 3).0, PageOutcome::Refused { why });
 

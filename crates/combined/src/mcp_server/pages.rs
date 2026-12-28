@@ -46,6 +46,8 @@ struct ReadArgs {
     panel: Option<String>,
     app: Option<String>,
     target: Option<String>,
+    visible: Option<bool>,
+    text: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -137,7 +139,11 @@ pub(super) fn read_args(
     let page = asked_page(args.panel, args.app, None)?;
     let target = target(args.target.as_deref(), &page);
     let target = target.map_err(|error| (error, Some(name_of(&page))))?;
-    let task = PageTask::Read { target };
+    let task = PageTask::Read {
+        target,
+        visible: args.visible.unwrap_or(false),
+        text: args.text.unwrap_or(true),
+    };
     Ok(PageCall { page, task })
 }
 
@@ -249,10 +255,18 @@ fn page_step(mut step: StepArgs) -> Result<PageStep, String> {
             let at = place(&mut step)?;
             PageStep::Scroll { dx, dy, at }
         }
-        "choose" => PageStep::Choose {
-            control: step.control.take().ok_or("choose needs control")?,
-            value: step.value.take().ok_or("choose needs value")?,
-        },
+        "choose" => {
+            let at = match place(&mut step) {
+                Ok(Some(at @ (PageAt::Control { .. } | PageAt::Text { .. }))) => at,
+                _ => {
+                    return Err("choose needs control or on, one of them, and no x and y".to_owned())
+                }
+            };
+            PageStep::Choose {
+                at,
+                value: step.value.take().ok_or("choose needs value")?,
+            }
+        }
         "go" => {
             let path = step.path.take().ok_or("go needs path, such as /settings")?;
             PageStep::Go {
@@ -435,6 +449,9 @@ struct FromPage<'a> {
     controls: Option<&'a [PageControl]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     controls_more: Option<u64>,
+    /// There when only what is in sight was asked for, and more is elsewhere.
+    #[serde(skip_serializing_if = "is_zero")]
+    controls_out_of_sight: u64,
     /// What is in sight, in points, how far down that is, and how high the whole page is.
     #[serde(skip_serializing_if = "Option::is_none")]
     width: Option<u32>,
@@ -456,8 +473,8 @@ fn is_zero(count: &u64) -> bool {
     *count == 0
 }
 
-/// The text of the answer.
-pub(super) fn answer_text(page: &AskedPage, done: &PageDone) -> String {
+/// The text of the answer. Of a read that asked for no text it says none, not an empty one.
+pub(super) fn answer_text(page: &AskedPage, done: &PageDone, with_text: bool) -> String {
     let report = &done.report;
     let view = report.view.as_ref();
     let errors = report.console.iter().filter(|line| line.level == "error");
@@ -482,10 +499,11 @@ pub(super) fn answer_text(page: &AskedPage, done: &PageDone) -> String {
         from_page: FromPage {
             title: report.title.as_deref(),
             address: report.address.as_deref(),
-            text: view.map(|view| &*view.text),
+            text: view.filter(|_| with_text).map(|view| &*view.text),
             text_more: view.map(|view| view.text_more).filter(|more| *more > 0),
             controls: view.map(|view| &*view.controls),
             controls_more: view.map(|view| view.controls_more).filter(|more| *more > 0),
+            controls_out_of_sight: view.map_or(0, |view| view.controls_out_of_sight),
             width: view.map(|view| view.width),
             height: view.map(|view| view.height),
             scroll_y: view.map(|view| view.scroll_y),
@@ -544,6 +562,21 @@ mod tests {
                 text: Some("Saved".to_owned())
             })
         );
+        for (named, at) in [
+            (r#""control": 3"#, PageAt::Control { control: 3 }),
+            (
+                r#""on": "Size""#,
+                PageAt::Text {
+                    text: "Size".to_owned(),
+                },
+            ),
+        ] {
+            let value = "Large".to_owned();
+            assert_eq!(
+                step(&format!(r#"{{"do": "choose", {named}, "value": "Large"}}"#)),
+                Ok(PageStep::Choose { at, value })
+            );
+        }
         for bad in [
             r#"{}"#,
             r#"{"do": "drag", "x": 1, "y": 1}"#,
@@ -563,6 +596,11 @@ mod tests {
             r#"{"do": "scroll"}"#,
             &format!(r#"{{"do": "scroll", "dy": {}}}"#, SCROLL_MAX + 1),
             r#"{"do": "choose", "control": 3}"#,
+            r#"{"do": "choose", "value": "b"}"#,
+            r#"{"do": "choose", "x": 1, "y": 1, "value": "b"}"#,
+            r#"{"do": "choose", "control": 3, "x": 1, "y": 1, "value": "b"}"#,
+            r#"{"do": "choose", "control": 3, "on": "Size", "value": "b"}"#,
+            r#"{"do": "choose", "on": " ", "value": "b"}"#,
             r#"{"do": "wait"}"#,
         ] {
             assert!(step(bad).is_err(), "{bad}");

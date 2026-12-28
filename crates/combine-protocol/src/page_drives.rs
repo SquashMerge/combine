@@ -82,7 +82,13 @@ pub enum PageTask {
         scheme: PageScheme,
     },
     /// Says what a page shows, and what can be used in it.
-    Read { target: PageTarget },
+    Read {
+        target: PageTarget,
+        /// Only what is in sight (version 30).
+        visible: bool,
+        /// The text too, and not only the controls (version 30).
+        text: bool,
+    },
     /// Does steps in a page, in order, until one can't be done.
     Act {
         target: PageTarget,
@@ -122,9 +128,10 @@ pub enum PageStep {
         dy: i32,
         at: Option<PageAt>,
     },
-    /// Gives a list, a date or a slider its value, without its menu.
+    /// Gives a list, a date or a slider its value, without its menu. It is named by its number or
+    /// its label (`at` since version 30), and not by a point.
     Choose {
-        control: u32,
+        at: PageAt,
         value: String,
     },
     /// Goes to another path of an app, and waits until it is loaded.
@@ -346,9 +353,13 @@ pub struct PageView {
     /// How much of the text was left out.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub text_more: u64,
+    /// Those in sight first, so what is cut from the end is the rest.
     pub controls: Vec<PageControl>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub controls_more: u64,
+    /// How many controls a read of what is in sight left out for being elsewhere (version 30).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub controls_out_of_sight: u64,
     /// What is in sight, in points, how far down that is, and how high the whole page is.
     pub width: u32,
     pub height: u32,

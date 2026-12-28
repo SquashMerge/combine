@@ -95,7 +95,13 @@ fn a_test_copy_is_used_where_the_check_made_it() {
     let id = read(&mut agent, "shown");
     let ask = other.asked();
     let target = PageTarget::Shown;
-    assert_eq!(ask.what, PageTask::Read { target });
+    let (visible, text) = (false, true);
+    let all = PageTask::Read {
+        target,
+        visible,
+        text,
+    };
+    assert_eq!(ask.what, all);
     assert!(!ask.agent_name.is_empty());
     other.refuse(ask.run, PageRefusal::NotShown);
     assert_eq!(code(&mut agent, id), "not_shown");
@@ -161,11 +167,70 @@ fn what_a_read_found_is_marked_and_cut() {
     assert_eq!(page["text"].as_str().unwrap().len(), PAGE_TEXT_MAX_BYTES);
     let controls = page["controls"].as_array().unwrap();
     assert_eq!(controls.len(), PAGE_CONTROLS_MAX);
+    // The end is what goes, and it is counted.
+    assert_eq!(controls[0]["control"], 0);
+    assert_eq!(controls[199]["control"], 199);
+    assert_eq!(page["controls_more"], 50);
     let name = controls[0]["name"].as_str().unwrap();
     assert!(name.len() <= PAGE_CONTROL_MAX_BYTES && name.starts_with('é'));
     for own in ["text", "controls", "title"] {
         assert!(said.get(own).is_none(), "{own} is the page's");
     }
+}
+
+#[test]
+fn a_read_may_be_of_what_is_in_sight_or_without_text() {
+    let rig = PageRig::new();
+    let (_project, mut agent, mut app) = made(&rig);
+    checked(&mut agent, &mut app);
+    let view = |controls_out_of_sight| PageView {
+        text: String::new(),
+        controls_out_of_sight,
+        ..PageView::default()
+    };
+    for (extra, visible, text) in [
+        (json!({}), false, true),
+        (json!({"visible": true}), true, true),
+        (json!({"text": false}), false, false),
+        (json!({"visible": true, "text": false}), true, false),
+    ] {
+        let mut arguments = json!({"panel": PAGE, "target": "test"});
+        for (name, value) in extra.as_object().unwrap() {
+            arguments[name] = value.clone();
+        }
+        let id = agent.send_call("page_read", arguments);
+        let ask = app.asked();
+        let target = PageTarget::Test;
+        let wanted = PageTask::Read {
+            target,
+            visible,
+            text,
+        };
+        assert_eq!(ask.what, wanted);
+        let report = PageReport {
+            view: Some(view(if visible { 692 } else { 0 })),
+            ..done()
+        };
+        app.answer(ask.run, report, &[]);
+        let page = &value(&mut agent, id)["from_page"];
+        // A page without text says so; a read that wanted none doesn't.
+        assert_eq!(page.get("text"), text.then(|| json!("")).as_ref());
+        let left_out = page.get("controls_out_of_sight");
+        assert_eq!(left_out, visible.then(|| json!(692)).as_ref());
+    }
+    for bad in [
+        json!({"visible": "yes"}),
+        json!({"text": 1}),
+        json!({"near": true}),
+    ] {
+        let mut arguments = json!({"panel": PAGE, "target": "test"});
+        for (name, value) in bad.as_object().unwrap() {
+            arguments[name] = value.clone();
+        }
+        let result = agent.tool("page_read", arguments);
+        assert_eq!(result.code(), "invalid_arguments", "{bad}");
+    }
+    assert!(app.asked_nothing());
 }
 
 #[test]

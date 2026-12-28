@@ -45,10 +45,11 @@ page_check {"panel": "panel-3", "width": 420, "height": 800, "scheme": "dark"}
 
 ## Use it
 
-A check shows what a page looks like. To see whether it works, use it: `page_read` answers with the visible text and the controls, each with a number, and `page_act` does up to 20 steps and answers with how many were done, the errors since and a picture.
+A check shows what a page looks like. To see whether it works, use it: `page_read` answers with the page's text and its controls, each with a number, and `page_act` does up to 20 steps and answers with how many were done, the errors since and a picture.
 
 ```
 page_read {"panel": "panel-3", "target": "test"}
+page_read {"panel": "panel-3", "target": "test", "visible": true, "text": false}
 page_act {"panel": "panel-3", "target": "test", "steps": [{"do": "type", "control": 4, "text": "Ada", "clear": true}, {"do": "click", "on": "Save"}, {"do": "wait", "text": "Saved"}]}
 ```
 
@@ -56,7 +57,9 @@ page_act {"panel": "panel-3", "target": "test", "steps": [{"do": "type", "contro
 - Your copy stays the version you checked. `newer_version` in an answer says that the page's files are newer than what you used: call `page_check` again after a change.
 - `target` "shown" is the page the user has open and in sight. Only to show the user something they asked to see: tell them first, do it in few steps, and never test there. Combine says beside the page that you use it. What you make it save is saved for real.
 - `ended` and `ended_because` say what ended the steps early. When `ended` is `user_took_over` or `stopped`, the user took the page back. Leave it to them and ask before you use it again.
-- Steps: `click`; `type` with `text`, and `clear` to replace what is there; `key` with `key`, such as "Enter" or "Shift+Tab"; `scroll` with `dy` or `dx`; `choose` with `control` and `value`, for a list, a date, a colour or a slider; `wait` with `ms`, or with the `text` to wait for. There is no dragging.
+- `page_read` lists at most 200 controls: those in sight first, then the others. `controls_more` says how many more there are.
+- On a large page read less. `visible` true gives only the text and controls in sight, and `controls_out_of_sight` says how many controls are elsewhere: scroll and read again, or read without `visible`. `text` false leaves the text out.
+- Steps: `click`; `type` with `text`, and `clear` to replace what is there; `key` with `key`, such as "Enter" or "Shift+Tab"; `scroll` with `dy` or `dx`; `choose` with `value` and `control` or `on`, for a list, a date, a colour or a slider; `wait` with `ms`, or with the `text` to wait for. There is no dragging.
 - Name a place by one of `control`, `on` (the words of a button, link, field or other text), or `x` and `y`. Prefer `control` and `on`: they still hit when the page moved.
 - A very long answer is shortened, and says how much was left out.
 - Steps stop at the first that can't be done: `steps_done` counts the ones before it and `problem` says why. All waits together are at most 30 seconds.

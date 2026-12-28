@@ -7,7 +7,7 @@ use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use combine_protocol::{PageAt, PageStep, PAGE_STEPS_WAIT_MAX_MS};
 use serde_json::{json, Value};
@@ -26,6 +26,9 @@ pub const GUARD: &str = include_str!("steps/guard.js");
 
 /// How long a page may take to answer a question of ours.
 pub(super) const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+/// How long a page may take to find what it gives a value. After that it leaves the value as it is,
+/// and still says so in time.
+const CHOOSES_WITHIN: Duration = Duration::from_secs(4);
 /// How long another path of an app may take to load.
 const GOES_WITHIN: Duration = Duration::from_secs(20);
 /// How often the end of the hold is looked for meanwhile.
@@ -239,8 +242,19 @@ impl Held {
                 self.input(Input::Scroll { x, y, dx, dy })?;
             }
             PageStep::Go { path } => self.go(path)?,
-            PageStep::Choose { control, value } => {
-                self.ask("choose", json!({ "control": control, "value": value }))?;
+            PageStep::Choose { at, value } => {
+                let mut args = match at {
+                    PageAt::Control { control } => json!({ "control": control }),
+                    PageAt::Text { text } => json!({ "text": text }),
+                    PageAt::Point { .. } => {
+                        return Err(step("choose needs a control's number or its name"))
+                    }
+                };
+                args["value"] = json!(value);
+                // By the clock that the page's `Date.now()` goes by.
+                let until = (SystemTime::now() + CHOOSES_WITHIN).duration_since(UNIX_EPOCH);
+                args["until"] = json!(until.map_or(0, |until| until.as_millis() as u64));
+                self.ask("choose", args)?;
             }
             PageStep::Wait { ms, text } => return self.wait(*ms, text.as_deref(), waited),
         }
@@ -549,7 +563,7 @@ mod tests {
                 key: "Enter".to_owned(),
             },
             PageStep::Choose {
-                control: 1,
+                at: PageAt::Control { control: 1 },
                 value: "b".to_owned(),
             },
         ];
@@ -563,6 +577,44 @@ mod tests {
             assert_eq!(made, all[..stop], "{stop}");
             assert_eq!(done, Err(Trouble::Ended(HoldEnd::Stopped)), "{stop}");
         }
+    }
+
+    #[test]
+    fn a_page_leaves_a_value_alone_before_the_app_gives_up_on_it() {
+        assert!(CHOOSES_WITHIN < ANSWERS_WITHIN);
+        let asked = Arc::new(Mutex::new(Value::Null));
+        let told = Arc::clone(&asked);
+        let held = Held {
+            pages: PagesHandle::new(move |need| match need {
+                Need::Script(_, Script::Find(call), _, answer) => {
+                    *told.lock().unwrap() = serde_json::from_str(&call).unwrap();
+                    answer(Some(r#"{"ok":{}}"#.to_owned()));
+                }
+                Need::Script(_, _, _, answer) => answer(Some("{}".to_owned())),
+                _ => {}
+            }),
+            page: super::super::testing::page("p"),
+            view: ViewId(1),
+            hold: Arc::new(Hold::default()),
+            until: Instant::now() + Duration::from_secs(60),
+        };
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let before = now() + CHOOSES_WITHIN;
+        let step = PageStep::Choose {
+            at: PageAt::Text {
+                text: "Size".to_owned(),
+            },
+            value: "b".to_owned(),
+        };
+        assert_eq!(held.act(&step, &mut Duration::default()), Ok(()));
+        let after = now() + CHOOSES_WITHIN;
+        let asked = asked.lock().unwrap();
+        let until = u128::from(asked["until"].as_u64().unwrap());
+        assert!((before.as_millis()..=after.as_millis()).contains(&until));
+        assert_eq!(
+            (&asked["text"], &asked["value"]),
+            (&json!("Size"), &json!("b"))
+        );
     }
 
     #[test]

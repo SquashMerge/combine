@@ -444,7 +444,11 @@ impl Drives {
                 height,
                 scheme,
             } => (width, height, scheme),
-            PageTask::Read { target } => return does(target, Does::Read),
+            PageTask::Read {
+                target,
+                visible,
+                text,
+            } => return does(target, Does::Read { visible, text }),
             PageTask::Act { target, steps } => return does(target, Does::Act(steps)),
         };
         let mut state = self.state();
@@ -1115,6 +1119,14 @@ mod tests {
 
     const TEXT: &str = "<h1>one</h1>";
 
+    fn read(target: PageTarget) -> PageTask {
+        PageTask::Read {
+            target,
+            visible: false,
+            text: true,
+        }
+    }
+
     fn picture(bytes: usize) -> Option<Picture> {
         Some(Picture {
             width: 400,
@@ -1170,7 +1182,7 @@ mod tests {
     fn steps_need_a_page_to_do_them_in() {
         let rig = DriveRig::new(LONG_TIMES, None);
         let ask = |run, agent, target| {
-            let what = PageTask::Read { target };
+            let what = read(target);
             rig.ask_for(what, run, agent, TEXT, &[]);
             match rig.answer(run).0 {
                 PageOutcome::Refused { why } => why,
@@ -1517,7 +1529,7 @@ mod tests {
         rig.ask(1, 9, TEXT, &[]);
         assert_eq!(rig.refused(1), Unsupported);
         let target = PageTarget::Test;
-        rig.ask_for(PageTask::Read { target }, 2, 9, TEXT, &[]);
+        rig.ask_for(read(target), 2, 9, TEXT, &[]);
         assert_eq!(rig.refused(2), PageRefusal::NoCopy);
     }
 
@@ -1607,7 +1619,7 @@ mod tests {
         assert_eq!(ask(10, &[]), PageRefusal::UserHasPort);
         rig.closes(0, view);
         let target = PageTarget::Test;
-        rig.ask_for(PageTask::Read { target }, 11, 9, TEXT, &[]);
+        rig.ask_for(read(target), 11, 9, TEXT, &[]);
         assert_eq!(rig.refused(11), PageRefusal::NoCopy);
     }
 
