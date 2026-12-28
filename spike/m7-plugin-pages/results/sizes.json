@@ -1,0 +1,47 @@
+{
+ "trellis": {
+  "files": 17,
+  "bytes": 1364443,
+  "gzip": 769697,
+  "largest": [
+   {
+    "file": "vendor/pele-1.10.0-trellis.2.js",
+    "bytes": 711887,
+    "gzip": 267370
+   },
+   {
+    "file": "fonts/inter-variable.woff2",
+    "bytes": 352240,
+    "gzip": 351777
+   },
+   {
+    "file": "fonts/manrope-variable.woff2",
+    "bytes": 53892,
+    "gzip": 53851
+   }
+  ]
+ },
+ "react": {
+  "files": 3,
+  "bytes": 225696,
+  "gzip": 70355,
+  "largest": [
+   {
+    "file": "app.js",
+    "bytes": 225117,
+    "gzip": 69941
+   },
+   {
+    "file": "app.css",
+    "bytes": 382,
+    "gzip": 252
+   },
+   {
+    "file": "index.html",
+    "bytes": 197,
+    "gzip": 162
+   }
+  ]
+ },
+ "gzipLoader": 5861
+}

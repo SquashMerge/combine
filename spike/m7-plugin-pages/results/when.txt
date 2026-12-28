@@ -1,0 +1,2 @@
+started 21:59:37Z load { 4.21 5.97 15.09 }; small lane busy: 0
+ended 22:02:58Z load { 2.34 4.37 12.51 }; small lane busy: 0

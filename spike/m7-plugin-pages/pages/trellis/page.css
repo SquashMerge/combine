@@ -1,0 +1,3 @@
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; }
+[data-trellis-module-id][aria-pressed="true"] > rect { stroke: #fff; stroke-width: 3; }

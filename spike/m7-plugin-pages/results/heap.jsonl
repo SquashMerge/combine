@@ -1,0 +1,17 @@
+{"caps":{"heap_mib":16,"output":2000000,"result":983040}}
+{"heap_mib":1,"input":"syn-small","loader":"full"}
+{"heap_mib":1,"input":"syn-small","loader":"fields"}
+{"heap_mib":1,"input":"syn-small","loader":"rows"}
+{"heap_mib":2,"input":"syn-small","loader":"gzip+rows"}
+{"heap_mib":7,"input":"syn-large","loader":"full"}
+{"heap_mib":5,"input":"syn-large","loader":"fields"}
+{"heap_mib":5,"input":"syn-large","loader":"rows"}
+{"heap_mib":7,"input":"syn-large","loader":"gzip+rows"}
+{"heap_mib":6,"input":"real-large","loader":"full"}
+{"heap_mib":5,"input":"real-large","loader":"fields"}
+{"heap_mib":5,"input":"real-large","loader":"rows"}
+{"heap_mib":7,"input":"real-large","loader":"gzip+rows"}
+{"heap_mib":22,"input":"syn-xl","loader":"full"}
+{"heap_mib":17,"input":"syn-xl","loader":"fields"}
+{"heap_mib":16,"input":"syn-xl","loader":"rows"}
+{"heap_mib":22,"input":"syn-xl","loader":"gzip+rows"}

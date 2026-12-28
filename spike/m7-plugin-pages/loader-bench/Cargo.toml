@@ -1,0 +1,20 @@
+[package]
+name = "spike-554-loader-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Outside Combine's workspace; it only uses the daemon's real engine and command runner.
+[workspace]
+
+[dependencies]
+combined = { path = "../../../crates/combined" }
+async-trait = "=0.1.92"
+base64 = "=0.23.1"
+flate2 = "=1.1.11"
+serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
+sha2 = "=0.11.3"
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

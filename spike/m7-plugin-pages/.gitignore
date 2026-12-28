@@ -1,0 +1,6 @@
+data/
+vendor/
+build/
+node_modules/
+out/
+target/

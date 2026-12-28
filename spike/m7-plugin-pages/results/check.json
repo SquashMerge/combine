@@ -1,0 +1,17 @@
+[
+{"connections":8,"policy":"none","refused":0,"what":"network"},
+{"connections":0,"policy":"strict","refused":9,"what":"network"},
+{"connections":0,"policy":"combine","refused":9,"what":"network"},
+{"arrows":13,"bands":9,"controls":25,"errors":0,"failed":0,"input":"syn-small","nodes":339,"policy":"strict","refused":0,"what":"draws"},
+{"different":0,"drawings":63,"form":"fields","input":"syn-small","svg_bytes":2743630,"what":"same drawing"},
+{"different":0,"drawings":63,"form":"rows","input":"syn-small","svg_bytes":2743630,"what":"same drawing"},
+{"arrows":13,"bands":9,"controls":25,"errors":0,"failed":0,"input":"syn-small","nodes":339,"policy":"combine","refused":0,"what":"draws"},
+{"arrows":30,"bands":17,"controls":55,"errors":0,"failed":0,"input":"syn-large","nodes":707,"policy":"strict","refused":0,"what":"draws"},
+{"different":0,"drawings":84,"form":"fields","input":"syn-large","svg_bytes":6645687,"what":"same drawing"},
+{"different":0,"drawings":84,"form":"rows","input":"syn-large","svg_bytes":6645687,"what":"same drawing"},
+{"arrows":30,"bands":17,"controls":55,"errors":0,"failed":0,"input":"syn-large","nodes":707,"policy":"combine","refused":0,"what":"draws"},
+{"errors":0,"failed":0,"input":"real-large","policy":"strict","refused":0,"what":"draws"},
+{"different":0,"drawings":84,"form":"fields","input":"real-large","svg_bytes":3419109,"what":"same drawing"},
+{"different":0,"drawings":84,"form":"rows","input":"real-large","svg_bytes":3419109,"what":"same drawing"},
+{"errors":0,"failed":0,"input":"real-large","policy":"combine","refused":0,"what":"draws"}
+]

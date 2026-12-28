@@ -1,0 +1,16 @@
+[
+{"load":[4.38,5.59,14.17]},
+{"click_to_shown_ms":{"median":14.97,"n":40,"slowest":28.98},"event_to_ask_ms":{"median":0.63,"n":40,"slowest":2.12},"what":"drawing to list","wrong":0},
+{"click_to_shown_ms":{"median":13.83,"n":40,"slowest":20.89},"event_to_ask_ms":{"median":0.6,"n":40,"slowest":1.28},"what":"list to drawing","wrong":0},
+{"answer":"ok","asked":1,"browser_says":"click true","try":"a click through the app's queue"},
+{"answer":"no_click","asked":1,"browser_says":"","try":"script calls set, no click for 1.2 s"},
+{"answer":"no_click","asked":1,"browser_says":"click false","try":"script dispatches a click on the drawing"},
+{"answer":"no_click","asked":1,"browser_says":"click false","try":"script calls button.click() in the list"},
+{"answer":"no_click","asked":1,"browser_says":"","try":"script calls set while the other page was just clicked"},
+{"answer":"ok","asked":1,"browser_says":"click true","try":"script calls set 0.3 s after a click on nothing"},
+{"answer":"no_click","asked":1,"browser_says":"click true","try":"script calls set 1.1 s after a click on nothing"},
+{"answer":"no_click","asked":1,"browser_says":"click true","try":"an event handed to the view itself, as Combine's agent tools do"},
+{"answer":"none","asked":0,"browser_says":"click true","try":"a click that the page hides from every later listener"},
+{"answer":"ok","asked":1,"browser_says":"keydown true, click true","try":"Enter through the app's queue"},
+{"load":[3.55,5.23,13.69]}
+]

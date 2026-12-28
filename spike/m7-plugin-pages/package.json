@@ -1,0 +1,6 @@
+{
+  "name": "combine-spike-554",
+  "private": true,
+  "type": "module",
+  "dependencies": { "esbuild": "0.28.2", "fflate": "0.8.4", "react": "19.3.1", "react-dom": "19.3.1" }
+}
