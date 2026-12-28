@@ -464,7 +464,7 @@ When a panel runs code or reaches an external tool on your host, Combine enforce
 
 ## The agents' MCP server
 
-Register `combine mcp` per project (never user-global) as shown in [install.md](install.md#register-the-mcp-server-per-project). When an agent connects, `combined` matches it to its space using `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` (set by herdr-core), or falls back to the nearest listed space containing its working directory.
+Register `combine mcp` once per host, or per project, as shown in [install.md](install.md#register-the-mcp-server). When an agent connects, `combined` matches it to its space using `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` (set by herdr-core), or falls back to the nearest listed space containing its working directory.
 
 ### Available MCP tools
 

@@ -329,27 +329,38 @@ When it worked, the reply contains `"type":"welcome"`, `"protocol_version":29` a
 3. If the panel needs space settings (such as Jira's site and project, or Linear's workspace and team), fill them in and save them for the space when prompted.
 4. When it worked: if the panel reads space settings you haven't approved yet, it shows **Needs your approval** with a **Review and approve** button; once approved, it loads and shows **Current** with your data.
 
-### Register the MCP server (per project)
+### Register the MCP server
 
-To let agents build panels, register the `combine mcp` shim per project, never user-global:
+To let agents build panels and use the Tracker, register `combine mcp` with them on each agent host. Once for all your projects is the simplest:
 
-- For Claude Code, run `claude mcp add --scope project combine -- combine mcp`; or
-- Add the entry to the project's `.mcp.json` yourself:
+- **Claude Code:** `claude mcp add --scope user combine -- combine mcp`
+- **Codex:** `codex mcp add combine -- combine mcp`, then add this line under `[mcp_servers.combine]` in `~/.codex/config.toml`, so that Combine learns which terminal the agent is in (not with a shared `codex app-server`, where Combine goes by the project folder):
 
-  ```json
-  {
-    "mcpServers": {
-      "combine": {
-        "command": "combine",
-        "args": ["mcp"]
-      }
+  ```toml
+  env_vars = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"]
+  ```
+
+- **OpenCode:** `opencode mcp add --global combine -- combine mcp`
+- **Antigravity:** `agy mcp add combine combine mcp`
+
+For one project only, run `claude mcp add --scope project combine -- combine mcp` in it for Claude Code, or add the server to that project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "combine": {
+      "command": "combine",
+      "args": ["mcp"]
     }
   }
-  ```
+}
+```
+
+Restart agents that are running. An agent that is in none of your spaces, neither by its terminal nor by its folder, shows the `combine` server as failed. That is expected there, and does no harm.
 
 If `~/.local/bin` isn't on your agents' `PATH`, use the absolute path of `combine` as the command.
 
-When it worked, an agent started in that project sees Combine's MCP tools (such as `show_diagram` and `create_panel`). See [guide.md](guide.md) for everyday use, [plugins.md](plugins.md) for writing plugins, and `SPEC.md`, "Agent integration", for the full MCP specification.
+When it worked, an agent started in one of your spaces sees Combine's MCP tools (such as `show_diagram` and `create_panel`). See [guide.md](guide.md) for everyday use, [plugins.md](plugins.md) for writing plugins, and `SPEC.md`, "Agent integration", for the full MCP specification.
 
 ## Upgrading
 
