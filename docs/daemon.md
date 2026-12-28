@@ -9,7 +9,7 @@ To install from a release, on macOS or Linux, follow [install.md](install.md); i
 | Name | Path | Holds |
 | --- | --- | --- |
 | `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, CLI and MCP sources and their approvals; `trust.json`, plugin installs, panel approvals, detail popups approved for every space, and the web pages that may load; `plugins/`, installed plugin files |
-| `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock` |
+| `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock`, `tracker.json` (the Tracker), `threads/` (requests and comments on panels), `scratch/` (scratch panels), `spaces/` (layouts of projects that can't be written) |
 | `<daemon cache>` | `~/Library/Caches/com.squashmerge.combined/` | cached source data (later milestones) |
 | log | `~/Library/Logs/combined.log` | stdout and stderr when run by launchd |
 
@@ -49,7 +49,7 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 From the repository root:
 
 ```sh
-cargo build --release -p combined -p combine@0.1.0
+cargo build --release -p combined -p combine@0.2.0
 install -m 0755 target/release/combined target/release/combine /opt/homebrew/bin/
 mkdir -p /opt/homebrew/share/doc/combined
 install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt /opt/homebrew/share/doc/combined/
@@ -91,9 +91,9 @@ The daemon owns each space's layout. Clients watch a space and change it with `m
 
 ## Open-file limit and watching
 
-macOS refuses to watch more than a twelfth of the soft open-file limit in paths per process, and launchd starts the daemon with a soft limit of 256. The daemon watches two paths per space (the project folder and its `.workspace/`), so it raises its soft limit at start-up, before it watches anything, to the lesser of the hard limit and 10,240 (macOS refuses more). It never lowers a higher soft limit, and it logs the result once: `combined: open-file limit 10240 (hard unlimited), raised from 256`. If the raise fails, it logs why and carries on with the limit it has. The launchd plist sets no limit of its own.
+macOS refuses to watch more than a twelfth of the soft open-file limit in paths per process, and launchd starts the daemon with a soft limit of 256. The daemon watches one path per space, its `.workspace/`, for every space in use (one that nothing has used for 10 minutes rests until its next use), so it raises its soft limit at start-up, before it watches anything, to the lesser of the hard limit and 10,240 (macOS refuses more). It never lowers a higher soft limit, and it logs the result once: `combined: open-file limit 10240 (hard unlimited), raised from 256`. If the raise fails, it logs why and carries on with the limit it has. The launchd plist sets no limit of its own.
 
-If a space still can't be watched (the cap is reached, say), the daemon logs `combined: cannot watch <space>, so edits made outside Combine to its layout and panels are not seen until it can be: <error>`, once per distinct error. It tries again every 30 s, and when it succeeds it logs `watching <space> again` and reads that space's layout and panels again. The space still works through Combine meanwhile; only outside edits go unseen. Clients aren't told: the log is the only place it shows. A `.workspace/` created after its space was watched that can't be watched is retried the same way.
+If a space still can't be watched (the cap is reached, say), the daemon logs `combined: cannot watch <space>, so edits made outside Combine to its layout and panels are not seen until it can be: <error>`, once per distinct error. It tries again every 30 s, and when it succeeds it logs `watching <space> again` and reads that space's layout and panels again. The space still works through Combine meanwhile; only outside edits go unseen. Clients aren't told: the log is the only place it shows. A `.workspace/` created after its space was watched that can't be watched is retried the same way, and logged as `combined: cannot watch <space>/.workspace: <error>`. Its outside edits are still seen meanwhile, by a check of the files every second.
 
 ## Shutdown
 
@@ -140,8 +140,6 @@ Host mini
 **Host keys:** keep host-key checking on. The first time you connect to a new name or address, accept the host key interactively, after checking its fingerprint against `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host. The app's bridge uses `BatchMode=yes`, so it can't answer that prompt.
 
 ## Plugins and panel approvals
-
-The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0.
 
 In the app, **Plugins…** installs, updates, uninstalls and approves sources for plugins on a host (see [guide.md](guide.md#the-plugins-screen)). On the host, these commands manage plugins and the approvals of plugin panels. All of them take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
 

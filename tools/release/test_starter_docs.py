@@ -276,14 +276,14 @@ class StarterDocsTest(unittest.TestCase):
                 )
 
             plist_name = "com.squashmerge.combined.plist"
-            archive = root / "combined-0.1.0-test"
+            archive = root / "combined-0.2.0-test"
             archive.mkdir()
             (archive / plist_name).write_bytes((ROOT / "crates/combined/launchd" / plist_name).read_bytes())
-            self.assertEqual(prepare("version=0.1.0 target=test\n" + create_plist).returncode, 0)
+            self.assertEqual(prepare("version=0.2.0 target=test\n" + create_plist).returncode, 0)
             plist = home / "Library/LaunchAgents" / plist_name
             self.assertEqual(stat.S_IMODE(plist.stat().st_mode), 0o600)
             original = plist.read_bytes()
-            self.assertNotEqual(prepare("version=0.1.0 target=test\n" + create_plist).returncode, 0)
+            self.assertNotEqual(prepare("version=0.2.0 target=test\n" + create_plist).returncode, 0)
             self.assertEqual(plist.read_bytes(), original)
             plist.chmod(0o644)  # An existing plist installed before the private-file instructions.
             self.assertEqual(prepare(mac_prep).returncode, 0)

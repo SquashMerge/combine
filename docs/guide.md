@@ -1,6 +1,6 @@
 # Combine user guide
 
-This guide covers everyday use of Combine 0.1 once it is running. To install Combine from scratch, start with [install.md](install.md). To write your own plugin, see [plugins.md](plugins.md).
+This guide covers everyday use of Combine 0.2 once it is running. To install Combine from scratch, start with [install.md](install.md). To write your own plugin, see [plugins.md](plugins.md).
 
 ## Spaces and hosts
 
@@ -60,15 +60,13 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 ### Starting, ending and pasting
 
 - **Add a terminal to the space:** click `+` on the selected space in the rail (or run **Add terminal** from the command palette) to start a plain shell or a project terminal template from `.workspace/panels/<id>/panel.json`. The menu shows the exact `env`, `argv` and `cwd`; picking an entry approves and runs that exact definition.
-- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space. Combine types it into the terminal of Claude Code, Codex, OpenCode (`--standalone` too) or Antigravity. Codex takes it only while its message box is open and empty: close its menu or clear your draft first. For an agent it can't reach, **Describe…** is disabled and says why.
+- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space. Combine types it into the terminal of Claude Code, Codex, OpenCode (`--standalone` too) or Antigravity. Codex takes it only while its message box is open and empty: close its menu or clear your draft first. For an agent it can't reach, **Describe…** is disabled and says why. If the agent doesn't start on the request, the box says so and keeps your text; look at the terminal before you send it again.
 - **End or remove terminals:** open the command palette (`Cmd+K` on macOS, `Ctrl+K` on Linux) to run **End terminal…** on a running terminal, **Remove terminal** on an exited one, or **Stop events** on a terminal or agent session subscribed to space events in the selected space.
 - **Image paste (macOS):** pasting an image with no plain text (`Cmd+V`, or `Ctrl+V` when the clipboard holds only an image) uploads it to that terminal's host folder and types the path into the terminal. On Linux there is no image paste and `Ctrl+V` always sends `^V`.
-- **Inline images:** when a program such as Claude Code previews an image in the terminal, Combine draws it in place, as Ghostty does. This needs the kitty graphics protocol's Unicode placeholders; images sent another way (sixel, iTerm2, or placed directly) aren't drawn. They come back when you switch away and return. An image sent while the terminal wasn't shown stays blank, or shows an older picture the program replaced, until the program sends it again. *Comes with the release after 0.1.0.*
+- **Inline images:** when a program such as Claude Code previews an image in the terminal, Combine draws it in place, as Ghostty does. This needs the kitty graphics protocol's Unicode placeholders; images sent another way (sixel, iTerm2, or placed directly) aren't drawn. They come back when you switch away and return. An image sent while the terminal wasn't shown stays blank, or shows an older picture the program replaced, until the program sends it again.
 - **Modified keys:** while a TUI enables kitty keyboard protocol flag 1, modified `Enter` (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`), modified `Tab`/`Backspace`, and `Escape` are sent in disambiguated form so agent TUIs can tell them apart from plain keys.
 
 ## Layout tabs
-
-*Layout tabs come with the release after 0.1.0.*
 
 A space can hold up to 16 layout tabs, each with its own split layout of tiles. They sit above the tiles.
 
@@ -100,7 +98,7 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | --- | --- | --- |
 | **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
 | **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs, syntax-highlighted fenced code blocks, and `mermaid` blocks drawn as diagrams |
-| **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
+| **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`), charts (`series`) or the labelled fields of one thing (`object`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts, labelled fields) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of what happens in the space (see [The Events panel](#the-events-panel)); runs no loader and needs no approval |
 | **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
@@ -110,6 +108,8 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 ### Web pages
 
 An agent can build a page for you: an explainer, a small tool, a dashboard. It opens in the tile you chose. To see all pages of a space in one place, click a tile's `+` and pick **Web**, or run **Show the web pages here** in the command palette.
+
+Web pages need the app on macOS 14 or later. They have been tried on macOS 27 only: an older version may lack a control Combine needs to hold a page to its sites, and then the page doesn't open and says why.
 
 - **What it may reach:** the button above the page names its sites. `any site` means the whole internet. A page can't reach Combine, your terminals or your files.
 - **Approval:** a page an agent made on that host opens by itself. One that came with a repository asks first: check who made it and its sites, then press **Open page**, which takes a press once the card has been there for a second. Tick **Allow changes** to let later versions open too. To take it back, choose **Stop allowing this page** in the `⋯` menu.
@@ -124,6 +124,8 @@ An agent can build a page for you: an explainer, a small tool, a dashboard. It o
 ### Your running app as a tab
 
 If your project runs a local server, its page can be a fixed tab in **Web**. Press **Add app URL…** there, and enter a name and the address as you would on the machine the project is on, such as `http://localhost:3000`.
+
+This needs the app on macOS 14 or later too. It has been tried on macOS 27 only, so a page may not open on an older version.
 
 - **Another machine:** `localhost` is the machine the space is on. The page works as if you sat there, live reload included. Combine doesn't start the app: when nothing answers, the tab says so and opens the page once the app runs.
 - **Other ports:** if the page itself calls another port, such as an API on 4000, add it under **Other ports**.
@@ -158,8 +160,6 @@ To see what changed in a project file, press **Changes** (the ± button) in its 
 - Struck-through text isn't part of the file: you can't select it, and find and comments pass over it.
 - The marks follow the file as it is saved, and your commits within a few seconds. If you rename a file, its old text isn't found.
 
-*Changes in a project file come with the release after 0.1.0.*
-
 A link to lines of code shows them when it stands alone on its line or list item and is a GitHub permalink such as `https://github.com/owner/repo/blob/<full commit ID>/src/main.rs#L10-L20`. To get one, open the file on GitHub, press `y` and select the line numbers. A commit your project has is read from its own repository. For any other, the GitHub plugin asks GitHub with your `gh` login, after you approve that with the box's **Review sources** button.
 
 #### The Events panel
@@ -186,11 +186,9 @@ Next to it the line says what the files are compared with. Press it to choose:
 - **Last commit (uncommitted changes only)**
 - **Another branch or commit…:** type a branch, a tag or a commit. The files are compared with the commit where your branch left it.
 
-The choice is the space setting `git.base`, so every Local changes panel of the space follows it, whichever worktree it shows. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters.
+The choice is the space setting `git.base`, so every Local changes panel of the space follows it, whichever worktree it shows. Next to it you see the commit, a merge or rebase under way with its conflicts, and how many files aren't shown. Combine only reads the repository: it never writes to it, and runs none of its hooks or filters. The host needs [git 2.38 or newer](install.md#requirements), or 2.45 for a partial clone.
 
 **Reviews** in that line puts the review comments on your branch's open pull request on the files here. Press it, and approve it the first time; the menu on it turns it off again. A comment sits under the lines it was written on if they are here exactly once, together with the lines just above them and near the same place; otherwise it is at the top of its file, with its code, as **Not in these changes**. With a base you chose yourself, none of those lines may be one the changes add or remove. In a folder below the top of the repository, comments on other folders are counted in the line and not shown. **Address this** works as on a pull request's diff. The panel type behind it, GitHub's **Branch reviews**, can also be opened on its own. The choice is the space setting `git.reviews`. A panel that shows another worktree has the comments on the pull request of the branch checked out there, without asking you again, for at most four other worktrees of a space at a time. The line says so when no branch is checked out there, or when its branch has no open pull request or no comments.
-
-*Local changes come with the release after 0.1.0.*
 
 ### Working with tables
 
@@ -203,9 +201,13 @@ Records tables and kind View tables support:
 - **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. While an app is connected, an interval or event refresh with unchanged inputs reloads the first page and up to 16 of the later pages you loaded, then swaps them in at once. A refresh you ask for, or a changed input, goes back to the first page. If no app is connected when the first page finishes, the refresh publishes just that page. Private detail views also refresh only the first page.
 - **Copy:** press `Cmd+C` / `Ctrl+C` on a focused row to copy its visible columns, tab-separated.
 
+### Following a log
+
+A log follows its newest line. Scroll up, or press **Pause**, to stop it where you are: new lines wait, and the button says how many. Press it again (**Resume**), or scroll back to the end, to follow the log again. A log that keeps growing holds up to its newest 5,000 lines, fewer when they are long.
+
 ### Seeing all of a record
 
-A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux), or right-click the row and choose **Show all fields**. It works on tables and lists, on the files of a diff, on a log's lines, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
+A panel shows only some of what its source sent. To see every field of one record, focus its row and press `Cmd+I` (macOS) or `Ctrl+I` (Linux), or right-click the row and choose **Show all fields** (**Copy as JSON** is there too). It works on tables and lists, on the files of a diff, on a log's lines, in detail panels and popups, and as **Show all fields** in the command palette. For a plugin's author it answers "did my loader send it?".
 
 - **Moving on:** the sheet stays open while you move through the rows, and shows the one you are on. `Tab` goes into it.
 - **Closing:** press `Escape`, `Cmd+I` / `Ctrl+I` again, or click the × in its corner.
@@ -215,8 +217,6 @@ A panel shows only some of what its source sent. To see every field of one recor
 - **Numbers:** a whole number above 9,007,199,254,740,991 is shown rounded, and names that are whole numbers come first. A source that needs such an ID should send it as text.
 
 In a log, `Cmd+I` / `Ctrl+I` takes the newest line in sight and pauses the log. **Previous** and **Next** go through the lines. Press **Resume** in the log's toolbar to follow it again. Charts don't have it, nor do panels that show labelled fields, which hide nothing.
-
-*All of a record comes with the release after 0.1.0.*
 
 ### Retrying a failed panel
 
@@ -234,22 +234,21 @@ In a records popup, the popup stays on its panel while the box is open. If the p
 
 Closing a scratch panel drops its unfinished requests, and Combine says how many before it does. Requests belong to their panel: when a panel's folder disappears from the project, for example because you switch to a git branch without it, its requests are gone too.
 
-*Asking about a panel comes with the release after 0.1.0.*
-
 ## Plugins and kinds
 
 A **kind** is a shared data contract and declarative View — for example, an issue list or a pull request diff. Several plugins can fill the same kind, so GitHub, Jira and Linear issues look and behave the same way.
 
-Combine ships six built-in starter kinds:
+Combine ships seven built-in kinds:
 
 | Kind | What it shows | Selection |
 | --- | --- | --- |
 | `combine@1/issue-list` | Issue table (ID, Title, State, Assignees, Labels, Updated) | Sets `selected_issue` |
 | `combine@1/issue-detail` | Issue fields, Markdown body, comments with coverage, links | Reads `selected_issue` |
 | `combine@1/pr-list` | Pull request table (ID, Title, State, Author, Assignees, Checks, Review, Updated) | Sets `selected_pr` |
-| `combine@1/pr-detail` | Pull request fields, Markdown body, comments, links | Reads `selected_pr` |
+| `combine@1/pr-detail` | Pull request fields, Markdown body, reviews with their verdict, comments, links | Reads `selected_pr` |
 | `combine@1/checks` | Check runs table (Name, State, Subject, Finished) | Reads `selected_pr` |
 | `combine@1/diff` | Files with their changes, in one or two columns | Reads `selected_pr` |
+| `combine@1/branch-review` | Review comments of the checked-out branch's pull request, by file | None |
 
 ### Reading a diff
 
@@ -276,14 +275,12 @@ Each file has a header with its path, status and line counts. It stays at the to
 
 ### The Plugins screen
 
-The Plugins screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin setup` or `combine plugin install` on the host.
-
 Click **Plugins…** in the rail and choose a host. The screen lists the plugins installed there and the starter plugins you can add. Every change shows what it will do first, and nothing happens until you click to confirm it.
 
 - **Install a starter:** click **Review** next to it, read what it runs on the host, then click the install button. The button also names how many sources and tools you're approving.
 - **Install from a folder:** enter the full path of the folder on that host and click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** in the notice that follows (or in the list) to approve them.
 - **Update or repair:** click **Review update** or **Repair** on the plugin. An update marks what is new and lists what the plugin no longer uses; a source it drops keeps its approval, if it has one.
-- **Keep your panels running after an update:** an update makes the plugin's panels ask for your approval again. Tick **Also approve the N panels you already use** in the review to approve them with it. The review names the panels, their folders and anything new they could use. If you updated without it, or with `combine plugin setup`, click **Approve panels** on the plugin. Only panels whose parameters and settings are as you approved them are included; the others ask one by one. So do all of them if `combined` restarted since the update.
+- **Keep your panels running after an update:** an update makes the plugin's panels ask for your approval again. If the review offers **Also approve the N panels you already use**, tick it to approve them with it. The review names the panels, their folders and anything new they could use. If you updated without it, or with `combine plugin setup`, click **Approve panels** on the plugin. Only panels whose parameters and settings are as you approved them are included; the others ask one by one. So do all of them if `combined` restarted since the update, and any panel that `combined` hadn't found approved since its last start: after an upgrade of Combine, open your spaces once before you update a plugin.
 - **Install a missing program:** when a plugin says it needs a program that isn't installed on the host, such as `acli`, install it there, sign in with the command it names, then click **Reload list**. A starter's program is looked for in the same folders as `combine plugin setup` does. If it only moved between them, click **Review setup** to use the new path.
 - **Approve sources:** click **Review sources**. A source that isn't set up on the host has to be added there first; the review says how.
 - **Uninstall:** click **Uninstall** and confirm. Panels you placed stay and show **Plugin missing** (unless a project can fall back to the whole-host copy, which the review says), and sources and approvals are kept. If a project's folder is gone, its plugin is listed as such and you can uninstall it.
@@ -304,7 +301,7 @@ For `gh` and `acli`, setup checks a fixed directory rather than your shell's `PA
 
 1. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for GitHub.com. The detail, checks and diff panels are verified with `gh 2.106.1`.
 2. In **Plugins…**, click **Review** next to `github`, check its `gh` definitions and install. Or run `combine plugin setup github` on the host.
-3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them.
+3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them. **Branch reviews** lists the review comments of your checked-out branch's pull request; [Local changes](#seeing-local-changes) uses it to show them on the files.
 
 #### Jira
 
@@ -495,7 +492,7 @@ An agent asks for a space's events with `subscribe_events`. What happens depends
 
 | Agent | Events |
 | --- | --- |
-| Claude Code | Go to its session's inbox (macOS). When Combine can't use the inbox, or the session bypasses permission prompts, they are typed into its terminal. |
+| Claude Code | Go to its session's inbox (macOS). When Combine can't use the inbox, or the session was started with an option that bypasses permission prompts, they are typed into its terminal. |
 | OpenCode | Queued in its session's inbox, when it runs OpenCode's shared service. Never typed. |
 | `opencode --standalone`, Antigravity | Refused. |
 | Codex | Refused for now. |
@@ -572,6 +569,8 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | `<daemon config>/plugins/<hash>/` | Installed plugin files, stored by content hash |
 | `<daemon data>/host.json` | Stable host UUID (written once on first start) |
 | `<daemon data>/combined.sock` | The daemon's Unix socket |
+| `<daemon data>/tracker.json` | The Tracker's items, of every space |
+| `<daemon data>/threads/` | What you asked and commented on each panel, with the agents' answers |
 | `<daemon data>/scratch/` | Scratch panels (expired 7 days after last change) |
 | `<daemon data>/spaces/<sha256>/layout.json` | Fallback layout used when a project's `.workspace/` isn't writable |
 
@@ -583,7 +582,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | --- | --- | --- |
 | `layout.json` | No (host-specific) | This space's layout tabs, their split trees and tile tabs (version 2 once there is more than one tab or a named one, which 0.1.0 can't read) |
 | `panels/<id>/` | Optional | Persistent panel files (`panel.json`, `diagram.mmd`, `content.md`, `records.json`) |
-| `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
+| `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`, and `git.base` for what changes are compared with) |
 | `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |
 
 Combine never writes a `.gitignore` file for `.workspace/`. When it creates the folder inside a git repository, it adds `.workspace/` to that repository's local exclude file (`.git/info/exclude`), which is never committed or shared, so the folder stays out of `git status`. To commit a file from it, such as `settings.json`, use `git add -f .workspace/settings.json`; once committed, its changes show in `git status`, and are staged with `git add -f <path>` or `git add -u`.
@@ -598,7 +597,7 @@ d="$(git rev-parse --git-common-dir)" && mkdir -p "$d/info" && printf '\n.worksp
 
 - **Closing a space and last-moment terminals:** **Close space…** previews the terminals currently in the space and their dependents, then closes only after you confirm. If another terminal is started from a session in that space at the last moment, closing the space can end that terminal too.
 - **Direct records tables don't page in the app:** only kind panels with a View show **Load more**; direct `produces` tables show only their first page.
-- **Linux differences:** no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).
+- **Linux differences:** no web pages or app URLs in the app, no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).
 
 ## Troubleshooting
 
@@ -629,7 +628,7 @@ Start from what you see on screen.
 ### Hosts, daemon and spaces
 
 - **Host won't connect (SSH error under the host name):** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it can't answer prompts. Run `ssh <host>` in a terminal to accept the host key, load your key with `ssh-add`, and verify `combined_path` in `hosts.json` is an absolute path. Then click **Retry** under the host name if the host shows as failed. A dropped connection shows a countdown and reconnects by itself.
-- **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service.
+- **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (28 in 0.2.0, 23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service (see [Upgrading](install.md#upgrading)).
 - **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
 - **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).
   - **Exit 3:** `combined` couldn't reach `herdr-core`. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.

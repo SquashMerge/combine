@@ -6,8 +6,6 @@ Combine has three parts:
 - **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin setup`, `combine plugin install`, `combine plugin uninstall` and `combine trust`. The app's **Plugins** screen also uses it, so keep it next to `combined`.
 - **Combine**, the desktop app. It runs where you sit (a *client*) and reaches each agent host's daemon over SSH, or over a Unix socket on the same machine.
 
-The **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, set up and install plugins with the `combine plugin` commands on the host.
-
 One machine can be both an agent host and a client. To go from nothing to a working panel, follow steps 1 through 7 in order: install herdr-core, `combined`, `combine` and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
@@ -23,12 +21,13 @@ One machine can be both an agent host and a client. To go from nothing to a work
 
 Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#5-install-the-app).
 
-On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Its app shortcuts use Ctrl where macOS uses Cmd (Ctrl+K for the command palette), and links open in your browser through the system's `xdg-open` (see [Requirements](#requirements)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
+On Linux, the app shows no [web pages](guide.md#web-pages) or [app URLs](guide.md#your-running-app-as-a-tab), which need macOS 14 or later. It has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Its app shortcuts use Ctrl where macOS uses Cmd (Ctrl+K for the command palette), and links open in your browser through the system's `xdg-open` (see [Requirements](#requirements)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
 
 ## Requirements
 
 - **herdr-core 0.1** (`herdr-core`, also called `hc`) on every agent host. Combine talks to it through its socket and never starts it.
 - **OpenSSH.** The app runs `/usr/bin/ssh`; each remote agent host runs an SSH server you can log in to with a key (macOS: System Settings, General, Sharing, Remote Login).
+- **git 2.38 or newer** (2.45 for a partial clone) on an agent host, for the Local changes panel, the changes in a project file, and lines of code below a permalink to one of the project's own commits. Combine looks for it in fixed places, not on your `PATH`: on macOS in the Command Line Tools, Xcode, `/opt/homebrew/bin` and `/usr/local/bin`, on Linux in `/usr/bin` and `/usr/local/bin`. Everything else works without it.
 - **Linux app:** WebKitGTK 4.1, and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
 
 ## 1. Install herdr-core
@@ -57,7 +56,7 @@ On Linux, herdr-core runs the core as a systemd user service and turns on linger
 Pick the release version and your host's target. In a fresh download directory, use the block below to verify the tarball against `SHA256SUMS`, unpack it, and run its `install-cli` helper. The helper puts both binaries and their matching `combine-starters` directory in `~/.local/bin`, beside herdr-core. It doesn't start the daemon or grant any approvals. The same steps replace a previous install; don't copy just the `combine` binary or merge the starter directories by hand. The app bundle alone doesn't install the host CLI.
 
 ```sh
-version=0.1.0
+version=0.2.0
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 base=https://github.com/SquashMerge/combine/releases/download/v$version
 (
@@ -79,7 +78,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
-When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.1.0 (protocol 23)` and `combine 0.1.0 (protocol 23)`.
+When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.2.0 (protocol 28)` and `combine 0.2.0 (protocol 28)`.
 
 Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
 
@@ -89,7 +88,7 @@ The tarball also includes `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's lic
 
 ### Starter plugins
 
-After 0.1.0, the easiest way is from the app, after [step 6](#6-add-hosts): click **Plugins…** in the rail, choose the host, click **Review** next to a starter and confirm. Or, on each host that will run the panels, run the commands you need in your own terminal:
+The easiest way is from the app, after [step 6](#6-add-hosts): click **Plugins…** in the rail, choose the host, click **Review** next to a starter and confirm. Or, on each host that will run the panels, run the commands you need in your own terminal:
 
 ```sh
 combine plugin setup github
@@ -105,7 +104,7 @@ Each command shows the bundled release, panels, sources and pending grants, then
 
 **Manual install (alternative):** `combine plugin setup` is only for the three shipped starters at host scope. To install a third-party plugin, install a plugin for one project only (`--project <path>`), or manage host allowlist entries by hand, install the plugin folder with `combine plugin install <dir>` and approve sources with `combine approvals` or `combine approvals mcp`. See [plugins.md](plugins.md) and each starter's `README.md` under `plugins/`.
 
-**After upgrading Combine**, use the same archive installer, then rerun setup for the starters you use (or, after 0.1.0, click **Review update** on the Plugins screen). An intact, identical install with unchanged source definitions reports **Up to date** without a prompt or writes. Setup doesn't restore an unchanged revoked grant; follow its manual approval instructions if you want the grant back. If setup reports that it installed the plugin but couldn't update the source settings, fix the reported error and rerun to review the remaining changes. If the installed plugin store is damaged, follow the command's repair instructions rather than treating it as up to date.
+**After upgrading Combine**, use the same archive installer, then click **Review update** on the Plugins screen for the starters you use, or rerun setup for them. An intact, identical install with unchanged source definitions reports **Up to date** without a prompt or writes. Setup doesn't restore an unchanged revoked grant; follow its manual approval instructions if you want the grant back. If setup reports that it installed the plugin but couldn't update the source settings, fix the reported error and rerun to review the remaining changes. If the installed plugin store is damaged, follow the command's repair instructions rather than treating it as up to date.
 
 Setup changes the host install only. A project install of the matching major wins over it. A pin in `.workspace/plugins.lock.json` applies to the selected install's release **and** hash (`lockfile_mismatch`); if your space uses the updated host install, update its pin manually using the release and hash setup prints. Same-major panel references still work, but the changed execution manifest of a panel using the updated host install needs its normal approval. If no install matches a saved panel's major (`plugin_wrong_major`), install a matching release or place the panel again at the new major.
 
@@ -189,7 +188,7 @@ A systemd user service receives `XDG_RUNTIME_DIR`, so it finds the default core'
 Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and verify it against `SHA256SUMS`. The script unpacks into a staging folder beside the destination and swaps `Combine.app` into place only after verifying it exists; if the move fails, it restores the previous copy. As above, the subshell stops at the first failure:
 
 ```sh
-version=0.1.0
+version=0.2.0
 arch=aarch64          # or x86_64
 apps=/Applications    # or ~/Applications
 base=https://github.com/SquashMerge/combine/releases/download/v$version
@@ -233,7 +232,7 @@ The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents
 Pick the AppImage or the Debian package, check it against `SHA256SUMS`, and only then install it:
 
 ```sh
-version=0.1.0
+version=0.2.0
 target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
 kind=deb                           # or AppImage
 base=https://github.com/SquashMerge/combine/releases/download/v$version
@@ -308,25 +307,25 @@ On each agent host:
 
 ```sh
 ~/.local/bin/herdr-core server status         # core is running
-~/.local/bin/combined --version               # combined 0.1.0 (protocol 23)
+~/.local/bin/combined --version               # combined 0.2.0 (protocol 28)
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
 
 That is the default socket path; use your own if `daemon.json` sets `socket` or `data_dir` (see step 3). When it worked, the file is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration or lock problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. The v0.1.0 release installed above speaks protocol 23:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. Combine 0.2.0 speaks protocol 28:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":28}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-When it worked, the reply contains `"type":"welcome"`, `"protocol_version":23` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
+When it worked, the reply contains `"type":"welcome"`, `"protocol_version":28` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
 
 ### Open your first panel
 
 1. In Combine, pick a space in the rail. If your host has no spaces yet, click **New space…** in the rail to create one in an existing project folder (or start an agent on the host with `~/.local/bin/herdr-core run --bg claude`).
-2. Click `+` on a tile (or split the tile first), choose **Plugin**, and pick a panel from a [starter](#starter-plugins) you installed (for example **Issues** under `github`), or **Built-in → Events** if you skipped starters. If no plugin is installed yet, set up a starter first (after 0.1.0, the picker's **Open Plugins** button takes you to the Plugins screen).
+2. Click `+` on a tile (or split the tile first), choose **Plugin**, and pick a panel from a [starter](#starter-plugins) you installed (for example **Issues** under `github`), or **Built-in → Events** if you skipped starters. If no plugin is installed yet, set up a starter first (the picker's **Open Plugins** button takes you to the Plugins screen).
 3. If the panel needs space settings (such as Jira's site and project, or Linear's workspace and team), fill them in and save them for the space when prompted.
 4. When it worked: if the panel reads space settings you haven't approved yet, it shows **Needs your approval** with a **Review and approve** button; once approved, it loads and shows **Current** with your data.
 
@@ -354,9 +353,28 @@ When it worked, an agent started in that project sees Combine's MCP tools (such 
 
 ## Upgrading
 
-Rerun the tarball install from [step 2](#2-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`), restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)), and rerun `combine plugin setup <provider>` for any starter plugins you use (or, after 0.1.0, update them from the Plugins screen).
+Rerun the tarball install from [step 2](#2-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`), restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)), install the app again from [step 5](#5-install-the-app), and update the starter plugins you use, from the Plugins screen or with `combine plugin setup <provider>`.
 
-The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
+The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host, where `client` is the app.
+
+### From 0.1.0 to 0.2.0
+
+0.1.0 speaks protocol 23 and 0.2.0 speaks protocol 28, so they don't connect to each other. Upgrade the app and the daemon on every host in one go. Your terminals and agents keep running meanwhile.
+
+1. **On each agent host,** install `combined` and `combine` 0.2.0 together ([step 2](#2-install-combined-and-combine)) and restart the service. An older `combine` or `combined` refuses some of the files the newer one writes.
+2. **On your client,** quit Combine, install the 0.2.0 app ([step 5](#5-install-the-app)) and open it. A host that still runs 0.1.0 shows `protocol version mismatch: client 28, daemon 23`: upgrade it, then click **Retry** under its name. The 0.1.0 app shows `client 23, daemon 28` for a host you have upgraded.
+3. **Let the new daemon see your panels before you update a plugin.** Approving a plugin's panels together works only for panels that this run of the daemon has found approved with the old plugin. After its restart the daemon reads the panels of the spaces in the rail by itself, which can take a moment. Open the spaces whose panels matter to you and check that they show their data. Don't run `combine plugin setup` before the restart, and don't restart the daemon again before step 5 is done: either way the panels ask one by one.
+4. **Update the starter plugins.** Click **Plugins…**, choose the host and click **Review update** on each starter. GitHub goes from 2.2.1 to 2.5.0, Jira from 2.1.1 to 2.2.0 and Linear from 1.0.1 to 1.1.0. GitHub's review names four new sources that read from GitHub: `github-pr-files`, `github-pr-review`, `github-branch-pr` and `github-file`. The sources you approved before stay approved. If the review offers **Also approve the N panels you already use**, tick it to do step 5 for those panels at once. If a project pins the starter, copy the plugin hash under **Show files** before you confirm: step 5 needs it.
+5. **Approve the panels again.** An update makes a plugin's panels ask for your approval.
+   - If a project pins the starter in `.workspace/plugins.lock.json` and uses the host's install, first put in the new release and the plugin hash you copied from its review. Until then its panels stop with `lockfile_mismatch` and can't be approved.
+   - If **Approve panels** is on the plugin's row, it approves the panels it names together.
+   - Any other panel, and the detail popups and **Reviews** in Local changes, ask when you open them: click **Review and approve** there.
+6. **Reconnect the agents.** `combine mcp` ends when the daemon restarts and doesn't reconnect by itself. In an agent that was running, restart its `combine` MCP server, or the agent.
+
+**Going back to 0.1.0** isn't supported. 0.1.0 can't read some files once 0.2.0 has used its new features:
+
+- **On the host:** the layout of a space with more than one layout tab or a named one, and `~/.config/combine/trust.json` with the approval of a web page or of a detail popup for every space.
+- **On your client:** the app's `hosts/<host-id>.json`, once a space of that host has had a second layout tab. The 0.1.0 app then uses its defaults for that host, such as the order of spaces, and saves nothing for it.
 
 ## Building from source
 

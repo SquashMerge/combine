@@ -131,6 +131,8 @@ Resolved parameters are capped at 16,384 bytes of JSON. A missing required param
 
 Reuse one of Combine's six built-in starter kinds (`combine@1/issue-list`, `combine@1/issue-detail`, `combine@1/pr-list`, `combine@1/pr-detail`, `combine@1/checks`, `combine@1/diff`) whenever your data fits — that gives you cross-plugin selection automatically. Detail popups for your own lists still need a `detail_panels` association: Combine's built-in popup routes cover only the three starter plugins. Agents can inspect all available kinds in a space with `list_kinds` and `get_kind`.
 
+A seventh built-in kind, `combine@1/branch-review`, is for the review threads of the checked-out branch: `combine/diff@1` records with `threads` and no patch. An installed panel type that fills it and follows no selection is offered under **Reviews** in the Local changes panel, as GitHub's **Branch reviews** is.
+
 To ship a custom kind, list its name in `plugin.json`'s `kinds` array and add `kinds/<name>.json` (at most 64 KiB):
 
 ```json
@@ -232,16 +234,18 @@ A kind's `view` is a declarative JSON tree rendered by the app. It runs no scrip
 ### Nodes
 
 - **Layout:** `stack` (`children`), `row` (`children`), `section` (`title`, `children`, optional `collapsible`), `empty` (`text`, allowed only inside another node's `empty` member).
-- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`), `diff` (`patch`, optional `truncated`, `path`, `old_path`, `status`, `additions`, `deletions`, `binary`, `threads`).
+- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`, optional `about`), `diff` (`patch`, optional `truncated`, `path`, `old_path`, `status`, `additions`, `deletions`, `binary`, `threads`, `url`).
 - **Pieces** (used in table cells, field values or layout children): `text` (`value`, optional `tone`), `badge` (`value`, optional `tones`, `tone`), `chips` (`value` pointer), `time` (`value` pointer, optional `format`: `relative` | `datetime` | `date`), `link` (`label`, plus either `url` pointer with optional `optional: true`, or `related_ref: true` for detail link lists).
 
 Every node except `empty` and `link` also accepts `on` and `empty`; every node accepts `tooltip`, a pointer or template binding whose result is shown as plain text. Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`.
 
-Nodes `tabs`, `chart`, `log`, `avatar`, `image` and node members `animate`, `timer`, `countdown` are recognized by the validator and refused as not yet supported in 0.1.
+Nodes `tabs`, `chart`, `log`, `avatar`, `image` and node members `animate`, `timer`, `countdown` are recognized by the validator and refused as not yet supported in 0.2.
 
 A `combine/diff@1` record may carry `threads`, the review threads on its file: `{ items, total, all? }`. Any plugin that fills `combine@1/diff` can set it, and a View of your own passes it on with `"threads": "/threads"` on its `diff` node. Each thread has an `id`, an https `url`, its `side` (`old` or `new`), the lines it is on now (`start`, `end`; leave both out when it is outdated or about the whole file), what it `was` written on (`start`, `end` and up to 20 `lines` of `{ text, changed, cut }`), `resolved`, `outdated`, 1 to 10 `comments` and `comments_total`. `total` counts the file's threads and `all` those of the whole diff, on a page's first record. A record with an empty `patch` and `threads` is a file that is no longer in the diff, unless its `status` is `Added` (an empty file) or it is `truncated` or `binary`. Combine draws a thread under its line when that line's text is still the last of `was`, so always give `was` for one that has a line; any other goes to the top of its file. If they come from a second source, return the diff without them when that source fails, and name it in `errors`: the panel's note shows the first error's message.
 
 It may also carry `url`, an https link to the file's changes on the web. With `truncated: true` and an empty `patch`, Combine says that the changes weren't sent and offers that link. A View of your own passes it on with `"url": "/url"` on its `diff` node.
+
+A `markdown` node's `about` says which text of an issue or a pull request it draws, so that people can comment on a passage of it: `{ "part": "comment", "id": "/id", "author": "/author", "url": "/url" }`, with `part` one of `description`, `comment` or `review`. A comment or review without a stable `id` can't be commented on. The built-in detail kinds do this already: give each of your `comments` an `id`, and an https `url` if it has one. Only panels that follow a selection take such comments.
 
 ### Bindings and formatters
 
@@ -295,8 +299,6 @@ The starter format is strict v1 JSON (up to 64 KiB and 32 nesting levels). Both 
 ## Installing, the lockfile and approvals
 
 ### 1. Install the plugin
-
-The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin install` on the host.
 
 In the app, click **Plugins…**, choose the host, enter the folder's full path under **Install from a folder**, click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** afterwards.
 
