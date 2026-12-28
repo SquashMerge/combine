@@ -382,6 +382,27 @@ describe('it closes', () => {
     expect(actions.itemCalls).toHaveLength(1);
   });
 
+  it('and that double click leaves the popup where the user put it', () => {
+    mount([item(1)]);
+    open('Item 1');
+    const place = () => popup().style.cssText;
+    const own = place();
+    fireEvent.keyDown(button('Move or resize'), { key: 'ArrowRight' });
+    const moved = place();
+    expect(moved).not.toBe(own);
+    click(button('Close'));
+    open('Item 1');
+    const title = screen.getByRole('heading', { name: 'Item 1' });
+    fireEvent.click(title, { detail: 2 });
+    fireEvent.doubleClick(title, { detail: 2 });
+    expect(place()).toBe(moved);
+    // One the user makes in the popup puts it back.
+    fireEvent.click(title, { detail: 1 });
+    fireEvent.click(title, { detail: 2 });
+    fireEvent.doubleClick(title, { detail: 2 });
+    expect(place()).toBe(own);
+  });
+
   it('keeps Tab in it', () => {
     mount([item(1)]);
     open('Item 1');
