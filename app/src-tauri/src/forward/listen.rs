@@ -150,14 +150,14 @@ fn holder(port: u16) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// A port nothing uses, for one test. Not one of those the system hands out: it would give it to
-/// any connection made meanwhile. It is asked by connecting, not by listening: a program that
+/// A port nothing uses, for one test. Not one of those the system hands out, on Linux from 32768
+/// up: it would give it to any connection made meanwhile. It is asked by connecting, not by listening: a program that
 /// another test starts just then would have the listener for a moment longer.
 #[cfg(test)]
 pub fn free_port() -> u16 {
     use std::sync::atomic::AtomicU16;
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = 20_000 + u16::try_from(std::process::id() % 200).unwrap_or(0) * 100;
+    let first = 20_000 + u16::try_from(std::process::id() % 60).unwrap_or(0) * 100;
     loop {
         let port = first + NEXT.fetch_add(1, Ordering::SeqCst);
         let at = ADDRESSES.map(|address| SocketAddr::new(address, port));
