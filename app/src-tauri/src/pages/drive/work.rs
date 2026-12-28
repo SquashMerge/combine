@@ -27,7 +27,11 @@ const LOAD_LOOK: Duration = Duration::from_millis(100);
 const CONTROL_MAX_BYTES: usize = 512;
 
 pub(super) enum Does {
-    Read,
+    /// Only what is in sight, and with the text.
+    Read {
+        visible: bool,
+        text: bool,
+    },
     Act(Vec<PageStep>),
 }
 
@@ -177,7 +181,7 @@ impl Work {
             (report.title, report.address) = (None, None);
             (report.console, report.console_more) = (Vec::new(), 0);
         }
-        if report.ended.is_none() || matches!(self.does, Does::Read) {
+        if report.ended.is_none() || matches!(self.does, Does::Read { .. }) {
             let why = refusal(ended);
             return (why.map(|why| PageOutcome::Refused { why }), Vec::new());
         }
@@ -224,8 +228,8 @@ impl Work {
 
     fn does(&self, held: &Held, report: &mut PageReport) -> Result<(), Trouble> {
         let steps = match &self.does {
-            Does::Read => {
-                let view = held.ask("read", json!({}))?;
+            Does::Read { visible, text } => {
+                let view = held.ask("read", json!({ "visible": visible, "text": text }))?;
                 let view = serde_json::from_value::<PageView>(view)
                     .map_err(|_| Trouble::Step("the page couldn't be read".to_owned()))?;
                 report.view = Some(fit(view));
@@ -273,7 +277,7 @@ fn fit(mut view: PageView) -> PageView {
     }
     let over = view.controls.len().saturating_sub(PAGE_CONTROLS_MAX);
     view.controls.truncate(PAGE_CONTROLS_MAX);
-    view.controls_more += over as u64;
+    view.controls_more = view.controls_more.saturating_add(over as u64);
     for PageControl {
         kind, name, value, ..
     } in &mut view.controls

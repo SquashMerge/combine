@@ -194,7 +194,7 @@ impl Server {
         });
         let target = match call.task {
             PageTask::Check { .. } => None,
-            PageTask::Read { target } | PageTask::Act { target, .. } => Some(target),
+            PageTask::Read { target, .. } | PageTask::Act { target, .. } => Some(target),
         };
         let app = if target == Some(PageTarget::Test) {
             // Where the user is now doesn't matter: the copy stays in the app that made it.

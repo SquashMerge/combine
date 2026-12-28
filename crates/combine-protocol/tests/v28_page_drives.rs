@@ -122,11 +122,15 @@ fn steps_and_what_they_found_round_trip() {
     };
     let target = PageTarget::Shown;
     task(
-        r#"{"type":"read","target":"shown"}"#,
-        PageTask::Read { target },
+        r#"{"type":"read","target":"shown","visible":false,"text":true}"#,
+        PageTask::Read {
+            target,
+            visible: false,
+            text: true,
+        },
     );
     task(
-        r#"{"type":"act","target":"test","steps":[{"type":"click","at":{"control":3}},{"type":"type","text":"Ada","at":{"text":"Name"},"clear":true},{"type":"key","key":"Enter"},{"type":"scroll","dx":0,"dy":-40,"at":{"x":5,"y":6}},{"type":"choose","control":4,"value":"b"},{"type":"wait","ms":5,"text":null}]}"#,
+        r#"{"type":"act","target":"test","steps":[{"type":"click","at":{"control":3}},{"type":"type","text":"Ada","at":{"text":"Name"},"clear":true},{"type":"key","key":"Enter"},{"type":"scroll","dx":0,"dy":-40,"at":{"x":5,"y":6}},{"type":"choose","at":{"control":4},"value":"b"},{"type":"wait","ms":5,"text":null}]}"#,
         PageTask::Act {
             target: PageTarget::Test,
             steps: vec![
@@ -149,7 +153,7 @@ fn steps_and_what_they_found_round_trip() {
                     at: Some(PageAt::Point { x: 5, y: 6 }),
                 },
                 PageStep::Choose {
-                    control: 4,
+                    at: PageAt::Control { control: 4 },
                     value: "b".to_owned(),
                 },
                 PageStep::Wait {

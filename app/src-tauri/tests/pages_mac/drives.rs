@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use combine_app::pages::drive::Times;
 use combine_protocol::{
-    DrivePage, DrivenPage, PageOutcome, PageRefusal, PageScheme, PageTask, PAGE_PICTURE_MAX,
+    DrivePage, DrivenPage, PageOutcome, PageRefusal, PageScheme, PageTarget, PageTask,
+    PAGE_PICTURE_MAX,
 };
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
@@ -29,6 +30,15 @@ pub fn ask(rig: &Rig, run: u64, agent: u64, panel: &str, Size(width, height, sch
         scheme,
     };
     ask_for(rig, run, agent, panel, what);
+}
+
+/// All a read can tell of.
+pub fn read_all(target: PageTarget) -> PageTask {
+    PageTask::Read {
+        target,
+        visible: false,
+        text: true,
+    }
 }
 
 pub fn ask_for(rig: &Rig, run: u64, agent: u64, panel: &str, what: PageTask) {

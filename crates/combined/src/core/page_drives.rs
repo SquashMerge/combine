@@ -448,7 +448,9 @@ fn fit(mut report: PageReport) -> PageReport {
     }
     if let Some(view) = &mut report.view {
         cut(&mut view.text, PAGE_TEXT_MAX_BYTES);
+        let over = view.controls.len().saturating_sub(PAGE_CONTROLS_MAX);
         view.controls.truncate(PAGE_CONTROLS_MAX);
+        view.controls_more = view.controls_more.saturating_add(over as u64);
         for PageControl {
             kind, name, value, ..
         } in &mut view.controls

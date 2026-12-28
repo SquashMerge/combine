@@ -36,7 +36,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 79] = [
+const NOT_TOOLS: [&str; 81] = [
     "app_gone",
     "approve_panel",
     "as_of",
@@ -47,6 +47,8 @@ const NOT_TOOLS: [&str; 79] = [
     "client_dependent",
     "comments_coverage",
     "comments_total",
+    "controls_more",
+    "controls_out_of_sight",
     "create_and_place",
     "delivery_mode_active",
     "empty_with_errors",
