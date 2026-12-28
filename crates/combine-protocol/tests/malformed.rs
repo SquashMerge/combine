@@ -135,7 +135,7 @@ fn reader_rejects_oversize_length_before_reading_payload() {
 
 #[test]
 fn unknown_kinds_are_typed_errors() {
-    for kind in [0u8, 8, 9, 127, 255] {
+    for kind in [0u8, 9, 127, 255] {
         let buf = frame(kind, &[0; 24]);
         let expected = Err(DecodeError::UnknownKind { kind });
         assert_eq!(
@@ -153,13 +153,11 @@ fn unknown_kinds_are_typed_errors() {
 
 #[test]
 fn kinds_from_the_other_direction_are_unknown() {
-    for kind in [2, 6] {
-        assert_eq!(
-            ClientMessage::decode(&frame(kind, &[0; 24])),
-            Err(DecodeError::UnknownKind { kind })
-        );
-    }
-    for kind in [3, 4, 5] {
+    assert_eq!(
+        ClientMessage::decode(&frame(2, &[0; 24])),
+        Err(DecodeError::UnknownKind { kind: 2 })
+    );
+    for kind in [3, 4, 5, 8] {
         assert_eq!(
             DaemonMessage::decode(&frame(kind, &[0; 24])),
             Err(DecodeError::UnknownKind { kind })
@@ -174,7 +172,7 @@ fn every_kind_byte_fails_cleanly() {
         let client = ClientMessage::decode(&buf);
         match kind {
             1 => assert!(is_bad_json(client), "client kind {kind}"),
-            3..=5 | 7 => assert!(client.is_ok(), "client kind {kind}"),
+            3..=8 => assert!(client.is_ok(), "client kind {kind}"),
             _ => assert_eq!(client, Err(DecodeError::UnknownKind { kind })),
         }
         let daemon = DaemonMessage::decode(&buf);

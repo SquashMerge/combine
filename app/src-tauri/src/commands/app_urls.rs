@@ -21,7 +21,10 @@ use crate::hosts::outbound::{Outbound, RequestKind};
 use crate::hosts::service::HostsService;
 use crate::hosts::text::display_text;
 use crate::pages::address::PageRef;
-use crate::pages::apps::{app_page, AppState, AppsQueue, AppsService, Blocked, WayNews, Ways};
+use crate::pages::apps::{
+    app_page, AppState, AppsQueue, AppsService, Blocked, WayNews, WayReports, Ways,
+};
+use crate::pages::drive::{Drives, TabWays};
 use crate::pages::engine::{Go, Place};
 
 /// The event the webview listens on for the spaces' app URLs. What their pages do is told by
@@ -169,9 +172,9 @@ pub fn report<R: Runtime>(
     }
 }
 
-struct Connections {
-    outbound: Arc<Outbound>,
-    is_local: Box<dyn Fn(&HostId) -> bool + Send + Sync>,
+pub(super) struct Connections {
+    pub(super) outbound: Arc<Outbound>,
+    pub(super) is_local: Box<dyn Fn(&HostId) -> bool + Send + Sync>,
 }
 
 impl Hosts for Connections {
@@ -179,9 +182,9 @@ impl Hosts for Connections {
         (self.is_local)(host)
     }
 
-    fn start(&self, host: &HostId, space: &str, app: &AppUrl) -> Option<RequestId> {
+    fn start(&self, host: &HostId, session: u64, space: &str, app: &AppUrl) -> Option<RequestId> {
         self.outbound
-            .send(host, RequestKind::AppUrl, |request| {
+            .ask_in(host, session, RequestKind::AppUrl, |request| {
                 ClientMessage::StartForward(StartForward {
                     request,
                     space: space.to_owned(),
@@ -192,12 +195,36 @@ impl Hosts for Connections {
             .ok()
     }
 
-    fn send(&self, host: &HostId, message: ClientMessage) -> bool {
-        self.outbound.send_untracked(host, message).is_ok()
+    fn send(&self, host: &HostId, session: u64, message: ClientMessage) -> bool {
+        self.outbound.send_in(host, session, message).is_ok()
     }
 }
 
-struct Forwards(ForwardService);
+/// The ways of every app URL's page: the user's tabs, and the agents' hidden pages, which share a
+/// port with a tab of the same host.
+#[derive(Clone)]
+pub struct Forwards(Arc<ForwardService>);
+
+impl Forwards {
+    /// `queue` is the one the host connections already report to, `pages` the services that ask
+    /// for ways. Each hears of all, and knows its own by their numbers.
+    pub fn start(queue: ForwardQueue, hosts: &HostsService, pages: Vec<WayReports>) -> Forwards {
+        let connections = Connections {
+            outbound: hosts.outbound(),
+            is_local: Box::new(hosts.is_local()),
+        };
+        Forwards(Arc::new(ForwardService::start(
+            queue,
+            Arc::new(connections),
+            Box::new(move |WayId(way), what| {
+                let what = news(what);
+                for reports in &pages {
+                    reports.send(way, what.clone());
+                }
+            }),
+        )))
+    }
+}
 
 impl Ways for Forwards {
     fn open(&self, page: &PageRef, app: &AppUrl) -> u64 {
@@ -207,6 +234,10 @@ impl Ways for Forwards {
 
     fn close(&self, way: u64) {
         self.0.close(WayId(way));
+    }
+
+    fn left(&self, way: u64) {
+        self.0.left(WayId(way));
     }
 }
 
@@ -228,25 +259,15 @@ fn news(way: Way) -> WayNews {
     }
 }
 
-/// Starts the app URLs. `queue` is the one the host connections already report to.
+/// Starts the user's tabs of app URLs.
 pub fn start(
     app: &AppHandle,
-    queue: ForwardQueue,
-    hosts: &HostsService,
+    pages: AppsQueue,
+    ways: Forwards,
+    drives: Drives,
     data_dir: &Path,
     cache_dir: &Path,
 ) -> AppsService {
-    let pages = AppsQueue::default();
-    let reports = pages.ways();
-    let connections = Connections {
-        outbound: hosts.outbound(),
-        is_local: Box::new(hosts.is_local()),
-    };
-    let forwards = ForwardService::start(
-        queue,
-        Arc::new(connections),
-        Box::new(move |WayId(way), what| reports.send(way, news(what))),
-    );
     let engine = engine(
         app,
         pages.engine(),
@@ -254,8 +275,8 @@ pub fn start(
     );
     AppsService::start(
         pages,
-        &data_dir.join("pages").join("app-stores.json"),
-        Box::new(Forwards(forwards)),
+        Some(&data_dir.join("pages").join("app-stores.json")),
+        Box::new(TabWays { ways, drives }),
         Box::new(TauriPageSink(app.clone())),
         engine,
     )

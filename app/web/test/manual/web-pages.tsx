@@ -62,6 +62,8 @@ const SCENES: Record<string, { panels: PanelSummary[]; events: PageEvent[]; clos
     events: [...LOADED, { type: 'hangs', hangs: true }, { type: 'newer', version: 'v2' }, { type: 'link', address: `https://docs.example.com/${'long-path/'.repeat(12)}` },
       say('log', 'ready'), say('refused', 'Refused: fetch of https://other.example/ (not one of its sites)'), say('error', 'TypeError: undefined is not a function')],
   },
+  broken: { panels: [panel('board', 'Release board', { problem: 'page/index.html is missing' })], events: LOADED },
+  agent: { panels: [BOARD], events: [...LOADED, { type: 'driven', agent: 'builder · fix the release board' }] },
   empty: { panels: [], events: [] },
 };
 

@@ -8,6 +8,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::RequestId;
+use crate::page_drives::PAGE_ADDRESS_MAX_BYTES;
 
 /// The most app URLs of a space.
 pub const APP_URLS_MAX: usize = 8;
@@ -152,6 +153,17 @@ impl AppAddress {
         } else {
             format!("{scheme}://{}:{}", self.host, self.port)
         }
+    }
+
+    /// The address of `path` in this app, such as `/tasks?open=3#last`. None for what isn't one,
+    /// or would lead elsewhere.
+    pub fn at(&self, path: &str) -> Option<String> {
+        let plain =
+            |b: u8| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'<' | b'>' | b'`' | b'^');
+        let sound = path.starts_with('/')
+            && path.len() <= PAGE_ADDRESS_MAX_BYTES
+            && path.bytes().all(plain);
+        sound.then(|| format!("{}{path}", self.origin()))
     }
 
     /// Whether `url` is an address of this app: the same scheme, host and port.
@@ -407,8 +419,12 @@ pub const STREAM_WINDOW: u32 = 256 * 1024;
 pub const STREAM_CHUNK: usize = 32 * 1024;
 /// The most streams a connection has at once.
 pub const STREAMS_MAX: usize = 64;
-/// The most bytes of the app's streams under way to the daemon. Typed input waits behind them.
-pub const STREAMS_UP_MAX: u32 = 64 * 1024;
+/// The most bytes of the app's streams under way to the daemon. Typed input waits behind them,
+/// behind one part of what a page saves and one of an answer to an agent: 64 KiB together. Each
+/// frame counts with its [`STREAM_HEADER`].
+pub const STREAMS_UP_MAX: u32 = 32 * 1024;
+/// The bytes of a stream's frame before what it carries: its length, its kind and the stream.
+pub const STREAM_HEADER: u32 = 4 + 1 + 8;
 
 #[cfg(test)]
 mod tests {
@@ -548,6 +564,23 @@ mod tests {
         }
         let plain = AppAddress::parse("http://localhost").unwrap();
         assert!(plain.owns("http://localhost/a"));
+        assert_eq!(
+            app.at("/tasks?open=3#last").as_deref(),
+            Some(&*format!("{}/tasks?open=3#last", app.origin()))
+        );
+        // No path leads out of the app: each stands behind its origin.
+        assert!(app.owns(&app.at("//example.com/").unwrap()));
+        for other in [
+            "",
+            "tasks",
+            "@example.com/",
+            "https://example.com/",
+            "/a b",
+            "/\\a",
+            "/ä",
+        ] {
+            assert_eq!(app.at(other), None, "{other}");
+        }
         assert!(!plain.owns("http://localhost:3000/"));
     }
 }

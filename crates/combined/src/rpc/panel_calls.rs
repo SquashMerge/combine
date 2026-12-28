@@ -4,16 +4,18 @@ use std::sync::Arc;
 #[cfg(feature = "test-support")]
 use std::sync::{mpsc as thread, Mutex, PoisonError};
 
-use combine_protocol::{DroppedNotice, PageHosts, Renderer, TermId};
+use combine_protocol::{DroppedNotice, PageHosts, PageTask, Renderer, TermId};
 use tokio::sync::{mpsc, oneshot};
 
+use super::server::PageDriveCall;
+use crate::core::AskedPage;
 use crate::core::{
     AgentItem, CallSource, ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened,
-    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
-    PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
-    Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList, TrackerCall,
-    TrackerRefusal,
+    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PageDriveEnd, PanelApiError,
+    PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus,
+    RefreshRefusal, Refreshed, Responded, SelectedPanelStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
+    TopicList, TrackerCall, TrackerRefusal,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
@@ -101,6 +103,10 @@ pub enum PanelCall {
         id: String,
         reply: std::sync::mpsc::Sender<()>,
     },
+    /// An agent does something with a web page.
+    DrivePage(PageDriveCall),
+    /// The agent waits for it no more.
+    EndPageDrive { agent: ConnectionId },
     SelectedStatus {
         space: SpaceId,
         id: String,
@@ -446,6 +452,30 @@ impl PanelHandle {
             reply,
         }));
         ended
+    }
+
+    /// Asks a page of the space for something. The receiver is closed at once by a stopped
+    /// server. The agent's next call waits for this one's end, or gives it up first.
+    pub fn drive_page(
+        &self,
+        agent: ConnectionId,
+        space: &SpaceId,
+        page: AskedPage,
+        task: PageTask,
+    ) -> std::sync::mpsc::Receiver<PageDriveEnd> {
+        let (reply, end) = std::sync::mpsc::channel();
+        drop(self.0.blocking_send(PanelCall::DrivePage(PageDriveCall {
+            agent,
+            space: space.clone(),
+            page,
+            task,
+            reply,
+        })));
+        end
+    }
+
+    pub fn end_page_drive(&self, agent: ConnectionId) {
+        drop(self.0.blocking_send(PanelCall::EndPageDrive { agent }));
     }
 
     pub fn selected_status(

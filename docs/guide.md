@@ -115,8 +115,11 @@ An agent can build a page for you: an explainer, a small tool, a dashboard. It o
 - **Approval:** a page an agent made on that host opens by itself. One that came with a repository asks first: check who made it and its sites, then press **Open page**, which takes a press once the card has been there for a second. Tick **Allow changes** to let later versions open too. To take it back, choose **Stop allowing this page** in the `⋯` menu.
 - **Keyboard:** click the page to type in it, or press `Enter` on its tab. `Escape` leaves it, and Combine's own shortcuts keep working. If a page closes while you type in it, the rest of what you type goes nowhere, not into a terminal.
 - **Links** in a page don't open by themselves. Combine shows the address with **Open in browser**.
-- **Data** a page saves stays on your Mac until you choose **Clear page data…**.
-- **Changes:** when an agent changes the page, `New version.` appears above it. Press **Reload**.
+- **Changes:** when an agent changes the page, it reloads by itself and stays where you had scrolled. While you or an agent use the page, and for 10 seconds after, it waits; `New version.` then stands above it, and **Reload** loads it at once.
+- **Data:** what you make in a page can be saved with the project, in `saved.json` in the panel's folder on that machine. It survives reloads and changes of the page, and is deleted with the panel. If you save from two windows, the last save counts. If `saved.json` is damaged, the page is told that loading failed, not that nothing was saved. What a page keeps only in the app stays on your Mac until you choose **Clear page data…**.
+- **Colours:** a page can follow Combine's theme.
+- **Checked first:** before an agent tells you a page is ready, it can load it in a hidden copy in your app and look at the result. You see nothing of that. The copy starts with no saved data and never touches yours, but it talks to the same sites as the page. The agent can also use that copy, to see whether its buttons and fields work.
+- **An agent in your page:** an agent may click and type in the page you have open, to show you something. The line over the page then says which agent uses it, with **Stop**. Your own click or key in the page ends it too. For half a minute after you last clicked or typed there, no agent uses the page. What you type elsewhere, such as in a terminal, is never touched.
 
 ### Your running app as a tab
 
@@ -127,6 +130,7 @@ If your project runs a local server, its page can be a fixed tab in **Web**. Pre
 - **Port in use:** for an app on another machine, Combine needs the same port on your Mac. If a program has it, the tab names the program. Two machines' apps with the same port can't be open at the same time.
 - **Who else can reach it:** while the page of another machine's app is open, programs and websites on your Mac can reach that app on `localhost` too, as with `ssh -L`. **Stop the page** in the `⋯` menu ends this.
 - **Shared:** the list is in `.workspace/settings.json`. An app URL that came with a repository opens only after you press **Open**. One you remove in Combine waits for **Open** again if the repository brings it back.
+- **Tested by agents:** an agent can open an app URL you approved in a hidden page, to see whether it works. That page isn't signed in and never has what your tab stores, and no agent clicks in your tab. But it is the same running app: what an agent adds or deletes in a test is really added or deleted. For an app on another machine, the app's ports are taken on your Mac meanwhile, as they are for your own tab, until 2 minutes after the agent's last step. A program of yours that wants one of them can't start until then. Your own tabs go first: open an app of another machine at the same port, and the agent's page closes and stays away until you close that tab.
 - **Not yet:** `https` with a certificate your Mac doesn't trust.
 
 ### How panels update
@@ -468,6 +472,8 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 | Group | Tools | What agents can do |
 | --- | --- | --- |
 | **Panels** | `show_diagram`, `create_panel`, `show_file`, `update_panel`, `panel_status`, `list_panels`, `list_tiles`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, show a Markdown file of the project and follow its saves, pop up scratch records tables/logs/charts, find the tile you named, place or refresh plugin panels, and remove panels |
+| **Web pages** | `page_check` | Load a page of the space, or an app URL you approved, in a hidden copy in your app, and get its errors, its console and a picture |
+| | `page_read`, `page_act` | Read the page, or click, type and scroll in it: in the hidden copy, or in the page you have open, where Combine says so |
 | **Requests** | `respond` | Answer the requests you write on a panel, which reach the agent as a `[combine request]` prompt |
 | **Tracker** | `tracker_add`, `tracker_update`, `tracker_remove`, `tracker_list` | Register what you have to do or decide while you are elsewhere, keep its status right, take it off, and list the space's items |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |

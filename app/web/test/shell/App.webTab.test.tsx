@@ -19,6 +19,8 @@ import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { DEFAULT_LOOK } from '../../src/model/look';
+import { pageTheme } from '../../src/model/pageTheme';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { HOST_A, agent, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
@@ -252,4 +254,9 @@ it('lets no shortcut past a dialog or a question of an app URL', async () => {
   expect(palette()).toBeNull();
   await click(screen.getByRole('button', { name: 'Cancel' }));
   expect(palette()).not.toBeNull();
+});
+
+it('tells the web pages how Combine looks', async () => {
+  const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])));
+  expect(port!.themes).toEqual([pageTheme(DEFAULT_LOOK)]);
 });

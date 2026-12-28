@@ -208,6 +208,8 @@ fn a_streams_bytes_travel_as_kind_seven() {
         bytes: vec![0; bytes],
     };
     let most = ClientMessage::StreamData(sized(STREAM_CHUNK));
+    let header = combine_protocol::STREAM_HEADER as usize;
+    assert_eq!(most.encode().unwrap().len(), header + STREAM_CHUNK);
     assert!(ClientMessage::decode(&most.encode().unwrap()).is_ok());
     let over = DaemonMessage::StreamData(sized(STREAM_CHUNK + 1));
     assert!(matches!(

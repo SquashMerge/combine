@@ -17,6 +17,9 @@ const CRASH_AGAIN_MS = 60_000;
 /** A page that still loads after this long is shown as it is. */
 const SHOW_AT_LATEST_MS = 1_500;
 
+/** How long the line about an agent stays after it is done, so that it can be read and stopped. */
+export const AGENT_STAYS_MS = 1_500;
+
 /** One tile's wish to show a page. */
 export interface PageTile {
   /** Where the page goes. */
@@ -33,7 +36,7 @@ export interface PageView {
   drawn: boolean;
   /** The tile the page is drawn in. */
   tile: PageTile | null;
-  /** A newer version is here and waits for a reload. */
+  /** A newer version is here and waits, for a reload or until the page isn't used. */
   newer: boolean;
   hangs: boolean;
   lines: readonly PageConsoleLine[];
@@ -50,11 +53,13 @@ export interface PageView {
   at: AppPlace | null;
   /** The sites the page may reach that is loaded or loading. Null without one, or before they are told. */
   sites: readonly string[] | null;
+  /** The agent that uses the page, or did a moment ago. */
+  agent: string | null;
 }
 
 export const NO_PAGE: PageView = {
   phase: { type: 'waiting' }, drawn: false, tile: null, newer: false, hangs: false, lines: [], link: null, deciding: false,
-  problem: null, cleared: false, notCleared: null, at: null, sites: null,
+  problem: null, cleared: false, notCleared: null, at: null, sites: null, agent: null,
 };
 
 interface Page {
@@ -75,6 +80,8 @@ interface Page {
   crashedAt: number | null;
   /** Ends the wait for a page that is slow to load. */
   slow: ReturnType<typeof setTimeout> | null;
+  /** Ends the line about an agent that is done. */
+  agentGoes: ReturnType<typeof setTimeout> | null;
   /** What the app was told last. */
   told: { place: string; visible: boolean };
 }
@@ -197,6 +204,12 @@ export class WebPages {
     });
   }
 
+  /** The user has the page to themselves again. */
+  stopAgent(ref: PageRef): void {
+    this.send(this.port.stopDrive(ref));
+    this.withPage(ref, (page) => this.driven(page, null, 0));
+  }
+
   /** The user goes to the page by the keyboard. */
   focus(ref: PageRef): void {
     this.withPage(ref, (page) => {
@@ -286,7 +299,7 @@ export class WebPages {
     if (page === undefined) {
       page = {
         ref: { hostId: ref.hostId, space: ref.space, panel: ref.panel }, opened: 0, view: NO_PAGE, tiles: [], grant: undefined, open: false, wanted: false, asked: null,
-        used: 0, crashedAt: null, slow: null, told: { place: '', visible: false },
+        used: 0, crashedAt: null, slow: null, agentGoes: null, told: { place: '', visible: false },
       };
       this.pages.set(key, page);
     }
@@ -352,7 +365,7 @@ export class WebPages {
     page.grant = this.grants.get(pageKey(page.ref));
     page.asked = null;
     page.told = { place: '', visible: false };
-    this.set(page, { phase: { type: 'waiting' }, drawn: false, newer: false, hangs: false, lines: [], link: null, at: null, deciding: false, problem: null, cleared: false, notCleared: null, sites: null });
+    this.set(page, { phase: { type: 'waiting' }, drawn: false, newer: false, hangs: false, lines: [], link: null, at: null, deciding: false, problem: null, cleared: false, notCleared: null, sites: null, agent: null });
     this.send(this.port.open(this.named(page), this.placeOf(page)?.place ?? NOWHERE, false));
   }
 
@@ -360,13 +373,24 @@ export class WebPages {
     if (page.open) this.send(this.port.drop(this.named(page)));
     page.open = false;
     this.notSlow(page);
-    this.set(page, { phase: { type: 'idle', why }, drawn: false, newer: false, hangs: false, link: null, lines: [], at: null, sites: null });
+    this.driven(page, null, 0);
+    this.set(page, { phase: { type: 'idle', why }, drawn: false, newer: false, hangs: false, link: null, lines: [], at: null, sites: null, agent: null });
     this.placeAll();
   }
 
   private forget(page: Page): void {
     this.close(page, 'unloaded');
     this.pages.delete(pageKey(page.ref));
+  }
+
+  private driven(page: Page, agent: string | null, stays = AGENT_STAYS_MS): void {
+    if (page.agentGoes !== null) clearTimeout(page.agentGoes);
+    page.agentGoes = null;
+    if (agent !== null || stays === 0) {
+      if (page.view.agent !== agent) this.set(page, { agent });
+    } else if (page.view.agent !== null) {
+      page.agentGoes = setTimeout(() => this.driven(page, null, 0), stays);
+    }
   }
 
   private notSlow(page: Page): void {
@@ -424,6 +448,9 @@ export class WebPages {
       case 'newer':
         this.set(page, { newer: true });
         return;
+      case 'not_newer':
+        this.set(page, { newer: false });
+        return;
       case 'hangs':
         this.set(page, { hangs: event.hangs });
         return;
@@ -439,8 +466,13 @@ export class WebPages {
       case 'decided':
         if (page.view.deciding) this.set(page, { deciding: false, problem: event.problem });
         return;
+      case 'driven':
+        this.driven(page, event.agent);
+        return;
       case 'pressed':
         page.used = ++this.clock;
+        // A press on a page of its own view reaches no listener of this window.
+        this.send(this.port.appUsed());
         page.view.tile?.onPress();
         return;
       case 'left':

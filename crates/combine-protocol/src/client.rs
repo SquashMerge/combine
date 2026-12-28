@@ -16,6 +16,8 @@ use crate::error::DecodeError;
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, TermId};
 use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
+use crate::page_drives::{AppUsed, PageDriven, PagePart};
+use crate::page_store::{LoadPageData, PageDataPart, SavePageData};
 use crate::pages::{AllowPageChanges, ApprovePage, PageVersion, ReadPageFile, RevokePage};
 use crate::panels::{PanelError, RenderStatus};
 use crate::plugin_management::PluginManagement;
@@ -1220,8 +1222,8 @@ pub struct AutomaticReply {
     pub bytes: Vec<u8>,
 }
 
-/// Every message a client sends. `Input`, `AutomaticReply` and `ImageData` are
-/// binary frames; the rest are JSON control frames tagged by `type`.
+/// Every message a client sends. `Input`, `AutomaticReply`, `ImageData`, `StreamData` and
+/// `PageDataPart` are binary frames; the rest are JSON control frames tagged by `type`.
 ///
 /// There is no `Deserialize`: [`WireMessage::decode`](crate::WireMessage::decode)
 /// decodes each struct directly.
@@ -1282,6 +1284,10 @@ pub enum ClientMessage {
     ApprovePage(ApprovePage),
     AllowPageChanges(AllowPageChanges),
     RevokePage(RevokePage),
+    LoadPageData(LoadPageData),
+    SavePageData(SavePageData),
+    PageDriven(PageDriven),
+    AppUsed(AppUsed),
     SaveAppUrls(SaveAppUrls),
     ApproveAppUrl(ApproveAppUrl),
     StartForward(StartForward),
@@ -1305,6 +1311,10 @@ pub enum ClientMessage {
     ImageData(ImageData),
     #[serde(skip)]
     StreamData(StreamData),
+    #[serde(skip)]
+    PageDataPart(PageDataPart),
+    #[serde(skip)]
+    PagePart(PagePart),
 }
 
 impl ClientMessage {
@@ -1364,6 +1374,12 @@ impl ClientMessage {
             Self::ApprovePage(_) => "approve_page",
             Self::AllowPageChanges(_) => "allow_page_changes",
             Self::RevokePage(_) => "revoke_page",
+            Self::LoadPageData(_) => "load_page_data",
+            Self::SavePageData(_) => "save_page_data",
+            Self::PageDataPart(_) => "page_data_part",
+            Self::PageDriven(_) => "page_driven",
+            Self::AppUsed(_) => "app_used",
+            Self::PagePart(_) => "page_part",
             Self::SaveAppUrls(_) => "save_app_urls",
             Self::ApproveAppUrl(_) => "approve_app_url",
             Self::StartForward(_) => "start_forward",

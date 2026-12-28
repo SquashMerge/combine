@@ -29,7 +29,9 @@ mod ids;
 mod layout;
 mod mcp;
 mod object;
+mod page_drives;
 mod page_hosts;
+mod page_store;
 mod pages;
 mod panels;
 mod plugin_management;
@@ -47,7 +49,7 @@ pub use app_urls::{
     AppUrlsSaved, ApproveAppUrl, ForwardEndReason, ForwardEnded, ForwardStarted, OpenStream,
     SaveAppUrls, StartForward, StopForward, StreamClosed, StreamData, StreamEnd, StreamOpened,
     StreamRoom, StreamsArrived, APP_URLS_MAX, APP_URL_MAX_BYTES, APP_URL_NAME_MAX,
-    APP_URL_PORTS_MAX, STREAMS_MAX, STREAMS_UP_MAX, STREAM_CHUNK, STREAM_WINDOW,
+    APP_URL_PORTS_MAX, STREAMS_MAX, STREAMS_UP_MAX, STREAM_CHUNK, STREAM_HEADER, STREAM_WINDOW,
 };
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, BasePart, ChooseWorktree,
@@ -99,7 +101,19 @@ pub use layout::{
     DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab, Ratio, SplitDirection,
 };
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
+pub use page_drives::{
+    AppUsed, DrivePage, DrivenPage, PageAgentGone, PageAt, PageControl, PageDriven, PageEnd,
+    PageLine, PageOutcome, PagePart, PagePartArrived, PagePicture, PageRefusal, PageReport,
+    PageScheme, PageStep, PageTarget, PageTask, PageView, StopPageDrive, PAGE_ADDRESS_MAX_BYTES,
+    PAGE_CONTROLS_MAX, PAGE_CONTROL_MAX_BYTES, PAGE_LINES_MAX, PAGE_LINE_MAX_BYTES, PAGE_PART_MAX,
+    PAGE_PICTURE_MAX, PAGE_SIDE_MAX, PAGE_SIDE_MIN, PAGE_STEPS_MAX, PAGE_STEPS_WAIT_MAX_MS,
+    PAGE_STEP_TEXT_MAX_BYTES, PAGE_TEXT_MAX_BYTES, PAGE_TITLE_MAX_BYTES, PAGE_WORDS_MAX,
+};
 pub use page_hosts::{PageHosts, PageHostsError, PAGE_HOSTS_MAX, PAGE_HOST_MAX_BYTES};
+pub use page_store::{
+    LoadPageData, PageDataArrived, PageDataPart, PageDataSaved, SavePageData, PAGE_ASKS_MAX,
+    PAGE_SAVE_PART, PAGE_STORE_MAX,
+};
 pub use pages::{
     AllowPageChanges, ApprovePage, PageApproved, PageAskReason, PageChanged, PageData,
     PageFileInfo, PageFiles, PageProblem, PageRevoked, PageSummary, PageVersion, ReadPageFile,

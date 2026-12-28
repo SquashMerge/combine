@@ -65,6 +65,13 @@ impl ConsoleLine {
         ConsoleLine::new(Level::Warn, text, None, None)
     }
 
+    /// What a test copy did with a link.
+    pub fn unopened(address: &str) -> ConsoleLine {
+        ConsoleLine::refused(format!(
+            "A link was pressed. A test copy opens none: {address}"
+        ))
+    }
+
     pub fn refused(what: impl Into<String>) -> ConsoleLine {
         ConsoleLine::new(Level::Refused, what.into(), None, None)
     }
@@ -97,6 +104,8 @@ impl Rate {
 pub struct Console {
     lines: VecDeque<ConsoleLine>,
     bytes: usize,
+    /// How many lines went before the ones kept.
+    left_out: u64,
 }
 
 impl Console {
@@ -108,11 +117,16 @@ impl Console {
                 break;
             };
             self.bytes -= old.bytes();
+            self.left_out += 1;
         }
     }
 
     pub fn lines(&self) -> impl Iterator<Item = &ConsoleLine> {
         self.lines.iter()
+    }
+
+    pub fn left_out(&self) -> u64 {
+        self.left_out
     }
 }
 

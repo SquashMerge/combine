@@ -13,8 +13,8 @@ use crate::core::{
 };
 use crate::model::{ContentHash, FollowedPath, SpaceId};
 use crate::ports::{
-    DirListing, FileMark, FileProblem, FileStore, FollowedText, PageFile, PageFiles, ProjectFiles,
-    ScratchListing, ScratchStore, StoreError, PAGE_DIR,
+    DirListing, FileMark, FileProblem, FileStore, FollowedText, PageDataStore, PageFile, PageFiles,
+    ProjectFiles, ScratchListing, ScratchStore, StoreError, PAGE_DIR,
 };
 
 /// The stores the lane's effects use.
@@ -23,6 +23,7 @@ pub(super) struct PanelIo {
     scratch: Arc<dyn ScratchStore>,
     files: Arc<dyn ProjectFiles>,
     pages: Arc<dyn PageFiles>,
+    data: Arc<dyn PageDataStore>,
 }
 
 /// What one effect found, for the store's `apply_*` call.
@@ -65,12 +66,14 @@ impl PanelIo {
         scratch: Arc<dyn ScratchStore>,
         files: Arc<dyn ProjectFiles>,
         pages: Arc<dyn PageFiles>,
+        data: Arc<dyn PageDataStore>,
     ) -> PanelIo {
         PanelIo {
             store,
             scratch,
             files,
             pages,
+            data,
         }
     }
 
@@ -101,7 +104,9 @@ impl PanelIo {
         let scratch = Arc::clone(&self.scratch);
         let files = Arc::clone(&self.files);
         let pages = Arc::clone(&self.pages);
-        let work = async move { run(&*store, &*scratch, &*files, &*pages, effect, page).await };
+        let data = Arc::clone(&self.data);
+        let work =
+            async move { run(&*store, &*scratch, &*files, (&*pages, &*data), effect, page).await };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }
@@ -114,7 +119,7 @@ async fn run(
     store: &dyn FileStore,
     scratch: &dyn ScratchStore,
     project_files: &dyn ProjectFiles,
-    pages: &dyn PageFiles,
+    (pages, data): (&dyn PageFiles, &dyn PageDataStore),
     effect: PanelEffect,
     page: Option<Arc<Vec<PageFile>>>,
 ) -> LaneOutcome {
@@ -167,7 +172,7 @@ async fn run(
         }
         PanelEffect::Delete { ticket, at, files } => {
             let page = page.map(|files| (pages, files));
-            let report = run_delete(store, scratch, &at, files, page).await;
+            let report = run_delete(store, scratch, &at, files, data, page).await;
             LaneOutcome::Deleted { ticket, at, report }
         }
         PanelEffect::Watch { .. } | PanelEffect::Check { .. } | PanelEffect::Log { .. } => {
@@ -270,13 +275,14 @@ async fn run_save(
 /// Removes a panel's files. A workspace delete compares every listed file first and removes
 /// nothing when one differs; then it removes them in order, then Finder's `.DS_Store`
 /// (uncompared, and a failure is only logged), then what is left of the page a web panel was last
-/// read with, then the folder if it is empty. A folder
+/// read with and what it saved, then the folder if it is empty. A folder
 /// that stays behind with no `panel.json` is no panel, so that failure is only logged too.
 async fn run_delete(
     store: &dyn FileStore,
     scratch: &dyn ScratchStore,
     at: &PanelFolder,
     files: Vec<(&'static str, FileMark)>,
+    data: &dyn PageDataStore,
     page: Option<LastPage<'_>>,
 ) -> SaveReport {
     let done = |end| SaveReport {
@@ -309,6 +315,7 @@ async fn run_delete(
             if let Err(error) = store.remove_file(space, &path).await {
                 log_remove_failure(&path, &error);
             }
+            data.remove(space, panel);
             if let Some((pages, files)) = page {
                 pages.remove(space, panel, &files);
             }

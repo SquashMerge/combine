@@ -32,8 +32,8 @@ use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec, Thread};
 use crate::ports::{
     AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, LocalChanges,
-    Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PluginHost, ScratchStore,
-    SettingsWatch, StreamRunner, TerminalBackend, ThreadStore,
+    Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PageDataStore, PluginHost,
+    ScratchStore, SettingsWatch, StreamRunner, TerminalBackend, ThreadStore,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::testing::FakeLocalChanges;
@@ -80,6 +80,8 @@ pub struct PanelServerConfig {
     /// The installs and approvals the run scheduler reads; `None` installs nothing and approves
     /// nothing. A restart keeps the same one.
     pub host_trust: Option<Arc<dyn HostTrust>>,
+    /// Where web pages' texts are kept, in place of the real store.
+    pub page_data: Option<Arc<dyn PageDataStore>>,
     /// The engine that runs loaders, in place of the real one built from `loader` and `sources`.
     pub loader_engine: Option<Arc<dyn LoaderEngine>>,
     /// The git of local changes panels; `None` is a fresh [`FakeLocalChanges`].
@@ -175,6 +177,7 @@ impl Default for PanelServerConfig {
             loader: LoaderLimits::default(),
             sources: None,
             host_trust: None,
+            page_data: None,
             loader_engine: None,
             local_changes: None,
             scheduler: None,
@@ -529,6 +532,7 @@ fn launch_server(
     let sources = config.sources.clone();
     let daemon_sources = config.sources.clone();
     let host_trust = config.host_trust.clone();
+    let page_data = config.page_data.clone();
     let loader_engine = config.loader_engine.clone();
     let local_changes = config
         .local_changes
@@ -605,6 +609,9 @@ fn launch_server(
                 parts.sources = sources;
             }
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
+            if let Some(page_data) = page_data {
+                parts.page_data = page_data;
+            }
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
             parts.plugin_host = plugin_host.unwrap_or_else(|| Arc::new(NoPluginHost));
             parts.agent_inbox = agent_inbox.unwrap_or_else(|| Arc::new(NoAgentInbox));

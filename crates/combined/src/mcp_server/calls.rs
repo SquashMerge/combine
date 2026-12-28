@@ -1,4 +1,4 @@
-//! The twenty-two tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! The twenty-five tools: their arguments, the wait for a verdict, the remove read-back, the event
 //! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
 //! list and lookup, the results and the audit lines.
 
@@ -21,6 +21,7 @@ use super::jsonrpc::{
     clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
 };
 use super::note_diagrams::{check_note, ChannelClosed, NoteDiagrams};
+use super::pages::{act_args, answer_text, ask_page, check_args, name_of, read_args};
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
@@ -36,8 +37,8 @@ use crate::core::{
     SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
-    valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus, KindRef,
-    LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
+    base64, valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus,
+    KindRef, LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
     RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TRACKER_TAB, WEB_TAB,
 };
 use crate::ports::{
@@ -133,6 +134,9 @@ pub(super) enum Tool {
     TrackerRemove,
     TrackerList,
     ShowFile,
+    PageCheck,
+    PageRead,
+    PageAct,
 }
 
 impl Tool {
@@ -160,6 +164,9 @@ impl Tool {
             "tracker_remove" => Some(Tool::TrackerRemove),
             "tracker_list" => Some(Tool::TrackerList),
             "show_file" => Some(Tool::ShowFile),
+            "page_check" => Some(Tool::PageCheck),
+            "page_read" => Some(Tool::PageRead),
+            "page_act" => Some(Tool::PageAct),
             _ => None,
         }
     }
@@ -202,6 +209,9 @@ impl Tool {
             Tool::TrackerRemove => "tracker_remove",
             Tool::TrackerList => "tracker_list",
             Tool::ShowFile => "show_file",
+            Tool::PageCheck => "page_check",
+            Tool::PageRead => "page_read",
+            Tool::PageAct => "page_act",
         }
     }
 }
@@ -995,8 +1005,23 @@ impl Reply {
     }
 }
 
-struct ToolError {
-    code: &'static str,
+/// A `tools/call` result of a text and a picture, which is a JPEG.
+fn picture_result(text: &str, picture: Option<&[u8]>, era: Era) -> String {
+    let image = picture.map_or_else(String::new, |jpeg| {
+        format!(
+            r#",{{"type":"image","data":"{}","mimeType":"image/jpeg"}}"#,
+            base64(jpeg)
+        )
+    });
+    let body = format!(
+        r#"{{"content":[{{"type":"text","text":{}}}{image}],"isError":false}}"#,
+        quoted(text)
+    );
+    era.result(&body, Caching::Uncached)
+}
+
+pub(super) struct ToolError {
+    pub(super) code: &'static str,
     message: String,
     field: Option<&'static str>,
     conflict: Option<(String, u64, PanelState)>,
@@ -1012,11 +1037,11 @@ impl ToolError {
         }
     }
 
-    fn invalid(message: impl Into<String>) -> ToolError {
+    pub(super) fn invalid(message: impl Into<String>) -> ToolError {
         ToolError::new("invalid_arguments", message)
     }
 
-    fn not_supported(message: impl Into<String>) -> ToolError {
+    pub(super) fn not_supported(message: impl Into<String>) -> ToolError {
         ToolError::new("not_supported", message)
     }
 
@@ -1027,7 +1052,7 @@ impl ToolError {
         }
     }
 
-    fn required(name: &str) -> ToolError {
+    pub(super) fn required(name: &str) -> ToolError {
         ToolError::invalid(format!("{name} is required"))
     }
 
@@ -1071,6 +1096,7 @@ impl ToolError {
 enum End {
     View { revision: u64, state: PanelState },
     Refreshed { generation: u64 },
+    Page { loaded: bool, steps: Option<u32> },
     Error(&'static str),
 }
 
@@ -1336,7 +1362,9 @@ fn most_that_fit(count: usize, fit: impl Fn(usize) -> bool) -> usize {
     fitting
 }
 
-fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, ToolError> {
+pub(super) fn parse_args<'a, T: Deserialize<'a>>(
+    raw: Option<&'a RawValue>,
+) -> Result<T, ToolError> {
     let text = raw.map_or("{}", |raw| raw.get());
     if !text.trim_start().starts_with('{') {
         return Err(ToolError::invalid("arguments must be an object"));
@@ -1639,6 +1667,11 @@ impl McpServer {
             Tool::Update => self.update(arguments, api, closed),
             Tool::Show => self.show(arguments, api, closed),
             Tool::ShowFile => self.show_file(arguments, api, closed),
+            Tool::PageCheck | Tool::PageRead | Tool::PageAct => {
+                return self
+                    .use_page(tool, arguments, api, closed, (id, era))
+                    .map(answer)
+            }
             Tool::Remove => self.remove(arguments, api, closed),
             Tool::Status => return Some(answer(self.status(arguments, api).result(era))),
             Tool::List => return Some(answer(self.list(arguments, api, id, era))),
@@ -1660,6 +1693,60 @@ impl McpServer {
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| answer(reply.result(era)))
+    }
+
+    /// A tool that uses a web page. Its audit line has the panel and what became of the call, and
+    /// nothing that comes from the page.
+    fn use_page(
+        &self,
+        tool: Tool,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+        (id, era): (&str, Era),
+    ) -> Option<String> {
+        let refused = |error: ToolError, panel: Option<String>| {
+            let end = End::Error(error.code);
+            self.audit_call(tool, &Entry { panel, end });
+            Some(error.reply().result(era))
+        };
+        let call = match tool {
+            Tool::PageRead => read_args(arguments),
+            Tool::PageAct => act_args(arguments),
+            _ => check_args(arguments),
+        };
+        let call = match call {
+            Ok(call) => call,
+            Err((error, panel)) => return refused(error, panel),
+        };
+        let page = call.page.clone();
+        let named = name_of(&page);
+        let mut done = match ask_page(call, api, closed, self.options.poll) {
+            Some(Ok(done)) => done,
+            Some(Err(why)) => {
+                return refused(ToolError::new(why.code(), why.to_string()), Some(named))
+            }
+            None => return None,
+        };
+        let end = End::Page {
+            loaded: done.report.loaded,
+            steps: done.report.steps_done,
+        };
+        self.audit_call(
+            tool,
+            &Entry {
+                panel: Some(named),
+                end,
+            },
+        );
+        // The page's words take more room as JSON in JSON than their limits count.
+        loop {
+            let text = answer_text(&page, &done);
+            let result = picture_result(&text, done.picture.as_deref(), era);
+            if fits(Some(id), &result) || !done.report.shorten() {
+                return Some(result);
+            }
+        }
     }
 
     /// Answers `unknown_space` to a call that ignores its terminal claim and whose folder is in
@@ -1691,6 +1778,13 @@ impl McpServer {
                 format!("revision={revision} state={}", state_name(*state))
             }
             End::Refreshed { generation } => format!("generation={generation}"),
+            End::Page {
+                loaded,
+                steps: None,
+            } => format!("loaded={loaded}"),
+            End::Page {
+                steps: Some(steps), ..
+            } => format!("steps={steps}"),
             End::Error(code) => format!("error={code}"),
         };
         self.audit.record(&format!(

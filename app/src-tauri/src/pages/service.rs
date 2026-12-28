@@ -4,26 +4,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ErrorCode, HostId, PageChanged, PageData, PageFiles, PageHosts, PageProblem, PageSummary,
-    Panels, Renderer, RequestId,
+    ErrorCode, HostId, PageChanged, PageData, PageFiles, PageHosts, PageProblem, PageScheme,
+    PageSummary, Panels, Renderer, RequestId,
 };
 use serde::{Deserialize, Serialize};
 
 use super::address::{PageKey, PageRef, StoreId};
 use super::apps::{self, AppState};
+use super::asks::{Caller, HostAsks, Want};
 use super::cache::FileCache;
 use super::console::{Console, ConsoleLine};
 use super::engine::{
-    Engine, EngineEvent, NotSupported, OpenError, PageContent, Place, ViewEvent, ViewId,
+    Engine, EngineEvent, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
+    ViewEvent, ViewId,
 };
 use super::fetch::{Ask, Fetched, Fetches};
+use super::hold::{Hold, HoldEnd};
+use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
 use super::queue::{Message, Queue, Turn};
+use super::sdk::{self, Saves};
 use super::serve::PageFolder;
 use super::stores::Stores;
 
@@ -39,6 +45,13 @@ const DELETE_RETRIES: [Duration; 5] = [
 /// How long a page that is shown runs on after its host is back, or named another version, without
 /// the host saying that it may.
 pub const CONFIRM_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How long after the user last used a page a newer version waits before it loads by itself.
+pub const USED_FOR: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 10_000 });
+/// The least time between a page's loads that no user asked for: someone who goes on saving gets a
+/// view of what they have, not a page that blinks.
+const RENEW_EVERY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3_000 });
+/// How long a page the user reloads has to say where it is scrolled to. One that hangs says nothing.
+const LEAVE_WITHIN: Duration = Duration::from_millis(500);
 /// The longest a caller waits to hear that a page's data was cleared.
 const CLEAR_WAIT: Duration = Duration::from_secs(10);
 
@@ -48,6 +61,12 @@ pub trait Link: Send {
     fn ask(&self, ask: &Ask) -> Option<RequestId>;
     /// Sends what the user decided about a page. None when the host isn't connected.
     fn decide(&self, page: &PageRef, decision: &Decision) -> Option<RequestId>;
+    /// Asks for what the page with the record's `key` keeps on its host, or says how long a text to
+    /// save there will be, through the connection with that number. None when it is over.
+    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId>;
+    /// Sends the next part of the text that `request` said will come, through the connection with
+    /// that number. False when it is over.
+    fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool;
 }
 
 /// What the user decides about a page.
@@ -77,8 +96,10 @@ pub enum FromHost {
     Files(PageFiles),
     Problem(PageProblem),
     Data(PageData),
-    /// It took in what the user decided.
+    /// It took in what the user decided, or what a page saved.
     Decided(RequestId),
+    /// The part of a text to save that was under way arrived.
+    Arrived(RequestId),
     Error {
         request: RequestId,
         code: ErrorCode,
@@ -121,10 +142,12 @@ pub enum PageState {
     Failed {
         problem: Problem,
     },
-    /// The version shown stays; a reload shows this one.
+    /// The version shown stays for now; a reload shows this one.
     Newer {
         version: String,
     },
+    /// The version shown is the newest again.
+    NotNewer,
     Title {
         title: String,
     },
@@ -149,6 +172,10 @@ pub enum PageState {
     /// What the user decided holds, or why it doesn't.
     Decided {
         problem: Option<String>,
+    },
+    /// An agent uses the page, or none does any more.
+    Driven {
+        agent: Option<String>,
     },
     /// Something only an app URL's page has (`apps.rs`).
     App {
@@ -175,8 +202,9 @@ pub enum Problem {
 pub struct PagesDirs {
     /// Holds the files fetched; may be emptied at any time.
     pub cache: PathBuf,
-    /// Says which store each page has.
-    pub stores: PathBuf,
+    /// Says which store each page has. None for the service of an agent's test copies, whose pages
+    /// keep nothing and touch no store.
+    pub stores: Option<PathBuf>,
 }
 
 /// The way for the engine to report, from any thread.
@@ -276,7 +304,8 @@ impl PagesService {
             queue: queue.clone(),
             fetches: Fetches::default(),
             cache: FileCache::new(&dirs.cache),
-            stores: Stores::load(&dirs.stores),
+            stores: dirs.stores.as_deref().map(Stores::load),
+            scheme: PageScheme::default(),
             link,
             sink,
             engine,
@@ -286,6 +315,7 @@ impl PagesService {
             tiles: BTreeMap::new(),
             next_view: 0,
             deciding: BTreeMap::new(),
+            asks: BTreeMap::new(),
             deleting: BTreeSet::new(),
             delete_round: BTreeSet::new(),
             delete_tries: 0,
@@ -366,9 +396,30 @@ impl PagesService {
         self.send(Message::FocusApp);
     }
 
+    /// The appearance of the test copies opened from now on.
+    pub fn set_scheme(&self, scheme: PageScheme) {
+        self.send(Message::Scheme(scheme));
+    }
+
+    /// The way for agents' steps.
+    pub fn handle(&self) -> PagesHandle {
+        let queue = self.queue.clone();
+        PagesHandle::new(move |need| queue.send(Message::Agent(need)))
+    }
+
+    /// Takes a picture of a page. None comes when it has no view, and nothing when its view ends.
+    pub fn picture(&self, page: PageRef, opened: u32, taken: PictureTaken) {
+        self.send(Message::Picture(page, opened, taken));
+    }
+
     /// Tells the host what the user decided about a page. A `Decided` event answers it.
     pub fn decide(&self, page: PageRef, opened: u32, decision: Decision) {
         self.send(Message::Decide(page, opened, decision));
+    }
+
+    /// How Combine looks from now on, which the pages are told.
+    pub fn theme(&self, theme: sdk::Theme) {
+        self.send(Message::Theme(theme));
     }
 
     /// Combine's own page loaded. Called for each load, before that page's tiles open anything.
@@ -444,6 +495,17 @@ struct Tile {
     view: Option<View>,
     /// A version, whole, that waits for a reload: a newer one, or a crashed view's.
     ready: Option<Whole>,
+    /// The tile was told that a newer version waits.
+    offered: bool,
+    /// The page has the keyboard, and when the user last used it.
+    keyboard: bool,
+    used: Option<Instant>,
+    /// When a view was last made, and when it is to be looked again at whether the version that
+    /// waits may load by itself.
+    made: Option<Instant>,
+    renew_at: Option<Instant>,
+    /// The engine was asked to end the view for the version that waits.
+    leaving: Option<Leaving>,
     /// The version that failed. It isn't tried again until something changes or the user asks.
     gave_up: Option<String>,
     /// The host didn't know the version asked for. It isn't asked again before it says more.
@@ -455,6 +517,19 @@ struct Tile {
     state: Option<PageState>,
     title: Option<String>,
     console: Console,
+    /// Who uses the page, and the name to say so with when it is the one the user has open.
+    held: Option<(Arc<Hold>, Option<String>)>,
+    /// When the user last clicked or typed in it.
+    user_in: Option<Instant>,
+    /// The record's key of the page a test copy is of.
+    copy_of: Option<String>,
+}
+
+enum Leaving {
+    /// If the user doesn't use it, and it is still due.
+    Rested(Rested),
+    /// As the user asked, and without its answer after this.
+    Until(Instant),
 }
 
 struct View {
@@ -467,6 +542,8 @@ struct View {
 struct Whole {
     version: String,
     key: PageKey,
+    /// The key of the record the page may run by, as its host knows it.
+    record: String,
     hosts: PageHosts,
     files: PageFolder,
 }
@@ -475,7 +552,9 @@ struct Worker {
     queue: Queue<Message>,
     fetches: Fetches,
     cache: FileCache,
-    stores: Stores,
+    /// None for test copies.
+    stores: Option<Stores>,
+    scheme: PageScheme,
     link: Box<dyn Link>,
     sink: Box<dyn PageSink>,
     engine: Box<dyn Engine>,
@@ -487,12 +566,23 @@ struct Worker {
     next_view: u64,
     /// The decisions sent and not answered.
     deciding: BTreeMap<(HostId, u64), (PageRef, u32)>,
+    /// What pages load and save on each host.
+    asks: BTreeMap<HostId, HostAsks>,
     /// The stores the engine was asked to delete and hasn't answered for.
     deleting: BTreeSet<StoreId>,
     /// The stores of the present round of tries, and how many were made.
     delete_round: BTreeSet<StoreId>,
     delete_tries: usize,
     delete_at: Option<Instant>,
+}
+
+impl Tile {
+    fn left_at(&self) -> Option<Instant> {
+        match self.leaving {
+            Some(Leaving::Until(at)) => Some(at),
+            _ => None,
+        }
+    }
 }
 
 impl Worker {
@@ -506,7 +596,26 @@ impl Worker {
                 self.end_unsure(now);
                 continue;
             }
-            let until = unsure.into_iter().chain(self.delete_at).min();
+            let renew = self.tiles.values().filter_map(|tile| tile.renew_at).min();
+            if renew.is_some_and(|at| at <= now) {
+                self.renew_due(now);
+                continue;
+            }
+            let left = self.tiles.values().filter_map(Tile::left_at).min();
+            if left.is_some_and(|at| at <= now) {
+                self.end_leaving(now);
+                continue;
+            }
+            let asks = self.asks.values().filter_map(HostAsks::due).min();
+            if asks.is_some_and(|at| at <= now) {
+                let hosts: Vec<HostId> = self.asks.keys().cloned().collect();
+                for host in &hosts {
+                    self.pump_asks(host);
+                }
+                continue;
+            }
+            let timers = [unsure, renew, left, asks, self.delete_at];
+            let until = timers.into_iter().flatten().min();
             match self.queue.next(until) {
                 Some(Message::Stop) => break,
                 Some(message) => self.take(message),
@@ -545,16 +654,21 @@ impl Worker {
             Message::Show(page, opened, visible) => {
                 if let Some(tile) = self.tile(&page, opened) {
                     tile.visible = visible;
+                    if let (false, Some((hold, Some(_)))) = (visible, &tile.held) {
+                        hold.end(HoldEnd::NotShown);
+                    }
                     if let Some(id) = tile.view.as_ref().map(|view| view.id) {
                         self.engine.show(id, visible);
                     }
+                    self.renew(&page);
                 }
             }
+            Message::Theme(theme) => self.engine.theme(theme),
             Message::Reload(page, opened) => {
                 if let Some(tile) = self.tile(&page, opened) {
                     tile.gave_up = None;
                     tile.waits = false;
-                    self.reload(&page);
+                    self.leave(&page, true);
                 }
             }
             Message::Drop(page, opened) => {
@@ -569,6 +683,25 @@ impl Worker {
                 }
             }
             Message::FocusApp => self.engine.focus(None),
+            Message::Scheme(scheme) => self.scheme = scheme,
+            Message::Picture(page, opened, taken) => {
+                let view = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
+                match view.map(|view| view.id) {
+                    Some(id) => self.engine.picture(id, taken),
+                    None => taken(None),
+                }
+            }
+            Message::Agent(need) => match ask_engine(&*self.engine, need) {
+                Some(Need::Use(wish)) => self.use_page(wish),
+                Some(Need::Unuse(page, hold)) => self.unuse(&page, &hold),
+                Some(Need::Lines(page, view, said, answer)) => {
+                    let _ = answer.send(self.lines(&page, view, said));
+                }
+                Some(Need::Go(_, _, _, answer)) => {
+                    let _ = answer.send(Err("this page has no other paths".to_owned()));
+                }
+                _ => {}
+            },
             Message::Decide(page, opened, decision) => {
                 // Only a page in sight can be approved. One that isn't open can be revoked too, and
                 // isn't opened for it.
@@ -597,7 +730,7 @@ impl Worker {
             Message::Engine(EngineEvent::View(id, event)) => self.view_said(id, event),
             Message::Engine(EngineEvent::Deleted(store, gone)) => self.deleted(store, gone),
             // Of app URLs, which have a service of their own.
-            Message::Engine(EngineEvent::App(..)) => {}
+            Message::Engine(EngineEvent::App(..) | EngineEvent::Closed(_)) => {}
             Message::Stop => {}
         }
     }
@@ -650,16 +783,22 @@ impl Worker {
             }
             let mut told: Vec<PageState> = tile.state.clone().into_iter().collect();
             told.extend(tile.title.clone().map(|title| PageState::Title { title }));
-            if let Some(ready) = tile.ready.as_ref().filter(|_| tile.view.is_some()) {
+            let ready = tile.ready.as_ref().filter(|_| tile.view.is_some());
+            if let Some(ready) = ready.filter(|_| tile.offered) {
                 told.push(PageState::Newer {
                     version: ready.version.clone(),
                 });
             }
             let lines = tile.console.lines().cloned();
             told.extend(lines.map(|line| PageState::Console { line }));
+            if let Some((_, Some(agent))) = &tile.held {
+                let agent = Some(agent.clone());
+                told.push(PageState::Driven { agent });
+            }
             for state in told {
                 self.tell(page, state);
             }
+            self.renew(page);
             return;
         }
         self.tiles.insert(
@@ -670,21 +809,145 @@ impl Worker {
                 visible,
                 view: None,
                 ready: None,
+                offered: false,
+                keyboard: false,
+                used: None,
+                made: None,
+                renew_at: None,
+                leaving: None,
                 gave_up: None,
                 waits: false,
                 unsure: None,
                 state: None,
                 title: None,
                 console: Console::default(),
+                held: None,
+                user_in: None,
+                copy_of: None,
             },
         );
         self.settle(page);
+    }
+
+    /// Lets an agent use the page's view.
+    fn use_page(&mut self, wish: Use) {
+        let Use {
+            page,
+            approved,
+            hold,
+            shown_for,
+            answer,
+        } = wish;
+        let tile = self.tiles.get_mut(&page);
+        let tile = tile.filter(|tile| shown_for.is_none() || tile.visible);
+        // One that is about to be loaded anew is as good as gone. An agent's own edit starts that in
+        // the page the user has open, and nothing can be done in it before it is there.
+        let comes = |tile: &Tile| {
+            let loads = matches!(tile.state, Some(PageState::Loading { .. }));
+            tile.leaving.is_some() || (loads && shown_for.is_some())
+        };
+        if tile.as_ref().is_some_and(|tile| comes(tile)) {
+            let why = if shown_for.is_some() {
+                NoUse::Loading
+            } else {
+                NoUse::NotShown
+            };
+            let _ = answer.send(Err(why));
+            return;
+        }
+        let Some((tile, may, view)) = tile.and_then(|tile| {
+            let View { id, whole } = tile.view.as_ref()?;
+            let may = match &approved {
+                Approved::Page { key, hosts } => {
+                    whole.key == PageKey::new(&page, key) && hosts.covers(&whole.hosts)
+                }
+                Approved::App(_) => false,
+            };
+            let (id, version) = (*id, whole.version.clone());
+            Some((tile, may, (id, version)))
+        }) else {
+            let _ = answer.send(Err(NoUse::NotShown));
+            return;
+        };
+        if !may {
+            let _ = answer.send(Err(NoUse::NotApproved));
+            return;
+        }
+        let is_theirs = |leave_alone| tile.user_in.is_some_and(|at| at.elapsed() < leave_alone);
+        if shown_for.as_ref().is_some_and(|(_, time)| is_theirs(*time)) {
+            let _ = answer.send(Err(NoUse::UserTookOver));
+            return;
+        }
+        let alone = shown_for.as_ref().map_or(Duration::ZERO, |(_, time)| *time);
+        let shown_for = shown_for.map(|(agent, _)| agent);
+        if tile.held.is_some() {
+            let _ = answer.send(Err(NoUse::Busy));
+            return;
+        }
+        let (view, version) = view;
+        let said = tile.console.left_out() + tile.console.lines().count() as u64;
+        tile.held = Some((Arc::clone(&hold), shown_for.clone()));
+        let loaded = matches!(tile.state, Some(PageState::Loaded { .. }));
+        self.engine.hold(view, Some(hold), alone);
+        if let Some(agent) = shown_for {
+            let agent = Some(agent);
+            self.tell(&page, PageState::Driven { agent });
+        }
+        let _ = answer.send(Ok(Used {
+            view,
+            version,
+            loaded,
+            said,
+        }));
+    }
+
+    fn unuse(&mut self, page: &PageRef, hold: &Arc<Hold>) {
+        let Some(tile) = self.tiles.get_mut(page) else {
+            return;
+        };
+        let Some((_, shown_for)) = tile.held.take_if(|(held, _)| Arc::ptr_eq(held, hold)) else {
+            return;
+        };
+        // As after the user's own use, a version that waits doesn't load at once: the agent may
+        // only be between two calls.
+        tile.used = Some(Instant::now());
+        if let Some(view) = &tile.view {
+            self.engine.hold(view.id, None, Duration::ZERO);
+        }
+        if shown_for.is_some() {
+            self.tell(page, PageState::Driven { agent: None });
+        }
+        self.renew(page);
+    }
+
+    fn lines(&self, page: &PageRef, view: ViewId, said: u64) -> Lines {
+        let Some(tile) = self.tiles.get(page) else {
+            return Lines::default();
+        };
+        // A view after it has a console of its own.
+        if tile.view.as_ref().is_some_and(|now| now.id != view) {
+            return Lines::default();
+        }
+        Lines::since(said, &tile.console, tile.title.clone())
+    }
+
+    /// Ends an agent's use of a page that may not run any more.
+    fn not_approved(&self, page: &PageRef) {
+        let held = self.tiles.get(page).and_then(|tile| tile.held.as_ref());
+        if let Some((hold, _)) = held {
+            hold.end(HoldEnd::NotApproved);
+        }
     }
 
     /// Ends the view of a page.
     fn close(&mut self, page: &PageRef) {
         if let Some(tile) = self.tiles.get_mut(page) {
             tile.title = None;
+            tile.leaving = None;
+            (tile.keyboard, tile.used) = (false, None);
+            if let Some((hold, _)) = &tile.held {
+                hold.end(HoldEnd::PageGone);
+            }
             if let Some(view) = tile.view.take() {
                 self.engine.close(view.id);
                 self.queue.dismiss(view.id);
@@ -698,6 +961,7 @@ impl Worker {
         self.close(page);
         if let Some(tile) = self.tiles.get_mut(page) {
             tile.ready = None;
+            tile.offered = false;
         }
     }
 
@@ -740,9 +1004,16 @@ impl Worker {
     /// Brings a page in line with what is known of it: the only place that starts or ends a load
     /// for a reason other than the user's, and that decides whether what is shown may stay.
     ///
+    /// A version that waits then loads by itself, if it may ([`Worker::renew`]).
+    ///
     /// While its host is away it stays as it is. Once the host is there, its last word must let
     /// it run: a word that doesn't ends it at once, and none within [`CONFIRM_WITHIN`] does too.
     fn settle(&mut self, page: &PageRef) {
+        self.bring(page);
+        self.renew(page);
+    }
+
+    fn bring(&mut self, page: &PageRef) {
         if !self.tiles.contains_key(page) {
             return;
         }
@@ -755,9 +1026,28 @@ impl Worker {
         let nothing = Known::default();
         let known = self.known.get(page).unwrap_or(&nothing);
         if known.fresh && !known.allowed {
+            self.not_approved(page);
             self.blank(page);
             self.state(page, PageState::NotAllowed);
             return;
+        }
+        // A test copy is of the page that was asked for. When that goes, or may not run on, no other
+        // takes its place: its agent would take what it sees for the page it checked.
+        if self.stores.is_none() {
+            let Some(tile) = self.tiles.get_mut(page) else {
+                return;
+            };
+            if tile.copy_of.is_none() {
+                tile.copy_of.clone_from(&known.key);
+            }
+            let view = tile.view.as_ref();
+            let over = view.is_some_and(|view| known.allows(&view.whole) == Some(false));
+            if over || (known.key.is_some() && known.key != tile.copy_of) {
+                self.not_approved(page);
+                self.blank(page);
+                self.state(page, PageState::NotAllowed);
+                return;
+            }
         }
         let key = known.key.as_ref().map(|record| PageKey::new(page, record));
         let version = known.version.clone();
@@ -771,10 +1061,20 @@ impl Worker {
             other_key(ready) || no_more(ready) || version.as_ref() != Some(&ready.version)
         }) {
             tile.ready = None;
+            // What is on disk again is what is shown.
+            let shown = tile.view.as_ref().map(|view| &view.whole.version);
+            if tile.offered && shown == version.as_ref() {
+                tile.offered = false;
+                self.tell(page, PageState::NotNewer);
+            }
         }
+        let Some(tile) = self.tiles.get_mut(page) else {
+            return;
+        };
         if let Some(view) = &tile.view {
             // Another key is another folder at its place: another page, with other data.
             if other_key(&view.whole) || no_more(&view.whole) {
+                self.not_approved(page);
                 self.close(page);
             }
         }
@@ -859,8 +1159,26 @@ impl Worker {
                 return;
             }
         }
+        if let FromHost::Decided(request)
+        | FromHost::Data(PageData { request, .. })
+        | FromHost::Error { request, .. } = &said
+        {
+            let asks = self.asks.get_mut(host);
+            if let Some(callers) = asks.and_then(|asks| asks.answered(*request)) {
+                self.answer(callers, &page_answer(said));
+                self.pump_asks(host);
+                return;
+            }
+        }
         let fetched = match said {
             FromHost::Decided(_) => return,
+            FromHost::Arrived(request) => {
+                if let Some(asks) = self.asks.get_mut(host) {
+                    asks.arrived(request);
+                }
+                self.pump_asks(host);
+                return;
+            }
             FromHost::Connected => return,
             FromHost::Disconnected => {
                 self.disconnected(host);
@@ -937,6 +1255,10 @@ impl Worker {
             let problem = "The connection was lost before the host answered.".to_owned();
             self.decided(&page, opened, Some(problem));
         }
+        for (caller, had) in self.asks.remove(host).unwrap_or_default().lost() {
+            let why = had.map_or_else(sdk::Refusal::offline, sdk::Refusal::lost);
+            self.answer(vec![caller], &Err(why));
+        }
         if let Some(session) = self.sessions.get_mut(host) {
             session.live = false;
         }
@@ -955,6 +1277,7 @@ impl Worker {
             if let Some(tile) = self.tiles.get_mut(&page) {
                 tile.unsure = None;
             }
+            self.keep_undue(&page);
         }
     }
 
@@ -1022,13 +1345,15 @@ impl Worker {
                 }
             }
             let known = &self.known;
-            self.stores.forget(host, &space, |page, key| {
-                let record = known.get(page).and_then(|known| known.key.as_ref());
-                match record {
-                    Some(record) => PageKey::new(page, record) != *key,
-                    None => !present.contains(&page.panel),
-                }
-            });
+            if let Some(stores) = &mut self.stores {
+                stores.forget(host, &space, |page, key| {
+                    let record = known.get(page).and_then(|known| known.key.as_ref());
+                    match record {
+                        Some(record) => PageKey::new(page, record) != *key,
+                        None => !present.contains(&page.panel),
+                    }
+                });
+            }
         }
         for page in &unread {
             self.unread(page);
@@ -1070,7 +1395,7 @@ impl Worker {
         known.allowed = change.allowed && change.key.is_some();
         known.key = change.key;
         known.version = change.version;
-        known.problem = false;
+        known.problem = change.problem;
         known.fresh = true;
         if let Some(tile) = self.tiles.get_mut(&page) {
             tile.gave_up = None;
@@ -1131,6 +1456,7 @@ impl Worker {
                 let same = known.key.as_ref() == Some(&key);
                 let whole = Whole {
                     key: PageKey::new(&page, &key),
+                    record: key,
                     version,
                     hosts,
                     files,
@@ -1197,20 +1523,146 @@ impl Worker {
             return;
         };
         match &tile.view {
-            None => self.show_whole(page, whole),
+            None => self.show_whole(page, whole, None),
             Some(view) if view.whole.version == whole.version => self.settle(page),
             Some(_) => {
-                let version = whole.version.clone();
                 tile.ready = Some(whole);
-                self.tell(page, PageState::Newer { version });
+                tile.offered = false;
+                self.renew(page);
             }
         }
     }
 
-    /// Shows a version in a new view, in place of the one there is.
-    fn show_whole(&mut self, page: &PageRef, whole: Whole) {
+    /// Loads the version that waits, unless the user would lose something by it: the tile offers it
+    /// while they use the page, and it loads once they no longer do. A hidden page is loaded anew
+    /// when it is shown. Never a version its host doesn't let run right now, which a click must allow
+    /// or which nobody confirms while the host is away, and none while its files are no page.
+    fn renew(&mut self, page: &PageRef) {
+        self.keep_undue(page);
+        let now = Instant::now();
+        let live = self.is_live(&page.host);
+        let Some(tile) = self.tiles.get_mut(page) else {
+            return;
+        };
+        tile.renew_at = None;
+        let (Some(_), Some(ready), None) = (&tile.view, &tile.ready, &tile.leaving) else {
+            return;
+        };
+        // A test copy stays the version that was checked: another would undo an agent's steps, and
+        // answer for files it didn't check. The page the user has open waits until its agent is
+        // done, and says nothing before, since the line that says it moves the page.
+        if self.stores.is_none() || tile.held.is_some() {
+            return;
+        }
+        let known = self.known.get(page).filter(|known| known.fresh);
+        if known.is_some_and(|known| known.problem) {
+            return;
+        }
+        let may = live && known.and_then(|known| known.allows(ready)) == Some(true);
+        // A page that never came to be seen is hidden too, and may never load.
+        let starts = matches!(tile.state, Some(PageState::Loading { .. }));
+        if may && !tile.visible && !starts {
+            return;
+        }
+        let rests = tile.used.map(|used| used + USED_FOR);
+        let used = tile.keyboard || rests.is_some_and(|rests| now < rests);
+        if may && !used {
+            let next = tile.made.map(|made| made + RENEW_EVERY);
+            if let Some(next) = next.filter(|next| now < *next) {
+                tile.renew_at = Some(next);
+                return;
+            }
+            self.leave(page, false);
+            return;
+        }
+        if may && !tile.keyboard {
+            tile.renew_at = rests;
+        }
+        if !tile.offered {
+            tile.offered = true;
+            let version = ready.version.clone();
+            self.tell(page, PageState::Newer { version });
+        }
+    }
+
+    /// Whether the version that waits may load right now.
+    fn may_renew(&self, page: &PageRef) -> bool {
+        let ready = self.tiles.get(page).and_then(|tile| tile.ready.as_ref());
+        let known = self.known.get(page).filter(|known| known.fresh);
+        let (Some(ready), Some(known)) = (ready, known) else {
+            return false;
+        };
+        self.is_live(&page.host) && !known.problem && known.allows(ready) == Some(true)
+    }
+
+    /// The view that was to end by itself stays, if the engine hasn't ended it yet, once the version
+    /// to come after it may not load any more.
+    fn keep_undue(&self, page: &PageRef) {
+        let leaving = self.tiles.get(page).and_then(|tile| tile.leaving.as_ref());
+        if let Some(Leaving::Rested(rested)) = leaving.filter(|_| !self.may_renew(page)) {
+            rested.due.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn renew_due(&mut self, now: Instant) {
+        let due = |tile: &Tile| tile.renew_at.is_some_and(|at| at <= now);
+        let tiles = self.tiles.iter().filter(|(_, tile)| due(tile));
+        let pages: Vec<PageRef> = tiles.map(|(page, _)| page.clone()).collect();
+        for page in &pages {
+            self.renew(page);
+        }
+    }
+
+    /// A page's script asks for its data. The view is of one page, and its host is asked for exactly
+    /// that one, by the key of its record. Whether it still may, the host decides.
+    fn asked(&mut self, page: &PageRef, view: ViewId, call: u64, ask: sdk::Ask) {
+        let caller = Caller { view, call };
+        let shown = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
+        let Some(shown) = shown.filter(|_| self.is_live(&page.host)) else {
+            return self.answer(vec![caller], &Err(sdk::Refusal::offline()));
+        };
+        let want = Want {
+            page: page.clone(),
+            key: shown.whole.record.clone(),
+            ask,
+            callers: vec![caller],
+        };
+        self.asks.entry(page.host.clone()).or_default().want(want);
+        self.pump_asks(&page.host);
+    }
+
+    fn answer(&self, callers: Vec<Caller>, answer: &sdk::Answer) {
+        for Caller { view, call } in callers {
+            self.engine.answer(view, call, answer.clone());
+        }
+    }
+
+    /// Sends the host what pages want of it, as far as it takes it now.
+    fn pump_asks(&mut self, host: &HostId) {
+        let now = Instant::now();
+        let session = self.sessions.get(host).map_or(0, |session| session.number);
+        while let Some(asks) = self.asks.get_mut(host) {
+            if let Some((request, bytes)) = asks.part() {
+                if !self.link.part(host, session, request, bytes) {
+                    // The end of the session is on its way here, and answers all of them.
+                    return;
+                }
+            }
+            let Some(want) = asks.next(now) else {
+                return;
+            };
+            match self.link.data(&want.page, session, &want.key, &want.ask) {
+                Some(request) => asks.sent(want, request, now),
+                None => self.answer(want.callers, &Err(sdk::Refusal::offline())),
+            }
+        }
+    }
+
+    /// Shows a version in a new view, in place of the one there is, and scrolled as `resume` was.
+    fn show_whole(&mut self, page: &PageRef, whole: Whole, resume: Option<ViewId>) {
         self.blank(page);
-        let store = match self.stores.of(page, &whole.key) {
+        let stores = self.stores.as_mut();
+        let store = match stores.map(|stores| stores.of(page, &whole.key)).transpose() {
             Ok(store) => store,
             Err(text) => {
                 let problem = Problem::Page { text };
@@ -1222,12 +1674,21 @@ impl Worker {
         let Some(tile) = self.tiles.get_mut(page) else {
             return;
         };
+        let saves = if store.is_some() {
+            Saves::Host
+        } else {
+            Saves::InView
+        };
         let content = PageContent {
             key: whole.key.clone(),
             store,
             hosts: whole.hosts.clone(),
             files: whole.files.clone(),
+            saves,
+            resume,
+            scheme: self.scheme,
         };
+        tile.made = Some(Instant::now());
         tile.console = Console::default();
         let version = whole.version.clone();
         let hosts = Some(whole.hosts.to_list());
@@ -1239,9 +1700,46 @@ impl Worker {
         self.delete_soon();
     }
 
+    /// Has the view end for the newest version there is. The engine says when it did, or, unless the
+    /// user asked for it, that they use the page after all.
+    fn leave(&mut self, page: &PageRef, by_user: bool) {
+        let Some(tile) = self.tiles.get_mut(page) else {
+            return;
+        };
+        let Some(view) = &tile.view else {
+            return self.replace(page);
+        };
+        if tile.left_at().is_some() {
+            return;
+        }
+        let rested = (!by_user).then(|| Rested {
+            long: USED_FOR,
+            due: Arc::new(AtomicBool::new(true)),
+        });
+        tile.leaving = Some(match &rested {
+            None => Leaving::Until(Instant::now() + LEAVE_WITHIN),
+            Some(rested) => Leaving::Rested(rested.clone()),
+        });
+        // Nothing more is done in a page the user has loaded anew.
+        if let (true, Some((hold, _))) = (by_user, &tile.held) {
+            hold.end(HoldEnd::PageGone);
+        }
+        self.engine.leave(view.id, rested);
+    }
+
+    /// Goes on without the answer of views that say nothing.
+    fn end_leaving(&mut self, now: Instant) {
+        let late = |tile: &Tile| tile.left_at().is_some_and(|at| at <= now);
+        let tiles = self.tiles.iter().filter(|(_, tile)| late(tile));
+        let pages: Vec<PageRef> = tiles.map(|(page, _)| page.clone()).collect();
+        for page in &pages {
+            self.replace(page);
+        }
+    }
+
     /// The newest version there is, in a new view: the one that waits, the one shown, or the one
     /// the host has.
-    fn reload(&mut self, page: &PageRef) {
+    fn replace(&mut self, page: &PageRef) {
         let Some(tile) = self.tiles.get_mut(page) else {
             return;
         };
@@ -1249,8 +1747,9 @@ impl Worker {
             .ready
             .take()
             .or_else(|| tile.view.as_ref().map(|view| view.whole.clone()));
+        let resume = tile.view.as_ref().map(|view| view.id);
         if let Some(whole) = whole {
-            self.show_whole(page, whole);
+            self.show_whole(page, whole, resume);
         }
         // A version may have come since, which `blank` stopped.
         self.settle(page);
@@ -1260,7 +1759,10 @@ impl Worker {
         // The page gets a store that never held anything, and the old one is deleted. So it is
         // empty even when the engine can't delete the old one yet, and nothing the page still
         // writes while it ends can be in the new one.
-        self.stores.renew(page)?;
+        let Some(stores) = &mut self.stores else {
+            return Err("a test copy keeps no data".to_owned());
+        };
+        stores.renew(page)?;
         let whole = self
             .tiles
             .get(page)
@@ -1268,7 +1770,7 @@ impl Worker {
             .map(|view| view.whole.clone());
         self.tell(page, PageState::Cleared);
         if let Some(whole) = whole {
-            self.show_whole(page, whole);
+            self.show_whole(page, whole, None);
             self.settle(page);
         }
         self.delete_soon();
@@ -1330,9 +1832,60 @@ impl Worker {
                 self.tell(&page, PageState::Console { line });
             }
             ViewEvent::Hangs(hangs) => self.tell(&page, PageState::Hangs { hangs }),
-            ViewEvent::Pressed => self.tell(&page, PageState::Pressed),
+            ViewEvent::Pressed => {
+                tile.used = Some(Instant::now());
+                self.tell(&page, PageState::Pressed);
+            }
+            ViewEvent::Used => tile.used = Some(Instant::now()),
+            ViewEvent::Keyboard(has) => {
+                if has != tile.keyboard {
+                    tile.keyboard = has;
+                    tile.used = Some(Instant::now());
+                    self.renew(&page);
+                }
+            }
+            ViewEvent::Asked { call, ask } => self.asked(&page, id, call, ask),
+            ViewEvent::Gone(true) => {
+                let by_itself = matches!(tile.leaving, Some(Leaving::Rested(_)));
+                let undue = by_itself && !self.may_renew(&page);
+                let tile = self.tiles.get_mut(&page).filter(|_| undue);
+                match tile.and_then(|tile| tile.ready.take()) {
+                    // Just before the host took it back: what was shown is shown again. The other
+                    // waits on, for the user's Reload or until it may load.
+                    Some(ready) => {
+                        self.replace(&page);
+                        if let Some(tile) = self.tiles.get_mut(&page) {
+                            tile.ready = Some(ready);
+                        }
+                        self.settle(&page);
+                    }
+                    None => self.replace(&page),
+                }
+            }
+            ViewEvent::Gone(false) => {
+                if let Some(Leaving::Rested(rested)) = &tile.leaving {
+                    if rested.is_due() {
+                        tile.used = Some(Instant::now());
+                    }
+                    tile.leaving = None;
+                    self.renew(&page);
+                }
+            }
+            ViewEvent::UserIn => {
+                tile.user_in = Some(Instant::now());
+                // The engine may not have known of the hold yet.
+                if let Some((hold, Some(_))) = &tile.held {
+                    hold.end(HoldEnd::UserTookOver);
+                }
+            }
             ViewEvent::LeftByKey => self.tell(&page, PageState::Left),
-            ViewEvent::LinkPressed(address) => self.tell(&page, PageState::Link { address }),
+            ViewEvent::LinkPressed(address) => {
+                if self.stores.is_none() {
+                    // For the agent whose step it was.
+                    tile.console.keep(ConsoleLine::unopened(&address));
+                }
+                self.tell(&page, PageState::Link { address });
+            }
             ViewEvent::Crashed => {
                 // Its files are kept, so that a reload needs no host.
                 let whole = tile.ready.take().unwrap_or_else(|| view.whole.clone());
@@ -1348,7 +1901,8 @@ impl Worker {
     /// Deletes the stores that are to go. A new one starts a new round of tries for all. Never
     /// before Combine's own page loaded: the engine can't delete a store before the app has a view.
     fn delete_soon(&mut self) {
-        let stores: BTreeSet<StoreId> = self.stores.to_delete().iter().copied().collect();
+        let Some(stores) = &self.stores else { return };
+        let stores: BTreeSet<StoreId> = stores.to_delete().iter().copied().collect();
         if self.app_loaded && !stores.is_subset(&self.delete_round) {
             self.delete_round = stores;
             self.delete_tries = 0;
@@ -1358,7 +1912,8 @@ impl Worker {
 
     fn delete_stores(&mut self) {
         self.delete_at = None;
-        for store in self.stores.to_delete() {
+        let Some(stores) = &self.stores else { return };
+        for store in stores.to_delete() {
             if self.deleting.insert(*store) {
                 self.engine.delete(*store);
             }
@@ -1369,13 +1924,41 @@ impl Worker {
         self.deleting.remove(&store);
         if gone {
             self.delete_round.remove(&store);
-            self.stores.deleted(store);
+            if let Some(stores) = &mut self.stores {
+                stores.deleted(store);
+            }
         } else if self.delete_at.is_none() {
             if let Some(wait) = DELETE_RETRIES.get(self.delete_tries) {
                 self.delete_tries += 1;
                 self.delete_at = Some(Instant::now() + *wait);
             }
         }
+    }
+}
+
+/// What a host's word comes to for the page that asked.
+fn page_answer(said: FromHost) -> sdk::Answer {
+    let failed = |text: &str| Err(sdk::Refusal::new("failed", text));
+    match said {
+        FromHost::Decided(_) => Ok(None),
+        FromHost::Data(PageData { size: 0, .. }) => Ok(None),
+        FromHost::Data(part) if part.offset == 0 && part.size == part.bytes.len() as u64 => {
+            String::from_utf8(part.bytes).map_or_else(
+                |_| failed("What was saved isn't text any more."),
+                |text| Ok(Some(text)),
+            )
+        }
+        FromHost::Error { code, message, .. } => Err(match code {
+            ErrorCode::NotApproved
+            | ErrorCode::VersionChanged
+            | ErrorCode::UnknownPanel
+            | ErrorCode::UnknownSpace => sdk::Refusal::new(
+                "not_allowed",
+                "The page may not run any more, or another page took its place.",
+            ),
+            _ => sdk::Refusal::new("failed", message),
+        }),
+        _ => failed("The host gave an answer that Combine can't read."),
     }
 }
 
@@ -1591,6 +2174,7 @@ mod tests {
     fn a_newer_version_waits_for_a_reload_and_a_replaced_view_is_not_heard() {
         let mut rig = Rig::new();
         let old = rig.shown("one", &[]);
+        rig.view(old, ViewEvent::Keyboard(true));
         let v2 = version("two", &[]);
         rig.list(&[("p", &v2, &[], "key")]);
         rig.answer_list(&v2, &[], &[("index.html", "two")]);
@@ -1611,7 +2195,8 @@ mod tests {
     fn a_revoked_page_and_one_that_lost_a_site_end_at_once() {
         let mut rig = Rig::new();
         let first = rig.shown("one", &["a.example", "b.example"]);
-        // A site more only waits.
+        // A site more only waits, while the page is in use.
+        rig.view(first, ViewEvent::Keyboard(true));
         let more = ["a.example", "b.example", "c.example"];
         let v2 = version("one", &more);
         rig.list(&[("p", &v2, &more, "key")]);
@@ -1814,7 +2399,7 @@ mod tests {
             }
             let (_, content) = rig.opened();
             assert_eq!(content.key, PageKey::new(&page("p"), "another"));
-            assert_ne!(content.store, before);
+            assert_ne!(content.store, Some(before));
             assert_eq!(rig.call(), Call::Delete(before));
         }
     }
@@ -1919,7 +2504,7 @@ mod tests {
     fn a_page_with_a_problem_stays_and_is_asked_for_when_it_has_none() {
         let mut rig = Rig::new();
         let v1 = version("one", &[]);
-        rig.shown("one", &[]);
+        let view = rig.shown("one", &[]);
         rig.disconnect();
         rig.connect(2);
         // It is still that page and version, so it may run.
@@ -1940,8 +2525,8 @@ mod tests {
         rig.changed("p", Some(&v2), true);
         rig.answer_list(&v2, &[], &[("index.html", "two")]);
         rig.answer_file("two");
-        assert_eq!(rig.state(), newer(&v2));
-        assert!(rig.calls_nothing());
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.opened();
         assert_ne!(v1, v2);
     }
 
@@ -1966,7 +2551,7 @@ mod tests {
         rig.answer_list(&v1, &[], &[("index.html", "one")]);
         let (_, content) = rig.opened();
         assert_eq!(content.key, PageKey::new(&page("p"), "another"));
-        assert_ne!(content.store, before);
+        assert_ne!(content.store, Some(before));
     }
 
     #[test]
@@ -1992,6 +2577,7 @@ mod tests {
                 version: Some(v1.clone()),
                 allowed: false,
                 key: Some("key".to_owned()),
+                problem: false,
             })
         };
         rig.connect(2);
@@ -2047,7 +2633,7 @@ mod tests {
         assert_eq!(rig.service.clear(page("p")), Ok(()));
         assert_eq!(rig.state(), PageState::Cleared);
         rig.call();
-        assert_ne!(rig.opened().1.store, store);
+        assert_ne!(rig.opened().1.store, Some(store));
     }
 
     /// A page whose data was cleared must not find it again because the file that says so is
@@ -2113,7 +2699,7 @@ mod tests {
         rig.service.clear(page("p")).unwrap();
         assert_eq!(rig.call(), Call::Close(first));
         let (second, content) = rig.opened();
-        assert_ne!(content.store, before);
+        assert_ne!(content.store, Some(before));
         assert_eq!(rig.call(), Call::Delete(before));
         rig.delete_done(before, false);
         assert_eq!(rig.call(), Call::Delete(before));
@@ -2121,14 +2707,14 @@ mod tests {
         // The page was removed: its view and then its data go.
         rig.list(&[]);
         assert_eq!(rig.call(), Call::Close(second));
-        assert_eq!(rig.call(), Call::Delete(content.store));
+        assert_eq!(rig.call(), Call::Delete(content.store.expect("a store")));
         // It couldn't be deleted before the app ended. The next start tries again, but only once
         // Combine's own page is there.
         let rig = rig.restarted();
         rig.open("p", 1);
         assert_eq!(rig.state(), PageState::Waiting);
         rig.service.app_loaded();
-        assert_eq!(rig.call(), Call::Delete(content.store));
+        assert_eq!(rig.call(), Call::Delete(content.store.expect("a store")));
     }
 
     #[test]

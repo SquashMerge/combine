@@ -1,7 +1,9 @@
 //! Which app URLs have a way to their program, and what stands in the way of the others. A thread
 //! of its own decides, since a port is opened and closed there; the bytes go past it
 //! (`streams.rs`). Nothing listens before the host said that the URL may be opened, and nothing
-//! does any more once it took that back, went away, or the last tab closed.
+//! goes through any more once it took that back, went away, or the last tab closed. A port is freed
+//! only when nothing is left of the pages that used it: they would take whoever has it next for
+//! their own program.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpStream;
@@ -63,10 +65,11 @@ pub enum Blocked {
 pub trait Hosts: Send + Sync {
     /// Whether the host is this Mac: its ports are the Mac's own.
     fn is_this_mac(&self, host: &HostId) -> bool;
-    /// Asks the host whether the URL may be opened. None when it isn't connected.
-    fn start(&self, host: &HostId, space: &str, app: &AppUrl) -> Option<RequestId>;
-    /// False when the host isn't connected.
-    fn send(&self, host: &HostId, message: ClientMessage) -> bool;
+    /// Asks the host whether the URL may be opened, through the connection with that number. None
+    /// when it is over.
+    fn start(&self, host: &HostId, session: u64, space: &str, app: &AppUrl) -> Option<RequestId>;
+    /// Sends through the connection with that number. False when it is over.
+    fn send(&self, host: &HostId, session: u64, message: ClientMessage) -> bool;
 }
 
 /// Where the ways' news goes. It must not call back into the service.
@@ -100,6 +103,7 @@ enum Message {
         app: AppUrl,
     },
     Close(WayId),
+    Left(WayId),
     Host(HostId, u64, FromHost),
     Stop,
 }
@@ -206,8 +210,15 @@ impl ForwardService {
         way
     }
 
+    /// The way is wanted no more, and nothing of its page is left.
     pub fn close(&self, way: WayId) {
         let _ = self.sender.send(Message::Close(way));
+    }
+
+    /// Nothing is left of the page that used the way before it ended. Its ports stay taken until
+    /// then, and nothing goes through them.
+    pub fn left(&self, way: WayId) {
+        let _ = self.sender.send(Message::Left(way));
     }
 
     /// Closes every port, and returns once they are free.
@@ -238,34 +249,47 @@ struct Wish {
 /// An open port, and the ways that go through it. All are of one host.
 struct Held {
     host: HostId,
-    ways: Arc<Mutex<BTreeSet<RequestId>>>,
+    through: Arc<Mutex<Through>>,
+    /// The ways whose pages may still be there, also when nothing goes through any more.
+    pages: BTreeSet<WayId>,
     _port: Port,
+}
+
+/// Where a port's connections go: nowhere without a way. The port stays open when they go through
+/// another session of its host, since no other program may get it while a page of the first is there.
+struct Through {
+    session: Arc<Session>,
+    ways: BTreeSet<RequestId>,
 }
 
 /// Hands a port's connections to the host.
 struct Forwarded {
-    session: Arc<Session>,
-    ways: Arc<Mutex<BTreeSet<RequestId>>>,
+    through: Arc<Mutex<Through>>,
     streams: Arc<AtomicU64>,
     port: u16,
 }
 
 impl Accept for Forwarded {
     fn room(&self, stop: &AtomicBool) -> bool {
-        self.session.room(stop)
+        let session = Arc::clone(&locked(&self.through).session);
+        // One that is over takes none, and what comes then is dropped.
+        session.room(stop) || !stop.load(Ordering::SeqCst)
     }
 
     fn accepted(&self, stream: TcpStream, v6: bool, stop: &AtomicBool) {
-        let way = locked(&self.ways).first().copied();
+        let (session, way) = {
+            let through = locked(&self.through);
+            (Arc::clone(&through.session), through.ways.first().copied())
+        };
         if let Some(way) = way {
             let number = || self.streams.fetch_add(1, Ordering::SeqCst);
-            self.session
-                .open(stream, way, number, (self.port, v6), stop);
+            session.open(stream, way, number, (self.port, v6), stop);
         }
     }
 
     fn wake(&self) {
-        self.session.wake();
+        let session = Arc::clone(&locked(&self.through).session);
+        session.wake();
     }
 }
 
@@ -301,6 +325,13 @@ impl Worker {
                 Message::Close(way) => {
                     self.leave(way, true);
                     self.ways.remove(&way);
+                    self.no_page(way);
+                }
+                Message::Left(way) => {
+                    // It may be open again meanwhile, for a page that is there.
+                    if self.ways.get(&way).is_none_or(|wish| !wish.open) {
+                        self.no_page(way);
+                    }
                 }
                 Message::Host(host, number, said) => self.host_said(&host, number, said),
                 Message::Stop => break,
@@ -330,13 +361,25 @@ impl Worker {
             return;
         };
         wish.asked = None;
-        if locked(&self.sessions).contains_key(&wish.host) {
-            wish.asked = self.hosts.start(&wish.host, &wish.space, &wish.app);
+        // By the number of the session the way would be stopped in. When another is there already,
+        // the way is asked for as soon as this thread hears of it.
+        let number = locked(&self.sessions).get(&wish.host).map(|(of, _)| *of);
+        if let Some(number) = number {
+            let (host, space) = (&wish.host, &wish.space);
+            wish.asked = self.hosts.start(host, number, space, &wish.app);
         }
         self.say(way, Way::Waiting);
     }
 
-    /// Closes what the way has. `tell` says whether the host still has to hear of it.
+    /// Nothing is left of the way's page.
+    fn no_page(&mut self, way: WayId) {
+        self.ports.retain(|_, held| {
+            held.pages.remove(&way);
+            !(held.pages.is_empty() && locked(&held.through).ways.is_empty())
+        });
+    }
+
+    /// Ends what goes through the way. Its ports stay taken while its page may be there. `tell` says whether the host still has to hear of it.
     fn leave(&mut self, way: WayId, tell: bool) {
         let Some(wish) = self.ways.get_mut(&way) else {
             return;
@@ -348,21 +391,25 @@ impl Worker {
         let (host, ports) = (wish.host.clone(), wish.app.all_ports());
         let session = self.session(&host);
         for port in ports {
-            let unused = self.ports.get(&port).is_some_and(|held| {
-                let mut ways = locked(&held.ways);
+            let unused = self.ports.get(&port).filter(|held| {
+                let ways = &mut locked(&held.through).ways;
                 held.host == host && ways.remove(&forward) && ways.is_empty()
             });
-            if unused {
-                self.ports.remove(&port);
+            if let Some(held) = unused {
+                if held.pages.is_empty() {
+                    self.ports.remove(&port);
+                }
                 // While another tab has the port its connections stay: whose they are isn't known.
                 if let Some(session) = &session {
                     session.stop(port);
                 }
             }
         }
-        if tell {
+        let number = locked(&self.sessions).get(&host).map(|(of, _)| *of);
+        if let Some(number) = number.filter(|_| tell) {
             let stop = combine_protocol::StopForward { forward };
-            let _ = self.hosts.send(&host, ClientMessage::StopForward(stop));
+            let stop = ClientMessage::StopForward(stop);
+            let _ = self.hosts.send(&host, number, stop);
         }
     }
 
@@ -437,7 +484,7 @@ impl Worker {
         let Some(held) = self.ports.get(&port) else {
             return Vec::new();
         };
-        let forwards = locked(&held.ways);
+        let forwards = &locked(&held.through).ways;
         let holds = |wish: &Wish| {
             wish.host == held.host
                 && wish.app.all_ports().first() == Some(&port)
@@ -449,7 +496,7 @@ impl Worker {
 
     fn connected(&mut self, host: &HostId, number: u64) {
         self.disconnected(host);
-        let session = Session::new(host.clone(), Arc::clone(&self.hosts));
+        let session = Session::new(host.clone(), number, Arc::clone(&self.hosts));
         locked(&self.sessions).insert(host.clone(), (number, Arc::new(session)));
         for way in self.ways_of(host) {
             self.ask(way);
@@ -479,9 +526,14 @@ impl Worker {
         };
         let (host, ports) = (wish.host.clone(), wish.app.all_ports());
         if !self.hosts.is_this_mac(&host) {
-            for port in ports {
-                if let Err(why) = self.hold(port, &host, forward) {
+            for port in &ports {
+                if let Err(why) = self.hold(*port, &host, forward) {
                     return self.block(way, true, why);
+                }
+            }
+            for port in &ports {
+                if let Some(held) = self.ports.get_mut(port) {
+                    held.pages.insert(way);
                 }
             }
         }
@@ -492,21 +544,27 @@ impl Worker {
     }
 
     fn hold(&mut self, port: u16, host: &HostId, forward: RequestId) -> Result<(), Blocked> {
+        let session = self
+            .session(host)
+            .ok_or_else(|| Blocked::Failed("the host isn't connected".to_owned()));
         if let Some(held) = self.ports.get(&port) {
             if held.host != *host {
                 let host = held.host.clone();
                 return Err(Blocked::OtherHost { port, host });
             }
-            locked(&held.ways).insert(forward);
+            // It may be left over from before the host went or took its yes back, with a page that
+            // is still there: it goes on through the session there is now.
+            let mut through = locked(&held.through);
+            through.session = session?;
+            through.ways.insert(forward);
             return Ok(());
         }
-        let session = self
-            .session(host)
-            .ok_or_else(|| Blocked::Failed("the host isn't connected".to_owned()))?;
-        let ways = Arc::new(Mutex::new(BTreeSet::from([forward])));
+        let through = Arc::new(Mutex::new(Through {
+            session: session?,
+            ways: BTreeSet::from([forward]),
+        }));
         let accept = Forwarded {
-            session,
-            ways: Arc::clone(&ways),
+            through: Arc::clone(&through),
             streams: Arc::clone(&self.streams),
             port,
         };
@@ -517,7 +575,8 @@ impl Worker {
         })?;
         let held = Held {
             host: host.clone(),
-            ways,
+            through,
+            pages: BTreeSet::new(),
             _port: open,
         };
         self.ports.insert(port, held);
@@ -547,12 +606,12 @@ mod tests {
         fn is_this_mac(&self, host: &HostId) -> bool {
             host.0 == "here"
         }
-        fn start(&self, host: &HostId, _: &str, _: &AppUrl) -> Option<RequestId> {
+        fn start(&self, host: &HostId, _: u64, _: &str, _: &AppUrl) -> Option<RequestId> {
             let request = RequestId(self.next.fetch_add(1, Ordering::SeqCst));
             locked(&self.starts).send((host.clone(), request)).ok()?;
             Some(request)
         }
-        fn send(&self, host: &HostId, message: ClientMessage) -> bool {
+        fn send(&self, host: &HostId, _: u64, message: ClientMessage) -> bool {
             locked(&self.sent).send((host.clone(), message)).is_ok()
         }
     }
@@ -647,6 +706,15 @@ mod tests {
                     return all;
                 }
             }
+        }
+
+        /// The port is still this app's, and nobody is reached through it.
+        fn nothing_goes_through(&self, port: u16) {
+            assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
+            assert!(self.sent.try_iter().all(|(_, sent)| !matches!(
+                sent,
+                ClientMessage::OpenStream(_) | ClientMessage::StreamData(_)
+            )));
         }
 
         fn until_free(&self, port: u16) {
@@ -790,8 +858,49 @@ mod tests {
             rig.reports.send(&host("a"), 1, FromHost::Ended(ended));
             assert_eq!(rig.said(), (way, Way::Blocked(why)));
             assert_eq!(tab.read(&mut [0; 1]).unwrap_or(0), 0);
+            // Another program could have the port while the page is still there.
+            rig.nothing_goes_through(port);
+            rig.service.left(way);
             rig.until_free(port);
         }
+    }
+
+    #[test]
+    fn a_port_stays_taken_until_its_page_is_gone() {
+        let rig = Rig::new();
+        for name in ["a", "b"] {
+            rig.reports.send(&host(name), 1, FromHost::Connected);
+        }
+        let [port] = free();
+        let app = app(port, &[]);
+        let (way, forward) = rig.opened("a", &app);
+        let reason = ForwardEndReason::NotApproved;
+        let ended = ForwardEnded { forward, reason };
+        rig.reports.send(&host("a"), 1, FromHost::Ended(ended));
+        assert_eq!(rig.said(), (way, Way::Blocked(Blocked::NotApproved)));
+        // Nor may an app of another host have it: the page would take that for its own program.
+        let other = rig.open("b", &app);
+        let request = rig.asked("b");
+        assert_eq!(rig.said(), (other, Way::Waiting));
+        rig.reports.send(&host("b"), 1, FromHost::Started(request));
+        let held = Blocked::OtherHost {
+            port,
+            host: host("a"),
+        };
+        assert_eq!(rig.said(), (other, Way::Blocked(held)));
+        // The same app may, and has a connection again.
+        let (again, _) = rig.opened("a", &app);
+        while !matches!(rig.sent(), ClientMessage::StopForward(_)) {}
+        let _tab = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(matches!(rig.sent(), ClientMessage::OpenStream(_)));
+        // The first page is gone, and the second still has the port; then neither.
+        rig.service.left(way);
+        rig.service.left(again);
+        rig.service.close(way);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        rig.service.close(again);
+        rig.until_free(port);
+        rig.opened("b", &app);
     }
 
     #[test]
@@ -802,6 +911,8 @@ mod tests {
         let (way, old) = rig.opened("a", &app(port, &[]));
         rig.reports.send(&host("a"), 1, FromHost::Disconnected);
         assert_eq!(rig.said(), (way, Way::Waiting));
+        rig.nothing_goes_through(port);
+        rig.service.left(way);
         rig.until_free(port);
         rig.reports.send(&host("a"), 2, FromHost::Connected);
         let new = rig.asked("a");
@@ -817,6 +928,54 @@ mod tests {
         rig.reports.send(&host("a"), 2, refused);
         assert_eq!(rig.said(), (way, Way::Blocked(Blocked::NotApproved)));
         assert!(is_free(port));
+    }
+
+    /// The old page is still there, so another program that got the port would be asked by it.
+    #[test]
+    fn a_host_that_is_back_before_its_old_page_went_never_lets_go_of_the_port() {
+        let rig = Rig::new();
+        rig.reports.send(&host("a"), 1, FromHost::Connected);
+        let [port] = free();
+        let app = app(port, &[]);
+        let (way, _) = rig.opened("a", &app);
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        // Another program that waits for its chance.
+        let other = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    return false;
+                }
+            }
+            true
+        });
+        for session in 2..5 {
+            rig.reports
+                .send(&host("a"), session - 1, FromHost::Disconnected);
+            assert_eq!(rig.said(), (way, Way::Waiting));
+            // What the page asks meanwhile gets nowhere, and frees nothing.
+            for _ in 0..3 {
+                let mut lost = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                assert!(matches!(lost.read(&mut [0]), Ok(0) | Err(_)));
+            }
+            rig.reports.send(&host("a"), session, FromHost::Connected);
+            let request = rig.asked("a");
+            assert_eq!(rig.said(), (way, Way::Waiting));
+            rig.sent.try_iter().for_each(drop);
+            rig.reports
+                .send(&host("a"), session, FromHost::Started(request));
+            assert_eq!(rig.said(), (way, Way::Open));
+            // It goes on through the connection there is now.
+            let _tab = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let ClientMessage::OpenStream(open) = rig.sent() else {
+                panic!("no stream");
+            };
+            assert_eq!(open.forward, request);
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(other.join().unwrap(), "the port was free for a moment");
+        rig.service.close(way);
+        rig.until_free(port);
     }
 
     #[test]

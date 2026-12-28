@@ -1,0 +1,1668 @@
+//! What agents do with web pages: each gets a test copy of a page, hidden and with nothing stored,
+//! and an answer that says what became of it. A copy is a page of a [`PagesService`] of its own,
+//! so that it loads, is held to its sites and ends with its approval as the page of a tile does.
+//!
+//! The hosts' connections call in here on their own threads, and mustn't be held up: what is asked
+//! only changes what is noted, and everything that is sent to a host goes out on a thread of this.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use combine_protocol::{
+    AppUrl, DrivePage, DrivenPage, HostId, PageChanged, PageDriven, PageHosts as Sites, PageLine,
+    PageOutcome, PagePart, PagePicture, PageRefusal, PageReport, PageTarget, PageTask,
+    PAGE_ADDRESS_MAX_BYTES, PAGE_LINES_MAX, PAGE_LINE_MAX_BYTES, PAGE_TITLE_MAX_BYTES,
+};
+
+use super::address::PageRef;
+use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
+use super::console::{cut, Console, ConsoleLine, Level};
+use super::engine::{Picture, Place};
+use super::hold::{Hold, HoldEnd};
+use super::needs::{Approved, PagesHandle};
+use super::sdk::Theme;
+use super::service::{
+    FromHost, HostReports, PageEvent, PageSink, PageState, PagesService, Problem,
+};
+
+mod sends;
+mod work;
+
+use sends::{Answer, Sends};
+use work::{Does, Work, Worked};
+
+/// The most test copies there are at a time.
+pub const COPIES_MAX: usize = 2;
+
+/// How long each part of a run may take.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    /// From the ask until the page is loaded, its files included. Then its picture is taken as it is.
+    pub load: Duration,
+    /// How long an agent's steps wait for the page the user has open while that loads.
+    pub shown: Duration,
+    /// What a page gets after its load, for what its scripts do then.
+    pub settle: Duration,
+    pub picture: Duration,
+    /// How long a copy stays that nobody uses.
+    pub idle: Duration,
+    /// The same for one that holds ports of this Mac, which the user may want for something else.
+    pub idle_with_ports: Duration,
+    /// How long an agent's steps may take together, with that wait.
+    pub steps: Duration,
+    /// How long no agent uses a page again whose user took it back.
+    pub leave_alone: Duration,
+    /// From the ask until its answer goes, with what has got through to the host by then.
+    pub all: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        // The daemon waits 60 seconds. All of a run is over before: what was done is always told.
+        Times {
+            load: Duration::from_secs(35),
+            shown: Duration::from_secs(8),
+            settle: Duration::from_millis(800),
+            picture: Duration::from_secs(8),
+            idle: Duration::from_secs(10 * 60),
+            idle_with_ports: Duration::from_secs(2 * 60),
+            steps: Duration::from_secs(36),
+            leave_alone: Duration::from_secs(30),
+            all: Duration::from_secs(58),
+        }
+    }
+}
+
+/// The way back to the hosts. Called on a thread of the drives.
+pub trait DriveLink: Send {
+    /// Sends a part of an answer through the connection the run was asked in, `session`. The host's
+    /// word that it arrived comes to [`Drives::arrived`]. False when that connection is over.
+    fn part(&self, host: &HostId, session: u64, part: PagePart) -> bool;
+    fn driven(&self, host: &HostId, session: u64, driven: PageDriven);
+    /// Whether an app of `host` is reached at ports that this app opens on this Mac for it.
+    fn opens_ports(&self, host: &HostId) -> bool;
+}
+
+/// The services one copy is a page of: a panel's page of one, with its ear to the hosts, or a
+/// hidden page of an app of the other. Without that no app is used.
+pub struct CopySlot {
+    pub service: PagesService,
+    pub hosts: HostReports,
+    pub apps: Option<AppsService>,
+}
+
+impl CopySlot {
+    fn end(&self, copy: &Copy) {
+        let (page, opened) = (copy.page.clone(), copy.opened);
+        match (&copy.app, &self.apps) {
+            (Some(_), Some(apps)) => apps.drop_page(page, opened),
+            _ => self.service.drop_page(page, opened),
+        }
+    }
+}
+
+/// Something for the drives' own thread.
+enum Later {
+    Page(usize, PageEvent),
+    Picture(usize, u32, Option<Picture>),
+    /// Answers a session's run that got no copy.
+    Refuse(HostId, u64, u64, PageRefusal),
+    Worked(Worked),
+    /// A run's part got through, in a session of the host.
+    Arrived(HostId, u64, u64),
+    /// The host doesn't wait for a run's answer.
+    Dropped(HostId, u64),
+    /// A session of the host is over.
+    Lost(HostId, u64),
+    /// What is waited for may be another time now.
+    Look,
+    Stop,
+}
+
+/// Tells the drives what becomes of the copy in a slot.
+pub struct CopySink {
+    slot: usize,
+    later: Sender<Later>,
+}
+
+impl PageSink for CopySink {
+    fn page(&self, event: PageEvent) {
+        let _ = self.later.send(Later::Page(self.slot, event));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Until then it may load.
+    Loading(Instant),
+    /// Loaded, or late. Its picture is taken then.
+    Settles(Instant),
+    /// Until then its picture may come.
+    Pictured(Instant),
+    /// An agent's steps are done in it. By then they are over.
+    Used(Instant),
+    /// Nobody waits for it. It goes then.
+    Idle(Instant),
+}
+
+impl Stage {
+    fn until(self) -> Instant {
+        let (Stage::Loading(at)
+        | Stage::Settles(at)
+        | Stage::Pictured(at)
+        | Stage::Used(at)
+        | Stage::Idle(at)) = self;
+        at
+    }
+}
+
+struct Copy {
+    session: u64,
+    agent: u64,
+    page: PageRef,
+    /// The app it is a hidden page of, if it isn't a panel's.
+    app: Option<AppUrl>,
+    /// Where in the app it is.
+    address: Option<String>,
+    opened: u32,
+    /// The check that waits for it.
+    run: Option<u64>,
+    /// When that has to be answered.
+    by: Instant,
+    /// The steps done in it.
+    work: Option<(u64, Arc<Hold>)>,
+    stage: Stage,
+    loaded: bool,
+    version: String,
+    hangs: bool,
+    title: Option<String>,
+    console: Console,
+}
+
+/// An agent's use of the page the user has open.
+struct Shown {
+    session: u64,
+    run: u64,
+    page: PageRef,
+    hold: Arc<Hold>,
+}
+
+#[derive(Default)]
+struct State {
+    copies: [Option<Copy>; COPIES_MAX],
+    shown: Vec<Shown>,
+    /// The pages whose user took them back from an agent, and when.
+    taken_back: BTreeMap<PageRef, Instant>,
+    /// The ways of the user's own tabs of apps, open or waiting: each a host's, with its ports.
+    tabs: BTreeMap<u64, (HostId, Vec<u16>)>,
+    opened: u32,
+}
+
+impl State {
+    /// Whether the user's own tab of another host has one of these ports, or waits for it.
+    fn is_wanted(&self, host: &HostId, ports: &[u16]) -> bool {
+        let mut others = self.tabs.values().filter(|(of, _)| of != host);
+        others.any(|(_, theirs)| theirs.iter().any(|port| ports.contains(port)))
+    }
+}
+
+struct Inner {
+    later: Sender<Later>,
+    /// Taken by the thread.
+    asked: Mutex<Option<Receiver<Later>>>,
+    slots: OnceLock<Vec<CopySlot>>,
+    /// The pages the user has open.
+    shown: OnceLock<PagesHandle>,
+    times: OnceLock<Times>,
+    state: Mutex<State>,
+}
+
+/// The agents' runs in this app. Made before the hosts' connections, which report to it.
+#[derive(Clone)]
+pub struct Drives(Arc<Inner>);
+
+impl Default for Drives {
+    fn default() -> Self {
+        let (later, asked) = mpsc::channel();
+        Drives(Arc::new(Inner {
+            later,
+            asked: Mutex::new(Some(asked)),
+            slots: OnceLock::new(),
+            shown: OnceLock::new(),
+            times: OnceLock::new(),
+            state: Mutex::default(),
+        }))
+    }
+}
+
+/// The ways of the user's own tabs, which go before the agents'.
+pub struct TabWays<W> {
+    pub ways: W,
+    pub drives: Drives,
+}
+
+impl<W: Ways> Ways for TabWays<W> {
+    fn open(&self, page: &PageRef, app: &AppUrl) -> u64 {
+        let way = self.ways.open(page, app);
+        self.drives.tab_opened(way, &page.host, app);
+        way
+    }
+
+    fn close(&self, way: u64) {
+        self.drives.tab_closed(way);
+        self.ways.close(way);
+    }
+
+    fn left(&self, way: u64) {
+        self.ways.left(way);
+    }
+}
+
+/// What goes out to a host.
+struct Out {
+    host: HostId,
+    session: u64,
+    run: u64,
+    by: Instant,
+    outcome: PageOutcome,
+    jpeg: Vec<u8>,
+}
+
+impl Drives {
+    /// The sink of the service in slot `slot`.
+    pub fn sink(&self, slot: usize) -> CopySink {
+        CopySink {
+            slot,
+            later: self.0.later.clone(),
+        }
+    }
+
+    /// Starts with a slot for each copy, and the pages the user has open; without a slot, every
+    /// run is refused.
+    pub fn start(
+        &self,
+        slots: Vec<CopySlot>,
+        shown: PagesHandle,
+        link: Box<dyn DriveLink>,
+        times: Times,
+    ) {
+        let asked = self
+            .0
+            .asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(asked) = asked else { return };
+        let _ = self.0.times.set(times);
+        let _ = self.0.shown.set(shown);
+        let _ = self.0.slots.set(slots);
+        let drives = self.clone();
+        let started = thread::Builder::new()
+            .name("agents' pages".to_owned())
+            .spawn(move || drives.run(&asked, &*link));
+        if let Err(error) = started {
+            eprintln!("agents can't use web pages: {error}");
+        }
+    }
+
+    /// How Combine looks, for the copies made from now on.
+    pub fn theme(&self, theme: &Theme) {
+        for slot in self.slots() {
+            slot.service.theme(theme.clone());
+        }
+    }
+
+    /// Ends every copy.
+    pub fn stop(&self) {
+        let _ = self.0.later.send(Later::Stop);
+        for slot in self.slots() {
+            slot.service.stop();
+            if let Some(apps) = &slot.apps {
+                apps.stop();
+            }
+        }
+    }
+
+    fn slots(&self) -> &[CopySlot] {
+        self.0.slots.get().map_or(&[], Vec::as_slice)
+    }
+
+    fn times(&self) -> Times {
+        self.0.times.get().copied().unwrap_or_default()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn later(&self, later: Later) {
+        let _ = self.0.later.send(later);
+    }
+
+    /// Passes on what a host said to the copies of its pages, in its order.
+    fn host_said(&self, host: &HostId, session: u64, said: &FromHost) {
+        let mut state = self.state();
+        if matches!(said, FromHost::Disconnected) {
+            self.later(Later::Lost(host.clone(), session));
+            for shown in &state.shown {
+                if shown.page.host == *host && shown.session == session {
+                    shown.hold.end(HoldEnd::GivenUp);
+                }
+            }
+        }
+        for (at, slot) in self.slots().iter().enumerate() {
+            let copy = state.copies.get(at).and_then(Option::as_ref);
+            let copy = copy.filter(|copy| copy.page.host == *host);
+            // What a hidden page of an app has to hear, its way tells.
+            let hears = copy.is_some_and(|copy| copy.app.is_none());
+            // Without the host nobody says whether the agent is still there, nor the approval.
+            let lost = matches!(said, FromHost::Disconnected);
+            if lost && copy.is_some_and(|copy| copy.session == session) {
+                self.end(&mut state, at);
+            }
+            // An answer may be to a copy that is gone: the slot counts what it still waits for.
+            let answers = matches!(
+                said,
+                FromHost::Files(_)
+                    | FromHost::Problem(_)
+                    | FromHost::Data(_)
+                    | FromHost::Error { .. }
+            );
+            if hears || lost || answers {
+                slot.hosts.send(host, session, said.clone());
+            }
+        }
+    }
+
+    /// A host asks for a run. `session` is the connection that said it.
+    pub fn ask(&self, host: &HostId, session: u64, ask: DrivePage) {
+        let DrivePage {
+            run,
+            agent,
+            agent_name,
+            space,
+            page: driven,
+            what,
+        } = ask;
+        let of_app = matches!(driven, DrivenPage::App { .. });
+        let page = match &driven {
+            DrivenPage::Panel { panel, .. } => PageRef {
+                host: host.clone(),
+                space,
+                panel: panel.clone(),
+            },
+            DrivenPage::App { url, .. } => app_page(host.clone(), space, url),
+        };
+        let approved = match &driven {
+            DrivenPage::Panel { key, hosts, .. } => {
+                Sites::parse(hosts).ok().map(|hosts| Approved::Page {
+                    key: key.clone(),
+                    hosts,
+                })
+            }
+            DrivenPage::App { url, ports, .. } => {
+                AppUrl::parse("app", url, ports).ok().map(Approved::App)
+            }
+        };
+        let does = |target, does| {
+            // The user's own tab of an app is never an agent's.
+            if of_app && target == PageTarget::Shown {
+                self.later(Later::Refuse(
+                    host.clone(),
+                    session,
+                    run,
+                    PageRefusal::NotSupported,
+                ));
+                return;
+            }
+            let Some(approved) = approved.clone() else {
+                self.later(Later::Refuse(
+                    host.clone(),
+                    session,
+                    run,
+                    PageRefusal::NotApproved,
+                ));
+                return;
+            };
+            let of = Asks {
+                approved,
+                session,
+                run,
+                agent,
+                agent_name: agent_name.clone(),
+            };
+            if let Err(why) = self.work(of, page.clone(), target, does) {
+                self.later(Later::Refuse(host.clone(), session, run, why));
+            }
+        };
+        let (width, height, scheme) = match what {
+            PageTask::Check {
+                width,
+                height,
+                scheme,
+            } => (width, height, scheme),
+            PageTask::Read { target } => return does(target, Does::Read),
+            PageTask::Act { target, steps } => return does(target, Does::Act(steps)),
+        };
+        let mut state = self.state();
+        // Whatever comes of the new one, the host knows the agent's copy by that alone from now on.
+        let of_agent = |copy: &Copy| copy.page.host == *host && copy.agent == agent;
+        let its = |copy: &Option<Copy>| copy.as_ref().is_some_and(of_agent);
+        if let Some(at) = state.copies.iter().position(its) {
+            self.end(&mut state, at);
+        }
+        if let DrivenPage::App { url, ports, .. } = &driven {
+            let app = AppUrl::parse("app", url, ports);
+            if app.is_ok_and(|app| state.is_wanted(host, &app.all_ports())) {
+                self.later(Later::Refuse(
+                    host.clone(),
+                    session,
+                    run,
+                    PageRefusal::UserHasPort,
+                ));
+                return;
+            }
+        }
+        let at = state.copies.iter().position(Option::is_none);
+        let slots = self.slots();
+        let Some((at, slot)) = at.and_then(|at| Some((at, slots.get(at)?))) else {
+            let why = if slots.is_empty() {
+                PageRefusal::NotSupported
+            } else {
+                PageRefusal::Busy
+            };
+            self.later(Later::Refuse(host.clone(), session, run, why));
+            return;
+        };
+        state.opened = state.opened.wrapping_add(1);
+        let opened = state.opened;
+        let place = Place {
+            width: f64::from(width),
+            height: f64::from(height),
+            ..Place::default()
+        };
+        let copy = match driven {
+            DrivenPage::Panel { version, key, .. } => {
+                let changed = PageChanged {
+                    space: page.space.clone(),
+                    panel: page.panel.clone(),
+                    version: Some(version.clone()),
+                    allowed: true,
+                    key: Some(key),
+                    problem: false,
+                };
+                // The host's own word, before whatever it says next.
+                slot.hosts.send(host, session, FromHost::Connected);
+                slot.hosts.send(host, session, FromHost::Changed(changed));
+                slot.service.set_scheme(scheme);
+                slot.service.open(page.clone(), opened, place, true);
+                Ok((version, None))
+            }
+            DrivenPage::App { url, ports, path } => {
+                let hidden = HiddenPage { path, scheme };
+                hidden_page(slot, &page, (&url, &ports), opened, place, hidden)
+                    .map(|app| (String::new(), Some(app)))
+            }
+        };
+        let (version, app) = match copy {
+            Ok(copy) => copy,
+            Err(why) => return self.later(Later::Refuse(host.clone(), session, run, why)),
+        };
+        let (now, times) = (Instant::now(), self.times());
+        state.copies[at] = Some(Copy {
+            session,
+            agent,
+            page,
+            app,
+            address: None,
+            opened,
+            run: Some(run),
+            by: now + times.all,
+            work: None,
+            stage: Stage::Loading(now + times.load),
+            loaded: false,
+            version,
+            hangs: false,
+            title: None,
+            console: Console::default(),
+        });
+        self.later(Later::Look);
+    }
+
+    /// Has an agent's steps done, or says why not.
+    fn work(
+        &self,
+        of: Asks,
+        page: PageRef,
+        target: PageTarget,
+        does: Does,
+    ) -> Result<(), PageRefusal> {
+        let Asks {
+            approved,
+            session,
+            run,
+            agent,
+            agent_name,
+        } = of;
+        let times = self.times();
+        let now = Instant::now();
+        let hold = Arc::new(Hold::default());
+        let mut state = self.state();
+        let State {
+            copies,
+            shown,
+            taken_back,
+            ..
+        } = &mut *state;
+        let pages = match target {
+            PageTarget::Test => {
+                let its = |copy: &Copy| copy.page == page && copy.agent == agent;
+                let mut slots = copies.iter_mut().zip(self.slots());
+                let found = slots
+                    .find_map(|(copy, slot)| Some((copy.as_mut().filter(|copy| its(copy))?, slot)));
+                let (copy, slot) = found.ok_or(PageRefusal::NoCopy)?;
+                if !matches!(copy.stage, Stage::Idle(_)) {
+                    return Err(PageRefusal::Busy);
+                }
+                copy.work = Some((run, Arc::clone(&hold)));
+                // A run ends well before that by itself.
+                copy.stage = Stage::Used(now + times.steps + times.steps);
+                match (&copy.app, &slot.apps) {
+                    (Some(_), Some(apps)) => apps.handle(),
+                    _ => slot.service.handle(),
+                }
+            }
+            PageTarget::Shown => {
+                let pages = self.0.shown.get().ok_or(PageRefusal::NotSupported)?;
+                taken_back.retain(|_, at| now.duration_since(*at) < times.leave_alone);
+                if taken_back.contains_key(&page) {
+                    return Err(PageRefusal::UserTookOver);
+                }
+                shown.push(Shown {
+                    session,
+                    run,
+                    page: page.clone(),
+                    hold: Arc::clone(&hold),
+                });
+                pages.clone()
+            }
+        };
+        let work = Work {
+            session,
+            run,
+            began: now,
+            page,
+            approved,
+            pages,
+            hold,
+            does,
+            shown_for: (target == PageTarget::Shown).then_some((agent_name, times.leave_alone)),
+            times,
+        };
+        work.start(self.clone());
+        Ok(())
+    }
+
+    /// Until when a copy stays that nobody uses from now on.
+    fn idle(&self, copy: &Copy, link: &dyn DriveLink) -> Stage {
+        let times = self.times();
+        let ports = copy.app.is_some() && link.opens_ports(&copy.page.host);
+        let idle = if ports {
+            times.idle_with_ports
+        } else {
+            times.idle
+        };
+        Stage::Idle(Instant::now() + idle)
+    }
+
+    /// An agent's steps are over.
+    fn worked(&self, worked: Worked, link: &dyn DriveLink) -> Option<Out> {
+        let Worked {
+            host,
+            session,
+            run,
+            by,
+            outcome,
+            jpeg,
+            ended,
+        } = worked;
+        let now = Instant::now();
+        let mut state = self.state();
+        let State {
+            copies,
+            shown,
+            taken_back,
+            ..
+        } = &mut *state;
+        shown.retain(|shown| {
+            let its = shown.run == run && shown.page.host == host;
+            if its && matches!(ended, Some(HoldEnd::UserTookOver | HoldEnd::Stopped)) {
+                taken_back.insert(shown.page.clone(), now);
+            }
+            !its
+        });
+        let its = |copy: &Copy| {
+            let work = copy.work.as_ref();
+            copy.page.host == host && work.is_some_and(|(of, _)| *of == run)
+        };
+        let at = copies
+            .iter()
+            .position(|copy| copy.as_ref().is_some_and(its));
+        if let Some(at) = at {
+            if ended == Some(HoldEnd::PageGone) {
+                // It was given up on, wherever it is by now.
+                self.end(&mut state, at);
+            } else if let Some(copy) = &mut copies[at] {
+                copy.work = None;
+                copy.stage = self.idle(copy, link);
+            }
+        }
+        // It may have been over just before the host gave it up.
+        let outcome = outcome.filter(|_| ended != Some(HoldEnd::GivenUp));
+        Some(Out {
+            host,
+            session,
+            run,
+            by,
+            outcome: outcome?,
+            jpeg,
+        })
+    }
+
+    /// The user pressed Stop at the page they have open. No agent uses it again for a while.
+    pub fn stop_shown(&self, page: &PageRef) {
+        let mut state = self.state();
+        for shown in state.shown.iter().filter(|shown| shown.page == *page) {
+            shown.hold.end(HoldEnd::Stopped);
+        }
+        state.taken_back.insert(page.clone(), Instant::now());
+    }
+
+    fn give_up_shown(&self, of: impl Fn(&Shown) -> bool) {
+        for shown in self.state().shown.iter().filter(|shown| of(shown)) {
+            shown.hold.end(HoldEnd::GivenUp);
+        }
+    }
+
+    /// The part of the run's answer that was under way arrived at the host.
+    pub fn arrived(&self, host: &HostId, session: u64, run: u64) {
+        self.later(Later::Arrived(host.clone(), session, run));
+    }
+
+    /// The host waits for a run no more.
+    pub fn stop_run(&self, host: &HostId, run: u64) {
+        self.later(Later::Dropped(host.clone(), run));
+        self.give_up_shown(|shown| shown.page.host == *host && shown.run == run);
+        self.end_where(|copy| {
+            let work = copy.work.as_ref().map(|(run, _)| *run);
+            copy.page.host == *host && (copy.run == Some(run) || work == Some(run))
+        });
+    }
+
+    /// An agent's copy goes: with its connection, or since its page may not run any more. What it
+    /// does in the page the user has open is a run, which the host ends by itself.
+    pub fn agent_gone(&self, host: &HostId, agent: u64) {
+        self.end_where(|copy| copy.page.host == *host && copy.agent == agent);
+    }
+
+    fn end_where(&self, of: impl Fn(&Copy) -> bool) {
+        let mut state = self.state();
+        for at in 0..COPIES_MAX {
+            if let Some(copy) = state.copies[at].as_ref().filter(|copy| of(copy)) {
+                if let Some((_, hold)) = &copy.work {
+                    hold.end(HoldEnd::GivenUp);
+                }
+                self.end(&mut state, at);
+            }
+        }
+    }
+
+    /// Ends a copy, and gives the run that was at it.
+    fn end(&self, state: &mut State, at: usize) -> Option<Copy> {
+        let copy = state.copies[at].take()?;
+        if let Some((_, hold)) = &copy.work {
+            hold.end(HoldEnd::PageGone);
+        }
+        if let Some(slot) = self.slots().get(at) {
+            slot.end(&copy);
+        }
+        Some(copy)
+    }
+
+    /// The user has a tab of `host`'s app open, or waiting, until [`Drives::tab_closed`]. A hidden
+    /// page of another host gives up the ports it wants, and gets none of them back meanwhile.
+    pub fn tab_opened(&self, way: u64, host: &HostId, app: &AppUrl) {
+        let mut state = self.state();
+        state.tabs.insert(way, (host.clone(), app.all_ports()));
+        for at in 0..COPIES_MAX {
+            let copy = state.copies[at].as_ref();
+            let is_in_the_way = copy.is_some_and(|copy| {
+                let ports = copy.app.as_ref().map(AppUrl::all_ports);
+                ports.is_some_and(|ports| state.is_wanted(&copy.page.host, &ports))
+            });
+            if is_in_the_way {
+                let copy = self.end(&mut state, at);
+                if let Some((copy, run)) = copy.and_then(|copy| copy.run.map(|run| (copy, run))) {
+                    let (host, why) = (copy.page.host, PageRefusal::UserHasPort);
+                    self.later(Later::Refuse(host, copy.session, run, why));
+                }
+            }
+        }
+    }
+
+    pub fn tab_closed(&self, way: u64) {
+        self.state().tabs.remove(&way);
+    }
+
+    fn run(&self, asked: &Receiver<Later>, link: &dyn DriveLink) {
+        let mut sends = Sends::default();
+        loop {
+            let copies = |state: &State| {
+                let copies = state.copies.iter().flatten();
+                copies.map(|copy| copy.stage.until()).min()
+            };
+            let until = copies(&self.state()).into_iter().chain(sends.due()).min();
+            let next = match until {
+                None => asked.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(until) => asked.recv_timeout(until.saturating_duration_since(Instant::now())),
+            };
+            let out = match next {
+                Ok(Later::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Later::Look) => None,
+                Ok(Later::Refuse(host, session, run, why)) => {
+                    let outcome = PageOutcome::Refused { why };
+                    link.driven(&host, session, PageDriven { run, outcome });
+                    None
+                }
+                Ok(Later::Arrived(host, session, run)) => {
+                    sends.arrived(&host, session, run);
+                    None
+                }
+                Ok(Later::Dropped(host, run)) => {
+                    sends.drop_run(&host, run);
+                    None
+                }
+                Ok(Later::Lost(host, session)) => {
+                    sends.lost(&host, session);
+                    None
+                }
+                Ok(Later::Page(at, event)) => self.page_said(at, event),
+                Ok(Later::Worked(worked)) => self.worked(worked, link),
+                Ok(Later::Picture(at, opened, picture)) => self.pictured(at, opened, picture, link),
+                Err(RecvTimeoutError::Timeout) => None,
+            };
+            let late = (0..COPIES_MAX).filter_map(|at| self.late(at));
+            for out in out.into_iter().chain(late) {
+                send(&mut sends, link, out);
+            }
+            sends.go(Instant::now(), link);
+        }
+    }
+
+    /// What the page in slot `at` says.
+    fn page_said(&self, at: usize, event: PageEvent) -> Option<Out> {
+        let times = self.times();
+        let mut state = self.state();
+        let copy = state.copies[at].as_mut()?;
+        if copy.opened != event.opened {
+            return None;
+        }
+        match event.event {
+            PageState::Loading { version, .. } if !copy.loaded => {
+                copy.version = version;
+                None
+            }
+            PageState::Waiting if !copy.loaded => None,
+            // Its way is gone, with the host or for a while.
+            PageState::Waiting if copy.app.is_some() => {
+                self.refuse(&mut state, at, PageRefusal::Ended)
+            }
+            PageState::App { app } => match app {
+                AppState::At { address, .. } => {
+                    copy.address = Some(cut(address, PAGE_ADDRESS_MAX_BYTES));
+                    None
+                }
+                AppState::Removed | AppState::NotApproved => {
+                    self.refuse(&mut state, at, PageRefusal::NotApproved)
+                }
+                trouble => {
+                    let why = trouble.trouble().unwrap_or_default();
+                    self.fail(&mut state, at, &why)
+                }
+            },
+            PageState::Loaded { version, .. } => {
+                copy.version = version;
+                copy.loaded = true;
+                if matches!(copy.stage, Stage::Loading(_)) {
+                    copy.stage = Stage::Settles(Instant::now() + times.settle);
+                }
+                None
+            }
+            PageState::Failed {
+                problem: Problem::NotSupported { .. },
+            } => self.refuse(&mut state, at, PageRefusal::NotSupported),
+            PageState::Failed {
+                problem: Problem::NotEnforced { text } | Problem::Page { text },
+            } => self.fail(&mut state, at, &text),
+            PageState::Crashed => self.fail(&mut state, at, "the page crashed"),
+            // The page shown isn't one that may run any more: it was revoked, or replaced, or may
+            // reach fewer sites.
+            PageState::NotAllowed | PageState::Waiting | PageState::Loading { .. } => {
+                self.refuse(&mut state, at, PageRefusal::NotApproved)
+            }
+            PageState::Title { title } => {
+                copy.title = Some(title);
+                None
+            }
+            PageState::Console { line } => {
+                copy.console.keep(line);
+                None
+            }
+            PageState::Link { address } => {
+                copy.console.keep(ConsoleLine::unopened(&address));
+                if copy.app.is_some() && copy.address.is_none() {
+                    // It never was at its own address: it sends whoever comes elsewhere.
+                    let why = "it leads to another site, which isn't followed; the console has the address";
+                    return self.fail(&mut state, at, why);
+                }
+                None
+            }
+            PageState::Hangs { hangs } => {
+                copy.hangs = hangs;
+                None
+            }
+            PageState::Newer { .. }
+            | PageState::NotNewer
+            | PageState::Cleared
+            | PageState::Pressed
+            | PageState::Left
+            | PageState::Decided { .. }
+            | PageState::Driven { .. } => None,
+        }
+    }
+
+    /// Ends the copy, which doesn't run any more, and says why to the agent that waits.
+    fn fail(&self, state: &mut State, at: usize, why: &str) -> Option<Out> {
+        let mut copy = self.end(state, at)?;
+        copy.loaded = false;
+        answer(&mut copy, Some(cut(why.to_owned(), 400)), None)
+    }
+
+    fn refuse(&self, state: &mut State, at: usize, why: PageRefusal) -> Option<Out> {
+        let work = state.copies[at]
+            .as_ref()
+            .and_then(|copy| copy.work.as_ref());
+        if let (Some((_, hold)), PageRefusal::NotApproved) = (work, why) {
+            hold.end(HoldEnd::NotApproved);
+        }
+        let copy = self.end(state, at)?;
+        Some(Out {
+            host: copy.page.host,
+            session: copy.session,
+            run: copy.run?,
+            by: copy.by,
+            outcome: PageOutcome::Refused { why },
+            jpeg: Vec::new(),
+        })
+    }
+
+    fn pictured(
+        &self,
+        at: usize,
+        opened: u32,
+        picture: Option<Picture>,
+        link: &dyn DriveLink,
+    ) -> Option<Out> {
+        let mut state = self.state();
+        let copy = state.copies[at].as_mut()?;
+        if copy.opened != opened || !matches!(copy.stage, Stage::Pictured(_)) {
+            return None;
+        }
+        copy.stage = self.idle(copy, link);
+        let mut problem = (!copy.loaded).then(|| "it hadn't finished loading in time".to_owned());
+        if picture.is_none() {
+            problem.get_or_insert_with(|| "no picture could be taken of it".to_owned());
+        }
+        answer(copy, problem, picture)
+    }
+
+    /// Goes on with the copy in slot `at` when its time has come.
+    fn late(&self, at: usize) -> Option<Out> {
+        let times = self.times();
+        let mut state = self.state();
+        let copy = state.copies[at].as_mut()?;
+        let now = Instant::now();
+        if copy.stage.until() > now {
+            return None;
+        }
+        match copy.stage {
+            Stage::Loading(_) | Stage::Settles(_) => {
+                copy.stage = Stage::Pictured(now + times.picture);
+                let (opened, later) = (copy.opened, self.0.later.clone());
+                let taken = Box::new(move |picture| {
+                    let _ = later.send(Later::Picture(at, opened, picture));
+                });
+                let slot = self.slots().get(at)?;
+                let page = copy.page.clone();
+                match (&copy.app, &slot.apps) {
+                    (Some(_), Some(apps)) => apps.picture(page, opened, taken),
+                    _ => slot.service.picture(page, opened, taken),
+                }
+                None
+            }
+            Stage::Pictured(_) => {
+                let why = if copy.hangs {
+                    "the page doesn't answer: a script of it may never end"
+                } else {
+                    "the page took too long to be drawn"
+                };
+                self.fail(&mut state, at, why)
+            }
+            Stage::Used(_) | Stage::Idle(_) => {
+                self.end(&mut state, at);
+                None
+            }
+        }
+    }
+}
+
+/// Has an answer sent. One without anything of the page goes at once.
+fn send(sends: &mut Sends, link: &dyn DriveLink, out: Out) {
+    let Out {
+        host,
+        session,
+        run,
+        by,
+        outcome,
+        jpeg,
+    } = out;
+    match outcome {
+        PageOutcome::Done { report } => {
+            let answer = Answer {
+                run,
+                by,
+                report,
+                jpeg,
+            };
+            sends.add(host, session, answer);
+        }
+        refused @ PageOutcome::Refused { .. } => {
+            let outcome = refused;
+            link.driven(&host, session, PageDriven { run, outcome });
+        }
+    }
+}
+
+/// Opens an app in a slot, hidden, by the address and the ports the host says are approved.
+fn hidden_page(
+    slot: &CopySlot,
+    page: &PageRef,
+    (url, ports): (&str, &[u16]),
+    opened: u32,
+    place: Place,
+    hidden: HiddenPage,
+) -> Result<AppUrl, PageRefusal> {
+    let apps = slot.apps.as_ref().ok_or(PageRefusal::NotSupported)?;
+    let app = AppUrl::parse("app", url, ports).map_err(|_| PageRefusal::Ended)?;
+    apps.open_hidden(page.clone(), app.clone(), opened, place, hidden);
+    Ok(app)
+}
+
+/// The answer to the run at `copy`, if there is one.
+fn answer(copy: &mut Copy, problem: Option<String>, picture: Option<Picture>) -> Option<Out> {
+    let run = copy.run.take()?;
+    let kept: Vec<ConsoleLine> = copy.console.lines().cloned().collect();
+    let (console, console_more) = wire_console(&kept, copy.console.left_out());
+    let report = PageReport {
+        version: copy.version.clone(),
+        loaded: copy.loaded,
+        problem,
+        title: copy
+            .title
+            .clone()
+            .map(|title| cut(title, PAGE_TITLE_MAX_BYTES)),
+        address: copy.address.clone(),
+        console,
+        console_more,
+        picture: picture.as_ref().map(wire_picture),
+        ..PageReport::default()
+    };
+    Some(Out {
+        host: copy.page.host.clone(),
+        session: copy.session,
+        run,
+        by: copy.by,
+        outcome: PageOutcome::Done {
+            report: Box::new(report),
+        },
+        jpeg: picture.map(|picture| picture.jpeg).unwrap_or_default(),
+    })
+}
+
+fn wire_picture(picture: &Picture) -> PagePicture {
+    PagePicture {
+        width: picture.width,
+        height: picture.height,
+        bytes: picture.jpeg.len() as u64,
+    }
+}
+
+/// The newest lines, and how many there were before them.
+fn wire_console(lines: &[ConsoleLine], left_out: u64) -> (Vec<PageLine>, u64) {
+    let over = lines.len().saturating_sub(PAGE_LINES_MAX);
+    let kept = lines[over..].iter().map(wire_line).collect();
+    (kept, left_out + over as u64)
+}
+
+fn wire_line(line: &ConsoleLine) -> PageLine {
+    let level = match line.level {
+        Level::Debug => "debug",
+        Level::Log => "log",
+        Level::Info => "info",
+        Level::Warn => "warn",
+        Level::Error => "error",
+        Level::Refused => "refused",
+    };
+    let source = line
+        .source
+        .clone()
+        .map(|source| cut(source, PAGE_LINE_MAX_BYTES / 4));
+    let taken = source.as_ref().map_or(0, String::len);
+    PageLine {
+        level: level.to_owned(),
+        text: cut(line.text.clone(), PAGE_LINE_MAX_BYTES - taken),
+        source,
+        line: line.line,
+    }
+}
+
+/// Who asks for a run.
+struct Asks {
+    approved: Approved,
+    session: u64,
+    run: u64,
+    agent: u64,
+    agent_name: String,
+}
+
+/// The hosts' way to the pages the user has open and to the agents' copies of them.
+#[derive(Clone)]
+pub struct PageHosts {
+    pub pages: HostReports,
+    pub drives: Drives,
+}
+
+impl PageHosts {
+    pub fn send(&self, host: &HostId, session: u64, said: FromHost) {
+        self.drives.host_said(host, session, &said);
+        self.pages.send(host, session, said);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use combine_protocol::PageRefusal::{Busy, NotApproved, NotSupported as Unsupported};
+    use combine_protocol::PageScheme;
+
+    use super::super::console::ConsoleLine;
+    use super::super::engine::{NotSupported, ViewEvent};
+    use super::super::needs::{Lines, Need, NoUse, Used};
+    use super::super::testing::{page, version, version_of, DriveRig, Rig, LONG_TIMES};
+    use super::*;
+
+    const TEXT: &str = "<h1>one</h1>";
+
+    fn picture(bytes: usize) -> Option<Picture> {
+        Some(Picture {
+            width: 400,
+            height: 300,
+            jpeg: vec![7; bytes],
+        })
+    }
+
+    fn line(level: Level, text: &str) -> ConsoleLine {
+        ConsoleLine {
+            level,
+            text: text.to_owned(),
+            source: Some("app.js".to_owned()),
+            line: Some(3),
+        }
+    }
+
+    #[test]
+    fn a_copy_is_loaded_and_its_words_and_picture_come_back() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 9, TEXT, &["api.example.com"]);
+        let (view, content) = rig.fetched(0, TEXT, &["api.example.com"]);
+        assert!(content.is_copy());
+        assert_eq!(content.scheme, combine_protocol::PageScheme::Dark);
+        assert_eq!(content.hosts.to_list(), ["api.example.com"]);
+        rig.view(0, view, ViewEvent::Title("One".to_owned()));
+        let line = line(Level::Error, "x is not defined");
+        rig.view(0, view, ViewEvent::Console(line));
+        rig.view(
+            0,
+            view,
+            ViewEvent::LinkPressed("https://example.com/".to_owned()),
+        );
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(40_000));
+        let (outcome, jpeg) = rig.answer(1);
+        let PageOutcome::Done { report } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(jpeg.len(), 40_000);
+        assert_eq!(report.picture.unwrap().bytes, 40_000);
+        assert_eq!(report.version, version(TEXT, &["api.example.com"]));
+        assert!(report.loaded);
+        assert_eq!(report.problem, None);
+        assert_eq!(report.title.as_deref(), Some("One"));
+        let levels: Vec<&str> = report.console.iter().map(|line| &*line.level).collect();
+        assert_eq!(levels, ["error", "refused"]);
+        assert_eq!(report.console[0].source.as_deref(), Some("app.js"));
+        assert!(report.console[1].text.contains("https://example.com/"));
+    }
+
+    #[test]
+    fn steps_need_a_page_to_do_them_in() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        let ask = |run, agent, target| {
+            let what = PageTask::Read { target };
+            rig.ask_for(what, run, agent, TEXT, &[]);
+            match rig.answer(run).0 {
+                PageOutcome::Refused { why } => why,
+                other @ PageOutcome::Done { .. } => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(ask(1, 9, PageTarget::Test), PageRefusal::NoCopy);
+        assert_eq!(ask(2, 9, PageTarget::Shown), PageRefusal::NotShown);
+        // While the copy is loaded for a check it does nothing else, and it is that agent's only.
+        rig.ask(3, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        assert_eq!(ask(4, 9, PageTarget::Test), Busy);
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(1));
+        rig.report(3);
+        assert_eq!(ask(5, 8, PageTarget::Test), PageRefusal::NoCopy);
+        // The user stopped an agent: none comes back at once.
+        rig.hosts.drives.stop_shown(&page("p"));
+        assert_eq!(ask(6, 9, PageTarget::Shown), PageRefusal::UserTookOver);
+    }
+
+    /// The agent's run and what the app is told of a page come on ways of their own.
+    #[test]
+    fn a_page_that_may_do_more_than_the_run_is_not_used() {
+        let mut rig = Rig::new();
+        let hosts = ["a.example.com", "b.example.com"];
+        rig.shown(TEXT, &hosts);
+        let pages = rig.service.handle();
+        let uses = |key: &str, hosts: &[&str]| {
+            let hosts: Vec<String> = hosts.iter().map(|host| (*host).to_owned()).collect();
+            let approved = Approved::Page {
+                key: key.to_owned(),
+                hosts: Sites::parse(&hosts).unwrap(),
+            };
+            let hold = Arc::new(Hold::default());
+            let agent = Some(("an agent".to_owned(), Duration::ZERO));
+            let used = pages.use_page(page("p"), approved, Arc::clone(&hold), agent);
+            let used = used.recv_timeout(Duration::from_secs(10)).unwrap();
+            pages.unuse(page("p"), hold);
+            used.map(|_| ())
+        };
+        // The host took one of its sites back, or has another page there, and the app still shows
+        // what was approved before.
+        let no = Err(NoUse::NotApproved);
+        assert_eq!(uses("key", &["a.example.com"]), no);
+        assert_eq!(uses("another", &hosts), no);
+        assert_eq!(uses("key", &hosts), Ok(()));
+        assert_eq!(
+            uses("key", &["a.example.com", "b.example.com", "c.example.com"]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_page_the_user_is_in_is_left_alone_for_a_while() {
+        let mut rig = Rig::new();
+        let view = rig.shown(TEXT, &[]);
+        let pages = rig.service.handle();
+        let uses = |leave_alone, hold: &Arc<Hold>, shown: bool| {
+            let approved = Approved::Page {
+                key: "key".to_owned(),
+                hosts: Sites::default(),
+            };
+            let agent = shown.then(|| ("an agent".to_owned(), leave_alone));
+            let used = pages.use_page(page("p"), approved, Arc::clone(hold), agent);
+            let used = used.recv_timeout(Duration::from_secs(10)).unwrap();
+            used.map(|_| ())
+        };
+        let (long, hold) = (Duration::from_secs(60), Arc::new(Hold::default()));
+        assert_eq!(uses(long, &hold, true), Ok(()));
+        pages.unuse(page("p"), hold);
+        // Between two calls, when nobody holds it.
+        rig.view(view, ViewEvent::UserIn);
+        let hold = Arc::new(Hold::default());
+        assert_eq!(uses(long, &hold, true), Err(NoUse::UserTookOver));
+        // It is over again; and a click that comes in as the agent takes the page ends it.
+        assert_eq!(uses(Duration::ZERO, &hold, true), Ok(()));
+        rig.view(view, ViewEvent::UserIn);
+        assert_eq!(
+            hold.wait(Duration::from_secs(10)),
+            Err(HoldEnd::UserTookOver)
+        );
+    }
+
+    #[test]
+    fn an_app_without_a_service_for_it_is_refused_and_the_users_tab_always() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        let check = PageTask::Check {
+            width: 400,
+            height: 300,
+            scheme: combine_protocol::PageScheme::Dark,
+        };
+        let (target, steps) = (PageTarget::Shown, Vec::new());
+        let shown = PageTask::Act { target, steps };
+        for (run, what) in [(1, check), (2, shown)] {
+            let driven = DrivenPage::App {
+                url: "http://localhost:3000/".to_owned(),
+                ports: Vec::new(),
+                path: None,
+            };
+            rig.ask_of(driven, what, run, 9);
+            assert_eq!(rig.refused(run), PageRefusal::NotSupported);
+        }
+        // Its place is free for the next.
+        rig.ask(3, 8, TEXT, &[]);
+        rig.fetched(0, TEXT, &[]);
+    }
+
+    #[test]
+    fn each_agent_has_one_copy_and_an_app_has_two() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        let (first, second, third) = (11, 12, 13);
+        rig.ask(1, first, TEXT, &[]);
+        let (old, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, old, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(1));
+        rig.report(1);
+        // Its next check is a new page in the place of the old one, with nothing of it.
+        rig.ask(2, first, TEXT, &[]);
+        rig.closes(0, old);
+        let (new, _) = rig.listed(0, TEXT, &[]);
+        assert_ne!(old, new);
+
+        rig.ask(3, second, TEXT, &[]);
+        let (other, _) = rig.fetched(1, TEXT, &[]);
+        rig.ask(4, third, TEXT, &[]);
+        assert_eq!(rig.refused(4), Busy);
+        // An agent that leaves makes room.
+        rig.hosts.drives.agent_gone(&page("p").host, second);
+        rig.closes(1, other);
+        rig.ask(5, third, TEXT, &[]);
+        let (view, _) = rig.listed(1, TEXT, &[]);
+        rig.view(1, view, ViewEvent::Loaded);
+        rig.wants_picture(1)(picture(1));
+        assert!(rig.report(5).loaded);
+        assert!(rig.told_nothing());
+    }
+
+    /// What takes the page back, whatever its copy is at.
+    #[test]
+    fn a_page_that_may_not_run_any_more_ends_its_copy_at_once() {
+        let took_back: [fn(&DriveRig); 3] = [
+            |rig| rig.changed(&version(TEXT, &["a.example.com"]), false, "key"),
+            // Another page in its place.
+            |rig| rig.changed(&version(TEXT, &["a.example.com"]), true, "another"),
+            |rig| rig.changed(&version("two", &["a.example.com"]), false, "key"),
+        ];
+        for (at, take_back) in took_back.iter().enumerate() {
+            for loaded in [false, true] {
+                let rig = DriveRig::new(LONG_TIMES, None);
+                rig.ask(1, 9, TEXT, &["a.example.com"]);
+                let (view, _) = rig.fetched(0, TEXT, &["a.example.com"]);
+                if loaded {
+                    rig.view(0, view, ViewEvent::Loaded);
+                    drop(rig.wants_picture(0));
+                }
+                take_back(&rig);
+                assert_eq!(rig.refused(1), NotApproved, "{at} {loaded}");
+                rig.closes(0, view);
+            }
+        }
+        // Before anything of it came.
+        for (allowed, key) in [(false, "key"), (true, "another")] {
+            let rig = DriveRig::new(LONG_TIMES, None);
+            rig.ask(1, 9, TEXT, &[]);
+            rig.changed(&version(TEXT, &[]), allowed, key);
+            assert_eq!(rig.refused(1), NotApproved, "{key}");
+        }
+    }
+
+    /// Its agent checked one version and takes its steps in that one. The daemon's answers say that
+    /// there is a newer one.
+    #[test]
+    fn a_copy_stays_the_version_that_was_checked() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 7, "one", &[]);
+        let (view, content) = rig.fetched(0, "one", &[]);
+        assert_eq!(content.saves, super::super::sdk::Saves::InView);
+        assert!(content.store.is_none());
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(None);
+        assert_eq!(rig.report(1).version, version("one", &[]));
+        rig.changed(&version("two", &[]), true, "key");
+        rig.files(0, "two", &[]);
+        let nothing = rig.slots[0].next_call(Duration::from_secs(2));
+        assert_eq!(nothing, None, "the copy was loaded anew");
+        assert!(rig.told_nothing());
+    }
+
+    #[test]
+    fn an_idle_copy_ends_with_its_approval_its_host_and_its_time() {
+        let idle = |times: Times| {
+            let rig = DriveRig::new(times, None);
+            rig.ask(1, 9, TEXT, &[]);
+            let (view, _) = rig.fetched(0, TEXT, &[]);
+            rig.view(0, view, ViewEvent::Loaded);
+            rig.wants_picture(0)(picture(1));
+            rig.report(1);
+            (rig, view)
+        };
+        let (rig, view) = idle(LONG_TIMES);
+        rig.changed(&version(TEXT, &[]), false, "key");
+        rig.closes(0, view);
+        let (rig, view) = idle(LONG_TIMES);
+        // An earlier connection's end is not this one's.
+        let host = page("p").host;
+        rig.hosts.send(&host, 0, FromHost::Disconnected);
+        rig.hosts.send(&host, 1, FromHost::Disconnected);
+        rig.closes(0, view);
+        assert!(rig.told_nothing());
+        let (rig, view) = idle(Times {
+            idle: Duration::from_millis(30),
+            ..LONG_TIMES
+        });
+        rig.closes(0, view);
+        assert!(rig.told_nothing());
+    }
+
+    #[test]
+    fn a_hidden_page_that_holds_ports_goes_sooner() {
+        struct Ports(bool);
+        impl DriveLink for Ports {
+            fn part(&self, _: &HostId, _: u64, _: PagePart) -> bool {
+                true
+            }
+
+            fn driven(&self, _: &HostId, _: u64, _: PageDriven) {}
+            fn opens_ports(&self, host: &HostId) -> bool {
+                assert_eq!(*host, page("p").host);
+                self.0
+            }
+        }
+        let rig = DriveRig::new(Times::default(), None);
+        let app = AppUrl::parse("Shop", "http://localhost:3000/", &[]).unwrap();
+        let stays = |app: Option<AppUrl>, ports| {
+            let now = Instant::now();
+            let copy = Copy {
+                session: 1,
+                agent: 9,
+                page: page("p"),
+                app,
+                address: None,
+                opened: 1,
+                run: None,
+                by: now,
+                work: None,
+                stage: Stage::Loading(now),
+                loaded: true,
+                version: String::new(),
+                hangs: false,
+                title: None,
+                console: Console::default(),
+            };
+            let until = rig.hosts.drives.idle(&copy, &Ports(ports)).until();
+            // To the minute: the rest is what this took.
+            until.duration_since(now).as_secs() / 60
+        };
+        assert_eq!(stays(Some(app.clone()), true), 2);
+        // On this Mac nothing listens for an app, and for a panel's page nowhere.
+        assert_eq!(stays(Some(app), false), 10);
+        assert_eq!(stays(None, true), 10);
+        assert_eq!(stays(None, false), 10);
+    }
+
+    #[test]
+    fn a_run_nobody_waits_for_ends_without_an_answer() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.hosts.drives.stop_run(&page("p").host, 2);
+        rig.hosts.drives.stop_run(&page("p").host, 1);
+        rig.closes(0, view);
+        assert!(rig.told_nothing());
+    }
+
+    #[test]
+    fn a_page_that_fails_is_told_with_what_it_said_before() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Console(line(Level::Log, "last words")));
+        rig.view(0, view, ViewEvent::Crashed);
+        let report = rig.report(1);
+        assert!(!report.loaded);
+        assert_eq!(report.problem.as_deref(), Some("the page crashed"));
+        assert_eq!(report.console[0].text, "last words");
+        assert_eq!(report.picture, None);
+
+        let rig = DriveRig::new(LONG_TIMES, Some(NotSupported::Platform));
+        rig.ask(1, 9, TEXT, &[]);
+        assert_eq!(rig.refused(1), Unsupported);
+    }
+
+    #[test]
+    fn a_page_that_takes_too_long_is_shown_as_it_is() {
+        let short = Duration::from_millis(30);
+        let rig = DriveRig::new(
+            Times {
+                load: Duration::from_millis(500),
+                ..LONG_TIMES
+            },
+            None,
+        );
+        rig.ask(1, 9, TEXT, &[]);
+        rig.fetched(0, TEXT, &[]);
+        rig.wants_picture(0)(picture(1));
+        let report = rig.report(1);
+        assert!(!report.loaded);
+        assert!(report.problem.unwrap().contains("hadn't finished loading"));
+        assert!(report.picture.is_some());
+
+        // One that never draws, as a script that never ends has it.
+        let rig = DriveRig::new(
+            Times {
+                picture: short,
+                ..LONG_TIMES
+            },
+            None,
+        );
+        rig.ask(1, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.view(0, view, ViewEvent::Hangs(true));
+        let late = rig.wants_picture(0);
+        let report = rig.report(1);
+        assert!(!report.loaded);
+        assert!(report.problem.is_some());
+        rig.closes(0, view);
+        late(picture(1));
+        assert!(rig.told_nothing());
+    }
+
+    #[test]
+    fn after_the_end_nothing_answers_and_nothing_breaks() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.hosts.drives.stop();
+        rig.ask(1, 9, TEXT, &[]);
+        assert!(rig.told_nothing());
+    }
+
+    #[test]
+    fn without_slots_every_run_is_refused() {
+        let rig = DriveRig::without_slots();
+        rig.ask(1, 9, TEXT, &[]);
+        assert_eq!(rig.refused(1), Unsupported);
+        let target = PageTarget::Test;
+        rig.ask_for(PageTask::Read { target }, 2, 9, TEXT, &[]);
+        assert_eq!(rig.refused(2), PageRefusal::NoCopy);
+    }
+
+    #[test]
+    fn a_run_is_over_before_the_daemon_gives_it_up() {
+        let times = Times::default();
+        let steps = times.steps + super::super::steps::ANSWERS_WITHIN;
+        let said = super::super::needs::LINES_WAIT;
+        // The steps, the last of which may wait for an answer that never comes; then the picture.
+        let most = steps + times.settle + times.picture + said;
+        let check = times.load + times.settle + times.picture;
+        // What is left is for the way of the answer to the host, which ends in time by itself.
+        let sent = Duration::from_secs(3);
+        assert!(most.max(check) + sent < times.all, "{most:?} {check:?}");
+        assert!(times.all < combined::mcp_server::PAGE_WAIT);
+        assert!(times.shown < times.steps);
+    }
+
+    /// The host reads eight files at a time, and answers also for a copy that is gone.
+    #[test]
+    fn a_copy_that_ends_in_the_middle_of_its_files_blocks_no_other() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        let texts: Vec<String> = (0..10).map(|at| format!("file {at}")).collect();
+        let host = page("p").host;
+        let more = texts.iter().enumerate();
+        let more = more.map(|(at, text)| (format!("{at}.txt"), &**text));
+        let index = ("index.html".to_owned(), "ten files");
+        let files: Vec<(String, &str)> = std::iter::once(index).chain(more).collect();
+        rig.ask_with(1, 9, version_of(&[], &files));
+        let asked = rig.lists(0, &files);
+        assert_eq!(asked.len(), super::super::fetch::READS_MAX);
+        rig.hosts.drives.agent_gone(&host, 9);
+        // Each answer comes when nobody has the slot, or a hidden page does.
+        for request in asked {
+            rig.data(request, "whatever");
+        }
+        rig.ask(2, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(1));
+        assert!(rig.report(2).loaded);
+    }
+
+    #[test]
+    fn no_hidden_page_gets_a_port_that_the_users_tab_wants() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        let app = |ports: &[u16]| AppUrl::parse("Shop", "http://localhost:3000/", ports).unwrap();
+        let ask = |run, ports: &[u16]| {
+            let driven = DrivenPage::App {
+                url: app(&[]).url,
+                ports: ports.to_vec(),
+                path: None,
+            };
+            let what = PageTask::Check {
+                width: 400,
+                height: 300,
+                scheme: PageScheme::Light,
+            };
+            rig.ask_of(driven, what, run, 9);
+            rig.refused(run)
+        };
+        let drives = &rig.hosts.drives;
+        let (own, other) = (page("p").host, HostId("another".to_owned()));
+        // This rig has no service for apps, which is what every ask hears that may go on.
+        assert_eq!(ask(1, &[]), Unsupported);
+        let api = AppUrl::parse("Api", "http://localhost:4000/", &[]).unwrap();
+        drives.tab_opened(1, &other, &api);
+        assert_eq!(ask(2, &[]), Unsupported);
+        assert_eq!(ask(3, &[4000]), PageRefusal::UserHasPort);
+        // It asks again and again; the tab still waits for the port, and so on.
+        drives.tab_opened(2, &other, &app(&[]));
+        for run in 4..7 {
+            assert_eq!(ask(run, &[]), PageRefusal::UserHasPort);
+        }
+        drives.tab_closed(2);
+        assert_eq!(ask(7, &[]), Unsupported);
+        // A tab of the same host shares its ports.
+        drives.tab_opened(3, &own, &app(&[]));
+        assert_eq!(ask(8, &[]), Unsupported);
+        drives.tab_opened(4, &other, &app(&[]));
+        // The host knows the agent's copy by its last check alone, so none before it stays.
+        rig.ask(9, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(1));
+        rig.report(9);
+        assert_eq!(ask(10, &[]), PageRefusal::UserHasPort);
+        rig.closes(0, view);
+        let target = PageTarget::Test;
+        rig.ask_for(PageTask::Read { target }, 11, 9, TEXT, &[]);
+        assert_eq!(rig.refused(11), PageRefusal::NoCopy);
+    }
+
+    /// A page the user has open that says this of each use, and does nothing.
+    fn shown(uses: impl Fn(usize) -> Result<Used, NoUse> + Send + Sync + 'static) -> PagesHandle {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        PagesHandle::new(move |need| match need {
+            Need::Use(wish) => {
+                let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = wish.answer.send(uses(before));
+            }
+            Need::Lines(_, _, _, answer) => {
+                let _ = answer.send(Lines::default());
+            }
+            Need::Picture(_, taken) => taken(picture(1)),
+            _ => {}
+        })
+    }
+
+    #[test]
+    fn steps_wait_for_a_page_that_loads_and_say_whether_it_had() {
+        let used = |loaded| Used {
+            view: super::super::engine::ViewId(1),
+            version: "v".to_owned(),
+            loaded,
+            said: 0,
+        };
+        let act = || PageTask::Act {
+            target: PageTarget::Shown,
+            steps: Vec::new(),
+        };
+        for loaded in [true, false] {
+            let pages = shown(move |before| match before {
+                0..3 => Err(NoUse::Loading),
+                _ => Ok(used(loaded)),
+            });
+            let rig = DriveRig::at(LONG_TIMES, pages);
+            rig.ask_for(act(), 1, 9, TEXT, &[]);
+            let report = rig.report(1);
+            assert_eq!((report.loaded, report.steps_done), (loaded, Some(0)));
+        }
+        // One that never is, and one whose run ends meanwhile.
+        let never = || shown(|_| Err(NoUse::Loading));
+        let times = Times {
+            shown: Duration::from_millis(300),
+            ..LONG_TIMES
+        };
+        let rig = DriveRig::at(times, never());
+        let began = Instant::now();
+        rig.ask_for(act(), 1, 9, TEXT, &[]);
+        assert_eq!(rig.refused(1), PageRefusal::NotShown);
+        assert!(began.elapsed() >= times.shown);
+        let rig = DriveRig::at(LONG_TIMES, never());
+        rig.ask_for(act(), 1, 9, TEXT, &[]);
+        rig.hosts.drives.stop_run(&page("p").host, 1);
+        assert!(rig.told_nothing());
+    }
+}

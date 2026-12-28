@@ -21,6 +21,14 @@ export interface PagePlace {
   under: boolean;
 }
 
+/** What a page is told of Combine's look: its script and style sheets get these names, and no others. */
+export interface PageTheme {
+  light: boolean;
+  /** Hex colours, and those Combine has when it is dark instead of light, or the other way round. */
+  colors: Readonly<Record<string, string>>;
+  other: Readonly<Record<string, string>>;
+}
+
 /** What the user decides about a page: `version` is the one they were shown. */
 export type PageDecision = { type: 'approve'; version: string; changes: boolean } | { type: 'revoke' };
 
@@ -46,7 +54,10 @@ export type PageEvent =
   | { type: 'not_allowed' }
   /** `hosts` are the sites this version may reach, once its host has named them. */
   | { type: 'loading' | 'loaded'; version: string; hosts?: readonly string[] }
+  /** A newer version waits, since the page is in use. */
   | { type: 'newer'; version: string }
+  /** The version shown is the newest again. */
+  | { type: 'not_newer' }
   | { type: 'failed'; problem: PageProblem }
   | { type: 'title'; title: string }
   | { type: 'console'; line: PageConsoleLine }
@@ -59,6 +70,8 @@ export type PageEvent =
   | { type: 'left' }
   /** What the user decided holds, or why it doesn't. */
   | { type: 'decided'; problem: string | null }
+  /** The agent that uses the page, by its terminal's name, or none any more. */
+  | { type: 'driven'; agent: string | null }
   /** Of an app URL's page only. */
   | { type: 'app'; app: AppState };
 
@@ -114,6 +127,7 @@ function parseEvent(value: unknown): PageEvent {
   switch (type) {
     case 'waiting':
     case 'not_allowed':
+    case 'not_newer':
     case 'crashed':
     case 'cleared':
     case 'pressed':
@@ -126,6 +140,10 @@ function parseEvent(value: unknown): PageEvent {
       if (hosts === undefined) return { type, version };
       if (!Array.isArray(hosts)) throw new ModelError('web page sites must be a list');
       return { type, version, hosts: hosts.map((host) => text(host, 'web page site')) };
+    }
+    case 'driven': {
+      const agent = event['agent'];
+      return { type, agent: agent === null ? null : text(agent, 'web page agent') };
     }
     case 'newer':
       return { type, version: text(event['version'], 'web page version') };

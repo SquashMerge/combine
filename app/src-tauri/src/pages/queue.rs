@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use combine_protocol::HostId;
+use combine_protocol::{HostId, PageScheme};
 
 use super::address::PageRef;
 use super::console::{cut, ConsoleLine, Rate, LINES_MAX, PER_SECOND};
-use super::engine::{AppEvent, EngineEvent, Place, ViewEvent, ViewId};
+use super::engine::{AppEvent, EngineEvent, PictureTaken, Place, ViewEvent, ViewId};
+use super::needs::Need;
+use super::sdk::Theme;
 use super::service::{Decision, FromHost};
 
 const TITLE_MAX_BYTES: usize = 512;
@@ -35,7 +37,12 @@ pub(super) enum Message {
     Clear(PageRef, Turn, std::sync::mpsc::Sender<Result<(), String>>),
     Focus(PageRef, u32),
     FocusApp,
+    /// The appearance of the test copies opened from now on.
+    Scheme(PageScheme),
+    Picture(PageRef, u32, PictureTaken),
     Decide(PageRef, u32, Decision),
+    Theme(Theme),
+    Agent(Need),
     /// Combine's own page loaded, anew too: no tile of an earlier one is left.
     AppLoaded,
     /// From the connection to a host with this number.
@@ -92,22 +99,27 @@ impl Gate {
     fn app(&mut self, event: AppEvent) -> bool {
         let first = self.at.is_none() && self.not_loaded.is_none();
         match event {
-            AppEvent::NotLoaded { .. } => self.not_loaded = Some(event),
+            AppEvent::NotLoaded { .. } | AppEvent::CutOff(_) => self.not_loaded = Some(event),
             AppEvent::At {
                 address,
                 back,
                 forward,
                 new,
+                led,
             } => {
                 if new {
                     self.not_loaded = None;
                 }
-                let unsaid = matches!(self.at, Some(AppEvent::At { new: true, .. }));
+                let (unsaid, before) = match self.at {
+                    Some(AppEvent::At { new, led, .. }) => (new, led),
+                    _ => (false, None),
+                };
                 self.at = Some(AppEvent::At {
                     address,
                     back,
                     forward,
                     new: new || unsaid,
+                    led: led.or(before),
                 });
             }
         }
@@ -285,7 +297,7 @@ impl<M: From<EngineEvent>> Queue<M> {
                 }
                 return;
             }
-            EngineEvent::Deleted(..) => return self.send(event.into()),
+            EngineEvent::Closed(_) | EngineEvent::Deleted(..) => return self.send(event.into()),
         };
         match event {
             ViewEvent::Console(line) => self.line(view, || Some(line)),
@@ -312,7 +324,13 @@ impl<M: From<EngineEvent>> Queue<M> {
             | ViewEvent::Broke
             | ViewEvent::Hangs(_)
             | ViewEvent::Pressed
-            | ViewEvent::LeftByKey => {
+            | ViewEvent::UserIn
+            | ViewEvent::LeftByKey
+            | ViewEvent::Gone(_)
+            | ViewEvent::Keyboard(_)
+            | ViewEvent::Used
+            // The engine lets only a few of these wait for an answer.
+            | ViewEvent::Asked { .. } => {
                 self.send(EngineEvent::View(view, event).into());
             }
         }
@@ -322,7 +340,7 @@ impl<M: From<EngineEvent>> Queue<M> {
 #[cfg(test)]
 mod tests {
     use super::super::console::Level;
-    use super::super::engine::LoadError;
+    use super::super::engine::{Led, LoadError};
     use super::*;
 
     const VIEW: ViewId = ViewId(1);
@@ -371,6 +389,7 @@ mod tests {
             back: false,
             forward: false,
             new,
+            led: None,
         };
         let failed = || AppEvent::NotLoaded {
             address: String::new(),
@@ -404,6 +423,17 @@ mod tests {
         assert_eq!(next(), None);
         queue.engine(app(at("again".to_owned(), false)));
         assert_eq!(next(), Some(at("again".to_owned(), false)));
+        // Nor is the end of an agent's step lost in what comes after it.
+        let led = |address: &str, step: Option<u64>| AppEvent::At {
+            address: address.to_owned(),
+            back: false,
+            forward: false,
+            new: false,
+            led: step.map(|step| Led { step, there: true }),
+        };
+        queue.engine(app(led("there", Some(3))));
+        queue.engine(app(led("moved", None)));
+        assert_eq!(next(), Some(led("moved", Some(3))));
     }
 
     #[test]

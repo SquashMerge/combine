@@ -20,7 +20,8 @@ use super::{ConnState, ConnectionId, PanelOut, Server, APPROVALS_MAX};
 use crate::core::{CreateLanding, PageMade, SaveReport, WebPageRefusal, WebPages, PANEL_FILE};
 use crate::model::{SpaceId, TrustFile};
 use crate::ports::{
-    HostTrust, PageFile, PageFiles, PageProblem, PageScan, PageWrite, TrustWriteError,
+    HostTrust, PageDataStore, PageFile, PageFiles, PageProblem, PageScan, PageWrite,
+    TrustWriteError,
 };
 
 /// The most `read_page_file` requests a connection may have unanswered.
@@ -123,6 +124,7 @@ pub(super) struct PageWritten {
 
 pub(super) struct PageLane {
     files: Arc<dyn PageFiles>,
+    data: Arc<dyn PageDataStore>,
     pages: WebPages,
     /// Pages whose files are to be read, in the order asked.
     due: VecDeque<(PageKey, u64)>,
@@ -143,9 +145,10 @@ pub(super) struct PageLane {
 }
 
 impl PageLane {
-    pub(super) fn new(files: Arc<dyn PageFiles>) -> PageLane {
+    pub(super) fn new(files: Arc<dyn PageFiles>, data: Arc<dyn PageDataStore>) -> PageLane {
         PageLane {
             files,
+            data,
             pages: WebPages::default(),
             due: VecDeque::new(),
             scans: 0,
@@ -176,6 +179,21 @@ impl PageLane {
             Some(_) => {}
             None => self.pages.all_changed(space, now),
         }
+    }
+
+    /// Whether an agent's create of the page isn't on disk yet.
+    pub(super) fn is_creating(&self, space: &SpaceId, panel: &str) -> bool {
+        self.creates
+            .contains_key(&(space.clone(), panel.to_owned()))
+    }
+
+    /// [`WebPages::look`].
+    pub(super) fn look(&mut self, space: &SpaceId, panel: &str) -> Result<u64, WebPageRefusal> {
+        self.pages.look(space, panel)
+    }
+
+    pub(super) fn take_fresh(&mut self) -> Vec<u64> {
+        self.pages.take_fresh()
     }
 
     /// Notes the page of a panel that is about to be removed, whose files go with it.
@@ -276,7 +294,7 @@ impl PageLane {
 }
 
 /// What a refused request about a page is answered with.
-fn page_error(panel: &str, request: RequestId, refusal: WebPageRefusal) -> ErrorMessage {
+pub(super) fn page_error(panel: &str, request: RequestId, refusal: WebPageRefusal) -> ErrorMessage {
     let (code, message) = match refusal {
         WebPageRefusal::Unknown => (
             ErrorCode::UnknownPanel,
@@ -326,7 +344,7 @@ fn page_error(panel: &str, request: RequestId, refusal: WebPageRefusal) -> Error
 }
 
 impl Server {
-    fn trust_file(&self) -> Arc<TrustFile> {
+    pub(super) fn trust_file(&self) -> Arc<TrustFile> {
         match &self.applied_host_trust {
             Some(snapshot) => Arc::clone(&snapshot.file),
             None => Arc::new(TrustFile::empty()),
@@ -423,6 +441,7 @@ impl Server {
                 CreateLanding::Lost => {}
             }
         }
+        self.pump_page_drives();
         let due = self.page_lane.pages.take_due(now);
         self.page_lane.due.extend(due);
         while self.page_lane.scans < SCANS_MAX {
@@ -434,6 +453,7 @@ impl Server {
         let file = self.trust_file();
         for (space, panel) in self.page_lane.pages.take_changed(&file) {
             self.mark_panel_watchers(&space);
+            self.page_drives_follow(&space, &panel);
             for state in self.conns.values_mut() {
                 if state.watching && !state.closing {
                     state.pages_changed.insert((space.clone(), panel.clone()));
@@ -482,10 +502,12 @@ impl Server {
     fn start_scan(&mut self, space: SpaceId, panel: String, look: u64) {
         self.page_lane.scans += 1;
         let files = Arc::clone(&self.page_lane.files);
+        let data = Arc::clone(&self.page_lane.data);
         self.page_lane.running.push(Box::pin(async move {
             let at = (space.clone(), panel.clone());
             let found = tokio::task::spawn_blocking(move || {
                 let scan = files.scan(&at.0, &at.1);
+                data.note(&at.0, &at.1);
                 let key = files.random_key();
                 if let Err(error) = &key {
                     eprintln!("combined: cannot make a random value for a page: {error}");
@@ -707,7 +729,7 @@ impl Server {
 
     /// Refuses a request about a page from an agent's channel, whose tools approve and read none,
     /// and one about a space the daemon doesn't have.
-    fn page_request_refused(
+    pub(super) fn page_request_refused(
         &mut self,
         conn: ConnectionId,
         request: RequestId,
@@ -999,6 +1021,7 @@ impl Server {
                     version: status.and_then(|status| status.version.clone()),
                     allowed: status.is_some_and(|status| status.allowed()),
                     key: status.and_then(|status| status.key.clone()),
+                    problem: status.is_some_and(|status| status.problem.is_some()),
                     space: space.0,
                     panel,
                 })

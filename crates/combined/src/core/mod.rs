@@ -24,6 +24,7 @@ mod machine;
 mod names;
 mod note_diagrams;
 mod ownership;
+mod page_drives;
 mod page_trust;
 mod panel_file;
 mod panel_store;
@@ -149,6 +150,10 @@ pub use note_diagrams::{
     NOTE_SVG_REFUSED,
 };
 pub use ownership::{OwnershipChange, TerminalOwnership};
+pub use page_drives::{
+    AskedPage, EndedRun, PageDone, PageDriveEnd, PageDriveError, PageDrives, RunOf, RunPage,
+    Withdrawn, PAGE_RUNS_PER_APP,
+};
 pub use page_trust::{
     page_clicked, page_made, page_narrowed, page_sites_set, page_standing, PageAsk,
     PageClickRefusal, PageNow, PageRecords, PageStanding,

@@ -39,6 +39,7 @@ import type {
 } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { DEFAULT_LOOK } from '../model/look';
+import { pageTheme } from '../model/pageTheme';
 import type { JsonObject } from '../model/records';
 import { PANEL_VIEW_KEY } from '../model/panelView';
 import { TABLE_VIEW_KEY } from '../model/tableView';
@@ -639,6 +640,9 @@ export function App({
   const [trackerRail, setTrackerRail] = useState(TRACKER_RAIL_STATE);
   const windowPages = useWebPages(webPagePort, appUrlPort);
   const webPages = windowPages?.pages;
+  useEffect(() => {
+    webPagePort?.theme(pageTheme(look)).catch((cause: unknown) => console.error('web pages were not told the theme', cause));
+  }, [webPagePort, look]);
   // Per space, the page its Web tab shows. In memory only.
   const [webChosen, setWebChosen] = useState<ReadonlyMap<string, string>>(new Map());
   const hasTracker = terminalActionPort !== undefined && openUrlPort !== undefined;

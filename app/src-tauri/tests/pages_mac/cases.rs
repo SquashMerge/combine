@@ -686,8 +686,6 @@ pub fn replaced_and_revoked(app: &App, dir: &Path) {
         weak
     };
     rig.put("p", &["*"], &[("index.html", "<title>two</title>")]);
-    rig.event("p", |state| matches!(state, PageState::Newer { .. }));
-    rig.service.reload(page_ref("p"), 1);
     let new = rig.loaded("p");
     rig.event("p", |state| {
         *state

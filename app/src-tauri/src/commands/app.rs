@@ -13,7 +13,8 @@ use super::{
 use crate::forward::service::ForwardQueue;
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
-use crate::pages::apps::AppsService;
+use crate::pages::apps::{AppsQueue, AppsService};
+use crate::pages::drive::{Drives, PageHosts, COPIES_MAX};
 use crate::pages::service::{PagesQueue, PagesService};
 use crate::state::popups::PopupBoxes;
 use crate::state::service::ClientStates;
@@ -88,10 +89,13 @@ macro_rules! with_commands {
             pages::place_page,
             pages::show_page,
             pages::reload_page,
+            pages::page_theme,
             pages::drop_page,
             pages::clear_page_data,
             pages::focus_page,
             pages::focus_app,
+            pages::app_used,
+            pages::stop_page_drive,
             pages::decide_page,
             app_urls::save_app_urls,
             app_urls::approve_app_url,
@@ -164,13 +168,17 @@ pub fn run() {
             let cache_dir = data_dir.join("cache");
             let terminal_sink = Arc::new(TauriTerminalSink::default());
             let page_queue = PagesQueue::default();
+            let drives = Drives::default();
             let forward_queue = ForwardQueue::default();
             let service = HostsService::start_with_management(
                 &data_dir,
                 ServiceDeps::system(
                     layout::layout_sink(
                         app.handle().clone(),
-                        page_queue.hosts(),
+                        PageHosts {
+                            pages: page_queue.hosts(),
+                            drives: drives.clone(),
+                        },
                         forward_queue.hosts(),
                     ),
                     spawn::spawn_sink(app.handle().clone()),
@@ -180,17 +188,33 @@ pub fn run() {
                 Some(space_management::sink(app.handle().clone())),
                 Some(plugin_management::sink(app.handle().clone())),
             );
-            app.manage(pages::start(
+            let shown = pages::start(
                 app.handle(),
                 page_queue,
                 service.outbound(),
                 &data_dir,
                 &cache_dir,
-            ));
+            );
+            let tabs = AppsQueue::default();
+            let hidden: Vec<AppsQueue> = (0..COPIES_MAX).map(|_| AppsQueue::default()).collect();
+            let asks = std::iter::once(&tabs).chain(&hidden).map(AppsQueue::ways);
+            let ways = app_urls::Forwards::start(forward_queue, &service, asks.collect());
+            pages::start_drives(
+                &|reports, rules| pages::engine(app.handle(), reports, rules),
+                &drives,
+                shown.handle(),
+                &service,
+                hidden,
+                &ways,
+                &cache_dir,
+            );
+            app.manage(shown);
+            app.manage(drives.clone());
             app.manage(app_urls::start(
                 app.handle(),
-                forward_queue,
-                &service,
+                tabs,
+                ways,
+                drives,
                 &data_dir,
                 &cache_dir,
             ));
@@ -236,6 +260,9 @@ pub fn run() {
         .expect("Combine failed to start")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                if let Some(drives) = app.try_state::<Drives>() {
+                    drives.stop();
+                }
                 if let Some(pages) = app.try_state::<PagesService>() {
                     pages.stop();
                 }

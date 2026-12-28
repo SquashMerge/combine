@@ -323,6 +323,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
   const info = summary.page ?? null;
   const here = view.tile === null || view.tile === tile.current;
   const face = pageFace(view.phase, info, host);
+  const agent = here ? view.agent : null;
   // The page that is shown may be an older version, with other sites than the panel names by now.
   const hosts = view.sites ?? info?.hosts ?? [];
   const offer = (what: Exclude<PageOffer, null>): void => {
@@ -344,7 +345,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
     />
   ) : face.type === 'words' ? (
     <div className="web-words" role="status">
-      <p>{face.text}</p>
+      <p className={face.type === 'words' && view.phase.type === 'loading' ? 'web-loading' : undefined}>{face.text}</p>
       {face.detail !== null && <p className="web-detail">{face.detail}</p>}
       {face.offer !== null && <button type="button" onClick={() => offer(face.offer!)}>{OFFERS[face.offer]}</button>}
     </div>
@@ -355,8 +356,15 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
       <div className="web-head">
         <Globe />
         <span className="web-title" title={summary.title ?? panel}>{summary.title ?? panel}</span>
-        <span className="web-by">{madeBy(summary.createdBy, info)}</span>
-        {info !== null && (
+        {/* In place of what stands here else, so that the page keeps its size under the agent's steps. */}
+        <span className="web-by" role="status" data-agent={agent !== null ? 'true' : undefined} title={agent ?? undefined}>
+          {agent !== null ? `${agent} is using this page` : ''}
+        </span>
+        {agent !== null && (
+          <button type="button" className="web-agent-stop" title="The agent leaves the page to you" onClick={() => pages.stopAgent(ref)}>Stop</button>
+        )}
+        {agent === null && <span className="web-by">{madeBy(summary.createdBy, info)}</span>}
+        {agent === null && info !== null && (
           <button type="button" className="web-reach" data-any={anySite(hosts) ? 'true' : undefined} aria-expanded={sites}
             title="The sites this page may reach" onClick={() => setSites(!sites)}>{sitesInShort(hosts)}</button>
         )}
@@ -380,6 +388,9 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
           <button type="button" onClick={() => pages.reload(ref)}>Reload</button>
         </div>
       )}
+      {here && view.phase.type === 'loaded' && info !== null && info.problem !== null && (
+        <div className="web-row" role="status"><span>The page&apos;s files can&apos;t be used, so it stays as it was: {info.problem}</span></div>
+      )}
       {here && <PageLink pages={pages} page={ref} link={view.link} openUrlPort={openUrlPort} />}
       {here && face.type !== 'card' && view.problem !== null && (
         <div className="web-row" role="alert"><span>{view.problem}</span></div>
@@ -393,7 +404,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
       {clearing && (
         <ConfirmDialog
           title="Clear page data?"
-          text={`What ${summary.title ?? panel} has saved on this Mac is deleted. Its files stay.`}
+          text={`What ${summary.title ?? panel} keeps in this app is deleted. Its files stay, and so does what it saved on its host.`}
           confirmLabel="Clear"
           danger
           onCancel={() => setClearing(false)}

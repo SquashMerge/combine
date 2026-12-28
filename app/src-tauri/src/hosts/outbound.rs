@@ -7,6 +7,9 @@
 //! An image paste's frames go on the queue as one [`Batch`], so the writer writes them back to
 //! back whatever else is sending, and each host's queue holds at most one image at a time.
 //!
+//! What the streams of app URLs say of bytes that came waits on the queue as one item, however many
+//! bytes came one at a time: see [`Receipts`].
+//!
 //! Request IDs count up per host across its sessions and are never reused while the app runs, so
 //! a reply from one session, or a webview that learns an ID late, can't be taken for a request of
 //! the next.
@@ -24,7 +27,8 @@ use combine_protocol::{
     ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId, PanelRefreshProvenance,
     PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginReview, RequestId, RequestPage,
     RequestPanelRefresh, RetireDetailModal, SelectDetailRow, SelectRelatedDetail, SetSelection,
-    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, WireMessage, DETAIL_HANDLE_PREFIX,
+    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, StreamRoom, StreamsArrived,
+    WireMessage, DETAIL_HANDLE_PREFIX,
 };
 use serde::Deserialize;
 
@@ -83,6 +87,8 @@ pub enum Outgoing {
     Message(ClientMessage),
     /// Messages written back to back: no other sender's message can come between them.
     Batch(Batch),
+    /// The host's [`Receipts`], as they are when the writer comes to them.
+    Receipts,
     Stop,
 }
 
@@ -115,6 +121,54 @@ impl PartialEq for Batch {
 }
 
 impl Eq for Batch {}
+
+/// The most messages of a host's [`Receipts`] that go back to back, less than 1 KiB together.
+const RECEIPTS_AT_ONCE: usize = 12;
+
+/// The `streams_arrived` and `stream_room` that wait for the writer, added up: one of the first, and
+/// one of the second for each stream. While there are any, one [`Outgoing::Receipts`] is queued.
+/// The host may send its bytes one at a time, and each would have a message of its own before a key.
+#[derive(Debug, Default)]
+struct Receipts {
+    arrived: u32,
+    /// The stream that waits longest first.
+    rooms: Vec<StreamRoom>,
+}
+
+impl Receipts {
+    fn is_empty(&self) -> bool {
+        self.arrived == 0 && self.rooms.is_empty()
+    }
+
+    /// Adds what a message says. False for a message that is none of them.
+    fn add(&mut self, message: &ClientMessage) -> bool {
+        match message {
+            ClientMessage::StreamsArrived(more) => {
+                self.arrived = self.arrived.saturating_add(more.bytes);
+            }
+            ClientMessage::StreamRoom(more) => {
+                let mut rooms = self.rooms.iter_mut();
+                match rooms.find(|room| room.stream == more.stream) {
+                    Some(room) => room.bytes = room.bytes.saturating_add(more.bytes),
+                    None => self.rooms.push(more.clone()),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn take(&mut self) -> Vec<ClientMessage> {
+        let mut now = Vec::new();
+        if self.arrived > 0 {
+            let bytes = std::mem::take(&mut self.arrived);
+            now.push(ClientMessage::StreamsArrived(StreamsArrived { bytes }));
+        }
+        let rooms = self.rooms.len().min(RECEIPTS_AT_ONCE - now.len());
+        now.extend(self.rooms.drain(..rooms).map(ClientMessage::StreamRoom));
+        now
+    }
+}
 
 /// A host's image budget, taken: one image's data may wait on that host's queue.
 #[derive(Debug)]
@@ -366,6 +420,7 @@ struct SessionSlot {
     detail: Option<DetailOwner>,
     related: Option<DetailOwner>,
     detail_timer: bool,
+    receipts: Receipts,
 }
 
 #[derive(Debug, Clone)]
@@ -905,6 +960,7 @@ impl Outbound {
                 detail: None,
                 related: None,
                 detail_timer: false,
+                receipts: Receipts::default(),
             },
         );
         drop(state);
@@ -1456,13 +1512,37 @@ impl Outbound {
         kind: RequestKind,
         build: impl FnOnce(RequestId) -> ClientMessage,
     ) -> Result<RequestId, SendError> {
+        self.tracked(host_id, None, kind, build)
+    }
+
+    /// [`Outbound::send`] only through that session's connection, never the one after it.
+    pub fn ask_in(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        kind: RequestKind,
+        build: impl FnOnce(RequestId) -> ClientMessage,
+    ) -> Result<RequestId, SendError> {
+        self.tracked(host_id, Some(native_session), kind, build)
+    }
+
+    fn tracked(
+        &self,
+        host_id: &HostId,
+        session: Option<u64>,
+        kind: RequestKind,
+        build: impl FnOnce(RequestId) -> ClientMessage,
+    ) -> Result<RequestId, SendError> {
         let mut state = self.state();
         let State {
             slots,
             next_requests,
             ..
         } = &mut *state;
-        let slot = slots.get_mut(&host_id.0).ok_or(SendError::NotConnected)?;
+        let slot = slots
+            .get_mut(&host_id.0)
+            .filter(|slot| session.is_none_or(|session| slot.generation == session))
+            .ok_or(SendError::NotConnected)?;
         slot.expire_selections(Instant::now());
         let next = next_requests.entry(host_id.0.clone()).or_insert(1);
         let request = low_request(*next)?;
@@ -1541,10 +1621,37 @@ impl Outbound {
         Ok(request)
     }
 
+    /// Sends every connected host a message that has no reply and stands for nothing kept here.
+    pub fn tell_all(&self, message: &ClientMessage) {
+        for slot in self.state().slots.values() {
+            let _ = slot.tx.send(Outgoing::Message(message.clone()));
+        }
+    }
+
     /// Sends a message whose reply nobody routes.
     pub fn send_untracked(
         &self,
         host_id: &HostId,
+        message: ClientMessage,
+    ) -> Result<(), SendError> {
+        self.untracked(host_id, None, message)
+    }
+
+    /// The same for a message that is of one session: it never goes through a later one of the
+    /// host, though who sends it may not have heard yet that its own is over.
+    pub fn send_in(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        message: ClientMessage,
+    ) -> Result<(), SendError> {
+        self.untracked(host_id, Some(native_session), message)
+    }
+
+    fn untracked(
+        &self,
+        host_id: &HostId,
+        session: Option<u64>,
         message: ClientMessage,
     ) -> Result<(), SendError> {
         encodable(&message)?;
@@ -1552,8 +1659,17 @@ impl Outbound {
         let slot = state
             .slots
             .get_mut(&host_id.0)
+            .filter(|slot| session.is_none_or(|session| slot.generation == session))
             .ok_or(SendError::NotConnected)?;
         slot.expire_selections(Instant::now());
+        let queued = !slot.receipts.is_empty();
+        if slot.receipts.add(&message) {
+            if queued || slot.receipts.is_empty() {
+                return Ok(());
+            }
+            let sent = slot.tx.send(Outgoing::Receipts);
+            return sent.map_err(|_| SendError::NotConnected);
+        }
         let unwatch = matches!(message, ClientMessage::UnwatchLayout(_));
         let retires_detail = unwatch && (slot.detail.is_some() || slot.related.is_some());
         let item = if retires_detail {
@@ -1580,6 +1696,13 @@ impl Outbound {
             }
         }
         sent.then_some(()).ok_or(SendError::NotConnected)
+    }
+
+    #[cfg(test)]
+    pub(super) fn no_receipts(&self, host_id: &HostId) -> bool {
+        let state = self.state();
+        let slot = state.slots.get(&host_id.0);
+        slot.is_none_or(|slot| slot.receipts.is_empty())
     }
 
     pub fn kind_of(&self, host_id: &HostId, request: RequestId) -> Option<RequestKind> {
@@ -1966,6 +2089,20 @@ impl Registration {
         }
         emit(owner.remove().pending);
         true
+    }
+
+    /// What is written for an [`Outgoing::Receipts`]. The rest goes behind what was queued since.
+    pub(super) fn take_receipts(&self) -> Vec<ClientMessage> {
+        let mut state = self.outbound.state();
+        let Some(slot) = self.slot(&mut state) else {
+            return Vec::new();
+        };
+        let now = slot.receipts.take();
+        if !slot.receipts.is_empty() {
+            // It fails only when the writer is gone, and then this isn't called.
+            let _ = slot.tx.send(Outgoing::Receipts);
+        }
+        now
     }
 
     /// Discards the failed item and everything behind it. Close the queue under the enqueue

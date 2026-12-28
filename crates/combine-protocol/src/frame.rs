@@ -30,6 +30,7 @@ pub(crate) const KIND_AUTOMATIC_REPLY: u8 = 4;
 pub(crate) const KIND_IMAGE_DATA: u8 = 5;
 pub(crate) const KIND_PAGE_DATA: u8 = 6;
 pub(crate) const KIND_STREAM_DATA: u8 = 7;
+pub(crate) const KIND_PAGE_PART: u8 = 8;
 
 const PREFIX: usize = 4;
 

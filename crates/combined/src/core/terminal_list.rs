@@ -383,6 +383,12 @@ impl TerminalList {
             .collect()
     }
 
+    /// The name of a listed terminal, as the user sees it.
+    pub fn name_of(&self, terminal: &TermId) -> Option<String> {
+        let known = self.terminals.iter().find(|known| known.id == *terminal);
+        known.map(terminal_name)
+    }
+
     /// The state of a listed terminal, running or exited; `None` for one the list doesn't hold.
     pub fn terminal_state(&self, terminal: &TermId) -> Option<TermState> {
         self.terminals

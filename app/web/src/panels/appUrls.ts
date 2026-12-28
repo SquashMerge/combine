@@ -108,8 +108,8 @@ export class AppUrls {
   pagePort(pages: WebPagePort): WebPagePort {
     const bound = <K extends keyof WebPagePort>(name: K) => pages[name].bind(pages) as WebPagePort[K];
     return {
-      place: bound('place'), show: bound('show'), reload: bound('reload'), drop: bound('drop'), clearData: bound('clearData'),
-      focus: bound('focus'), focusApp: bound('focusApp'), decide: bound('decide'),
+      place: bound('place'), show: bound('show'), reload: bound('reload'), theme: bound('theme'), drop: bound('drop'), clearData: bound('clearData'),
+      focus: bound('focus'), focusApp: bound('focusApp'), appUsed: bound('appUsed'), stopDrive: bound('stopDrive'), decide: bound('decide'),
       open: async (page, place, visible) => {
         if (!isAppPanel(page.panel)) return pages.open(page, place, visible);
         const entry = this.entry(page);

@@ -1,0 +1,598 @@
+//! Carries out an agent's steps in a page: finds what a step names, makes the events a user's click
+//! or key would be, and reads what is in sight. It waits for each part, so it runs on a thread of
+//! the run's own; before every event it asks whether the agent still may.
+
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use combine_protocol::{PageAt, PageStep, PAGE_STEPS_WAIT_MAX_MS};
+use serde_json::{json, Value};
+
+use super::address::PageRef;
+use super::engine::{Input, Key, Script, ViewId};
+use super::hold::{Hold, HoldEnd};
+use super::needs::PagesHandle;
+
+/// The script that finds things in a page, and the one that keeps the page from the clipboard and
+/// the system's pickers meanwhile.
+#[cfg(target_os = "macos")]
+pub const FIND: &str = include_str!("steps/page.js");
+#[cfg(target_os = "macos")]
+pub const GUARD: &str = include_str!("steps/guard.js");
+
+/// How long a page may take to answer a question of ours.
+pub(super) const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+/// How long another path of an app may take to load.
+const GOES_WITHIN: Duration = Duration::from_secs(20);
+/// How often the end of the hold is looked for meanwhile.
+const LOOK: Duration = Duration::from_millis(20);
+/// Between two events, as WebKit needs them, and after a step, for what the page does then.
+const BETWEEN: Duration = Duration::from_millis(25);
+const AFTER: Duration = Duration::from_millis(60);
+/// How often a page is asked for a text that is waited for.
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
+
+/// The most controls a read tells of, as `page.js` has it.
+const CONTROLS_MAX: u32 = 200;
+
+/// The blocks of `CONTROLS_MAX` numbers that an app may start at.
+const STARTS: u32 = 10_000_000;
+
+/// The first of the numbers a read may give to controls. No two reads of this app have the same
+/// ones: an agent's number never names a control of a document that came later, whoever read that
+/// one.
+fn numbers() -> u32 {
+    static NEXT: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(first_number()));
+    NEXT.fetch_add(CONTROLS_MAX, Ordering::Relaxed)
+}
+
+/// Where this app's numbers start: by chance, since an agent may still have numbers of another app
+/// or of this one before it was started again. The time won't do: two may start in one second.
+fn first_number() -> u32 {
+    let by_chance = RandomState::new().hash_one(std::process::id());
+    let block = u32::try_from(by_chance % u64::from(STARTS)).unwrap_or(0);
+    block * CONTROLS_MAX + 1
+}
+
+/// Why no further step is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trouble {
+    Ended(HoldEnd),
+    /// A sentence for the agent.
+    Step(String),
+}
+
+impl From<HoldEnd> for Trouble {
+    fn from(why: HoldEnd) -> Trouble {
+        Trouble::Ended(why)
+    }
+}
+
+fn step(why: &str) -> Trouble {
+    Trouble::Step(why.to_owned())
+}
+
+/// A page an agent uses.
+pub struct Held {
+    pub pages: PagesHandle,
+    pub page: PageRef,
+    pub view: ViewId,
+    pub hold: Arc<Hold>,
+    /// When the run must be over.
+    pub until: Instant,
+}
+
+impl Held {
+    fn may(&self) -> Result<(), Trouble> {
+        if let Some(why) = self.hold.ended() {
+            return Err(why.into());
+        }
+        if Instant::now() >= self.until {
+            return Err(step("the steps took too long together"));
+        }
+        Ok(())
+    }
+
+    /// Waits for an answer of the main thread's or the page's, no longer than the hold lasts.
+    fn answer<T>(&self, answered: &mpsc::Receiver<T>) -> Result<T, Trouble> {
+        let until = Instant::now() + ANSWERS_WITHIN;
+        loop {
+            match answered.recv_timeout(LOOK) {
+                Ok(answer) => return Ok(answer),
+                Err(RecvTimeoutError::Disconnected) => {
+                    // The view went while it was asked.
+                    self.hold.end(HoldEnd::PageGone);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(why) = self.hold.ended() {
+                return Err(why.into());
+            }
+            if Instant::now() >= until {
+                return Err(step(
+                    "the page doesn't answer: a script of it may never end",
+                ));
+            }
+        }
+    }
+
+    fn script(&self, script: Script) -> Result<Option<String>, Trouble> {
+        self.may()?;
+        let (tell, answered) = mpsc::channel();
+        let told = Box::new(move |answer| {
+            let _ = tell.send(answer);
+        });
+        let hold = Some(Arc::clone(&self.hold));
+        self.pages.script(self.view, script, hold, told);
+        let answer = self.answer(&answered)?;
+        match self.hold.ended() {
+            // It wasn't run, or found out what is the user's again.
+            Some(why) => Err(why.into()),
+            None => Ok(answer),
+        }
+    }
+
+    /// Asks our script in the page. What it says of itself is no more to be trusted than the page.
+    pub fn ask(&self, what: &str, mut args: Value) -> Result<Value, Trouble> {
+        args["what"] = json!(what);
+        if what == "read" {
+            args["numbers"] = json!(numbers());
+        }
+        let answer = self.script(Script::Find(args.to_string()))?;
+        let answer = answer.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let mut answer = answer.ok_or_else(|| step("the page couldn't be looked into"))?;
+        match answer["error"].as_str() {
+            Some(error) => Err(step(error)),
+            None => Ok(answer["ok"].take()),
+        }
+    }
+
+    /// Keeps the page from what is the user's alone while the agent uses it.
+    fn guard(&self) -> Result<(), Trouble> {
+        self.script(Script::Guard(json!({ "on": true }).to_string()))?;
+        Ok(())
+    }
+
+    /// Lets go of the guard, though the hold has ended.
+    pub fn release(&self) {
+        let script = Script::Guard(json!({ "on": false }).to_string());
+        self.pages.script(self.view, script, None, Box::new(|_| {}));
+    }
+
+    fn input(&self, input: Input) -> Result<(), Trouble> {
+        self.may()?;
+        let (tell, answered) = mpsc::channel();
+        let made = Box::new(move |made| {
+            let _ = tell.send(made);
+        });
+        let hold = Arc::clone(&self.hold);
+        self.pages.input(self.view, input, hold, made);
+        if !self.answer(&answered)? {
+            // It ended between the question above and the event, or this system takes no such one.
+            return Err(self.hold.ended().map_or_else(
+                || step("this version of macOS takes no such event"),
+                Trouble::Ended,
+            ));
+        }
+        self.hold.wait(BETWEEN)?;
+        Ok(())
+    }
+
+    fn point(&self, what: &str, at: Option<&PageAt>) -> Result<(f64, f64), Trouble> {
+        let args = match at {
+            None => json!({}),
+            Some(PageAt::Control { control }) => json!({ "control": control }),
+            Some(PageAt::Text { text }) => json!({ "text": text }),
+            Some(PageAt::Point { x, y }) => json!({ "x": x, "y": y }),
+        };
+        let found = self.ask(what, args)?;
+        match (found["x"].as_f64(), found["y"].as_f64()) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(step("the page couldn't be looked into")),
+        }
+    }
+
+    fn click(&self, at: &PageAt) -> Result<(), Trouble> {
+        let (x, y) = self.point("press", Some(at))?;
+        self.input(Input::Move { x, y })?;
+        self.input(Input::Click { x, y })
+    }
+
+    fn key(&self, key: &Key) -> Result<(), Trouble> {
+        self.input(Input::KeyDown(key.clone()))?;
+        self.input(Input::KeyUp(key.clone()))
+    }
+
+    /// Does one step. `waited` is how long the steps before it waited.
+    pub fn act(&self, what: &PageStep, waited: &mut Duration) -> Result<(), Trouble> {
+        if !matches!(what, PageStep::Wait { .. } | PageStep::Go { .. }) {
+            // For each: the step before it may have led to another document.
+            self.guard()?;
+        }
+        match what {
+            PageStep::Click { at } => self.click(at)?,
+            PageStep::Type { text, at, clear } => {
+                if let Some(at) = at {
+                    self.click(at)?;
+                    self.hold.wait(AFTER)?;
+                }
+                let field = self.ask("writable", json!({ "clear": clear }))?;
+                if !text.is_empty() {
+                    self.input(Input::Text(text.clone()))?;
+                } else if *clear && field["empty"] == json!(false) {
+                    self.key(&parse_key("Backspace").map_err(Trouble::Step)?)?;
+                }
+            }
+            PageStep::Key { key } => {
+                let key = parse_key(key).map_err(Trouble::Step)?;
+                self.ask("key", json!({ "opens": key.opens() }))?;
+                self.key(&key)?;
+            }
+            PageStep::Scroll { dx, dy, at } => {
+                let (x, y) = self.point("locate", at.as_ref())?;
+                self.input(Input::Move { x, y })?;
+                let (dx, dy) = (*dx, *dy);
+                self.input(Input::Scroll { x, y, dx, dy })?;
+            }
+            PageStep::Go { path } => self.go(path)?,
+            PageStep::Choose { control, value } => {
+                self.ask("choose", json!({ "control": control, "value": value }))?;
+            }
+            PageStep::Wait { ms, text } => return self.wait(*ms, text.as_deref(), waited),
+        }
+        self.hold.wait(AFTER)?;
+        Ok(())
+    }
+
+    fn go(&self, path: &str) -> Result<(), Trouble> {
+        self.may()?;
+        let went = self.pages.go(self.page.clone(), self.view, path.to_owned());
+        let until = (Instant::now() + GOES_WITHIN).min(self.until);
+        loop {
+            match went.recv_timeout(LOOK) {
+                Ok(how) => return how.map_err(Trouble::Step),
+                Err(RecvTimeoutError::Disconnected) => self.hold.end(HoldEnd::PageGone),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(why) = self.hold.ended() {
+                // A page that couldn't go there ends, and said why before.
+                return match went.try_recv() {
+                    Ok(Err(text)) => Err(Trouble::Step(text)),
+                    _ => Err(why.into()),
+                };
+            }
+            if Instant::now() >= until {
+                // It could still arrive, in the middle of what the agent does next.
+                self.hold.end(HoldEnd::PageGone);
+                return Err(step(
+                    "it hadn't finished loading in time, so the hidden page was ended",
+                ));
+            }
+        }
+    }
+
+    fn wait(
+        &self,
+        ms: Option<u64>,
+        text: Option<&str>,
+        waited: &mut Duration,
+    ) -> Result<(), Trouble> {
+        let most = Duration::from_millis(PAGE_STEPS_WAIT_MAX_MS).saturating_sub(*waited);
+        let time = ms.map_or(most, Duration::from_millis).min(most);
+        let began = Instant::now();
+        let done = loop {
+            let Some(text) = text else {
+                break self.hold.wait(time).map_err(Trouble::from);
+            };
+            if self.ask("says", json!({ "text": text }))?["yes"] == json!(true) {
+                break Ok(());
+            }
+            let left = time.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break Err(step("the text it waited for didn't come"));
+            }
+            self.hold.wait(LOOK_AGAIN.min(left))?;
+        };
+        *waited += began.elapsed();
+        done
+    }
+}
+
+/// A key by the name a page's `KeyboardEvent.key` has: its character, and its place on the keyboard.
+const NAMED: [(&str, &str, u16); 14] = [
+    ("Enter", "\r", 36),
+    ("Tab", "\t", 48),
+    ("Space", " ", 49),
+    ("Backspace", "\u{7f}", 51),
+    ("Escape", "\u{1b}", 53),
+    ("Delete", "\u{f728}", 117),
+    ("Home", "\u{f729}", 115),
+    ("End", "\u{f72b}", 119),
+    ("PageUp", "\u{f72c}", 116),
+    ("PageDown", "\u{f72d}", 121),
+    ("ArrowUp", "\u{f700}", 126),
+    ("ArrowDown", "\u{f701}", 125),
+    ("ArrowLeft", "\u{f702}", 123),
+    ("ArrowRight", "\u{f703}", 124),
+];
+
+/// The places of the keys that write a character, plain and with Shift.
+const WRITTEN: [(char, char, u16); 47] = [
+    ('a', 'A', 0),
+    ('s', 'S', 1),
+    ('d', 'D', 2),
+    ('f', 'F', 3),
+    ('h', 'H', 4),
+    ('g', 'G', 5),
+    ('z', 'Z', 6),
+    ('x', 'X', 7),
+    ('c', 'C', 8),
+    ('v', 'V', 9),
+    ('b', 'B', 11),
+    ('q', 'Q', 12),
+    ('w', 'W', 13),
+    ('e', 'E', 14),
+    ('r', 'R', 15),
+    ('y', 'Y', 16),
+    ('t', 'T', 17),
+    ('1', '!', 18),
+    ('2', '@', 19),
+    ('3', '#', 20),
+    ('4', '$', 21),
+    ('6', '^', 22),
+    ('5', '%', 23),
+    ('=', '+', 24),
+    ('9', '(', 25),
+    ('7', '&', 26),
+    ('-', '_', 27),
+    ('8', '*', 28),
+    ('0', ')', 29),
+    (']', '}', 30),
+    ('o', 'O', 31),
+    ('u', 'U', 32),
+    ('[', '{', 33),
+    ('i', 'I', 34),
+    ('p', 'P', 35),
+    ('l', 'L', 37),
+    ('j', 'J', 38),
+    ('\'', '"', 39),
+    ('k', 'K', 40),
+    (';', ':', 41),
+    ('\\', '|', 42),
+    (',', '<', 43),
+    ('/', '?', 44),
+    ('n', 'N', 45),
+    ('m', 'M', 46),
+    ('.', '>', 47),
+    ('`', '~', 50),
+];
+
+/// Reads a key such as `Enter`, `a`, `Shift+Tab` or `Control+Alt+ArrowLeft`. Command is Combine's
+/// and the system's: a key with it would go past the page.
+pub fn parse_key(text: &str) -> Result<Key, String> {
+    let mut key = Key::default();
+    let mut rest = text;
+    while let Some((flag, after)) = rest.split_once('+').filter(|(_, after)| !after.is_empty()) {
+        match flag {
+            "Shift" => key.shift = true,
+            "Control" => key.control = true,
+            "Alt" => key.option = true,
+            "Meta" => {
+                return Err("keys with Meta (Command) are Combine's and the Mac's, so no page gets them from an agent".to_owned());
+            }
+            _ => break,
+        }
+        rest = after;
+    }
+    if let Some((_, characters, code)) = NAMED.iter().find(|(name, _, _)| *name == rest) {
+        key.characters = (*characters).to_owned();
+        key.plain = (*characters).to_owned();
+        key.code = *code;
+        return Ok(key);
+    }
+    let mut characters = rest.chars();
+    let (Some(wanted), None) = (characters.next(), characters.next()) else {
+        return Err(format!(
+            "no key has the name {rest:?}. Use Enter, Tab, Space, Backspace, Delete, Escape, Home, End, PageUp, PageDown, an Arrow key or one character, with Shift+, Control+ or Alt+ before it"
+        ));
+    };
+    let found = WRITTEN
+        .iter()
+        .find(|(plain, shifted, _)| *plain == wanted || *shifted == wanted);
+    let Some((plain, shifted, code)) = found else {
+        return Err(format!("{wanted:?} has no key of its own: use type"));
+    };
+    key.shift |= *shifted == wanted;
+    let typed = if key.shift { *shifted } else { *plain };
+    key.plain = typed.to_string();
+    // As a keyboard gives it: a control character with Control.
+    key.characters = match typed.to_ascii_lowercase() {
+        letter @ 'a'..='z' if key.control => char::from(letter as u8 - b'a' + 1).to_string(),
+        _ => typed.to_string(),
+    };
+    key.code = *code;
+    Ok(key)
+}
+
+impl Key {
+    /// Whether it opens the menu of a list that has the focus.
+    fn opens(&self) -> bool {
+        matches!(self.code, 36 | 49 | 125 | 126)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::super::needs::Need;
+    use super::*;
+
+    // Two apps started in the same second, or one after the other: neither starts where the
+    // other does, so an old number is refused and names nothing else.
+    #[test]
+    fn each_app_starts_its_numbers_at_a_place_of_its_own() {
+        let mut starts: Vec<u32> = (0..8).map(|_| first_number()).collect();
+        starts.sort_unstable();
+        for start in &starts {
+            assert_eq!(start % CONTROLS_MAX, 1);
+            assert!(start.checked_add(1_000_000 * CONTROLS_MAX).is_some());
+        }
+        let nearest = starts.windows(2).map(|two| two[1] - two[0]).min();
+        assert!(nearest.unwrap() > CONTROLS_MAX, "{starts:?}");
+
+        let read = numbers();
+        assert!(numbers() >= read + CONTROLS_MAX);
+    }
+
+    #[test]
+    fn keys_are_read_by_their_names() {
+        let key = |text| parse_key(text).unwrap();
+        assert_eq!(
+            (key("Enter").characters.as_str(), key("Enter").code),
+            ("\r", 36)
+        );
+        let tab = key("Shift+Tab");
+        assert!(tab.shift && tab.code == 48);
+        let select = key("Control+a");
+        assert_eq!(
+            (select.characters.as_str(), select.plain.as_str()),
+            ("\u{1}", "a")
+        );
+        for both in ["A", "Shift+a", "Shift+A"] {
+            let big = key(both);
+            assert!(
+                big.shift && big.characters == "A" && big.code == 0,
+                "{both}"
+            );
+        }
+        assert!(key("+").shift && key("+").code == 24);
+        assert_eq!(key("Control+Alt++").code, 24);
+        for bad in [
+            "",
+            "Meta+k",
+            "Shift+Meta+k",
+            "é",
+            "Return",
+            "ab",
+            "Hyper+a",
+            "Shift+",
+        ] {
+            assert!(parse_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Does `steps` in a page whose engine makes everything it is asked for, and notes it. The user
+    /// presses Stop while the engine is at the `stop`th.
+    fn stopped_at(stop: usize, steps: &[PageStep]) -> (Vec<String>, Result<(), Trouble>) {
+        let hold = Arc::new(Hold::default());
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let engine = {
+            let (made, held) = (Arc::clone(&made), Arc::clone(&hold));
+            // As the engine has it: nothing is made for a hold that ended before.
+            let may = move |hold: Option<&Arc<Hold>>, what: String| {
+                let mut made = made.lock().unwrap();
+                let may = hold.is_none_or(|hold| hold.ended().is_none());
+                if may {
+                    made.push(what);
+                }
+                if made.len() == stop {
+                    held.end(HoldEnd::Stopped);
+                }
+                may
+            };
+            move |need| match need {
+                Need::Script(_, Script::Guard(what), hold, answer) => {
+                    let may = may(hold.as_ref(), format!("guard {what}"));
+                    answer(may.then(|| "{}".to_owned()));
+                }
+                Need::Script(_, Script::Find(_), hold, answer) => {
+                    let may = may(hold.as_ref(), "find".to_owned());
+                    let found = r#"{"ok":{"x":1.0,"y":2.0,"empty":true}}"#;
+                    answer(may.then(|| found.to_owned()));
+                }
+                Need::Input(_, input, hold, made) => {
+                    made(may(Some(&hold), format!("{input:?}")));
+                }
+                _ => {}
+            }
+        };
+        let held = Held {
+            pages: PagesHandle::new(engine),
+            page: super::super::testing::page("p"),
+            view: ViewId(1),
+            hold,
+            until: Instant::now() + Duration::from_secs(60),
+        };
+        let mut waited = Duration::ZERO;
+        let mut steps = steps.iter();
+        let done = steps.try_for_each(|step| held.act(step, &mut waited));
+        let made = made.lock().unwrap().clone();
+        (made, done)
+    }
+
+    #[test]
+    fn nothing_at_all_is_done_in_the_page_after_a_stop() {
+        let at = PageAt::Point { x: 1, y: 2 };
+        let steps = [
+            PageStep::Click { at: at.clone() },
+            PageStep::Type {
+                text: "a".to_owned(),
+                at: Some(at),
+                clear: false,
+            },
+            PageStep::Key {
+                key: "Enter".to_owned(),
+            },
+            PageStep::Choose {
+                control: 1,
+                value: "b".to_owned(),
+            },
+        ];
+        let (all, done) = stopped_at(usize::MAX, &steps);
+        assert_eq!(done, Ok(()));
+        assert!(all.len() > 12, "{all:?}");
+        // A button that is pressed is let go in the same event.
+        assert_eq!(all.iter().filter(|what| what.contains("Click")).count(), 2);
+        for stop in 1..=all.len() {
+            let (made, done) = stopped_at(stop, &steps);
+            assert_eq!(made, all[..stop], "{stop}");
+            assert_eq!(done, Err(Trouble::Ended(HoldEnd::Stopped)), "{stop}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_never_there_is_given_up_with_the_step() {
+        let hold = Arc::new(Hold::default());
+        let waits = Mutex::new(Vec::new());
+        let held = Held {
+            pages: PagesHandle::new(move |need| {
+                if let Need::Go(_, _, _, answer) = need {
+                    waits.lock().unwrap().push(answer);
+                }
+            }),
+            page: super::super::testing::page("p"),
+            view: ViewId(1),
+            hold: Arc::clone(&hold),
+            until: Instant::now() + Duration::from_millis(100),
+        };
+        let path = "/slow".to_owned();
+        let step = held.act(&PageStep::Go { path }, &mut Duration::default());
+        assert!(matches!(step, Err(Trouble::Step(why)) if why.contains("in time")));
+        assert_eq!(hold.ended(), Some(HoldEnd::PageGone));
+    }
+
+    #[test]
+    fn every_place_is_one_key() {
+        let mut places: Vec<u16> = WRITTEN.iter().map(|(_, _, code)| *code).collect();
+        places.extend(NAMED.iter().map(|(_, _, code)| *code));
+        places.sort_unstable();
+        let all = places.len();
+        places.dedup();
+        assert_eq!(places.len(), all);
+    }
+}

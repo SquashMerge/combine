@@ -30,10 +30,17 @@ use crate::daemon::{
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
     split_frame, KIND_AUTOMATIC_REPLY, KIND_CONTROL, KIND_DATA, KIND_IMAGE_DATA, KIND_INPUT,
-    KIND_PAGE_DATA, KIND_STREAM_DATA, MAX_ERROR_DETAIL, MAX_FRAME_LEN,
+    KIND_PAGE_DATA, KIND_PAGE_PART, KIND_STREAM_DATA, MAX_ERROR_DETAIL, MAX_FRAME_LEN,
 };
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Seq};
 use crate::mcp::Mcp;
+use crate::page_drives::{
+    AppUsed, DrivePage, PageAgentGone, PageDriven, PagePart, PagePartArrived, StopPageDrive,
+    PAGE_PART_MAX,
+};
+use crate::page_store::{
+    LoadPageData, PageDataArrived, PageDataPart, PageDataSaved, SavePageData, PAGE_SAVE_PART,
+};
 use crate::pages::{
     AllowPageChanges, ApprovePage, PageApproved, PageChanged, PageData, PageFiles, PageProblem,
     PageRevoked, PageVersion, ReadPageFile, RevokePage,
@@ -224,20 +231,23 @@ fn be_u64(bytes: &[u8]) -> u64 {
 }
 
 fn stream_data(payload: &[u8]) -> Result<StreamData, DecodeError> {
-    short(KIND_STREAM_DATA, 8, payload)?;
-    let (stream, bytes) = payload.split_at(8);
-    if bytes.len() > STREAM_CHUNK {
+    let (stream, bytes) = chunk(KIND_STREAM_DATA, STREAM_CHUNK, payload)?;
+    Ok(StreamData { stream, bytes })
+}
+
+/// A number and at most `max` bytes after it.
+fn chunk(kind: u8, max: usize, payload: &[u8]) -> Result<(u64, Vec<u8>), DecodeError> {
+    short(kind, 8, payload)?;
+    let (of, bytes) = payload.split_at(8);
+    if bytes.len() > max {
         // The kind counts too.
-        let of = |bytes: usize| u32::try_from(9 + bytes).unwrap_or(u32::MAX);
+        let framed = |bytes: usize| u32::try_from(9 + bytes).unwrap_or(u32::MAX);
         return Err(DecodeError::FrameTooLarge {
-            length: of(bytes.len()),
-            max: of(STREAM_CHUNK),
+            length: framed(bytes.len()),
+            max: framed(max),
         });
     }
-    Ok(StreamData {
-        stream: be_u64(stream),
-        bytes: bytes.to_vec(),
-    })
+    Ok((be_u64(of), bytes.to_vec()))
 }
 
 fn binary(kind: u8, header: &[u64], bytes: &[u8]) -> (u8, Vec<u8>) {
@@ -328,6 +338,10 @@ impl sealed::Sealed for ClientMessage {
                         Self::AllowPageChanges(parse::<AllowPageChanges>(text)?)
                     }
                     "revoke_page" => Self::RevokePage(parse::<RevokePage>(text)?),
+                    "load_page_data" => Self::LoadPageData(parse::<LoadPageData>(text)?),
+                    "save_page_data" => Self::SavePageData(parse::<SavePageData>(text)?),
+                    "page_driven" => Self::PageDriven(parse::<PageDriven>(text)?),
+                    "app_used" => Self::AppUsed(parse::<AppUsed>(text)?),
                     "save_app_urls" => Self::SaveAppUrls(parse::<SaveAppUrls>(text)?),
                     "approve_app_url" => Self::ApproveAppUrl(parse::<ApproveAppUrl>(text)?),
                     "start_forward" => Self::StartForward(parse::<StartForward>(text)?),
@@ -369,6 +383,15 @@ impl sealed::Sealed for ClientMessage {
                 }))
             }
             KIND_STREAM_DATA => stream_data(payload).map(Self::StreamData),
+            KIND_PAGE_DATA => {
+                let (request, bytes) = chunk(kind, PAGE_SAVE_PART, payload)?;
+                let request = RequestId(request);
+                Ok(Self::PageDataPart(PageDataPart { request, bytes }))
+            }
+            KIND_PAGE_PART => {
+                let (run, bytes) = chunk(kind, PAGE_PART_MAX, payload)?;
+                Ok(Self::PagePart(PagePart { run, bytes }))
+            }
             kind => Err(DecodeError::UnknownKind { kind }),
         }
     }
@@ -376,6 +399,8 @@ impl sealed::Sealed for ClientMessage {
     fn to_frame(&self) -> Result<(u8, Vec<u8>), EncodeError> {
         match self {
             Self::StreamData(m) => Ok(binary(KIND_STREAM_DATA, &[m.stream], &m.bytes)),
+            Self::PageDataPart(m) => Ok(binary(KIND_PAGE_DATA, &[m.request.0], &m.bytes)),
+            Self::PagePart(m) => Ok(binary(KIND_PAGE_PART, &[m.run], &m.bytes)),
             Self::ImageData(m) => Ok(binary(KIND_IMAGE_DATA, &[m.request.0], &m.bytes)),
             Self::Input(m) => Ok(binary(KIND_INPUT, &[m.attachment.0], &m.bytes)),
             Self::AutomaticReply(m) => Ok(binary(
@@ -480,7 +505,13 @@ impl sealed::Sealed for DaemonMessage {
                     "page_problem" => Self::PageProblem(parse::<PageProblem>(text)?),
                     "page_approved" => Self::PageApproved(parse::<PageApproved>(text)?),
                     "page_revoked" => Self::PageRevoked(parse::<PageRevoked>(text)?),
+                    "page_data_saved" => Self::PageDataSaved(parse::<PageDataSaved>(text)?),
+                    "page_data_arrived" => Self::PageDataArrived(parse::<PageDataArrived>(text)?),
                     "page_changed" => Self::PageChanged(parse::<PageChanged>(text)?),
+                    "drive_page" => Self::DrivePage(parse::<DrivePage>(text)?),
+                    "stop_page_drive" => Self::StopPageDrive(parse::<StopPageDrive>(text)?),
+                    "page_agent_gone" => Self::PageAgentGone(parse::<PageAgentGone>(text)?),
+                    "page_part_arrived" => Self::PagePartArrived(parse::<PagePartArrived>(text)?),
                     "app_urls" => Self::AppUrls(parse::<AppUrls>(text)?),
                     "app_urls_saved" => Self::AppUrlsSaved(parse::<AppUrlsSaved>(text)?),
                     "app_url_approved" => Self::AppUrlApproved(parse::<AppUrlApproved>(text)?),

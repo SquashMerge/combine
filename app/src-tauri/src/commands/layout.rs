@@ -21,7 +21,8 @@ use crate::hosts::service::HostsService;
 use crate::hosts::session::LayoutSink;
 use crate::hosts::terminal_actions::TerminalActionReply;
 use crate::hosts::web_pages::PageTraffic;
-use crate::pages::service::{FromHost, HostReports};
+use crate::pages::drive::PageHosts;
+use crate::pages::service::FromHost;
 
 /// The event the webview listens on for every layout reply, push, error and disconnect.
 pub const LAYOUT_EVENT: &str = "layout-changed";
@@ -251,7 +252,7 @@ pub enum IpcLayoutEvent {
 pub struct TauriLayoutSink<R: Runtime = Wry> {
     pub app: AppHandle<R>,
     /// The web pages, which need the panel lists too.
-    pub pages: Option<HostReports>,
+    pub pages: Option<PageHosts>,
     /// The ways of the app URLs.
     pub ways: Option<ways::HostReports>,
 }
@@ -395,7 +396,7 @@ fn forward_panels(
 
 pub fn layout_sink(
     app: AppHandle,
-    pages: HostReports,
+    pages: PageHosts,
     ways: ways::HostReports,
 ) -> Arc<dyn LayoutSink> {
     Arc::new(TauriLayoutSink {
