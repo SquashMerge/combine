@@ -49,6 +49,8 @@ impl Scratch {
         let mut command = Command::new(&self.git);
         command
             .current_dir(folder)
+            // A commit starts it in the background, where it writes a lock file for a moment.
+            .args(["-c", "maintenance.auto=false"])
             .args(args)
             .env_clear()
             .env("HOME", self.path("home"))
