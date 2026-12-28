@@ -13,7 +13,7 @@ WebKitGTK 2.50.4 (Ubuntu 22.04), 2.52.6 (Ubuntu 24.04) and 2.54.5 (Debian 13).
 **The switch more: `LinkPreconnect`.** With policy and filter on and the navigation refused, a script's `click()` on a link still looked
 the address's name up and opened a TLS connection to it. A page could send data out in such names. Turning this engine feature off
 stopped it. It is a public call on Linux.
-**macOS should be checked for the same:** its trial (#459) clicked no link to an unnamed `https` address.
+**macOS has the same leak**, with the rules 0.2.0 ships: see [macos/FINDINGS.md](macos/FINDINGS.md). The same switch stops it there.
 
 "No enforcement, no page" can be kept, and more directly than on macOS: a check document shows, in the page's own view, whether the filter is in force.
 
@@ -167,7 +167,7 @@ Needed: **2.42** (feature switches; 2.40 for the reply handler and running scrip
 6. **Packages:** sandbox with its probe, AppArmor profile, `.deb` version, what the AppImage says.
 
 1 first; 2 and 3 after it; 4 after 3; 5 after 2 and 3; 6 beside them once the sandbox question is answered.
-On macOS, separately: try a click on a link to an unnamed site.
+On macOS, separately and first: `LinkPreconnect` off, demanded ([macos/FINDINGS.md](macos/FINDINGS.md)).
 
 ## Couldn't be tested here
 A graphics card (drawing was in software), x86_64, scaled displays, input methods, touch, sound, a real GNOME or KDE session, AppArmor, Fedora's own build, long use. App URLs on Linux weren't tried.
