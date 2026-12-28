@@ -1,10 +1,16 @@
-# Combine — Spec (rev 210)
+# Combine — Spec (rev 211)
 
 Updated 2026-12-27
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 210 (0.2.0):**
+
+- **Versions.** The workspace, the app and `app/web` are 0.2.0, and the release is the tag `v0.2.0`. It ships protocol 28; v0.1.0 ships 23.
+- **No compatibility with 0.1.0 on the wire.** 0.2.0 keeps the exact match, so the app and every daemon are upgraded together, and `combine` with `combined` on each host. `docs/install.md`, "Upgrading", has the steps (Wire protocol, Version).
+- **What 0.1.0 can't read afterwards:** a version 2 `layout.json`, and a `trust.json` that has a web page's record or a popup's approval for every space; and the app's `hosts/<host-id>.json` with `shown_tab` or `tab_focus`, for which the 0.1.0 app runs on defaults and never writes the file. Going back isn't supported.
 
 **Changes from rev 209 (#458, #520: a web page that keeps up with its files and saves, and agents that try pages and running apps):**
 

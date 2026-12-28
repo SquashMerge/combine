@@ -30,7 +30,7 @@ unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_
   APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 "$MEDIUM" sh tools/run-each.sh \
-  cargo build --locked --release --target "$target" -p combine@0.1.0 -p combined \
+  cargo build --locked --release --target "$target" -p combine@0.2.0 -p combined \
   -- npm ci --prefix app/web --ignore-scripts \
   -- npm run build --prefix app/web
 (
@@ -535,7 +535,7 @@ installed app, daemon, core, agents or credentials. Stop at the first failed che
 
 1. Follow D3 §1 from one checkout at the revision under test. Verify the bundle identifier,
    signature and executable, and require both `"$release/combine" --version` and
-   `"$release/combined" --version` to report the same protocol (27 on a build from this tree; 23 on
+   `"$release/combined" --version` to report the same protocol (28 on a build from this tree; 23 on
    v0.1.0; 22 only on the pre-release build these runs were first done on). The app must be from that same build
    with default features. Work in the dedicated shell outside herdr-core.
 2. Follow the first block of D3 §2 up to, but not including, `private_hc lane_hc server start`.
