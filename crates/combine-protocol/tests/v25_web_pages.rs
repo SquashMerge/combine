@@ -128,6 +128,7 @@ fn the_answers_and_the_notice_round_trip() {
             version: None,
             allowed: false,
             key: None,
+            problem: false,
         }),
     );
     daemon(
@@ -138,6 +139,7 @@ fn the_answers_and_the_notice_round_trip() {
             version: Some("v".to_owned()),
             allowed: true,
             key: Some("k".to_owned()),
+            problem: false,
         }),
     );
     let bare = r#"{"type":"page_changed","space":"/work","panel":"p","allowed":false}"#;

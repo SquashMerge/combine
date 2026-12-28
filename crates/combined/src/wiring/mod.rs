@@ -16,6 +16,7 @@ use crate::adapters::fs::file_store::{FsFileStore, FsHostDirectories};
 use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
 use crate::adapters::fs::host_trust::FsHostTrust;
+use crate::adapters::fs::page_data::FsPageData;
 use crate::adapters::fs::page_files::FsPageFiles;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::project_files::FsProjectFiles;
@@ -269,6 +270,7 @@ pub fn server_parts_with_panels(
         scratch: panels.scratch,
         project_files: Arc::new(project_files),
         page_files: Arc::new(FsPageFiles),
+        page_data: Arc::new(FsPageData::default()),
         loopback: Arc::new(HostLoopback),
         panel_timing: panels.timing,
         panel_calls: None,

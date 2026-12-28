@@ -14,10 +14,10 @@ use combined::model::{
 use combined::ports::{
     AgentInbox, AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck,
     FileMark, FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine,
-    LocalChanges, Loopback, Monotonic, NoCliSources, PageFiles, PluginHost, ProjectFiles,
-    RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog, SourceRunner,
-    StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend, ThreadStore,
-    TrackerStore, ViewCheck, WallClock,
+    LocalChanges, Loopback, Monotonic, NoCliSources, PageDataStore, PageFiles, PluginHost,
+    ProjectFiles, RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog,
+    SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend,
+    ThreadStore, TrackerStore, ViewCheck, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -366,6 +366,7 @@ fn traits_are_object_safe() {
     fn _plugin_host(_: &dyn PluginHost) {}
     fn _agent_inbox(_: &dyn AgentInbox) {}
     fn _pages(_: &dyn PageFiles) {}
+    fn _page_data(_: &dyn PageDataStore) {}
 }
 
 fn read_of(bytes: &[u8], read_only: bool) -> Result<Option<StoredFile>, StoreError> {

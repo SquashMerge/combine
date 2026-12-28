@@ -759,7 +759,7 @@ mod tests {
                 .flat_map(|o| match o {
                     Outgoing::Message(m) => vec![m],
                     Outgoing::Batch(batch) => batch.into_messages(),
-                    Outgoing::Stop => Vec::new(),
+                    Outgoing::Receipts | Outgoing::Stop => Vec::new(),
                 })
                 .collect()
         }
@@ -1309,7 +1309,7 @@ mod tests {
             .flat_map(|o| match o {
                 Outgoing::Message(m) => vec![m],
                 Outgoing::Batch(batch) => batch.into_messages(),
-                Outgoing::Stop => Vec::new(),
+                Outgoing::Receipts | Outgoing::Stop => Vec::new(),
             })
             .collect();
         assert_eq!(sent.len(), 4);

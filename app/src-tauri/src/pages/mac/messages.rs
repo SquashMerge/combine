@@ -15,7 +15,7 @@ use super::border::{answer, text};
 
 pub const HANDLER: &str = "combinePageConsole";
 /// The most UTF-16 units of a message. The script's own are far shorter.
-const MESSAGE_MAX: usize = 32 * 1024;
+pub const MESSAGE_MAX: usize = 32 * 1024;
 
 pub const CONSOLE_SCRIPT: &str = r#"(() => {
   const bridge = window.webkit.messageHandlers.combinePageConsole;
@@ -98,12 +98,17 @@ fn line(message: &str) -> Option<ConsoleLine> {
     Some(ConsoleLine::new(level, line.text, line.source, line.line))
 }
 
-/// A message's text, if it is one of the script's size. A page can send any value, and for some,
-/// such as `undefined`, WebKit gives null, though it declares that it never does.
-fn body(message: &WKScriptMessage) -> Option<String> {
+/// A message, if it is a text. A page can send any value, and for some, such as `undefined`, WebKit
+/// gives null, though it declares that it never does.
+pub fn body_text(message: &WKScriptMessage) -> Option<Retained<NSString>> {
     // SAFETY: a getter of a live message, which gives an object or null.
     let body: Option<Retained<AnyObject>> = unsafe { msg_send![message, body] };
-    let body = body?.downcast::<NSString>().ok()?;
+    body?.downcast::<NSString>().ok()
+}
+
+/// A message's text, if it is one of a script's size.
+pub fn body(message: &WKScriptMessage) -> Option<String> {
+    let body = body_text(message)?;
     (body.length() <= MESSAGE_MAX).then(|| text(&body, MESSAGE_MAX))
 }
 

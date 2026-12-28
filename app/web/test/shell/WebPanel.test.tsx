@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { PageSummary, PanelList, PanelSummary } from '../../src/model/panels';
 import type { PageEvent, PageProblem } from '../../src/model/webPage';
-import { WebPages } from '../../src/panels/webPages';
+import { AGENT_STAYS_MS, WebPages } from '../../src/panels/webPages';
 import { CARD_READ_MS, WebPage } from '../../src/shell/WebPage';
 import { WebTile } from '../../src/shell/WebTile';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
@@ -143,6 +143,40 @@ describe('the approval card', () => {
   });
 });
 
+describe('an agent that uses the page', () => {
+  it('is named beside the page while it does, and for a moment after', () => {
+    const view = render(page(panel()));
+    say({ type: 'loaded', version: 'v2' });
+    expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
+    say({ type: 'driven', agent: 'builder' });
+    expect(screen.getByText('builder is using this page')).toBeTruthy();
+    // The page keeps its place, so that no step misses what it aims at.
+    expect(view.container.querySelectorAll('.web-row')).toHaveLength(0);
+    say({ type: 'driven', agent: null });
+    expect(button('Stop')).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(AGENT_STAYS_MS); });
+    expect(screen.queryByText('builder is using this page')).toBeNull();
+    // Another run in that moment keeps its line.
+    say({ type: 'driven', agent: 'builder' });
+    say({ type: 'driven', agent: null });
+    say({ type: 'driven', agent: 'tester' });
+    act(() => { vi.advanceTimersByTime(AGENT_STAYS_MS * 2); });
+    expect(screen.getByText('tester is using this page')).toBeTruthy();
+  });
+
+  it('is stopped by the button, and goes with the page', () => {
+    render(page(panel()));
+    say({ type: 'loaded', version: 'v2' });
+    say({ type: 'driven', agent: 'builder' });
+    fireEvent.click(button('Stop'));
+    expect(port.of('stopDrive', 'board')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
+    say({ type: 'driven', agent: 'builder' });
+    pick('Stop the page');
+    expect(screen.queryByText('builder is using this page')).toBeNull();
+  });
+});
+
 describe('what stands in the page’s place', () => {
   const failed = (problem: PageProblem): PageEvent => ({ type: 'failed', problem });
   it.each<[string, PageEvent, string, string | null]>([
@@ -188,6 +222,29 @@ describe('what stands in the page’s place', () => {
     fireEvent.click(button('Reload'));
     expect(port.of('reload')).toHaveLength(1);
     expect(screen.queryByText('New version.')).toBeNull();
+  });
+
+  it('a newer version that loads by itself, or is taken back, leaves no note', () => {
+    render(page(panel()));
+    say({ type: 'loaded', version: 'v2' });
+    for (const event of [{ type: 'not_newer' }, { type: 'loading', version: 'v3' }] as const) {
+      say({ type: 'newer', version: 'v3' });
+      expect(screen.getByText('New version.')).toBeTruthy();
+      say(event);
+      expect(screen.queryByText('New version.')).toBeNull();
+    }
+    expect(port.of('reload')).toHaveLength(0);
+  });
+
+  it('a page whose files broke stays, and says why it does', () => {
+    const { rerender } = render(page(panel()));
+    say({ type: 'loaded', version: 'v2' });
+    expect(screen.queryByText(/files can't be used/)).toBeNull();
+    rerender(page(panel({ problem: 'page/index.html is missing' })));
+    expect(screen.getByText("The page's files can't be used, so it stays as it was: page/index.html is missing").closest('[role="status"]')).not.toBeNull();
+    expect(port.of('drop')).toHaveLength(0);
+    rerender(page(panel()));
+    expect(screen.queryByText(/files can't be used/)).toBeNull();
   });
 });
 

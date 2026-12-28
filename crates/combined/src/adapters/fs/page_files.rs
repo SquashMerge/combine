@@ -39,7 +39,7 @@ fn unreadable(error: &io::Error) -> PageProblem {
 }
 
 /// The folder of `panel`, when it and every folder down to it from the space's is a real one.
-fn panel_folder(space: &SpaceId, panel: &str) -> Option<(PathBuf, Metadata)> {
+pub(super) fn panel_folder(space: &SpaceId, panel: &str) -> Option<(PathBuf, Metadata)> {
     if !valid_panel_folder(panel) || !Path::new(&space.0).is_absolute() {
         return None;
     }
@@ -58,7 +58,7 @@ fn panel_folder(space: &SpaceId, panel: &str) -> Option<(PathBuf, Metadata)> {
 
 /// What tells a folder from every other this disk has held: its inode number, which can be used
 /// again, with the time it was made.
-fn identity(meta: &Metadata) -> Option<String> {
+pub(super) fn identity(meta: &Metadata) -> Option<String> {
     let made = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(format!(
         "{}-{}-{:09}",
@@ -69,7 +69,7 @@ fn identity(meta: &Metadata) -> Option<String> {
 }
 
 /// A handle on a folder, never through a link.
-fn open_folder(path: &Path) -> io::Result<File> {
+pub(super) fn open_folder(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

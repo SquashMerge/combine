@@ -1,11 +1,11 @@
 import type { WebPagePort } from '../../src/ipc/port';
-import type { OpenedPage, PageDecision, PageEvent, PagePlace, PageRef, WebPageEvent } from '../../src/model/webPage';
+import type { OpenedPage, PageDecision, PageEvent, PagePlace, PageRef, PageTheme, WebPageEvent } from '../../src/model/webPage';
 
 export type WebPageCall =
   | { call: 'open' | 'place'; panel: string; opened: number; place: PagePlace }
   | { call: 'show'; panel: string; opened: number; visible: boolean }
   | { call: 'reload' | 'drop' | 'focus'; panel: string; opened: number }
-  | { call: 'clear'; panel: string }
+  | { call: 'clear' | 'stopDrive'; panel: string }
   | { call: 'focusApp' }
   | { call: 'decide'; panel: string; opened: number; decision: PageDecision };
 
@@ -22,6 +22,8 @@ export class MemoryWebPagePort implements WebPagePort {
   async place({ panel, opened }: OpenedPage, place: PagePlace): Promise<void> { this.calls.push({ call: 'place', panel, opened, place }); }
   async show({ panel, opened }: OpenedPage, visible: boolean): Promise<void> { this.calls.push({ call: 'show', panel, opened, visible }); }
   async reload({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'reload', panel, opened }); }
+  readonly themes: PageTheme[] = [];
+  async theme(theme: PageTheme): Promise<void> { this.themes.push(theme); }
   async drop({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'drop', panel, opened }); }
   /** Why the next clear fails, as Tauri rejects: with a string. */
   clearFails: string | null = null;
@@ -31,6 +33,10 @@ export class MemoryWebPagePort implements WebPagePort {
   }
   async focus({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'focus', panel, opened }); }
   async focusApp(): Promise<void> { this.calls.push({ call: 'focusApp' }); }
+  /** How often it was told that the user is here. */
+  used = 0;
+  async appUsed(): Promise<void> { this.used += 1; }
+  async stopDrive({ panel }: PageRef): Promise<void> { this.calls.push({ call: 'stopDrive', panel }); }
   async decide({ panel, opened }: OpenedPage, decision: PageDecision): Promise<void> { this.calls.push({ call: 'decide', panel, opened, decision }); }
 
   async onEvent(listener: (event: WebPageEvent) => void): Promise<() => void> {

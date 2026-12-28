@@ -194,4 +194,8 @@ pub struct PageChanged {
     /// As in [`PageSummary`]. Another key than before is another page at the same panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The files as they are now aren't the version, so no other view of the page should start.
+    /// [`PageSummary`] says why. Absent when they are.
+    #[serde(default, skip_serializing_if = "crate::codec::is_false")]
+    pub problem: bool,
 }

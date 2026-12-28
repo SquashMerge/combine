@@ -13,6 +13,7 @@ use combine_app::pages::address::PageRef;
 use combine_app::pages::apps::{
     app_page, AppState, AppsQueue, AppsService, Blocked, WayNews, WayReports, Ways,
 };
+use combine_app::pages::drive::{Drives, TabWays, Times, COPIES_MAX};
 use combine_app::pages::engine::{Go, Place};
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::service::{PageEvent, PageState};
@@ -21,7 +22,7 @@ use objc2::rc::Retained;
 use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
 
-use super::app::{rules_dir, App, PATIENCE};
+use super::app::{hidden_apps, rules_dir, App, Copies, PATIENCE};
 use super::apps::{Dev, Sink, BIG};
 use super::support::app_urls::{check_out, free, Client, Ports};
 use super::support::{PanelDaemon, ScratchDir};
@@ -29,7 +30,7 @@ use super::window::{click, has_keyboard, kill, stand_in, types_nowhere};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000520";
 
-struct Forwards(Arc<ForwardService>);
+pub struct Forwards(Arc<ForwardService>);
 impl Ways for Forwards {
     fn open(&self, page: &PageRef, app: &AppUrl) -> u64 {
         let (host, space) = (page.host.clone(), page.space.clone());
@@ -37,6 +38,9 @@ impl Ways for Forwards {
     }
     fn close(&self, way: u64) {
         self.0.close(WayId(way));
+    }
+    fn left(&self, way: u64) {
+        self.0.left(WayId(way));
     }
 }
 
@@ -49,6 +53,9 @@ fn news(way: Way) -> WayNews {
         Way::NobodyAnswers => WayNews::NobodyAnswers,
         Way::Blocked(NoWay::Removed) => blocked(AppState::Removed),
         Way::Blocked(NoWay::NotApproved) => blocked(AppState::NotApproved),
+        Way::Blocked(NoWay::Taken { port, by }) => {
+            WayNews::Blocked(Blocked::Taken(AppState::PortTaken { port, by }))
+        }
         Way::Blocked(why) => blocked(AppState::Failed {
             text: format!("{why:?}"),
         }),
@@ -56,24 +63,38 @@ fn news(way: Way) -> WayNews {
 }
 
 /// The app with a host whose project names some app URLs, all of one program.
-struct Rig<'a> {
+pub struct Rig<'a> {
     app: &'a App,
-    pages: AppsService,
+    pub pages: AppsService,
     /// Keeps the connection and the forward.
-    _client: Client,
-    daemon: PanelDaemon,
+    pub client: Client,
+    /// The agents' hidden pages, whose ways are the same forward's.
+    pub drives: Drives,
+    pub copies: Copies,
+    pub daemon: PanelDaemon,
     events: Receiver<PageEvent>,
-    urls: Vec<AppUrl>,
-    ports: Ports,
+    pub urls: Vec<AppUrl>,
+    pub ports: Ports,
     /// The port of this Mac, and the program's.
-    port: u16,
-    program: u16,
+    pub port: u16,
+    pub program: u16,
     _scratch: ScratchDir,
+}
+
+impl Drop for Rig<'_> {
+    /// The hidden pages' services hold the drives, and the drives them: neither goes by itself.
+    fn drop(&mut self) {
+        self.drives.stop();
+    }
 }
 
 impl<'a> Rig<'a> {
     /// With a URL for each of `paths`, which the user allowed.
-    fn new(app: &'a App, dir: &Path, paths: &[&str]) -> Rig<'a> {
+    pub fn new(app: &'a App, dir: &Path, paths: &[&str]) -> Rig<'a> {
+        Rig::with(app, dir, paths, Times::default())
+    }
+
+    pub fn with(app: &'a App, dir: &Path, paths: &[&str], times: Times) -> Rig<'a> {
         let scratch = ScratchDir::new();
         let mut daemon = PanelDaemon::new(&scratch, "core", HOST);
         daemon.keep_trust();
@@ -87,8 +108,15 @@ impl<'a> Rig<'a> {
         check_out(&daemon, &urls, &ports);
         daemon.start();
         let queue = AppsQueue::default();
-        let reports: WayReports = queue.ways();
-        let said = move |WayId(way), what| reports.send(way, news(what));
+        let hidden: Vec<AppsQueue> = (0..COPIES_MAX).map(|_| AppsQueue::default()).collect();
+        let reports = std::iter::once(&queue).chain(&hidden).map(AppsQueue::ways);
+        let reports: Vec<WayReports> = reports.collect();
+        let said = move |WayId(way), what| {
+            let what = news(what);
+            for reports in &reports {
+                reports.send(way, what.clone());
+            }
+        };
         let client = Client::new(&scratch, &daemon, ports.clone(), Box::new(said));
         client.listed(urls.len(), false);
         for url in &urls {
@@ -103,18 +131,26 @@ impl<'a> Rig<'a> {
             app.mtm,
         );
         let (tx, events) = mpsc::channel();
+        let drives = Drives::default();
         let pages = AppsService::start(
             queue,
-            &dir.join("app-stores.json"),
-            Box::new(Forwards(Arc::clone(&client.ways))),
+            Some(&dir.join("app-stores.json")),
+            Box::new(TabWays {
+                ways: Forwards(Arc::clone(&client.ways)),
+                drives: drives.clone(),
+            }),
             Box::new(Sink(tx)),
             Box::new(engine),
         );
         pages.app_loaded();
+        let way = |_: &AppsQueue| -> Box<dyn Ways> { Box::new(Forwards(Arc::clone(&client.ways))) };
+        let copies = hidden_apps(app, dir, &drives, hidden, way, true, times);
         Rig {
             app,
             pages,
-            _client: client,
+            client,
+            drives,
+            copies,
             daemon,
             events,
             urls,
@@ -125,12 +161,12 @@ impl<'a> Rig<'a> {
         }
     }
 
-    fn page(&self, at: usize) -> PageRef {
+    pub fn page(&self, at: usize) -> PageRef {
         let space = self.daemon.space().0;
         app_page(self.daemon.host_id.clone(), space, &self.urls[at].url)
     }
 
-    fn open(&self, at: usize) {
+    pub fn open(&self, at: usize) {
         let place = Place {
             x: 20.0,
             y: 30.0,
@@ -160,7 +196,7 @@ impl<'a> Rig<'a> {
     }
 
     #[track_caller]
-    fn loaded(&self, at: usize) -> Retained<WKWebView> {
+    pub fn loaded(&self, at: usize) -> Retained<WKWebView> {
         self.until(at, "page", |state| {
             matches!(state, PageState::Loaded { .. })
         });
@@ -181,13 +217,13 @@ impl<'a> Rig<'a> {
         }
     }
 
-    fn listens(&self) -> bool {
+    pub fn listens(&self) -> bool {
         let there = |address: &&str| TcpStream::connect((*address, self.port)).is_ok();
         ["127.0.0.1", "::1"].iter().any(there)
     }
 
     #[track_caller]
-    fn closed(&self, why: &str) {
+    pub fn closed(&self, why: &str) {
         assert!(
             self.app.until(|| !self.listens()),
             "{why}: the port is open"

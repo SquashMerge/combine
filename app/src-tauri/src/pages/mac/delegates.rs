@@ -5,6 +5,8 @@
 //! WebKit asks some of these only through calls that aren't public (`_webView:…`). Where it
 //! doesn't make such a call, it refuses by itself.
 
+use std::cell::RefCell;
+
 use block2::DynBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
@@ -15,7 +17,7 @@ use objc2_foundation::{
     NSURLSessionAuthChallengeDisposition, NSURL,
 };
 use objc2_web_kit::{
-    WKDownload, WKMediaCaptureType, WKNavigationAction, WKNavigationActionPolicy,
+    WKDownload, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
     WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
     WKPermissionDecision, WKUIDelegate, WKWebView,
 };
@@ -24,7 +26,7 @@ use combine_protocol::AppAddress;
 
 use super::super::address::PageKey;
 use super::super::console::{cut, ConsoleLine};
-use super::super::engine::{AppEvent, EngineEvent, LoadError, ViewEvent, ViewId};
+use super::super::engine::{AppEvent, EngineEvent, Led, LoadError, ViewEvent, ViewId};
 use super::super::queue::LINK_MAX_BYTES;
 use super::super::service::EngineReports;
 use super::border::{answer, error_text, text};
@@ -55,6 +57,12 @@ fn link_or_refusal(action: &WKNavigationAction, what: &str) -> ViewEvent {
     } else {
         refused(format!("{what} {}", cut(to, SHOWN_MAX_BYTES)))
     }
+}
+
+fn address_of(web: &WKWebView) -> Option<String> {
+    // SAFETY: a getter of a live view.
+    let address = unsafe { web.URL() }.and_then(|url| url.absoluteString());
+    address.map(|address| text(&address, LINK_MAX_BYTES))
 }
 
 /// Whether a program sends this to be kept as a file, whatever is in it.
@@ -104,6 +112,24 @@ pub struct NavigationIvars {
     view: ViewId,
     home: Home,
     reports: EngineReports,
+    /// Where an agent's step leads, until it is told how that ended.
+    lead: RefCell<Option<Lead>>,
+}
+
+/// One [`super::super::engine::AppEngine::lead`].
+struct Lead {
+    step: u64,
+    address: String,
+    load: Retained<WKNavigation>,
+    /// Its document came. The next that is whole is where it led, though a page may have sent it
+    /// on by a script.
+    came: bool,
+}
+
+impl Lead {
+    fn is(&self, load: Unread) -> bool {
+        std::ptr::addr_eq(Retained::as_ptr(&self.load), load)
+    }
 }
 
 define_class!(
@@ -173,23 +199,40 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn finished(&self, web: Option<&WKWebView>, _: Unread) {
             self.say(ViewEvent::Loaded);
-            self.answer((), || self.at(web, false));
+            self.answer((), || self.at(web, false, self.led(true, |lead| lead.came)));
         }
 
         #[unsafe(method(webView:didCommitNavigation:))]
-        fn committed(&self, web: Option<&WKWebView>, _: Unread) {
-            self.answer((), || self.at(web, true));
+        fn committed(&self, web: Option<&WKWebView>, load: Unread) {
+            self.answer((), || {
+                if let Some(lead) = &mut *self.ivars().lead.borrow_mut() {
+                    lead.came |= lead.is(load);
+                }
+                self.at(web, true, None);
+            });
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-        fn failed_early(&self, _: Unread, _: Unread, error: *mut NSError) {
+        fn failed_early(&self, web: Option<&WKWebView>, load: Unread, error: *mut NSError) {
             self.failed(error);
-            self.answer((), || self.not_loaded(error));
+            self.answer((), || {
+                self.not_loaded(error);
+                // What was refused, was a file, or gave way to where the page itself went.
+                let led = self.led(false, |lead| lead.is(load));
+                if led.is_some() && is_no_failure(error) {
+                    self.at(web, false, led);
+                }
+            });
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn failed_late(&self, _: Unread, _: Unread, error: *mut NSError) {
             self.failed(error);
+            self.answer((), || {
+                if !is_no_failure(error) {
+                    self.say_app(AppEvent::CutOff(error_text(error)));
+                }
+            });
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
@@ -229,8 +272,15 @@ define_class!(
     impl Navigation {
         /// A script changed the address without a load.
         #[unsafe(method(_webView:navigation:didSameDocumentNavigation:))]
-        fn moved(&self, web: Option<&WKWebView>, _: Unread, _: isize) {
-            self.answer((), || self.at(web, false));
+        fn moved(&self, web: Option<&WKWebView>, load: Unread, _: isize) {
+            self.answer((), || {
+                let address = web.and_then(address_of);
+                // Another part of the document that is there: nothing is loaded for it.
+                let led = self.led(true, |lead| {
+                    lead.is(load) || address.as_ref() == Some(&lead.address)
+                });
+                self.at(web, false, led);
+            });
         }
 
         #[unsafe(method(_webViewWebProcessDidBecomeUnresponsive:))]
@@ -281,9 +331,39 @@ impl Navigation {
             view,
             home,
             reports,
+            lead: RefCell::default(),
         });
         // SAFETY: `init` of NSObject.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// `load` leads to `address` for an agent's step. Nothing of it was told yet: that comes in a
+    /// later turn of the main thread.
+    pub fn lead(
+        &self,
+        web: &WKWebView,
+        step: u64,
+        address: String,
+        load: Option<Retained<WKNavigation>>,
+    ) {
+        let lead = load.map(|load| Lead {
+            step,
+            address,
+            load,
+            came: false,
+        });
+        let nowhere = lead.is_none();
+        self.ivars().lead.replace(lead);
+        if nowhere {
+            self.at(Some(web), false, Some(Led { step, there: false }));
+        }
+    }
+
+    /// How the agent's step ended, if this is its end.
+    fn led(&self, there: bool, ends: impl FnOnce(&Lead) -> bool) -> Option<Led> {
+        let lead = self.ivars().lead.borrow_mut().take_if(|lead| ends(lead))?;
+        let step = lead.step;
+        Some(Led { step, there })
     }
 
     fn say(&self, event: ViewEvent) {
@@ -296,6 +376,7 @@ impl Navigation {
             view,
             home,
             reports,
+            ..
         } = self.ivars();
         if matches!(home, Home::App(_)) {
             reports.send(EngineEvent::App(*view, event));
@@ -303,19 +384,19 @@ impl Navigation {
     }
 
     /// Tells where an app's page is.
-    fn at(&self, web: Option<&WKWebView>, new: bool) {
+    fn at(&self, web: Option<&WKWebView>, new: bool, led: Option<Led>) {
         let Some(web) = web else {
             return;
         };
         // SAFETY: getters of a live view.
-        let (url, back, forward) = unsafe { (web.URL(), web.canGoBack(), web.canGoForward()) };
-        let address = url.and_then(|url| url.absoluteString());
-        if let Some(address) = address {
+        let (back, forward) = unsafe { (web.canGoBack(), web.canGoForward()) };
+        if let Some(address) = address_of(web) {
             self.say_app(AppEvent::At {
-                address: text(&address, LINK_MAX_BYTES),
+                address,
                 back,
                 forward,
                 new,
+                led,
             });
         }
     }

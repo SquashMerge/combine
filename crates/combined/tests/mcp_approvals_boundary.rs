@@ -178,7 +178,7 @@ fn exercise_registry(
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 22, "live registry: {names:?}");
+    assert_eq!(tools.len(), 25, "live registry: {names:?}");
     approvals.unchanged("tools/list");
     wire.wait_kinds_loaded();
     approvals.unchanged("list_kinds poll");
@@ -342,6 +342,19 @@ fn exercise_registry(
     assert_eq!(answered.code(), "unknown_request");
     approvals.unchanged("respond");
     covered.insert("respond");
+    // `p` is no web page. Asking for one approves nothing either way.
+    for (name, arguments) in [
+        ("page_check", json!({"panel": "p"})),
+        ("page_read", json!({"panel": "p", "target": "shown"})),
+        (
+            "page_act",
+            json!({"panel": "p", "target": "shown", "steps": [{"do": "key", "key": "Enter"}]}),
+        ),
+    ] {
+        assert_eq!(wire.tool(name, arguments).code(), "invalid_arguments");
+        approvals.unchanged(name);
+        covered.insert(name);
+    }
 
     assert_eq!(covered, names);
     assert_no_approval_routes(wire, approvals);

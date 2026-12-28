@@ -27,7 +27,7 @@ use serde_json::json;
 use super::app::{host, rules_dir, App};
 
 /// A way that is always there: the program runs on this Mac.
-struct Here(WayReports, AtomicU64);
+pub struct Here(pub WayReports, pub AtomicU64);
 impl Ways for Here {
     fn open(&self, _: &PageRef, _: &AppUrl) -> u64 {
         let way = self.1.fetch_add(1, Ordering::SeqCst);
@@ -35,6 +35,7 @@ impl Ways for Here {
         way
     }
     fn close(&self, _: u64) {}
+    fn left(&self, _: u64) {}
 }
 
 pub struct Sink(pub Sender<PageEvent>);
@@ -106,6 +107,16 @@ fn serve(mut stream: TcpStream, text: &Mutex<String>, hot: &Mutex<Vec<TcpStream>
                 return;
             }
             continue;
+        }
+        if path == "/half" {
+            // More is promised than comes.
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 999999\r\n\r\n";
+            let _ = stream.write_all((head.to_owned() + PAGE).as_bytes());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // To drop it isn't enough: `open` has it as well.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
         }
         let (status, more, body) = match path.as_str() {
             // A sign-in: the cookie comes with a redirect, and no script sees it.
@@ -198,18 +209,18 @@ impl Dev {
     }
 }
 
-struct Rig<'a> {
-    app: &'a App,
+pub struct Rig<'a> {
+    pub app: &'a App,
     service: AppsService,
     events: Receiver<PageEvent>,
 }
 
-fn url(port: u16) -> AppUrl {
+pub fn url(port: u16) -> AppUrl {
     AppUrl::parse("dev", &format!("http://localhost:{port}/"), &[]).unwrap()
 }
 
 impl<'a> Rig<'a> {
-    fn new(app: &'a App, dir: &Path) -> Rig<'a> {
+    pub fn new(app: &'a App, dir: &Path) -> Rig<'a> {
         let queue = AppsQueue::default();
         let (tx, events) = mpsc::channel();
         let engine = MacEngine::new(
@@ -222,7 +233,7 @@ impl<'a> Rig<'a> {
         let ways = Here(queue.ways(), AtomicU64::new(1));
         let service = AppsService::start(
             queue,
-            &dir.join("app-stores.json"),
+            Some(&dir.join("app-stores.json")),
             Box::new(ways),
             Box::new(Sink(tx)),
             Box::new(engine),
@@ -235,11 +246,11 @@ impl<'a> Rig<'a> {
         }
     }
 
-    fn page(&self, port: u16) -> PageRef {
+    pub fn page(&self, port: u16) -> PageRef {
         app_page(host(), "/space".to_owned(), &url(port).url)
     }
 
-    fn open(&self, port: u16) {
+    pub fn open(&self, port: u16) {
         let place = Place {
             x: 20.0,
             y: 30.0,
@@ -268,7 +279,7 @@ impl<'a> Rig<'a> {
     }
 
     #[track_caller]
-    fn loaded(&self) -> Retained<WKWebView> {
+    pub fn loaded(&self) -> Retained<WKWebView> {
         self.until("page", |state| matches!(state, PageState::Loaded { .. }));
         self.app.views().pop().expect("a view")
     }
@@ -324,6 +335,8 @@ pub fn a_running_app_with_hot_reload(app: &App, dir: &Path) {
     assert_eq!(app.js(&view, "return location.origin"), json!(origin));
     let names = "return Object.getOwnPropertyNames(window).filter((n) => /tauri|^ipc$/i.test(n))";
     assert_eq!(app.js(&view, names), json!([]));
+    let own = "return [typeof window.combine, typeof window.webkit?.messageHandlers?.combinePage]";
+    assert_eq!(app.js(&view, own), json!(["undefined", "undefined"]));
     // Nothing that would show something of the system over the page, also at a secure address; and
     // what an app may well use, though a web page of Combine's has none.
     let offers = "return [isSecureContext, 'share' in navigator, 'wakeLock' in navigator, \

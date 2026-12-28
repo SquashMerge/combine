@@ -35,7 +35,7 @@ import type { JsonObject } from '../model/records';
 import type { PopupBox, PopupBoxes, StoredPopup } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
-import type { OpenedPage, PageDecision, PagePlace, PageRef, WebPageEvent } from '../model/webPage';
+import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, WebPageEvent } from '../model/webPage';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, ItemAction, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
@@ -89,6 +89,8 @@ export interface WebPagePort {
   show(page: OpenedPage, visible: boolean): Promise<void>;
   /** Starts the page again, at its newest version. */
   reload(page: OpenedPage): Promise<void>;
+  /** How Combine looks from now on, for the script of every panel's page. */
+  theme(theme: PageTheme): Promise<void>;
   /** Ends the page. What it stored stays. */
   drop(page: OpenedPage): Promise<void>;
   /** Deletes what the page stored in this app, whether it is open or not. Rejects with the reason, as a
@@ -98,6 +100,10 @@ export interface WebPagePort {
   focus(page: OpenedPage): Promise<void>;
   /** Gives Combine's own page the keyboard back, for something the user asked for there. */
   focusApp(): Promise<void>;
+  /** The user clicked or typed in this window. Agents try their pages in the app used last. */
+  appUsed(): Promise<void>;
+  /** Ends what an agent does in the page, and keeps it away for a while. */
+  stopDrive(page: PageRef): Promise<void>;
   /** Sends the host what the user decided. A `decided` event answers it. */
   decide(page: OpenedPage, decision: PageDecision): Promise<void>;
   /** `onInvalid` gets the parse error of a payload the model refused. */

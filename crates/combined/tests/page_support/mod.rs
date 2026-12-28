@@ -2,7 +2,7 @@
 //! Test support for web pages in the daemon: a server on real project folders and a real
 //! trust.json, an agent that makes pages, and an app that watches, reads and approves them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -11,13 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    AllowPageChanges, ApprovePage, ClientMessage, DaemonMessage, ErrorCode, McpCaller,
-    PageAskReason, PageChanged, PageFiles, PageSummary, PageVersion, Panels, ReadPageFile,
-    RequestId, RevokePage, TermId, WatchLayout, WatchTerminals,
+    AllowPageChanges, AppUsed, ApprovePage, ClientMessage, DaemonMessage, DrivePage, ErrorCode,
+    LoadPageData, McpCaller, PageAskReason, PageChanged, PageDataPart, PageDriven, PageFiles,
+    PageOutcome, PagePart, PageRefusal, PageReport, PageSummary, PageVersion, Panels, ReadPageFile,
+    RequestId, RevokePage, SavePageData, TermId, WatchLayout, WatchTerminals, PAGE_PART_MAX,
+    PAGE_SAVE_PART,
 };
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::{parse_trust_file, PageGrant, PageRecord, SpaceId, TrustFile};
+use combined::ports::PageDataStore;
 use combined::testing::{PanelServer, PanelServerConfig, ShortTempDir, WireClient, ANSWER_WAIT};
 use serde_json::{json, Value};
 
@@ -74,6 +77,11 @@ pub struct PageRig {
 
 impl PageRig {
     pub fn new() -> PageRig {
+        PageRig::keeping(None)
+    }
+
+    /// With what pages save kept by `page_data`, in place of the daemon's own store.
+    pub fn keeping(page_data: Option<Arc<dyn PageDataStore>>) -> PageRig {
         let scratch = ShortTempDir::new();
         let cfg = scratch.path().join("cfg");
         fs::create_dir(&cfg).unwrap();
@@ -81,6 +89,7 @@ impl PageRig {
         let server = PanelServer::start(PanelServerConfig {
             served: Some(Arc::new(FsFileStore::new())),
             host_trust: Some(trust.clone()),
+            page_data,
             options: wire_options(),
             ..PanelServerConfig::default()
         });
@@ -192,6 +201,10 @@ pub struct App {
     next: u64,
     panels: Option<Panels>,
     changed: Vec<PageChanged>,
+    /// What the daemon said of the agents' use of pages.
+    drives: VecDeque<DaemonMessage>,
+    /// The parts of answers that arrived there: of which run, and how long.
+    pub arrived: Vec<(u64, u32)>,
     replies: BTreeMap<u64, Vec<DaemonMessage>>,
 }
 
@@ -204,6 +217,8 @@ impl App {
             next: 0,
             panels: None,
             changed: Vec::new(),
+            drives: VecDeque::new(),
+            arrived: Vec::new(),
             replies: BTreeMap::new(),
         };
         let request = app.request();
@@ -251,6 +266,16 @@ impl App {
                 self.changed.push(changed.clone());
                 return;
             }
+            DaemonMessage::DrivePage(_)
+            | DaemonMessage::StopPageDrive(_)
+            | DaemonMessage::PageAgentGone(_) => {
+                self.drives.push_back(message);
+                return;
+            }
+            DaemonMessage::PagePartArrived(part) => {
+                self.arrived.push((part.run, part.bytes));
+                return;
+            }
             DaemonMessage::Layout(layout) => of(layout.request),
             DaemonMessage::Error(error) => of(error.request),
             DaemonMessage::PageFiles(reply) => of(Some(reply.request)),
@@ -258,6 +283,10 @@ impl App {
             DaemonMessage::PageData(reply) => of(Some(reply.request)),
             DaemonMessage::PageApproved(reply) => of(Some(reply.request)),
             DaemonMessage::PageRevoked(reply) => of(Some(reply.request)),
+            DaemonMessage::PageDataSaved(reply) => of(Some(reply.request)),
+            DaemonMessage::AppUrlsSaved(reply) => of(Some(reply.request)),
+            DaemonMessage::AppUrlApproved(reply) => of(Some(reply.request)),
+            DaemonMessage::PageDataArrived(reply) => of(Some(reply.request)),
             _ => None,
         };
         if let Some(request) = request {
@@ -281,6 +310,70 @@ impl App {
         let request = self.request();
         self.client.send(&message(request));
         self.reply(request)
+    }
+
+    pub fn send(&mut self, message: &ClientMessage) {
+        self.client.send(message);
+    }
+
+    /// The next thing the daemon says of the agents' use of pages.
+    pub fn drive(&mut self) -> DaemonMessage {
+        loop {
+            if let Some(drive) = self.drives.pop_front() {
+                return drive;
+            }
+            self.take();
+        }
+    }
+
+    /// The next run an agent asks this app for.
+    pub fn asked(&mut self) -> DrivePage {
+        match self.drive() {
+            DaemonMessage::DrivePage(ask) => ask,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Whether the daemon has asked nothing of this app by now.
+    pub fn asked_nothing(&mut self) -> bool {
+        let space = self.space.clone();
+        self.ask(|request| ClientMessage::WatchLayout(WatchLayout { request, space }));
+        self.drives.is_empty()
+    }
+
+    /// Answers a run, with this picture.
+    pub fn answer(&mut self, run: u64, mut report: PageReport, jpeg: &[u8]) {
+        let parts = [&report.take_words(), jpeg].concat();
+        for part in parts.chunks(PAGE_PART_MAX) {
+            let bytes = part.to_vec();
+            self.send(&ClientMessage::PagePart(PagePart { run, bytes }));
+            // As the app does: the next one once this one has arrived.
+            self.arrives();
+        }
+        let report = Box::new(report);
+        let outcome = PageOutcome::Done { report };
+        self.send(&ClientMessage::PageDriven(PageDriven { run, outcome }));
+    }
+
+    /// Waits for the daemon's word that one more part arrived.
+    pub fn arrives(&mut self) -> (u64, u32) {
+        let before = self.arrived.len();
+        while self.arrived.len() == before {
+            self.take();
+        }
+        self.arrived[before]
+    }
+
+    pub fn refuse(&mut self, run: u64, why: PageRefusal) {
+        let outcome = PageOutcome::Refused { why };
+        self.send(&ClientMessage::PageDriven(PageDriven { run, outcome }));
+    }
+
+    /// The user clicks or types in this app.
+    pub fn used(&mut self) {
+        self.send(&ClientMessage::AppUsed(AppUsed {}));
+        // Taken before anything that comes later on another connection.
+        self.asked_nothing();
     }
 
     fn known(&self) -> Option<PageSummary> {
@@ -411,6 +504,81 @@ impl App {
         }))
     }
 
+    /// Says that a text of `size` bytes comes.
+    pub fn announce(&mut self, key: &str, size: u64) -> RequestId {
+        let request = self.request();
+        self.client.send(&ClientMessage::SavePageData(SavePageData {
+            request,
+            space: self.space.clone(),
+            panel: PAGE.to_owned(),
+            key: key.to_owned(),
+            size,
+        }));
+        request
+    }
+
+    pub fn send_save(&mut self, key: &str, json: &[u8]) -> RequestId {
+        let request = self.announce(key, json.len() as u64);
+        let mut left = json;
+        while !left.is_empty() {
+            let (part, rest) = left.split_at(left.len().min(PAGE_SAVE_PART));
+            left = rest;
+            self.send_part(request, part);
+            if left.is_empty() {
+                break;
+            }
+            // As the app does: the next one once this one has arrived.
+            match self.reply(request) {
+                DaemonMessage::PageDataArrived(arrived) => {
+                    assert_eq!(arrived.bytes as usize, part.len());
+                }
+                refused => {
+                    self.replies.entry(request.0).or_default().push(refused);
+                    break;
+                }
+            }
+        }
+        request
+    }
+
+    pub fn send_part(&mut self, request: RequestId, bytes: &[u8]) {
+        let bytes = bytes.to_vec();
+        self.client.send(&ClientMessage::PageDataPart(PageDataPart {
+            request,
+            bytes,
+        }));
+    }
+
+    pub fn send_load(&mut self, key: &str) -> RequestId {
+        let request = self.request();
+        self.client.send(&load_data(request, &self.space, key));
+        request
+    }
+
+    /// Saves as the page with this key.
+    pub fn save(&mut self, key: &str, json: &[u8]) -> Result<(), ErrorCode> {
+        let request = self.send_save(key, json);
+        self.done(request)
+    }
+
+    /// What the page with this key saved; empty for nothing.
+    pub fn load(&mut self, key: &str) -> Result<Vec<u8>, ErrorCode> {
+        let request = self.send_load(key);
+        self.loaded(request)
+    }
+
+    /// How the load sent as `request` ended.
+    pub fn loaded(&mut self, request: RequestId) -> Result<Vec<u8>, ErrorCode> {
+        match self.reply(request) {
+            DaemonMessage::PageData(part) => {
+                assert_eq!((part.offset, part.size), (0, part.bytes.len() as u64));
+                Ok(part.bytes)
+            }
+            DaemonMessage::Error(error) => Err(error.code),
+            other => panic!("{other:?}"),
+        }
+    }
+
     pub fn revoke(&mut self) -> Result<(), ErrorCode> {
         let request = self.send_revoke();
         self.done(request)
@@ -419,10 +587,21 @@ impl App {
 
 fn done(reply: DaemonMessage) -> Result<(), ErrorCode> {
     match reply {
-        DaemonMessage::PageApproved(_) | DaemonMessage::PageRevoked(_) => Ok(()),
+        DaemonMessage::PageApproved(_)
+        | DaemonMessage::PageRevoked(_)
+        | DaemonMessage::PageDataSaved(_) => Ok(()),
         DaemonMessage::Error(error) => Err(error.code),
         other => panic!("{other:?}"),
     }
+}
+
+pub fn load_data(request: RequestId, space: &str, key: &str) -> ClientMessage {
+    ClientMessage::LoadPageData(LoadPageData {
+        request,
+        space: space.to_owned(),
+        panel: PAGE.to_owned(),
+        key: key.to_owned(),
+    })
 }
 
 pub fn read_file(request: RequestId, space: &str, version: &str, path: &str) -> ClientMessage {

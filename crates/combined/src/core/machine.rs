@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use combine_protocol::{
     Attach, AttachRequestOptions, Attached, AttachmentId, AutomaticReply, BackendGeneration,
     ChooseWorktree, ClientMessage, CloseReason, CountWorktree, Cursor, DaemonMessage, Display,
-    Epoch, ErrorCode, ErrorMessage, Gap, ListWorktrees, Ownership, OwnershipGeneration,
-    PluginManagementResult, PluginOutcome, PluginRefusalCode, RequestId, Resumed,
-    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, TermId,
+    Epoch, ErrorCode, ErrorMessage, Gap, ListWorktrees, LoadPageData, Ownership,
+    OwnershipGeneration, PluginManagementResult, PluginOutcome, PluginRefusalCode, RequestId,
+    Resumed, SavePageData, SpaceManagementOutcome, SpaceManagementRefusalCode,
+    SpaceManagementResult, TermId,
 };
 
 use super::config::{validate, ConfigError, CoreConfig};
@@ -751,6 +752,23 @@ impl Core {
                 Some(ask.request),
                 None,
             ),
+            ClientMessage::PageDriven(_)
+            | ClientMessage::PagePart(_)
+            | ClientMessage::AppUsed(_) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                None,
+                None,
+            ),
+            ClientMessage::LoadPageData(LoadPageData { request, .. })
+            | ClientMessage::SavePageData(SavePageData { request, .. }) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_WEB_PAGE,
+                Some(request),
+                None,
+            ),
             ClientMessage::SaveAppUrls(ask) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -798,6 +816,7 @@ impl Core {
             | ClientMessage::StopForward(_)
             | ClientMessage::OpenStream(_)
             | ClientMessage::StreamData(_)
+            | ClientMessage::PageDataPart(_)
             | ClientMessage::StreamRoom(_)
             | ClientMessage::StreamsArrived(_)
             | ClientMessage::StreamEnd(_)

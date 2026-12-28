@@ -1,7 +1,7 @@
 //! The daemon's MCP server: JSON-RPC over the MCP channel, the four built-in skills (static
 //! text in the binary, served through `skills/*` and `resources/*` in the modern era), the
 //! events extension (`events/list`, `events/poll` and `events/stream` in the modern era), and the
-//! twenty-two tools: the six that make and show panels (Mermaid, Markdown, records and plugin
+//! twenty-five tools: the six that make and show panels (Mermaid, Markdown, records and plugin
 //! panels), the four that emit, list and subscribe to space events, run_loader, which runs a
 //! loader once in the isolate, list_sources, which lists the CLI sources a loader may call,
 //! refresh_panel, which runs a plugin panel's loader now, and list_kinds and get_kind, which
@@ -22,6 +22,7 @@ mod era;
 mod events;
 mod jsonrpc;
 mod note_diagrams;
+mod pages;
 mod resources;
 mod skills;
 mod stamp;
@@ -53,6 +54,7 @@ pub use era::{MODERN_VERSIONS, PROTOCOL_VERSION_MAX_BYTES};
 pub use events::{
     event_stream_audit, id_in_flight_reply, list_changed_notification, stream_notification,
 };
+pub use pages::PAGE_WAIT;
 
 /// The most bytes of one JSON-RPC message: the frame cap.
 pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
@@ -60,7 +62,7 @@ pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
 pub const MCP_MAX_DEPTH: usize = 64;
 /// The most id text a reply echoes.
 pub const MCP_ID_MAX_BYTES: usize = 1_024;
-pub const TOOL_NAMES: [&str; 22] = [
+pub const TOOL_NAMES: [&str; 25] = [
     "create_panel",
     "update_panel",
     "show_diagram",
@@ -83,6 +85,9 @@ pub const TOOL_NAMES: [&str; 22] = [
     "tracker_remove",
     "tracker_list",
     "show_file",
+    "page_check",
+    "page_read",
+    "page_act",
 ];
 /// The legacy MCP protocol versions `initialize` answers to, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

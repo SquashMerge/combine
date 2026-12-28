@@ -338,7 +338,7 @@ impl Server {
     }
 
     /// Whether a forward to `app` may stand, by the settings and approvals as last read.
-    fn standing(&self, space: &SpaceId, app: &AppUrl) -> Result<(), ForwardEndReason> {
+    pub(super) fn standing(&self, space: &SpaceId, app: &AppUrl) -> Result<(), ForwardEndReason> {
         // The settings of a space that is gone are still followed.
         let listed = Some(space).filter(|space| self.terminals.space_listed(space));
         let settings = listed
@@ -347,7 +347,7 @@ impl Server {
         app_url_standing(space, app, settings, &self.app_url_trust())
     }
 
-    fn app_url_trust(&self) -> Arc<TrustFile> {
+    pub(super) fn app_url_trust(&self) -> Arc<TrustFile> {
         match &self.applied_host_trust {
             Some(snapshot) => Arc::clone(&snapshot.file),
             None => Arc::new(TrustFile::empty()),
@@ -746,6 +746,7 @@ impl Server {
         } else {
             self.end_unlisted_forwards();
         }
+        self.page_drives_follow_apps();
         for state in self.conns.values_mut() {
             for (space, list) in &mut state.app_urls.lists {
                 // With the space back its forwards may be asked for again, which the list tells.

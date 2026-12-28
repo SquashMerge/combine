@@ -103,6 +103,17 @@ describe('resolveLook own look', () => {
     expect(look(settings, null, false).theme.light).toBe(true);
   });
 
+  it('knows its look in the other appearance, and has a preset for one theme that is both', () => {
+    const pair = { theme: { light: 'paper', dark: 'ink' } };
+    expect(look(pair, null, false).otherTheme.name).toBe('ink');
+    expect(look(pair, null, true).otherTheme.name).toBe('paper');
+    for (const [theme, other] of [['ink', 'paper'], ['paper', 'graphite']] as const) {
+      const one = look({ theme });
+      expect([one.theme.name, one.otherTheme.name]).toEqual([theme, other]);
+      expect(one.otherTheme.light).toBe(!one.theme.light);
+    }
+  });
+
   it('maps the terminal options: line height at least 1, letter spacing from the cell width', () => {
     const result = look({ terminal_line_height: 0.9, terminal_cell_width: 1.1, font_size: 20, minimum_contrast: 4.5 });
     expect(result.terminal.lineHeight).toBe(1);

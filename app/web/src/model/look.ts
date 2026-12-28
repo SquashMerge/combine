@@ -67,6 +67,8 @@ export interface FontChoice {
 export interface Look {
   source: 'own' | 'herdr';
   theme: ResolvedTheme;
+  /** The theme it would have when it is dark instead of light, or the other way round. */
+  otherTheme: ResolvedTheme;
   terminal: TerminalLook;
   uiFontFamily: string;
   terminalFont: FontChoice;
@@ -269,12 +271,16 @@ export function resolveLook(inputs: LookInputs): Look {
     (inputs.settings.follow_herdr ?? SETTINGS_DEFAULTS.follow_herdr) && inputs.herdr?.status === 'present';
   const values = (following && inputs.herdr !== null ? herdrValues(inputs, inputs.herdr) : null) ?? ownValues(inputs);
   const theme = resolveTheme(values.choice, values.themes, values.light, values.overrides);
+  const other = resolveTheme(values.choice, values.themes, !theme.light, values.overrides);
+  // One theme for both appearances has no other: a preset stands for it.
+  const otherTheme = other.light !== theme.light ? other : resolveTheme(theme.light ? 'graphite' : 'paper', {}, !theme.light);
   const terminalFont = pickFont(values.font, BUNDLED_FONT.mono, FONT_FAMILY.mono, inputs.isFontAvailable);
   const uiFont = pickFont(values.uiFont, BUNDLED_FONT.ui, FONT_FAMILY.ui, inputs.isFontAvailable);
   const used = terminalFont.choice.used;
   return {
     source: values.source,
     theme,
+    otherTheme,
     terminal: {
       fontFamily: terminalFont.family,
       fontSize: values.size,

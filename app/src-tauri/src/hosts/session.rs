@@ -192,6 +192,10 @@ fn writer_loop(
                 .messages()
                 .iter()
                 .all(|message| write_message(&mut *writer, message).is_ok()),
+            Outgoing::Receipts => registration
+                .take_receipts()
+                .iter()
+                .all(|message| write_message(&mut *writer, message).is_ok()),
             Outgoing::Stop => return,
         };
         if !written || writer.flush().is_err() {
@@ -599,6 +603,16 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PageChanged(change) => {
                             page_traffic(PageTraffic::Changed(change));
                         }
+                        DaemonMessage::DrivePage(ask) => page_traffic(PageTraffic::Drive(ask)),
+                        DaemonMessage::StopPageDrive(stop) => {
+                            page_traffic(PageTraffic::StopDrive(stop.run));
+                        }
+                        DaemonMessage::PageAgentGone(gone) => {
+                            page_traffic(PageTraffic::AgentGone(gone.agent));
+                        }
+                        DaemonMessage::PagePartArrived(arrived) => {
+                            page_traffic(PageTraffic::PartArrived(arrived.run));
+                        }
                         DaemonMessage::PageFiles(files) => {
                             page_traffic(PageTraffic::Files(files));
                         }
@@ -613,6 +627,12 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::PageRevoked(revoked) => {
                             page_traffic(PageTraffic::Decided(revoked.request));
+                        }
+                        DaemonMessage::PageDataSaved(saved) => {
+                            page_traffic(PageTraffic::Decided(saved.request));
+                        }
+                        DaemonMessage::PageDataArrived(arrived) => {
+                            page_traffic(PageTraffic::Arrived(arrived.request));
                         }
                         DaemonMessage::TerminalEnded(ended) => {
                             events
@@ -3401,6 +3421,7 @@ mod tests {
             version: Some("v".to_string()),
             allowed: true,
             key: Some("k".to_string()),
+            problem: false,
         };
         write_daemon(&mut rig, DaemonMessage::Terminals(list()));
         write_daemon(&mut rig, DaemonMessage::Terminals(list()));
@@ -3446,6 +3467,11 @@ mod tests {
             key: "k".to_string(),
         };
         write_daemon(&mut rig, DaemonMessage::PageProblem(problem.clone()));
+        let bytes = 1;
+        let arrived = combine_protocol::PageDataArrived { request, bytes };
+        write_daemon(&mut rig, DaemonMessage::PageDataArrived(arrived));
+        let arrived = combine_protocol::PagePartArrived { run: 7, bytes };
+        write_daemon(&mut rig, DaemonMessage::PagePartArrived(arrived));
         write_daemon(
             &mut rig,
             error_for(request, ErrorCode::VersionChanged, "it\nchanged"),
@@ -3453,6 +3479,8 @@ mod tests {
         assert_eq!(recv(&rx), (session, PageTraffic::Files(files)));
         assert_eq!(recv(&rx), (session, PageTraffic::Data(data)));
         assert_eq!(recv(&rx), (session, PageTraffic::Problem(problem)));
+        assert_eq!(recv(&rx), (session, PageTraffic::Arrived(request)));
+        assert_eq!(recv(&rx), (session, PageTraffic::PartArrived(7)));
         let error = PageTraffic::Error {
             request,
             code: ErrorCode::VersionChanged,
@@ -3481,6 +3509,7 @@ mod tests {
             version: Some("v".to_string()),
             allowed: false,
             key: None,
+            problem: false,
         };
         write_daemon(&mut rig, DaemonMessage::PageChanged(revoked));
         end_session(rig);
@@ -3904,6 +3933,106 @@ mod tests {
             LayoutEvent::TerminalAction(host_id(HOST_A), TerminalActionReply::PromptSent(sent))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    /// A connection that takes nothing until it is let.
+    struct Held {
+        writes: mpsc::Sender<()>,
+        go: mpsc::Receiver<()>,
+        written: Vec<u8>,
+    }
+
+    impl Write for Held {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.written.is_empty() {
+                let _ = self.writes.send(());
+                let _ = self.go.recv_timeout(WAIT);
+            }
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_key_waits_behind_two_short_groups_of_receipts_however_many_there_are() {
+        use combine_protocol::{AttachmentId, Input, StreamRoom, StreamsArrived, STREAMS_MAX};
+
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx.clone());
+        let session = registration.generation();
+        let (writes, writing) = mpsc::channel();
+        let (go, held) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let mut to = Held {
+                writes,
+                go: held,
+                written: Vec::new(),
+            };
+            writer_loop(&mut to, rx, &registration);
+            to.written
+        });
+        // As the bytes of every stream come and are taken one at a time.
+        let first = u64::MAX - STREAMS_MAX as u64;
+        let come = |times| {
+            for _ in 0..times {
+                for stream in first..u64::MAX {
+                    let arrived = StreamsArrived { bytes: 1 };
+                    let room = StreamRoom { stream, bytes: 1 };
+                    for message in [
+                        ClientMessage::StreamsArrived(arrived),
+                        ClientMessage::StreamRoom(room),
+                    ] {
+                        outbound.send_in(&host, session, message).expect("queued");
+                    }
+                }
+            }
+        };
+        come(1);
+        // The first group is on its way, and so many come behind it.
+        writing.recv_timeout(WAIT).expect("a write");
+        come(100);
+        let key = ClientMessage::Input(Input {
+            attachment: AttachmentId(1),
+            bytes: b"x".to_vec(),
+        });
+        outbound.send_untracked(&host, key.clone()).expect("queued");
+        go.send(()).expect("the writer");
+        // All of it is written, and nothing is queued any more.
+        let mut last = 0;
+        let mut rooms = BTreeMap::new();
+        let deadline = Instant::now() + WAIT;
+        while !outbound.no_receipts(&host) {
+            assert!(Instant::now() < deadline, "receipts are left");
+            thread::sleep(Duration::from_millis(1));
+        }
+        tx.send(Outgoing::Stop).expect("stop");
+        let written = writer.join().expect("the writer");
+        let mut reader = written.as_slice();
+        let (mut arrived, mut ahead) = (0, None);
+        while let Some(message) = read_message(&mut reader).expect("a written frame") {
+            match message {
+                ClientMessage::StreamsArrived(more) => arrived += more.bytes,
+                ClientMessage::StreamRoom(more) => {
+                    *rooms.entry(more.stream).or_insert(0) += more.bytes;
+                }
+                message => {
+                    assert_eq!(message, key);
+                    ahead = Some(last);
+                }
+            }
+            last = written.len() - reader.len();
+        }
+        let ahead = ahead.expect("the key");
+        assert!(ahead < 2 * 1024, "{ahead} bytes are ahead of the key");
+        // None is lost.
+        assert_eq!(arrived as usize, 101 * STREAMS_MAX);
+        assert_eq!(rooms.len(), STREAMS_MAX);
+        assert!(rooms.values().all(|bytes| *bytes == 101), "{rooms:?}");
     }
 
     #[test]

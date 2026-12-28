@@ -20,6 +20,8 @@ use crate::ids::{
 };
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
+use crate::page_drives::{DrivePage, PageAgentGone, PagePartArrived, StopPageDrive};
+use crate::page_store::{PageDataArrived, PageDataSaved};
 use crate::pages::{PageApproved, PageChanged, PageData, PageFiles, PageProblem, PageRevoked};
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
 use crate::plugin_management::{PluginManagementResult, PluginTarget};
@@ -1583,7 +1585,13 @@ pub enum DaemonMessage {
     PageProblem(PageProblem),
     PageApproved(PageApproved),
     PageRevoked(PageRevoked),
+    PageDataSaved(PageDataSaved),
+    PageDataArrived(PageDataArrived),
     PageChanged(PageChanged),
+    DrivePage(DrivePage),
+    StopPageDrive(StopPageDrive),
+    PageAgentGone(PageAgentGone),
+    PagePartArrived(PagePartArrived),
     AppUrls(AppUrls),
     AppUrlsSaved(AppUrlsSaved),
     AppUrlApproved(AppUrlApproved),
@@ -1668,7 +1676,13 @@ impl DaemonMessage {
             Self::PageProblem(_) => "page_problem",
             Self::PageApproved(_) => "page_approved",
             Self::PageRevoked(_) => "page_revoked",
+            Self::PageDataSaved(_) => "page_data_saved",
+            Self::PageDataArrived(_) => "page_data_arrived",
             Self::PageChanged(_) => "page_changed",
+            Self::DrivePage(_) => "drive_page",
+            Self::StopPageDrive(_) => "stop_page_drive",
+            Self::PageAgentGone(_) => "page_agent_gone",
+            Self::PagePartArrived(_) => "page_part_arrived",
             Self::AppUrls(_) => "app_urls",
             Self::AppUrlsSaved(_) => "app_urls_saved",
             Self::AppUrlApproved(_) => "app_url_approved",
@@ -1725,7 +1739,7 @@ impl DaemonMessage {
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `files`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `prompt_sent`, `page_files`, `page_problem`, `page_data`, `page_approved`, `page_revoked`, `page_changed`, `app_urls`, the answers
+    /// `prompt_sent`, `page_files`, `page_problem`, `page_data`, `page_approved`, `page_revoked`, `page_changed`, `drive_page`, `stop_page_drive`, `page_agent_gone`, `page_part_arrived`, `app_urls`, the answers
     /// about them, every message of a forwarded stream, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
     /// of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {

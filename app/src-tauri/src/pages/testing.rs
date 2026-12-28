@@ -2,19 +2,28 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use combine_protocol::{
-    ErrorCode, HostId, PageChanged, PageData, PageFileInfo, PageFiles, PageHosts, PageProblem,
-    PageSummary, PanelLifetime, PanelState, PanelSummary, Panels, Renderer, RequestId,
+    DrivePage, DrivenPage, ErrorCode, HostId, PageChanged, PageData, PageDriven, PageFileInfo,
+    PageFiles, PageHosts as Sites, PageOutcome, PagePart, PageProblem, PageRefusal, PageReport,
+    PageScheme, PageSummary, PageTask, PanelLifetime, PanelState, PanelSummary, Panels, Renderer,
+    RequestId, PAGE_PART_MAX,
 };
 use combined::testing::ShortTempDir;
 
 use super::address::{page_version, sha256_hex, PageRef, StoreId};
-use super::engine::{Engine, EngineEvent, NotSupported, PageContent, Place, ViewEvent, ViewId};
+use super::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
+use super::engine::{
+    Engine, EngineEvent, NotSupported, PageContent, PictureTaken, Place, Rested, ViewEvent, ViewId,
+};
 use super::fetch::Ask;
+use super::needs::PagesHandle;
+use super::sdk;
 use super::service::{
     Decision, EngineReports, FromHost, HostReports, Link, PageEvent, PageSink, PageState,
     PagesDirs, PagesQueue, PagesService,
@@ -32,9 +41,19 @@ pub fn page(panel: &str) -> PageRef {
 
 /// The version of a page that may reach `hosts` and has only an `index.html` with this text.
 pub fn version(text: &str, hosts: &[&str]) -> String {
-    let hosts = PageHosts::parse(hosts).expect("sites");
-    let hash = sha256_hex(text.as_bytes());
-    page_version(&hosts, &[("index.html", &hash)]).expect("a version")
+    version_of(hosts, &[("index.html".to_owned(), text)])
+}
+
+/// The version of a page with these files.
+pub fn version_of(hosts: &[&str], files: &[(String, &str)]) -> String {
+    let hosts = Sites::parse(hosts).expect("sites");
+    let hash = |(path, text): &(String, &str)| (path.clone(), sha256_hex(text.as_bytes()));
+    let hashes: Vec<(String, String)> = files.iter().map(hash).collect();
+    let hashes: Vec<(&str, &str)> = hashes
+        .iter()
+        .map(|(path, hash)| (&**path, &**hash))
+        .collect();
+    page_version(&hosts, &hashes).expect("a version")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,11 +64,19 @@ pub enum Call {
     Focus(Option<ViewId>),
     Close(ViewId),
     Delete(StoreId),
+    Answer(ViewId, u64, sdk::Answer),
+    Theme(sdk::Theme),
 }
 
 struct FakeEngine {
     unsupported: Option<NotSupported>,
     calls: Sender<(Call, Option<PageContent>)>,
+    /// Where a picture that is asked for is to go.
+    pictures: Sender<(ViewId, PictureTaken)>,
+    reports: EngineReports,
+    leaves: Sender<(ViewId, Option<Duration>)>,
+    answers: Arc<Mutex<Option<bool>>>,
+    due: Arc<Mutex<Option<Rested>>>,
 }
 
 impl FakeEngine {
@@ -77,6 +104,25 @@ impl Engine for FakeEngine {
     fn close(&self, view: ViewId) {
         self.call(Call::Close(view));
     }
+    fn leave(&self, view: ViewId, rested: Option<Rested>) {
+        let by_user = rested.is_none();
+        let long = rested.as_ref().map(|rested| rested.long);
+        *self.due.lock().unwrap() = rested;
+        let _ = self.leaves.send((view, long));
+        if let Some(gone) = *self.answers.lock().unwrap() {
+            let gone = ViewEvent::Gone(gone || by_user);
+            self.reports.send(EngineEvent::View(view, gone));
+        }
+    }
+    fn answer(&self, view: ViewId, call: u64, answer: sdk::Answer) {
+        self.call(Call::Answer(view, call, answer));
+    }
+    fn theme(&self, theme: sdk::Theme) {
+        self.call(Call::Theme(theme));
+    }
+    fn picture(&self, view: ViewId, taken: PictureTaken) {
+        let _ = self.pictures.send((view, taken));
+    }
     fn delete(&self, store: StoreId) {
         self.call(Call::Delete(store));
     }
@@ -86,6 +132,10 @@ struct FakeLink {
     next: AtomicU64,
     asks: Sender<(RequestId, Ask)>,
     decisions: Sender<(RequestId, Decision)>,
+    data: Sender<(RequestId, String, sdk::Ask)>,
+    parts: Sender<(RequestId, usize)>,
+    /// Where what a page saves goes instead.
+    saves: Option<Box<dyn Link>>,
 }
 
 impl Link for FakeLink {
@@ -98,6 +148,21 @@ impl Link for FakeLink {
         let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
         self.decisions.send((request, decision.clone())).ok()?;
         Some(request)
+    }
+    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId> {
+        if let Some(saves) = &self.saves {
+            return saves.data(page, session, key, ask);
+        }
+        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
+        let of = format!("{} {key}", page.panel);
+        self.data.send((request, of, ask.clone())).ok()?;
+        Some(request)
+    }
+    fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool {
+        if let Some(saves) = &self.saves {
+            return saves.part(host, session, request, bytes);
+        }
+        self.parts.send((request, bytes.len())).is_ok()
     }
 }
 
@@ -122,6 +187,16 @@ pub struct Rig {
     calls: Receiver<(Call, Option<PageContent>)>,
     asks: Receiver<(RequestId, Ask)>,
     decisions: Receiver<(RequestId, Decision)>,
+    data: Receiver<(RequestId, String, sdk::Ask)>,
+    /// The parts of texts sent: of which save, and how long.
+    pub parts: Receiver<(RequestId, usize)>,
+    /// The views the engine was asked to end for a new version, and for how long they must rest.
+    pub leaves: Receiver<(ViewId, Option<Duration>)>,
+    /// What the engine says to that: that the view is gone, that the user uses it, or nothing. One
+    /// the user reloads is gone in any case.
+    pub answers: Arc<Mutex<Option<bool>>>,
+    /// What it was asked with last.
+    pub due: Arc<Mutex<Option<Rested>>>,
     events: Receiver<PageEvent>,
     /// The texts a list promised, by hash.
     texts: RefCell<BTreeMap<String, String>>,
@@ -136,13 +211,29 @@ impl Rig {
     }
 
     pub fn with(unsupported: Option<NotSupported>) -> Rig {
-        Rig::at(ShortTempDir::new(), unsupported)
+        Rig::at(ShortTempDir::new(), unsupported, None)
     }
 
-    fn at(temp: ShortTempDir, unsupported: Option<NotSupported>) -> Rig {
+    /// What its pages save goes through `link`.
+    pub fn saving(link: Box<dyn Link>) -> Rig {
+        let rig = Rig::at(ShortTempDir::new(), None, Some(link));
+        rig.service.app_loaded();
+        rig
+    }
+
+    fn at(
+        temp: ShortTempDir,
+        unsupported: Option<NotSupported>,
+        saves: Option<Box<dyn Link>>,
+    ) -> Rig {
         let (call_tx, calls) = mpsc::channel();
         let (ask_tx, asks) = mpsc::channel();
         let (decision_tx, decisions) = mpsc::channel();
+        let (data_tx, data) = mpsc::channel();
+        let (part_tx, parts) = mpsc::channel();
+        let (leave_tx, leaves) = mpsc::channel();
+        let answers = Arc::new(Mutex::new(Some(true)));
+        let due = Arc::default();
         let (event_tx, events) = mpsc::channel();
         let queue = PagesQueue::default();
         let (hosts, engine) = (queue.hosts(), queue.engine());
@@ -150,17 +241,25 @@ impl Rig {
             queue,
             &PagesDirs {
                 cache: temp.path().join("files"),
-                stores: temp.path().join("stores.json"),
+                stores: Some(temp.path().join("stores.json")),
             },
             Box::new(FakeLink {
                 next: AtomicU64::new(1),
                 asks: ask_tx,
                 decisions: decision_tx,
+                data: data_tx,
+                parts: part_tx,
+                saves,
             }),
             Box::new(FakeSink(event_tx)),
             Box::new(FakeEngine {
                 unsupported,
                 calls: call_tx,
+                pictures: mpsc::channel().0,
+                reports: engine.clone(),
+                leaves: leave_tx,
+                answers: Arc::clone(&answers),
+                due: Arc::clone(&due),
             }),
         );
         Rig {
@@ -173,6 +272,11 @@ impl Rig {
             calls,
             asks,
             decisions,
+            data,
+            parts,
+            leaves,
+            answers,
+            due,
             events,
             texts: RefCell::default(),
             temp,
@@ -183,7 +287,7 @@ impl Rig {
     pub fn restarted(self) -> Rig {
         let Rig { service, temp, .. } = self;
         drop(service);
-        Rig::at(temp, None)
+        Rig::at(temp, None, None)
     }
 
     pub fn open(&self, panel: &str, opened: u32) {
@@ -264,7 +368,26 @@ impl Rig {
             version: version.map(str::to_owned),
             allowed,
             key: version.map(|_| self.key.clone()),
+            problem: false,
         }));
+    }
+
+    /// The page's version and whether its files are no page now, as a notice says it.
+    pub fn changed_to(&self, panel: &str, version: &str, problem: bool) {
+        self.say(FromHost::Changed(PageChanged {
+            space: page(panel).space,
+            panel: panel.to_owned(),
+            version: Some(version.to_owned()),
+            allowed: true,
+            key: Some(self.key.clone()),
+            problem,
+        }));
+    }
+
+    /// The view the engine is asked to end for a new version, and how long it must rest.
+    pub fn left(&self) -> (ViewId, Option<Duration>) {
+        let left = self.leaves.recv_timeout(WAIT);
+        left.expect("a view is to end")
     }
 
     fn asked(&self) -> (RequestId, Ask) {
@@ -274,6 +397,15 @@ impl Rig {
     pub fn decision(&self) -> (RequestId, Decision) {
         let decision = self.decisions.recv_timeout(WAIT);
         decision.expect("something is decided")
+    }
+
+    /// What a page asks of its host for its data: the panel and the record's key, and what.
+    pub fn data(&self) -> (RequestId, String, sdk::Ask) {
+        self.data.recv_timeout(WAIT).expect("data is asked for")
+    }
+
+    pub fn no_data(&self) -> bool {
+        self.data.try_recv().is_err()
     }
 
     pub fn asked_nothing(&self) -> bool {
@@ -378,7 +510,7 @@ impl Rig {
     pub fn opened(&mut self) -> (ViewId, PageContent) {
         match self.calls.recv_timeout(WAIT) {
             Ok((Call::Open(view), Some(content))) => {
-                self.store = content.store;
+                self.store = content.store.expect("a store of its own");
                 (view, content)
             }
             other => panic!("not opened: {other:?}"),
@@ -406,6 +538,392 @@ impl Rig {
         self.view(view, ViewEvent::Loaded);
         assert!(matches!(self.state(), PageState::Loaded { .. }));
         view
+    }
+}
+
+/// What the drives told a host.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Told {
+    Part(PagePart),
+    Driven(PageDriven),
+}
+
+/// Tells a test, and says of each part that it arrived.
+struct FakeDriveLink(Sender<Told>, Drives);
+
+/// An answer as the daemon puts it together.
+pub fn whole(mut outcome: PageOutcome, mut parts: Vec<u8>) -> (PageOutcome, Vec<u8>) {
+    let mut jpeg = Vec::new();
+    if let PageOutcome::Done { report } = &mut outcome {
+        let words = usize::try_from(report.words).unwrap();
+        jpeg = parts.split_off(words);
+        assert!(words == 0 || report.put_words(&parts));
+    }
+    (outcome, jpeg)
+}
+
+impl DriveLink for FakeDriveLink {
+    fn part(&self, host: &HostId, session: u64, part: PagePart) -> bool {
+        self.1.arrived(host, session, part.run);
+        self.0.send(Told::Part(part)).is_ok()
+    }
+    fn driven(&self, _: &HostId, _: u64, driven: PageDriven) {
+        let _ = self.0.send(Told::Driven(driven));
+    }
+    fn opens_ports(&self, _: &HostId) -> bool {
+        true
+    }
+}
+
+/// One slot for a test copy, with an engine and answers a test plays.
+pub struct SlotEnd {
+    engine: EngineReports,
+    calls: Receiver<(Call, Option<PageContent>)>,
+    asks: Receiver<(RequestId, Ask)>,
+    pictures: Receiver<(ViewId, PictureTaken)>,
+}
+
+impl SlotEnd {
+    /// What its engine is asked within this time, if anything.
+    pub fn next_call(&self, within: Duration) -> Option<Call> {
+        self.calls.recv_timeout(within).ok().map(|(call, _)| call)
+    }
+}
+
+/// A service of pages with an engine and answers a test plays.
+fn slot(
+    cache: PathBuf,
+    sink: Box<dyn PageSink>,
+    unsupported: Option<NotSupported>,
+) -> (CopySlot, SlotEnd) {
+    let (call_tx, calls) = mpsc::channel();
+    let (ask_tx, asks) = mpsc::channel();
+    let (picture_tx, pictures) = mpsc::channel();
+    let queue = PagesQueue::default();
+    let (hosts, engine) = (queue.hosts(), queue.engine());
+    let link = FakeLink {
+        next: AtomicU64::new(1),
+        asks: ask_tx,
+        decisions: mpsc::channel().0,
+        data: mpsc::channel().0,
+        parts: mpsc::channel().0,
+        saves: None,
+    };
+    let plays = FakeEngine {
+        unsupported,
+        calls: call_tx,
+        pictures: picture_tx,
+        reports: engine.clone(),
+        leaves: mpsc::channel().0,
+        answers: Arc::new(Mutex::new(Some(true))),
+        due: Arc::default(),
+    };
+    let dirs = PagesDirs {
+        cache,
+        stores: None,
+    };
+    let service = PagesService::start(queue, &dirs, Box::new(link), sink, Box::new(plays));
+    let end = SlotEnd {
+        engine,
+        calls,
+        asks,
+        pictures,
+    };
+    (
+        CopySlot {
+            service,
+            hosts,
+            apps: None,
+        },
+        end,
+    )
+}
+
+struct NoSink;
+
+impl PageSink for NoSink {
+    fn page(&self, _: PageEvent) {}
+}
+
+/// The agents' pages, with a host that has the page `p` in every space.
+pub struct DriveRig {
+    pub hosts: PageHosts,
+    pub slots: Vec<SlotEnd>,
+    /// The pages the user has open, which are none.
+    _shown: PagesService,
+    told: Receiver<Told>,
+    _temp: ShortTempDir,
+}
+
+/// Short enough for a test that waits for one, and long enough for one that doesn't.
+pub const LONG: Duration = Duration::from_secs(60);
+
+pub const LONG_TIMES: Times = Times {
+    load: LONG,
+    shown: Duration::from_secs(8),
+    settle: Duration::ZERO,
+    picture: LONG,
+    idle: LONG,
+    idle_with_ports: LONG,
+    steps: Duration::from_secs(48),
+    leave_alone: LONG,
+    all: LONG,
+};
+
+impl DriveRig {
+    pub fn new(times: Times, unsupported: Option<NotSupported>) -> DriveRig {
+        DriveRig::with(COPIES_MAX, times, unsupported, None, None)
+    }
+
+    pub fn without_slots() -> DriveRig {
+        DriveRig::with(0, LONG_TIMES, None, None, None)
+    }
+
+    /// Its runs in the page the user has open are at `shown`.
+    pub fn at(times: Times, shown: PagesHandle) -> DriveRig {
+        DriveRig::with(COPIES_MAX, times, None, Some(shown), None)
+    }
+
+    /// Its answers go through `link`.
+    pub fn over(times: Times, link: Box<dyn DriveLink>) -> DriveRig {
+        DriveRig::with(COPIES_MAX, times, None, None, Some(link))
+    }
+
+    fn with(
+        count: usize,
+        times: Times,
+        unsupported: Option<NotSupported>,
+        at: Option<PagesHandle>,
+        link: Option<Box<dyn DriveLink>>,
+    ) -> DriveRig {
+        let temp = ShortTempDir::new();
+        let drives = Drives::default();
+        let (tell, told) = mpsc::channel();
+        let (mut slots, mut ends) = (Vec::new(), Vec::new());
+        for at in 0..count {
+            let cache = temp.path().join(at.to_string());
+            let (slot, end) = slot(cache, Box::new(drives.sink(at)), unsupported);
+            slots.push(slot);
+            ends.push(end);
+        }
+        let cache = temp.path().join("shown");
+        let (shown, _) = slot(cache, Box::new(NoSink), unsupported);
+        let CopySlot {
+            service: shown,
+            hosts: pages,
+            ..
+        } = shown;
+        let fake = || Box::new(FakeDriveLink(tell, drives.clone())) as Box<dyn DriveLink>;
+        let link = link.unwrap_or_else(fake);
+        drives.start(slots, at.unwrap_or_else(|| shown.handle()), link, times);
+        DriveRig {
+            hosts: PageHosts { pages, drives },
+            slots: ends,
+            _shown: shown,
+            told,
+            _temp: temp,
+        }
+    }
+
+    pub fn ask(&self, run: u64, agent: u64, text: &str, hosts: &[&str]) {
+        let what = PageTask::Check {
+            width: 400,
+            height: 300,
+            scheme: PageScheme::Dark,
+        };
+        self.ask_for(what, run, agent, text, hosts);
+    }
+
+    /// Asks for a check of the version with exactly these files.
+    pub fn ask_with(&self, run: u64, agent: u64, version: String) {
+        let driven = DrivenPage::Panel {
+            panel: page("p").panel,
+            version,
+            key: "key".to_owned(),
+            hosts: Vec::new(),
+        };
+        let what = PageTask::Check {
+            width: 400,
+            height: 300,
+            scheme: PageScheme::Dark,
+        };
+        self.ask_of(driven, what, run, agent);
+    }
+
+    pub fn ask_for(&self, what: PageTask, run: u64, agent: u64, text: &str, hosts: &[&str]) {
+        let of = page("p");
+        let driven = DrivenPage::Panel {
+            panel: of.panel,
+            version: version(text, hosts),
+            key: "key".to_owned(),
+            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+        };
+        self.ask_of(driven, what, run, agent);
+    }
+
+    pub fn ask_of(&self, driven: DrivenPage, what: PageTask, run: u64, agent: u64) {
+        let of = page("p");
+        let ask = DrivePage {
+            run,
+            agent,
+            agent_name: format!("agent {agent}"),
+            space: of.space,
+            page: driven,
+            what,
+        };
+        self.hosts.drives.ask(&of.host, 1, ask);
+    }
+
+    /// The host says what version the page is at, and whether it may load.
+    pub fn changed(&self, version: &str, allowed: bool, key: &str) {
+        let of = page("p");
+        let changed = PageChanged {
+            space: of.space,
+            panel: of.panel,
+            version: Some(version.to_owned()),
+            allowed,
+            key: Some(key.to_owned()),
+            problem: false,
+        };
+        self.hosts.send(&of.host, 1, FromHost::Changed(changed));
+    }
+
+    /// Hands the slot's copy its files, and answers its view.
+    pub fn fetched(&self, slot: usize, text: &str, hosts: &[&str]) -> (ViewId, PageContent) {
+        self.files(slot, text, hosts);
+        self.opened(slot)
+    }
+
+    /// The same for files the slot has from before, so that only their list is asked for.
+    pub fn listed(&self, slot: usize, text: &str, hosts: &[&str]) -> (ViewId, PageContent) {
+        self.list(slot, text, hosts);
+        self.opened(slot)
+    }
+
+    fn list(&self, slot: usize, text: &str, hosts: &[&str]) {
+        let of = page("p");
+        let asked = self.slots[slot].asks.recv_timeout(WAIT);
+        let (request, ask) = asked.expect("a version is asked for");
+        assert!(matches!(ask, Ask::Version { .. }), "{ask:?}");
+        let list = FromHost::Files(PageFiles {
+            request,
+            space: of.space.clone(),
+            panel: of.panel.clone(),
+            version: version(text, hosts),
+            key: "key".to_owned(),
+            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+            files: vec![PageFileInfo {
+                path: "index.html".to_owned(),
+                size: text.len() as u64,
+                hash: sha256_hex(text.as_bytes()),
+            }],
+        });
+        self.hosts.send(&of.host, 1, list);
+    }
+
+    /// Hands the slot's copy its files.
+    pub fn files(&self, slot: usize, text: &str, hosts: &[&str]) {
+        self.list(slot, text, hosts);
+        let asked = self.slots[slot].asks.recv_timeout(WAIT);
+        self.data(asked.expect("a file is asked for").0, text);
+    }
+
+    /// Answers the list of a version of these files, and gives the reads that are asked for then.
+    pub fn lists(&self, slot: usize, files: &[(String, &str)]) -> Vec<RequestId> {
+        let end = &self.slots[slot];
+        let of = page("p");
+        let (request, _) = end.asks.recv_timeout(WAIT).expect("a version is asked for");
+        let file = |(path, text): &(String, &str)| PageFileInfo {
+            path: path.clone(),
+            size: text.len() as u64,
+            hash: sha256_hex(text.as_bytes()),
+        };
+        let list = PageFiles {
+            request,
+            space: of.space,
+            panel: of.panel,
+            version: version_of(&[], files),
+            key: "key".to_owned(),
+            hosts: Vec::new(),
+            files: files.iter().map(file).collect(),
+        };
+        self.hosts.send(&of.host, 1, FromHost::Files(list));
+        std::iter::from_fn(|| end.asks.recv_timeout(Duration::from_millis(300)).ok())
+            .map(|(request, _)| request)
+            .collect()
+    }
+
+    pub fn data(&self, request: RequestId, text: &str) {
+        let data = PageData {
+            request,
+            offset: 0,
+            size: text.len() as u64,
+            bytes: text.as_bytes().to_vec(),
+        };
+        self.hosts.send(&page("p").host, 1, FromHost::Data(data));
+    }
+
+    pub fn opened(&self, slot: usize) -> (ViewId, PageContent) {
+        match self.slots[slot].calls.recv_timeout(WAIT) {
+            Ok((Call::Open(view), Some(content))) => (view, content),
+            other => panic!("not opened: {other:?}"),
+        }
+    }
+
+    pub fn view(&self, slot: usize, view: ViewId, event: ViewEvent) {
+        self.slots[slot].engine.send(EngineEvent::View(view, event));
+    }
+
+    /// The picture that is asked for of a slot's copy.
+    pub fn wants_picture(&self, slot: usize) -> PictureTaken {
+        let picture = self.slots[slot].pictures.recv_timeout(WAIT);
+        picture.expect("a picture is asked for").1
+    }
+
+    /// Whether the slot's view is closed next.
+    pub fn closes(&self, slot: usize, view: ViewId) {
+        let call = self.slots[slot].calls.recv_timeout(WAIT);
+        assert_eq!(call.expect("a call").0, Call::Close(view));
+    }
+
+    pub fn told(&self) -> Told {
+        self.told.recv_timeout(WAIT).expect("the host is told")
+    }
+
+    pub fn told_nothing(&self) -> bool {
+        self.told.recv_timeout(Duration::from_millis(50)).is_err()
+    }
+
+    /// The answer to a run, with the page's words and its picture.
+    pub fn answer(&self, run: u64) -> (PageOutcome, Vec<u8>) {
+        let mut parts = Vec::new();
+        loop {
+            match self.told() {
+                Told::Part(part) => {
+                    assert_eq!(part.run, run);
+                    assert!(part.bytes.len() <= PAGE_PART_MAX);
+                    parts.extend(part.bytes);
+                }
+                Told::Driven(driven) => {
+                    assert_eq!(driven.run, run);
+                    return whole(driven.outcome, parts);
+                }
+            }
+        }
+    }
+
+    pub fn report(&self, run: u64) -> PageReport {
+        match self.answer(run).0 {
+            PageOutcome::Done { report } => *report,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub fn refused(&self, run: u64) -> PageRefusal {
+        match self.answer(run).0 {
+            PageOutcome::Refused { why } => why,
+            other => panic!("{other:?}"),
+        }
     }
 }
 

@@ -68,6 +68,14 @@ struct Click {
     tries: u32,
 }
 
+/// Someone who waits for a look at the page made after they asked, for what it is now.
+#[derive(Debug)]
+struct Asked {
+    id: u64,
+    looked: bool,
+    tries: u32,
+}
+
 /// The files of a page as last read whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Good {
@@ -89,6 +97,7 @@ struct Page {
     /// folder the create wrote in.
     made: Option<PageMade>,
     clicks: Vec<Click>,
+    asked: Vec<Asked>,
     /// The version last allowed to load, while the daemon has run, to say what changed since.
     allowed: Option<(String, Arc<Vec<PageFile>>)>,
 }
@@ -99,8 +108,9 @@ impl Page {
             return None;
         }
         let Some((first, last)) = self.changed else {
-            // A click waits for no rest: nothing is known to have changed.
-            return (!self.clicks.is_empty()).then_some(Millis(0));
+            // They wait for no rest: nothing is known to have changed.
+            let waits = !self.clicks.is_empty() || !self.asked.is_empty();
+            return waits.then_some(Millis(0));
         };
         Some(
             last.saturating_add(Millis(PAGE_QUIET_MS))
@@ -205,6 +215,9 @@ pub struct WebPages {
     looked: Vec<(PageKey, Click, Option<String>)>,
     /// Clicks that approve nothing.
     refused: Vec<(u64, WebPageRefusal)>,
+    asks: u64,
+    /// The asks whose look is done.
+    fresh: Vec<u64>,
 }
 
 impl WebPages {
@@ -214,6 +227,7 @@ impl WebPages {
             let clicks = page.clicks.iter();
             self.refused
                 .extend(clicks.map(|click| (click.id, WebPageRefusal::Unknown)));
+            self.fresh.extend(page.asked.iter().map(|ask| ask.id));
         }
         self.stale.insert(at);
     }
@@ -291,6 +305,9 @@ impl WebPages {
                 page.reading = Some(self.looks);
                 for click in &mut page.clicks {
                     click.looked = true;
+                }
+                for ask in &mut page.asked {
+                    ask.looked = true;
                 }
                 due.push((key.clone(), self.looks));
             }
@@ -392,7 +409,38 @@ impl WebPages {
                     .push((click.id, WebPageRefusal::Problem(PageProblem::Changing)));
             }
         }
+        let resting = page.changed.is_none();
+        for mut ask in std::mem::take(&mut page.asked) {
+            ask.tries += u32::from(ask.looked);
+            if ask.looked && (resting || ask.tries >= CLICK_TRIES) {
+                self.fresh.push(ask.id);
+            } else {
+                ask.looked = false;
+                page.asked.push(ask);
+            }
+        }
         self.stale.insert(at);
+    }
+
+    /// Looks at the page as it is now, after changes nobody may have told of yet. The number
+    /// answered is in [`WebPages::take_fresh`] once that is done.
+    pub fn look(&mut self, space: &SpaceId, panel: &str) -> Result<u64, WebPageRefusal> {
+        let page = self
+            .pages
+            .get_mut(&(space.clone(), panel.to_owned()))
+            .ok_or(WebPageRefusal::Unknown)?;
+        self.asks += 1;
+        page.asked.push(Asked {
+            id: self.asks,
+            looked: false,
+            tries: 0,
+        });
+        Ok(self.asks)
+    }
+
+    /// The looks that are done. The page may be gone or have a problem.
+    pub fn take_fresh(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.fresh)
     }
 
     /// A file of the version isn't what it was any more, or its folder isn't: the page is read
@@ -657,10 +705,40 @@ impl WebPages {
         })
     }
 
+    /// The identity of the folder that the page with this key may keep its data in. The page must
+    /// be allowed to load as it is on disk now, but its files may have a problem: a page that is
+    /// open runs on then.
+    pub fn data_folder<'a>(
+        &'a self,
+        space: &SpaceId,
+        panel: &str,
+        key: &str,
+        file: &'a TrustFile,
+    ) -> Result<&'a str, WebPageRefusal> {
+        let at = (space.clone(), panel.to_owned());
+        let page = self.pages.get(&at).ok_or(WebPageRefusal::Unknown)?;
+        let record = self.records.get(file, &space.0, panel);
+        if record.is_some_and(|record| record.key != key) || is_revoked(record) {
+            return Err(WebPageRefusal::NotApproved);
+        }
+        let now = page.now().ok_or(WebPageRefusal::NoVersion)?;
+        match page_standing(record, &now) {
+            PageStanding::Allowed => now.folder.ok_or(WebPageRefusal::NotApproved),
+            PageStanding::Waits(_) => Err(WebPageRefusal::NotApproved),
+        }
+    }
+
     /// The key of the page's record, also when its files have a problem.
     pub fn key<'a>(&'a self, space: &SpaceId, panel: &str, file: &'a TrustFile) -> Option<&'a str> {
         let record = self.records.get(file, &space.0, panel)?;
         Some(&record.key)
+    }
+
+    /// What is wrong with the page's files as they are now. None for a page the user revoked.
+    pub fn problem(&self, space: &SpaceId, panel: &str, file: &TrustFile) -> Option<PageProblem> {
+        let page = self.pages.get(&(space.clone(), panel.to_owned()))?;
+        let record = self.records.get(file, &space.0, panel);
+        page.problem.clone().filter(|_| !is_revoked(record))
     }
 
     /// The sites the page names.

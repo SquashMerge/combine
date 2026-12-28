@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import * as names from '../../src/ipc/names';
 import { createTauriWebPagePort } from '../../src/ipc/webPage';
-import type { OpenedPage, PageDecision, PagePlace, WebPageEvent } from '../../src/model/webPage';
+import type { OpenedPage, PageDecision, PagePlace, PageTheme, WebPageEvent } from '../../src/model/webPage';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -17,6 +17,7 @@ const contract = JSON.parse(
   openPageInvoke: { args: OpenedPage & { place: PagePlace; visible: boolean } };
   webPageEvents: WebPageEvent[];
   decidePageInvokes: PageDecision[];
+  pageThemeInvoke: { args: { theme: PageTheme } };
 };
 
 beforeEach(() => {
@@ -37,6 +38,9 @@ it('calls the commands of the shared ipc contract, each with the page and the ti
   await port.clearData(wider);
   await port.focus(wider);
   await port.focusApp();
+  await port.theme(contract.pageThemeInvoke.args.theme);
+  await port.appUsed();
+  await port.stopDrive(wider);
   for (const decision of contract.decidePageInvokes) await port.decide(wider, decision);
   const { commands } = contract;
   expect(invoke.mock.calls).toEqual([
@@ -48,6 +52,9 @@ it('calls the commands of the shared ipc contract, each with the page and the ti
     [commands['clearPageData'], { hostId, space, panel }],
     [commands['focusPage'], page],
     [commands['focusApp']],
+    [commands['pageTheme'], contract.pageThemeInvoke.args],
+    [commands['appUsed']],
+    [commands['stopPageDrive'], { hostId, space, panel }],
     ...contract.decidePageInvokes.map((decision) => [commands['decidePage'], { ...page, decision }]),
   ]);
 });
@@ -81,6 +88,7 @@ it('hands on every event of the contract, and nothing it can’t read', async ()
     { ...first, event: { type: 'loaded' } },
     { ...first, event: { type: 'hangs', hangs: 'yes' } },
     { ...first, event: { type: 'decided' } },
+    { ...first, event: { type: 'driven' } },
     { ...first, event: { type: 'failed', problem: { type: 'not_supported', why: { type: 'mood' } } } },
     { ...first, event: { type: 'console', line: { level: 'loud', text: '', source: null, line: null } } },
   ];

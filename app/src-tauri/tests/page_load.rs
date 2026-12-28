@@ -23,16 +23,17 @@ use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_app::hosts::web_pages::PageTraffic;
 use combine_app::pages::address::{PageRef, StoreId};
 use combine_app::pages::engine::{
-    Engine, EngineEvent, NotSupported, PageContent, Place, ViewEvent, ViewId,
+    Engine, EngineEvent, NotSupported, PageContent, Place, Rested, ViewEvent, ViewId,
 };
 use combine_app::pages::fetch::Ask;
+use combine_app::pages::sdk;
 use combine_app::pages::service::{
     Decision, EngineReports, FromHost, HostReports, Link, PageEvent, PageSink, PageState,
     PagesDirs, PagesQueue, PagesService,
 };
 use combine_protocol::{
-    AllowPageChanges, ClientMessage, ErrorCode, HostId, LayoutSnapshot, PageVersion, Panels,
-    ReadPageFile, RequestId, WatchLayout,
+    AllowPageChanges, ClientMessage, ErrorCode, HostId, LayoutSnapshot, LoadPageData, PageDataPart,
+    PageVersion, Panels, ReadPageFile, RequestId, SavePageData, WatchLayout, PAGE_STORE_MAX,
 };
 use support::{write_hosts, PanelDaemon, ScratchDir};
 
@@ -87,12 +88,20 @@ impl LayoutSink for ToPages {
             session,
             match traffic {
                 PageTraffic::Connected => FromHost::Connected,
+                // No agent uses a page here.
+                PageTraffic::Drive(_)
+                | PageTraffic::StopDrive(_)
+                | PageTraffic::AgentGone(_)
+                | PageTraffic::PartArrived(_) => {
+                    return;
+                }
                 PageTraffic::Disconnected => FromHost::Disconnected,
                 PageTraffic::Changed(change) => FromHost::Changed(change),
                 PageTraffic::Files(files) => FromHost::Files(files),
                 PageTraffic::Problem(problem) => FromHost::Problem(problem),
                 PageTraffic::Data(data) => FromHost::Data(data),
                 PageTraffic::Decided(request) => FromHost::Decided(request),
+                PageTraffic::Arrived(request) => FromHost::Arrived(request),
                 PageTraffic::Error {
                     request,
                     code,
@@ -144,6 +153,34 @@ impl Link for ToHosts {
     fn decide(&self, _: &PageRef, _: &Decision) -> Option<RequestId> {
         None
     }
+
+    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId> {
+        let (space, panel, key) = (page.space.clone(), page.panel.clone(), key.to_owned());
+        let message = |request| match ask.clone() {
+            sdk::Ask::Load => ClientMessage::LoadPageData(LoadPageData {
+                request,
+                space,
+                panel,
+                key,
+            }),
+            sdk::Ask::Save(text) => ClientMessage::SavePageData(SavePageData {
+                request,
+                space,
+                panel,
+                key,
+                size: text.len() as u64,
+            }),
+        };
+        let outbound = self.0.get()?;
+        let asked = outbound.ask_in(&page.host, session, RequestKind::Page, message);
+        asked.ok()
+    }
+
+    fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool {
+        let part = ClientMessage::PageDataPart(PageDataPart { request, bytes });
+        let outbound = self.0.get();
+        outbound.is_some_and(|outbound| outbound.send_in(host, session, part).is_ok())
+    }
 }
 
 struct Events(Sender<PageEvent>);
@@ -157,12 +194,15 @@ impl PageSink for Events {
 struct Shown {
     pages: Sender<PageContent>,
     reports: EngineReports,
+    view: Arc<Mutex<Option<ViewId>>>,
+    answers: Sender<sdk::Answer>,
 }
 impl Engine for Shown {
     fn supported(&self) -> Result<(), NotSupported> {
         Ok(())
     }
     fn open(&self, view: ViewId, content: PageContent, _: Place, _: bool) {
+        *self.view.lock().unwrap() = Some(view);
         let _ = self.pages.send(content);
         self.reports
             .send(EngineEvent::View(view, ViewEvent::Loaded));
@@ -171,6 +211,14 @@ impl Engine for Shown {
     fn show(&self, _: ViewId, _: bool) {}
     fn focus(&self, _: Option<ViewId>) {}
     fn close(&self, _: ViewId) {}
+    fn leave(&self, view: ViewId, _: Option<Rested>) {
+        let gone = ViewEvent::Gone(true);
+        self.reports.send(EngineEvent::View(view, gone));
+    }
+    fn answer(&self, _: ViewId, _: u64, answer: sdk::Answer) {
+        let _ = self.answers.send(answer);
+    }
+    fn theme(&self, _: sdk::Theme) {}
     fn delete(&self, _: StoreId) {}
 }
 
@@ -181,6 +229,9 @@ struct Rig {
     lists: Receiver<Panels>,
     events: Receiver<PageEvent>,
     shown: Receiver<PageContent>,
+    engine: EngineReports,
+    view: Arc<Mutex<Option<ViewId>>>,
+    answers: Receiver<sdk::Answer>,
     reached: Receiver<()>,
     go_on: Sender<()>,
     _scratch: ScratchDir,
@@ -226,15 +277,20 @@ impl Rig {
         let outbound = Arc::new(OnceLock::new());
         let (events_tx, events) = mpsc::channel();
         let (shown_tx, shown) = mpsc::channel();
+        let (answers_tx, answers) = mpsc::channel();
+        let view = Arc::default();
+        let reports = queue.engine();
         let engine = Shown {
             pages: shown_tx,
-            reports: queue.engine(),
+            reports: reports.clone(),
+            view: Arc::clone(&view),
+            answers: answers_tx,
         };
         let pages = PagesService::start(
             queue,
             &PagesDirs {
                 cache: client.join("files"),
-                stores: client.join("stores.json"),
+                stores: Some(client.join("stores.json")),
             },
             Box::new(ToHosts(Arc::clone(&outbound))),
             Box::new(Events(events_tx)),
@@ -258,6 +314,9 @@ impl Rig {
             lists,
             events,
             shown,
+            engine: reports,
+            view,
+            answers,
             reached,
             go_on,
             _scratch: scratch,
@@ -341,6 +400,14 @@ impl Rig {
         self.go_on.send(()).expect("the reader is there");
         self.open();
         self.one_page();
+    }
+
+    /// What the page's script gets for this.
+    fn asks(&self, ask: sdk::Ask) -> sdk::Answer {
+        let view = self.view.lock().unwrap().expect("a view");
+        let asked = ViewEvent::Asked { call: 1, ask };
+        self.engine.send(EngineEvent::View(view, asked));
+        self.answers.recv_timeout(DEADLINE).expect("an answer")
     }
 
     fn wait_for(&self, wanted: impl Fn(&PageState) -> bool) {
@@ -438,4 +505,51 @@ fn a_page_revoked_and_broken_while_its_daemon_was_down_ends() {
     rig.daemon.start();
     let told = rig.events.recv_timeout(DEADLINE).expect("it ends");
     assert_eq!(told.event, PageState::NotAllowed);
+}
+
+/// Someone writes the page's files one after the other. What they saved loads by itself, and
+/// nothing of it is half one version and half another.
+#[test]
+fn what_was_saved_loads_by_itself() {
+    let rig = Rig::new();
+    rig.up();
+    for letter in ['b', 'c'] {
+        write(&rig.daemon, letter);
+        rig.wait_for(|state| matches!(state, PageState::Loading { .. }));
+        assert!(
+            rig.one_page() == files(letter),
+            "not what was saved: {letter}"
+        );
+    }
+}
+
+#[test]
+fn a_page_saves_on_its_host_and_stays_as_it_is() {
+    let mut rig = Rig::new();
+    rig.up();
+    let version = rig.version_after(None);
+    assert_eq!(rig.asks(sdk::Ask::Load), Ok(None));
+    let most = format!("\"{}\"", "x".repeat(PAGE_STORE_MAX - 2));
+    for text in ["[1]", &most] {
+        assert_eq!(rig.asks(sdk::Ask::Save(text.to_owned())), Ok(None));
+        assert_eq!(rig.asks(sdk::Ask::Load), Ok(Some(text.to_owned())));
+    }
+    let code = |answer: sdk::Answer| answer.expect_err("a refusal").code;
+    assert_eq!(code(rig.asks(sdk::Ask::Save("{".to_owned()))), "failed");
+    // Somebody emptied the file: that isn't the same as nothing saved.
+    let file = panel(&rig.daemon).join("saved.json");
+    fs::write(&file, "").unwrap();
+    assert_eq!(code(rig.asks(sdk::Ask::Load)), "failed");
+    fs::write(&file, &most).unwrap();
+    // It neither loads again nor asks for anything.
+    let told = rig.events.recv_timeout(Duration::from_secs(5));
+    assert!(told.is_err(), "{told:?}");
+    assert_eq!(rig.version_after(None), version);
+
+    rig.daemon.stop();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(code(rig.asks(sdk::Ask::Load)), "offline");
+    rig.daemon.start();
+    rig.version_after(None);
+    assert_eq!(rig.asks(sdk::Ask::Load), Ok(Some(most)));
 }

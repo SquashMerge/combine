@@ -2,16 +2,16 @@
 
 use std::sync::{mpsc, Arc};
 
-use combine_protocol::{DroppedNotice, PageHosts, TermId};
+use combine_protocol::{DroppedNotice, PageHosts, PageTask, TermId};
 
 use super::CancelKey;
 use crate::core::{
-    AgentItem, CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened,
-    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate,
-    PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal,
-    Refreshed, Responded, ResponsePhase, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
-    TopicList, TrackerCall, TrackerRefusal,
+    AgentItem, AskedPage, CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened,
+    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PageDriveEnd, PanelApiError,
+    PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus,
+    RefreshRefusal, Refreshed, Responded, ResponsePhase, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, Subscribed, TopicList, TrackerCall, TrackerRefusal,
 };
 use crate::model::{EventCursor, KindRef, SpaceLayout};
 use crate::ports::{
@@ -98,6 +98,13 @@ pub trait PanelApi {
     fn read_file(&self, _id: &str) -> mpsc::Receiver<()> {
         mpsc::channel().1
     }
+    /// Asks a web page of the space for something, through an app. The answer comes later, and the
+    /// receiver is closed at once by a server that has none.
+    fn drive_page(&self, _page: AskedPage, _task: PageTask) -> mpsc::Receiver<PageDriveEnd> {
+        mpsc::channel().1
+    }
+    /// Gives up what [`PanelApi::drive_page`] asked last.
+    fn end_page_drive(&self) {}
     /// Checks one Mermaid block of a Markdown panel. An API with no diagram check hangs up.
     fn check_block(&self, _block: BlockCheck) -> BlockReply {
         mpsc::channel().1

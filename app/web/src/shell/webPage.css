@@ -175,6 +175,28 @@ html[data-web-hole] .layout,
   min-width: 0;
 }
 
+.web-by:empty {
+  display: none;
+}
+
+.web-by[data-agent="true"] {
+  flex: 1 1 auto;
+  color: var(--lavender);
+  font-weight: 600;
+}
+
+/* In a narrow tile the agent's name stays longest: the page's own is on its tab too. */
+.web-title:has(+ [data-agent="true"]) {
+  flex-shrink: 1000;
+}
+
+.web-head .web-agent-stop {
+  flex: none;
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .web-head .web-reach {
   display: block;
   flex: none;
@@ -260,6 +282,15 @@ html[data-web-hole] .layout,
   align-items: flex-start;
   padding: 16px;
   overflow-wrap: anywhere;
+}
+
+/* A page that loads again by itself is there at once: no words flash by. */
+.web-loading {
+  animation: web-loading 0s 300ms backwards;
+}
+
+@keyframes web-loading {
+  from { visibility: hidden; }
 }
 
 .web-words p,

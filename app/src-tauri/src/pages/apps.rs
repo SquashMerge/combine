@@ -8,19 +8,21 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use combine_protocol::{AppAddress, AppUrl};
+use combine_protocol::{AppAddress, AppUrl, PageScheme};
 use serde::Serialize;
 
 use super::address::{PageKey, PageRef, StoreId};
-use super::console::{Console, Rate};
+use super::console::{Console, ConsoleLine, Rate};
 use super::engine::{
-    AppContent, AppEngine, AppEvent, EngineEvent, Go, LoadError, OpenError, Place, ViewEvent,
-    ViewId,
+    AppContent, AppEngine, AppEvent, EngineEvent, Go, LoadError, OpenError, PictureTaken, Place,
+    ViewEvent, ViewId,
 };
+use super::hold::{Hold, HoldEnd};
+use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
 use super::queue::Queue;
 use super::service::{EngineReports, PageEvent, PageSink, PageState, Problem};
 use super::stores::Stores;
@@ -58,7 +60,11 @@ pub fn is_app(page: &PageRef) -> bool {
 /// A way to the URL's program, by the number it was opened with.
 pub trait Ways: Send {
     fn open(&self, page: &PageRef, app: &AppUrl) -> u64;
+    /// Nothing of the page is left, and the way is wanted no more.
     fn close(&self, way: u64);
+    /// The way ended, and by now nothing of the page that used it is left: until then its ports
+    /// are given to nobody else, since that page would reach them as its own.
+    fn left(&self, way: u64);
 }
 
 /// What a way says of itself.
@@ -115,6 +121,41 @@ pub enum AppState {
     },
 }
 
+impl AppState {
+    /// What an agent is told when its hidden page can't be shown. None when it can.
+    pub fn trouble(&self) -> Option<String> {
+        Some(match self {
+            AppState::At { .. } => return None,
+            AppState::NobodyAnswers => {
+                "nothing answers at its address: the app isn't running there".to_owned()
+            }
+            AppState::PortTaken { port, by } => {
+                let by = by.as_deref().unwrap_or("another program");
+                format!("port {port} of the user's Mac is taken by {by}, and the app needs it. No other port is used in its place")
+            }
+            AppState::PortOfHost { port, .. } => format!(
+                "port {port} of the user's Mac is in use for an app of another host. No other port is used in its place"
+            ),
+            AppState::PortNotAllowed { port } => {
+                format!("the user's Mac lets no program of theirs have port {port}, which the app needs")
+            }
+            AppState::Removed | AppState::NotApproved => "the user doesn't allow it".to_owned(),
+            AppState::Certificate => {
+                "the user's Mac doesn't trust the app's certificate".to_owned()
+            }
+            AppState::Failed { text } => format!("it couldn't be loaded: {text}"),
+        })
+    }
+}
+
+/// How an agent's hidden page of an app starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenPage {
+    /// The path to start at, or the URL's own.
+    pub path: Option<String>,
+    pub scheme: PageScheme,
+}
+
 pub(super) enum Message {
     Open {
         page: PageRef,
@@ -122,7 +163,10 @@ pub(super) enum Message {
         opened: u32,
         place: Place,
         visible: bool,
+        hidden: Option<HiddenPage>,
     },
+    Picture(PageRef, u32, PictureTaken),
+    Agent(Need),
     Place(PageRef, u32, Place),
     Show(PageRef, u32, bool),
     Go(PageRef, u32, Go),
@@ -179,9 +223,11 @@ pub struct AppsService {
 }
 
 impl AppsService {
+    /// `stores` says which store each page has. Without it the service is for an agent's hidden
+    /// pages, which keep nothing.
     pub fn start(
         queue: AppsQueue,
-        stores: &Path,
+        stores: Option<&Path>,
         ways: Box<dyn Ways>,
         sink: Box<dyn PageSink>,
         engine: Box<dyn AppEngine>,
@@ -189,12 +235,14 @@ impl AppsService {
         let AppsQueue(queue) = queue;
         let worker = Worker {
             queue: queue.clone(),
-            stores: Stores::load(stores),
+            stores: stores.map(Stores::load),
             ways,
             sink,
             engine,
             tabs: BTreeMap::new(),
             next_view: 0,
+            closing: BTreeMap::new(),
+            steps: 0,
             app_loaded: false,
             delete_at: None,
             delete_tries: 0,
@@ -223,7 +271,38 @@ impl AppsService {
             opened,
             place,
             visible,
+            hidden: None,
         });
+    }
+
+    /// Opens an agent's hidden page of an app: empty, seen by nobody, and with a way of its own.
+    pub fn open_hidden(
+        &self,
+        page: PageRef,
+        app: AppUrl,
+        opened: u32,
+        place: Place,
+        hidden: HiddenPage,
+    ) {
+        self.send(Message::Open {
+            page,
+            app,
+            opened,
+            place,
+            visible: true,
+            hidden: Some(hidden),
+        });
+    }
+
+    /// Takes a picture of a page. None is taken when it isn't there.
+    pub fn picture(&self, page: PageRef, opened: u32, taken: PictureTaken) {
+        self.send(Message::Picture(page, opened, taken));
+    }
+
+    /// The way for an agent's steps to a hidden page.
+    pub fn handle(&self) -> PagesHandle {
+        let queue = self.queue.clone();
+        PagesHandle::new(move |need| queue.send(Message::Agent(need)))
     }
 
     pub fn place(&self, page: PageRef, opened: u32, place: Place) {
@@ -284,6 +363,14 @@ impl Drop for AppsService {
     }
 }
 
+/// An app's page has no version, and no sites it is held to.
+fn whole() -> PageState {
+    PageState::Loaded {
+        version: String::new(),
+        hosts: Vec::new(),
+    }
+}
+
 struct Tab {
     app: AppUrl,
     opened: u32,
@@ -313,16 +400,42 @@ struct Tab {
     at_owed: Option<Instant>,
     console: Console,
     said: Rate,
+    /// Set for an agent's hidden page.
+    hidden: Option<HiddenPage>,
+    title: Option<String>,
+    /// The agent's steps that are done in it.
+    held: Option<Arc<Hold>>,
+    /// The number of an agent's step that goes elsewhere, and who waits for it to be there.
+    going: Option<(u64, Sender<Result<(), String>>)>,
+}
+
+impl Tab {
+    fn went(&mut self, how: Result<(), String>) {
+        if let Some((_, waits)) = self.going.take() {
+            let _ = waits.send(how);
+        }
+    }
+}
+
+/// What a way hears once the last view that used it is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Then {
+    Left,
+    Close,
 }
 
 struct Worker {
     queue: Queue<Message>,
-    stores: Stores,
+    /// None for hidden pages.
+    stores: Option<Stores>,
     ways: Box<dyn Ways>,
     sink: Box<dyn PageSink>,
     engine: Box<dyn AppEngine>,
     tabs: BTreeMap<PageRef, Tab>,
     next_view: u64,
+    /// The views the engine still has to close, with the way each used and what that then hears.
+    closing: BTreeMap<ViewId, (u64, Option<Then>)>,
+    steps: u64,
     app_loaded: bool,
     delete_at: Option<Instant>,
     delete_tries: u32,
@@ -350,13 +463,19 @@ impl Worker {
         for page in &pages {
             self.end(page);
         }
+        // The app ends: nobody waits for its views.
+        for (way, then) in std::mem::take(&mut self.closing).into_values() {
+            if let Some(then) = then {
+                self.tell_way(way, then);
+            }
+        }
     }
 
     fn due(&mut self) {
         let now = Instant::now();
         if self.delete_at.is_some_and(|at| at <= now) {
             self.delete_at = None;
-            for store in self.stores.to_delete() {
+            for store in self.stores.iter().flat_map(Stores::to_delete) {
                 self.engine.delete(*store);
             }
         }
@@ -386,7 +505,23 @@ impl Worker {
                 opened,
                 place,
                 visible,
-            } => self.open(page, app, opened, place, visible),
+                hidden,
+            } => self.open(page, app, opened, (place, visible), hidden),
+            Message::Picture(page, opened, taken) => {
+                match self.tab(&page, opened).and_then(|tab| tab.view) {
+                    Some(view) => self.engine.picture(view, taken),
+                    None => taken(None),
+                }
+            }
+            Message::Agent(need) => match ask_engine(&*self.engine, need) {
+                Some(Need::Use(wish)) => self.use_page(wish),
+                Some(Need::Unuse(page, hold)) => self.unuse(&page, &hold),
+                Some(Need::Lines(page, view, said, answer)) => {
+                    let _ = answer.send(self.lines(&page, view, said));
+                }
+                Some(Need::Go(page, view, path, answer)) => self.go_to(&page, view, &path, answer),
+                _ => {}
+            },
             Message::Place(page, opened, place) => {
                 if let Some(tab) = self.tab(&page, opened).filter(|_| place.is_sound()) {
                     tab.place = place;
@@ -419,8 +554,9 @@ impl Worker {
             }
             Message::Forget(page) => {
                 self.end(&page);
-                self.stores
-                    .forget(&page.host, &page.space, |one, _| *one == page);
+                if let Some(stores) = &mut self.stores {
+                    stores.forget(&page.host, &page.space, |one, _| *one == page);
+                }
                 self.delete_soon();
             }
             Message::Focus(page, opened) => {
@@ -444,6 +580,11 @@ impl Worker {
                 }
             }
             Message::Engine(EngineEvent::Deleted(store, gone)) => self.deleted(store, gone),
+            Message::Engine(EngineEvent::Closed(view)) => {
+                if let Some((way, Some(then))) = self.closing.remove(&view) {
+                    self.tell_way(way, then);
+                }
+            }
             Message::Engine(EngineEvent::View(view, event)) => {
                 if let Some(page) = self.page_of(view) {
                     self.view_said(&page, event);
@@ -461,7 +602,9 @@ impl Worker {
     /// As with the other pages: a new store at once, and the old one is deleted when the engine
     /// lets go of it. After an error everything is as it was.
     fn clear(&mut self, page: &PageRef) -> Result<(), String> {
-        self.stores.renew(page)?;
+        if let Some(stores) = &mut self.stores {
+            stores.renew(page)?;
+        }
         if let Some(tab) = self.tabs.get(page) {
             let open = tab.way_open;
             self.close_view(page);
@@ -480,7 +623,82 @@ impl Worker {
         tab.map(|(page, _)| page.clone())
     }
 
-    fn open(&mut self, page: PageRef, app: AppUrl, opened: u32, place: Place, visible: bool) {
+    /// Holds a hidden page for an agent's steps. The user's tab is never held.
+    fn use_page(&mut self, wish: Use) {
+        let tab = self.tabs.get_mut(&wish.page);
+        let tab = tab.filter(|tab| tab.hidden.is_some() && tab.shows && wish.shown_for.is_none());
+        let may = |tab: &Tab| matches!(&wish.approved, Approved::App(app) if app.grant() == tab.app.grant());
+        let answer = match tab.and_then(|tab| Some((tab.view?, tab))) {
+            None => Err(NoUse::NotShown),
+            Some((_, tab)) if !may(tab) => Err(NoUse::NotApproved),
+            Some((_, tab)) if tab.held.is_some() => Err(NoUse::Busy),
+            Some((view, tab)) => {
+                let hold = Some(Arc::clone(&wish.hold));
+                self.engine.hold(view, hold, Duration::ZERO);
+                tab.held = Some(wish.hold);
+                Ok(Used {
+                    view,
+                    version: String::new(),
+                    loaded: matches!(tab.state, Some(PageState::Loaded { .. })),
+                    said: tab.console.left_out() + tab.console.lines().count() as u64,
+                })
+            }
+        };
+        let _ = wish.answer.send(answer);
+    }
+
+    fn unuse(&mut self, page: &PageRef, hold: &Arc<Hold>) {
+        let Some(tab) = self.tabs.get_mut(page) else {
+            return;
+        };
+        if tab.held.take_if(|held| Arc::ptr_eq(held, hold)).is_some() {
+            tab.going = None;
+            if let Some(view) = tab.view {
+                self.engine.hold(view, None, Duration::ZERO);
+            }
+        }
+    }
+
+    fn lines(&self, page: &PageRef, view: ViewId, said: u64) -> Lines {
+        let tab = self.tabs.get(page).filter(|tab| tab.view == Some(view));
+        tab.map_or_else(Lines::default, |tab| {
+            let lines = Lines::since(said, &tab.console, tab.title.clone());
+            let address = Some(tab.address.clone());
+            Lines { address, ..lines }
+        })
+    }
+
+    /// Takes a held page to another path of its app. Answered once it is there, or can't be.
+    fn go_to(
+        &mut self,
+        page: &PageRef,
+        view: ViewId,
+        path: &str,
+        answer: Sender<Result<(), String>>,
+    ) {
+        let tab = self.tabs.get_mut(page);
+        let Some(tab) = tab.filter(|tab| tab.view == Some(view) && tab.held.is_some()) else {
+            return;
+        };
+        let app = AppAddress::parse(&tab.app.url).ok();
+        let Some(address) = app.and_then(|app| app.at(path)) else {
+            let _ = answer.send(Err("that is no path of the app".to_owned()));
+            return;
+        };
+        tab.nobody = None;
+        self.steps += 1;
+        tab.going = Some((self.steps, answer));
+        self.engine.lead(view, address, self.steps);
+    }
+
+    fn open(
+        &mut self,
+        page: PageRef,
+        app: AppUrl,
+        opened: u32,
+        (place, visible): (Place, bool),
+        hidden: Option<HiddenPage>,
+    ) {
         if !place.is_sound() {
             return;
         }
@@ -510,9 +728,14 @@ impl Worker {
             self.tell_as(&page, opened, PageState::Failed { problem });
             return;
         }
+        let path = hidden.as_ref().and_then(|hidden| hidden.path.as_deref());
+        let address = match (path, AppAddress::parse(&app.url)) {
+            (Some(path), Ok(of)) => of.at(path),
+            _ => None,
+        };
         let way = self.ways.open(&page, &app);
         let tab = Tab {
-            address: app.url.clone(),
+            address: address.unwrap_or_else(|| app.url.clone()),
             astray: false,
             app,
             opened,
@@ -530,6 +753,10 @@ impl Worker {
             at_owed: None,
             console: Console::default(),
             said: Rate::default(),
+            hidden,
+            title: None,
+            held: None,
+            going: None,
         };
         self.tabs.insert(page.clone(), tab);
         self.state(&page, PageState::Waiting);
@@ -542,18 +769,47 @@ impl Worker {
             tab.at = None;
             tab.at_owed = None;
             tab.astray = false;
+            tab.title = None;
+            tab.going = None;
+            if let Some(hold) = &tab.held {
+                hold.end(HoldEnd::PageGone);
+            }
             if let Some(view) = tab.view.take() {
                 self.queue.dismiss(view);
+                self.closing.insert(view, (tab.way, None));
                 self.engine.close(view);
             }
         }
     }
 
     fn end(&mut self, page: &PageRef) {
-        // The page before its way, so that it can't reach what comes to the port next.
         self.close_view(page);
         if let Some(tab) = self.tabs.remove(page) {
-            self.ways.close(tab.way);
+            self.let_go(tab.way, Then::Close);
+        }
+    }
+
+    /// Lets go of a way, once no view that used it is left: it can't reach what comes to the port
+    /// next. The views are closed in their order, so the last one tells it.
+    fn let_go(&mut self, way: u64, then: Then) {
+        let owed = self.keep_way(way);
+        let last = self.closing.values_mut().rev().find(|(of, _)| *of == way);
+        match last {
+            Some((_, tells)) => *tells = owed.max(Some(then)),
+            None => self.tell_way(way, then),
+        }
+    }
+
+    /// The way is used after all, or another view tells what it is owed.
+    fn keep_way(&mut self, way: u64) -> Option<Then> {
+        let of = self.closing.values_mut().filter(|(of, _)| *of == way);
+        of.filter_map(|(_, owed)| owed.take()).max()
+    }
+
+    fn tell_way(&self, way: u64, then: Then) {
+        match then {
+            Then::Left => self.ways.left(way),
+            Then::Close => self.ways.close(way),
         }
     }
 
@@ -571,18 +827,25 @@ impl Worker {
                 }
             }
             WayNews::Waiting => {
-                tab.way_open = false;
+                let was_open = std::mem::take(&mut tab.way_open);
                 // A port that is tried again in the background keeps its sentence.
-                let quiet = std::mem::take(&mut tab.quiet);
+                let (quiet, way) = (std::mem::take(&mut tab.quiet), tab.way);
                 self.close_view(page);
+                if was_open {
+                    self.let_go(way, Then::Left);
+                }
                 if !quiet {
                     self.state(page, PageState::Waiting);
                 }
             }
             WayNews::Blocked(why) => {
-                tab.way_open = false;
+                let was_open = std::mem::take(&mut tab.way_open);
                 tab.quiet = false;
+                let way = tab.way;
                 self.close_view(page);
+                if was_open {
+                    self.let_go(way, Then::Left);
+                }
                 let (app, again) = match why {
                     Blocked::Taken(app) => (app, true),
                     Blocked::For(app) => (app, false),
@@ -600,7 +863,9 @@ impl Worker {
         self.close_view(page);
         self.next_view += 1;
         let view = ViewId(self.next_view);
-        let store = match self.stores.of(page, &PageKey::new(page, "app URL")) {
+        let stores = self.stores.as_mut();
+        let store = stores.map(|stores| stores.of(page, &PageKey::new(page, "app URL")));
+        let store = match store.transpose() {
             Ok(store) => store,
             Err(text) => {
                 return self.state(
@@ -625,13 +890,21 @@ impl Worker {
         tab.view = Some(view);
         tab.nobody = None;
         tab.console = Console::default();
+        let way = tab.way;
         let content = AppContent {
             app,
             store,
             address: tab.address.clone(),
+            scheme: tab
+                .hidden
+                .as_ref()
+                .map_or_else(PageScheme::default, |of| of.scheme),
         };
+        // A hidden page may draw from the start.
+        let visible = content.is_copy();
         self.queue.admit(view);
-        self.engine.open_app(view, content, tab.place, false);
+        self.engine.open_app(view, content, tab.place, visible);
+        self.keep_way(way);
         self.loading(page);
     }
 
@@ -667,12 +940,15 @@ impl Worker {
 
     /// Asks for a way anew.
     fn ask_again(&mut self, page: &PageRef) {
-        let Some(tab) = self.tabs.get_mut(page) else {
+        let Some(before) = self.tabs.get(page).map(|tab| tab.way) else {
             return;
         };
-        self.ways.close(tab.way);
-        tab.way_open = false;
-        tab.way = self.ways.open(page, &tab.app);
+        // The new one first, so that the user's wish for the port never lapses in between.
+        if let Some(tab) = self.tabs.get_mut(page) {
+            tab.way_open = false;
+            tab.way = self.ways.open(page, &tab.app);
+        }
+        self.let_go(before, Then::Close);
     }
 
     fn go(&mut self, page: &PageRef, to: Go) {
@@ -714,6 +990,7 @@ impl Worker {
                 back,
                 forward,
                 new,
+                led,
             } => {
                 let app = AppAddress::parse(&tab.app.url);
                 tab.astray = !app.is_ok_and(|app| app.owns(&address));
@@ -728,14 +1005,24 @@ impl Worker {
                     }
                     tab.shows = true;
                     tab.again = None;
-                    let version = String::new();
-                    self.state(
-                        page,
-                        PageState::Loaded {
-                            version,
-                            hosts: Vec::new(),
-                        },
-                    );
+                    // An agent looks at a page once it is whole.
+                    if tab.hidden.is_none() {
+                        self.state(page, whole());
+                    }
+                }
+                if let Some(led) = led {
+                    let tab = self.tabs.get_mut(page);
+                    let tab = tab.filter(|tab| {
+                        let going = tab.going.as_ref();
+                        going.is_some_and(|(step, _)| *step == led.step)
+                    });
+                    if let Some(tab) = tab {
+                        tab.went(if led.there {
+                            Ok(())
+                        } else {
+                            Err("it didn't go there: it leads to another site, or to something that is no page. The console may say more".to_owned())
+                        });
+                    }
                 }
                 let app = AppState::At {
                     address,
@@ -771,6 +1058,18 @@ impl Worker {
                 if app == AppState::NobodyAnswers {
                     tab.again = Some(Instant::now() + TRY_AGAIN);
                 }
+                if let Some(why) = app.trouble() {
+                    tab.went(Err(why));
+                }
+                self.state(page, PageState::App { app });
+            }
+            // The user sees for themselves what is there. An agent would wait for the rest.
+            AppEvent::CutOff(_) if tab.hidden.is_none() => {}
+            AppEvent::CutOff(text) => {
+                let app = AppState::Failed { text };
+                if let Some(why) = app.trouble() {
+                    tab.went(Err(why));
+                }
                 self.state(page, PageState::App { app });
             }
         }
@@ -781,8 +1080,13 @@ impl Worker {
             return;
         };
         match event {
-            // Said by an `AppEvent` already.
-            ViewEvent::Loaded | ViewEvent::Failed(_) | ViewEvent::Title(_) => {}
+            ViewEvent::Loaded if tab.hidden.is_some() => self.state(page, whole()),
+            ViewEvent::Title(title) if tab.hidden.is_some() => {
+                tab.title = Some(title.clone());
+                self.tell(page, PageState::Title { title });
+            }
+            // Said by an `AppEvent` already; and no agent uses the user's tab.
+            ViewEvent::Loaded | ViewEvent::Failed(_) | ViewEvent::Title(_) | ViewEvent::UserIn => {}
             ViewEvent::NotOpened(OpenError::NotEnforced(text) | OpenError::Engine(text)) => {
                 if let Some(view) = tab.view.take() {
                     self.queue.dismiss(view);
@@ -794,9 +1098,20 @@ impl Worker {
                 tab.console.keep(line.clone());
                 self.tell(page, PageState::Console { line });
             }
-            ViewEvent::LinkPressed(address) => self.tell(page, PageState::Link { address }),
+            ViewEvent::LinkPressed(address) => {
+                if self.stores.is_none() {
+                    // For the agent whose step it was.
+                    tab.console.keep(ConsoleLine::unopened(&address));
+                }
+                self.tell(page, PageState::Link { address });
+            }
             ViewEvent::Hangs(hangs) => self.tell(page, PageState::Hangs { hangs }),
             ViewEvent::Pressed => self.tell(page, PageState::Pressed),
+            // Nothing here reloads by itself, and an app's page has nothing of Combine's to ask.
+            ViewEvent::Keyboard(_)
+            | ViewEvent::Used
+            | ViewEvent::Asked { .. }
+            | ViewEvent::Gone(_) => {}
             ViewEvent::LeftByKey => self.tell(page, PageState::Left),
             ViewEvent::Crashed | ViewEvent::Broke => {
                 // What it wrote before that may say why.
@@ -875,7 +1190,8 @@ impl Worker {
 
     /// The engine must not delete a store before Combine's own view is there.
     fn delete_soon(&mut self) {
-        if self.app_loaded && !self.stores.to_delete().is_empty() {
+        let left = self.stores.as_ref().map(Stores::to_delete);
+        if self.app_loaded && left.is_some_and(|left| !left.is_empty()) {
             self.delete_tries = 0;
             self.delete_at = Some(Instant::now() + DELETE_AFTER);
         }
@@ -883,7 +1199,9 @@ impl Worker {
 
     fn deleted(&mut self, store: StoreId, gone: bool) {
         if gone {
-            self.stores.deleted(store);
+            if let Some(stores) = &mut self.stores {
+                stores.deleted(store);
+            }
         } else if self.delete_at.is_none() && self.delete_tries < DELETE_TRIES {
             // Something of the view that used it is still there. After the last try it waits for
             // the next start.
@@ -901,7 +1219,8 @@ mod tests {
     use combined::testing::ShortTempDir;
 
     use super::super::console::{ConsoleLine, Level};
-    use super::super::engine::{Engine, NotSupported, PageContent};
+    use super::super::engine::{Engine, Led, NotSupported, PageContent};
+    use super::super::sdk;
     use std::sync::mpsc::Receiver;
 
     use super::*;
@@ -913,8 +1232,12 @@ mod tests {
     enum Call {
         WayOpen(u64, Vec<u16>),
         WayClose(u64),
+        WayLeft(u64),
         Open(ViewId, StoreId, String),
+        /// A hidden page, which has no store.
+        Hidden(ViewId, String),
         Go(ViewId, Go),
+        Lead(ViewId, String, u64),
         Show(ViewId, bool),
         Focus(ViewId),
         Close(ViewId),
@@ -932,9 +1255,17 @@ mod tests {
         fn close(&self, way: u64) {
             let _ = self.0.send(Call::WayClose(way));
         }
+        fn left(&self, way: u64) {
+            let _ = self.0.send(Call::WayLeft(way));
+        }
     }
 
-    struct FakeEngine(Sender<Call>, Result<(), NotSupported>);
+    /// With the way to say at once that a view is closed, unless the test says so itself.
+    struct FakeEngine(
+        Sender<Call>,
+        Result<(), NotSupported>,
+        Option<EngineReports>,
+    );
     impl FakeEngine {
         fn call(&self, call: Call) {
             let _ = self.0.send(call);
@@ -956,18 +1287,30 @@ mod tests {
         }
         fn close(&self, view: ViewId) {
             self.call(Call::Close(view));
+            if let Some(reports) = &self.2 {
+                reports.send(EngineEvent::Closed(view));
+            }
         }
+        fn leave(&self, _: ViewId, _: Option<super::super::engine::Rested>) {}
+        fn answer(&self, _: ViewId, _: u64, _: sdk::Answer) {}
+        fn theme(&self, _: sdk::Theme) {}
         fn delete(&self, store: StoreId) {
             self.call(Call::Delete(store));
         }
     }
     impl AppEngine for FakeEngine {
         fn open_app(&self, view: ViewId, content: AppContent, _: Place, visible: bool) {
-            assert!(!visible, "it has nothing to show yet");
-            self.call(Call::Open(view, content.store, content.address));
+            assert_eq!(visible, content.is_copy(), "a tab has nothing to show yet");
+            self.call(match content.store {
+                Some(store) => Call::Open(view, store, content.address),
+                None => Call::Hidden(view, content.address),
+            });
         }
         fn go(&self, view: ViewId, to: Go) {
             self.call(Call::Go(view, to));
+        }
+        fn lead(&self, view: ViewId, address: String, step: u64) {
+            self.call(Call::Lead(view, address, step));
         }
     }
 
@@ -1019,6 +1362,7 @@ mod tests {
             back: false,
             forward: false,
             new,
+            led: None,
         }
     }
 
@@ -1036,16 +1380,32 @@ mod tests {
         }
 
         fn at(temp: Arc<ShortTempDir>, supported: Result<(), NotSupported>) -> Rig {
+            Rig::with(temp, supported, true, true)
+        }
+
+        /// Of an agent's hidden pages, which have no stores.
+        fn hidden() -> Rig {
+            Rig::with(Arc::new(ShortTempDir::new()), Ok(()), true, false)
+        }
+
+        fn with(
+            temp: Arc<ShortTempDir>,
+            supported: Result<(), NotSupported>,
+            closes_at_once: bool,
+            has_stores: bool,
+        ) -> Rig {
             let (call_tx, calls) = mpsc::channel();
             let (event_tx, events) = mpsc::channel();
             let queue = AppsQueue::default();
             let (ways, engine) = (queue.ways(), queue.engine());
+            let closed = closes_at_once.then(|| queue.engine());
+            let stores = temp.path().join("app-stores.json");
             let service = AppsService::start(
                 queue,
-                &temp.path().join("app-stores.json"),
+                has_stores.then_some(&*stores),
                 Box::new(FakeWays(call_tx.clone(), Mutex::new(0))),
                 Box::new(FakeSink(event_tx)),
-                Box::new(FakeEngine(call_tx, supported)),
+                Box::new(FakeEngine(call_tx, supported, closed)),
             );
             service.app_loaded();
             Rig {
@@ -1122,6 +1482,66 @@ mod tests {
     }
 
     #[test]
+    fn a_way_is_let_go_only_once_nothing_of_the_page_is_left() {
+        let waits = || {
+            let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true);
+            let (view, _) = rig.shown();
+            (rig, view)
+        };
+        let gone = |rig: &Rig, view| rig.engine.send(EngineEvent::Closed(view));
+        // The user closes it.
+        let (rig, view) = waits();
+        rig.service.drop_page(page(), 1);
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.quiet();
+        gone(&rig, view);
+        assert_eq!(rig.call(), Call::WayClose(1));
+
+        // The way ends first, for a while and for good; then the tab is closed too.
+        let news = [
+            WayNews::Waiting,
+            WayNews::Blocked(Blocked::For(AppState::NotApproved)),
+        ];
+        for news in news {
+            for closed_meanwhile in [false, true] {
+                let (rig, view) = waits();
+                rig.ways.send(1, news.clone());
+                assert_eq!(rig.call(), Call::Close(view));
+                rig.state();
+                rig.quiet();
+                if closed_meanwhile {
+                    rig.service.drop_page(page(), 1);
+                    rig.quiet();
+                }
+                gone(&rig, view);
+                let then = if closed_meanwhile {
+                    Call::WayClose(1)
+                } else {
+                    Call::WayLeft(1)
+                };
+                assert_eq!(rig.call(), then, "{news:?}");
+                rig.quiet();
+            }
+        }
+
+        // The host is back before the old view is gone: the new one has the way.
+        let (rig, view) = waits();
+        rig.ways.send(1, WayNews::Waiting);
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.ways.send(1, WayNews::Open);
+        let Call::Open(next, ..) = rig.call() else {
+            panic!("no page");
+        };
+        while rig.state() != loading() {}
+        gone(&rig, view);
+        rig.quiet();
+        rig.service.drop_page(page(), 1);
+        assert_eq!(rig.call(), Call::Close(next));
+        gone(&rig, next);
+        assert_eq!(rig.call(), Call::WayClose(1));
+    }
+
+    #[test]
     fn nobody_answers_is_tried_again_quietly_while_visible_until_somebody_does() {
         let rig = Rig::new();
         rig.open(1, &[]);
@@ -1186,27 +1606,28 @@ mod tests {
         rig.ways.send(1, blocked.clone());
         assert_eq!(rig.state(), state(taken));
         // By itself, and without a word while the port is still taken.
-        assert_eq!(rig.call(), Call::WayClose(1));
         assert_eq!(rig.call(), Call::WayOpen(2, vec![3000, 4000]));
+        assert_eq!(rig.call(), Call::WayClose(1));
         rig.ways.send(2, WayNews::Waiting);
         rig.ways.send(2, blocked);
-        assert_eq!(rig.call(), Call::WayClose(2));
-        assert_eq!(rig.events.try_recv().ok(), None);
         assert_eq!(rig.call(), Call::WayOpen(3, vec![3000, 4000]));
+        assert_eq!(rig.events.try_recv().ok(), None);
+        assert_eq!(rig.call(), Call::WayClose(2));
         rig.ways.send(3, WayNews::Open);
         assert!(matches!(rig.call(), Call::Open(..)));
         assert_eq!(rig.state(), loading());
         rig.ways
             .send(3, WayNews::Blocked(Blocked::For(AppState::Removed)));
         assert!(matches!(rig.call(), Call::Close(_)));
+        assert_eq!(rig.call(), Call::WayLeft(3));
         assert_eq!(rig.state(), state(AppState::Removed));
         let more = TRY_PORT_AGAIN + Duration::from_millis(500);
         assert_eq!(rig.calls.recv_timeout(more).ok(), None);
         // The user may still ask.
         rig.service.go(page(), 1, Go::Reload);
         assert_eq!(rig.state(), PageState::Waiting);
-        assert_eq!(rig.call(), Call::WayClose(3));
         assert!(matches!(rig.call(), Call::WayOpen(4, _)));
+        assert_eq!(rig.call(), Call::WayClose(3));
     }
 
     #[test]
@@ -1263,6 +1684,7 @@ mod tests {
         // So does the host's return.
         rig.ways.send(1, WayNews::Waiting);
         assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.call(), Call::WayLeft(1));
         assert_eq!(rig.state(), PageState::Waiting);
         rig.ways.send(1, WayNews::Open);
         let Call::Open(next, _, address) = rig.call() else {
@@ -1286,6 +1708,7 @@ mod tests {
         assert_eq!(rig.state(), said_at(cart));
         rig.ways.send(1, WayNews::Waiting);
         assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.call(), Call::WayLeft(1));
         assert_eq!(rig.state(), PageState::Waiting);
         rig.ways.send(1, WayNews::Open);
         let Call::Open(next, same, address) = rig.call() else {
@@ -1305,8 +1728,9 @@ mod tests {
         assert_eq!(rig.state(), said_at(URL));
         rig.open(3, &[4000]);
         assert_eq!(rig.call(), Call::Close(view));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        // The old page's ports are free once nothing of it is left.
         assert_eq!(rig.call(), Call::WayOpen(2, vec![3000, 4000]));
+        assert_eq!(rig.call(), Call::WayClose(1));
         assert_eq!(rig.state(), PageState::Waiting);
     }
 
@@ -1398,6 +1822,154 @@ mod tests {
         assert!(said.len() < 5_000, "{}", said.len());
         rig.service.go(page(), 1, Go::Reload);
         assert!(matches!(rig.call(), Call::Open(other, ..) if other != view));
+    }
+
+    /// An agent's hidden page of the app, whole.
+    fn hidden(rig: &Rig) -> ViewId {
+        let app = AppUrl::parse("Shop", URL, &[]).unwrap();
+        let hidden = HiddenPage {
+            path: Some("/cart".to_owned()),
+            scheme: PageScheme::Dark,
+        };
+        rig.service.open_hidden(page(), app, 1, place(), hidden);
+        assert_eq!(rig.call(), Call::WayOpen(1, vec![3000]));
+        assert_eq!(rig.state(), PageState::Waiting);
+        rig.ways.send(1, WayNews::Open);
+        let Call::Hidden(view, address) = rig.call() else {
+            panic!("it has a store");
+        };
+        let cart = format!("{URL}cart");
+        assert_eq!(address, cart);
+        assert_eq!(rig.state(), loading());
+        rig.app(view, at(&cart, true));
+        assert_eq!(rig.call(), Call::Show(view, true));
+        // An agent looks at it once it is whole.
+        assert_eq!(rig.state(), said_at(&cart));
+        let title = "Cart".to_owned();
+        let said = ViewEvent::Title(title.clone());
+        rig.engine.send(EngineEvent::View(view, said));
+        assert_eq!(rig.state(), PageState::Title { title });
+        rig.engine.send(EngineEvent::View(view, ViewEvent::Loaded));
+        assert_eq!(rig.state(), loaded());
+        view
+    }
+
+    #[test]
+    fn an_agent_goes_about_in_its_hidden_page_until_nobody_answers() {
+        let rig = Rig::hidden();
+        let view = hidden(&rig);
+        let pages = rig.service.handle();
+        let hold = Arc::new(Hold::default());
+        let went = |path: &str| pages.go(page(), view, path.to_owned());
+        let approved = |ports: &[u16]| Approved::App(AppUrl::parse("Shop", URL, ports).unwrap());
+        // Only who holds it leads it anywhere.
+        assert!(went("/a").recv_timeout(WAIT).is_err());
+        // The address was approved with other ports meanwhile, and this page is of the old ones.
+        let used = pages.use_page(page(), approved(&[4000]), Arc::default(), None);
+        assert_eq!(used.recv_timeout(WAIT).unwrap(), Err(NoUse::NotApproved));
+        let used = pages.use_page(page(), approved(&[]), Arc::clone(&hold), None);
+        assert_eq!(used.recv_timeout(WAIT).unwrap().unwrap().view, view);
+        let second = pages.use_page(page(), approved(&[]), Arc::default(), None);
+        assert_eq!(second.recv_timeout(WAIT).unwrap(), Err(NoUse::Busy));
+
+        let to = |path: &str| format!("{URL}{path}");
+        let leads = || match rig.call() {
+            Call::Lead(of, address, step) if of == view => (address, step),
+            other => panic!("{other:?}"),
+        };
+        let led = |address: &str, step, there| AppEvent::At {
+            address: address.to_owned(),
+            back: false,
+            forward: false,
+            new: false,
+            led: Some(Led { step, there }),
+        };
+        let tasks = went("/tasks");
+        let (address, step) = leads();
+        assert_eq!(address, to("tasks"));
+        // What was loading before says nothing of it, nor does the end of an earlier step.
+        rig.engine.send(EngineEvent::View(view, ViewEvent::Loaded));
+        rig.app(view, at(&address, true));
+        rig.app(view, led(&address, step - 1, true));
+        assert!(
+            tasks.recv_timeout(Duration::from_millis(150)).is_err(),
+            "it isn't there yet"
+        );
+        // The program may have led it on.
+        rig.app(view, led(&to("welcome"), step, true));
+        assert_eq!(tasks.recv_timeout(WAIT).unwrap(), Ok(()));
+        let file = went("/file.zip");
+        let (_, step) = leads();
+        rig.app(view, led(&to("welcome"), step, false));
+        assert!(file.recv_timeout(WAIT).unwrap().is_err());
+        assert!(went("https://example.com/")
+            .recv_timeout(WAIT)
+            .unwrap()
+            .is_err());
+
+        // It leads elsewhere: the console says where, and the view that it didn't go there.
+        let away = went("/away");
+        let (_, step) = leads();
+        let link = ViewEvent::LinkPressed("https://example.com/".to_owned());
+        rig.engine.send(EngineEvent::View(view, link));
+        rig.app(view, led(&to("welcome"), step, false));
+        assert!(away.recv_timeout(WAIT).unwrap().is_err());
+        let said = pages.lines(page(), view, 0).expect("the console").lines;
+        let where_to = |line: &ConsoleLine| {
+            line.level == Level::Refused && line.text.contains("https://example.com/")
+        };
+        assert!(said.iter().any(where_to), "{said:?}");
+
+        let last = went("/last");
+        rig.call();
+        let why = LoadError::NobodyAnswers;
+        let address = to("last");
+        rig.app(view, AppEvent::NotLoaded { address, why });
+        let why = last.recv_timeout(WAIT).unwrap().unwrap_err();
+        assert!(why.contains("nothing answers"), "{why}");
+        rig.service.drop_page(page(), 1);
+        assert!(hold.wait(WAIT).is_err(), "the agent still holds it");
+    }
+
+    #[test]
+    fn a_page_that_breaks_off_ends_an_agents_step_and_is_nothing_to_a_tab() {
+        let rig = Rig::hidden();
+        let view = hidden(&rig);
+        let pages = rig.service.handle();
+        let app = AppUrl::parse("Shop", URL, &[]).unwrap();
+        let used = pages.use_page(page(), Approved::App(app), Arc::default(), None);
+        assert!(used.recv_timeout(WAIT).unwrap().is_ok());
+        let went = pages.go(page(), view, "/big".to_owned());
+        assert!(matches!(rig.call(), Call::Lead(..)));
+        let lost = || AppEvent::CutOff("The network connection was lost.".to_owned());
+        rig.app(view, lost());
+        let why = went.recv_timeout(WAIT).unwrap().unwrap_err();
+        assert!(why.contains("connection was lost"), "{why}");
+        // The drives end the page for it.
+        assert!(matches!(
+            rig.state(),
+            PageState::App {
+                app: AppState::Failed { .. }
+            }
+        ));
+
+        let rig = Rig::new();
+        let (view, _) = rig.shown();
+        rig.app(view, lost());
+        rig.quiet();
+    }
+
+    #[test]
+    fn the_users_tab_is_never_held() {
+        let rig = Rig::new();
+        rig.shown();
+        let pages = rig.service.handle();
+        for shown_for in [None, Some(("an agent".to_owned(), Duration::ZERO))] {
+            let app = AppUrl::parse("Shop", URL, &[]).unwrap();
+            let used = pages.use_page(page(), Approved::App(app), Arc::default(), shown_for);
+            assert_eq!(used.recv_timeout(WAIT).unwrap(), Err(NoUse::NotShown));
+        }
+        rig.quiet();
     }
 
     #[test]

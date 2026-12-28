@@ -1,10 +1,16 @@
 //! What pages need from a web engine, in words of neither the engine nor the platform.
 
-use combine_protocol::{AppAddress, PageHosts};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use combine_protocol::{AppAddress, PageHosts, PageScheme};
 use serde::{Deserialize, Serialize};
 
 use super::address::{PageKey, StoreId};
 use super::console::ConsoleLine;
+use super::hold::Hold;
+use super::sdk::{Answer, Ask, Saves, Theme};
 use super::serve::PageFolder;
 
 /// One native view. Never used again, so that what a replaced view still says can be told apart.
@@ -39,10 +45,37 @@ impl Place {
 #[derive(Debug, Clone)]
 pub struct PageContent {
     pub key: PageKey,
-    pub store: StoreId,
+    /// Where its data is kept. None for an agent's test copy, which keeps nothing.
+    pub store: Option<StoreId>,
     pub hosts: PageHosts,
     pub files: PageFolder,
+    /// Where `combine.save` puts what it is given. The view the user sees saves on the host; any
+    /// other view of the page must not.
+    pub saves: Saves,
+    /// The view, closed just before, whose scroll position this one starts at.
+    pub resume: Option<ViewId>,
+    /// The appearance a test copy is shown in.
+    pub scheme: PageScheme,
 }
+
+impl PageContent {
+    /// Whether this is an agent's test copy, and not the page the user has open. A copy is hidden,
+    /// starts empty, and must change nothing that is the shown page's.
+    pub fn is_copy(&self) -> bool {
+        self.store.is_none()
+    }
+}
+
+/// A picture of a page, as a JPEG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
+}
+
+/// Takes what came of a picture. It may never be called, when the view ends first.
+pub type PictureTaken = Box<dyn FnOnce(Option<Picture>) + Send>;
 
 /// Why this app can't show any page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -78,8 +111,21 @@ pub enum ViewEvent {
     Hangs(bool),
     /// The user pressed the page, so it has the keyboard.
     Pressed,
+    /// The user clicked or typed in the page.
+    UserIn,
     /// The user pressed Escape and the page had no use for it: Combine has the keyboard.
     LeftByKey,
+    /// The user or Combine gave the page the keyboard, or it has it no more.
+    Keyboard(bool),
+    /// The user scrolled over the page.
+    Used,
+    /// The page's script asks for its data. Answered with [`Engine::answer`].
+    Asked {
+        call: u64,
+        ask: Ask,
+    },
+    /// What came of [`Engine::leave`]: the view is gone, or the user uses it.
+    Gone(bool),
     /// Combine itself failed at something the page did. The view must be closed.
     Broke,
 }
@@ -89,9 +135,19 @@ pub enum ViewEvent {
 #[derive(Debug, Clone)]
 pub struct AppContent {
     pub app: AppAddress,
-    pub store: StoreId,
+    /// Where its data is kept. None for an agent's hidden page, which keeps nothing.
+    pub store: Option<StoreId>,
     /// The address to start at, one of the app's.
     pub address: String,
+    /// The appearance a hidden page is shown in.
+    pub scheme: PageScheme,
+}
+
+impl AppContent {
+    /// Whether this is an agent's hidden page, and not the user's tab, as of a page's copy.
+    pub fn is_copy(&self) -> bool {
+        self.store.is_none()
+    }
 }
 
 /// Where an app URL's page is to go.
@@ -124,17 +180,96 @@ pub enum AppEvent {
         back: bool,
         forward: bool,
         new: bool,
+        /// How what [`AppEngine::lead`] asked for last ended, if it did now.
+        led: Option<Led>,
     },
     /// The address it was going to couldn't be loaded.
     NotLoaded { address: String, why: LoadError },
+    /// What it was loading broke off after a part of it was shown.
+    CutOff(String),
+}
+
+/// The end of one [`AppEngine::lead`], by its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Led {
+    pub step: u64,
+    /// False when it went nowhere: another site, a download, or the page went elsewhere first.
+    pub there: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     View(ViewId, ViewEvent),
     App(ViewId, AppEvent),
+    /// A view of [`Engine::close`] is gone, and nothing of it runs any more.
+    Closed(ViewId),
     /// A store of [`Engine::delete`] is gone, or couldn't be deleted.
     Deleted(StoreId, bool),
+}
+
+/// An event that a user's hand would make, at a point of the page as its scripts count.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Move {
+        x: f64,
+        y: f64,
+    },
+    /// Pressed and let go in one, so that nothing ends it in between: a button left down would
+    /// have to be let go in a page that is the user's again.
+    Click {
+        x: f64,
+        y: f64,
+    },
+    KeyDown(Key),
+    KeyUp(Key),
+    /// Written at the cursor, as an input method does it.
+    Text(String),
+    Scroll {
+        x: f64,
+        y: f64,
+        dx: i32,
+        dy: i32,
+    },
+}
+
+/// A key of the keyboard. Never one with Command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Key {
+    /// What it writes with the keys held beside it, and without them, Shift apart.
+    pub characters: String,
+    pub plain: String,
+    /// Its place on the keyboard.
+    pub code: u16,
+    pub shift: bool,
+    pub control: bool,
+    pub option: bool,
+}
+
+/// A script of ours (`steps/`) to be run in a page, with what it is told, as JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Script {
+    /// In a world of its own, which the page's scripts can't get at.
+    Find(String),
+    /// Among the page's own scripts.
+    Guard(String),
+}
+
+/// Gets what a script gave, or None. It may never come, when the page ends or hangs.
+pub type ScriptAnswer = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// When a view may end by itself for another version.
+#[derive(Debug, Clone)]
+pub struct Rested {
+    /// For how long the user must not have used it.
+    pub long: Duration,
+    /// False once the other version may not take its place any more.
+    pub due: Arc<AtomicBool>,
+}
+
+impl Rested {
+    pub fn is_due(&self) -> bool {
+        self.due.load(Ordering::SeqCst)
+    }
 }
 
 /// Draws pages. Its calls return at once, from any thread, and are carried out in order; what
@@ -150,8 +285,34 @@ pub trait Engine: Send {
     fn show(&self, view: ViewId, visible: bool);
     /// Gives the keyboard to a page, or with None to Combine's own. Only for what the user did.
     fn focus(&self, view: Option<ViewId>);
-    /// Drops a view with everything that runs in it.
+    /// Drops a view with everything that runs in it. An [`EngineEvent::Closed`] says when it is done.
     fn close(&self, view: ViewId);
+    /// Ends a view that another version of its page takes the place of, and says so with
+    /// [`ViewEvent::Gone`]. With `rested` only if that is still due, and the user doesn't have the
+    /// keyboard in it and hasn't used it for that long. This is asked where their input arrives, so
+    /// what they did last counts though the pages' thread hasn't heard of it. Without, the user
+    /// asked for it: it is first asked where it is scrolled to now.
+    fn leave(&self, view: ViewId, rested: Option<Rested>);
+    /// Answers what the page of `view` asked.
+    fn answer(&self, view: ViewId, call: u64, answer: Answer);
+    /// How Combine looks from now on, for the pages there are and those to come.
+    fn theme(&self, theme: Theme);
+    /// Takes a picture of what the view draws, and of nothing else on the screen.
+    fn picture(&self, _: ViewId, taken: PictureTaken) {
+        taken(None);
+    }
+    /// Names who holds the page. The user's own click or key in it ends that at once, also one of
+    /// the last `alone`: what they did just before may not have been heard of where this is asked.
+    fn hold(&self, _: ViewId, _: Option<Arc<Hold>>, _alone: Duration) {}
+    /// Runs a script of ours in the page, unless `hold` has ended by then.
+    fn script(&self, _: ViewId, _: Script, _: Option<Arc<Hold>>, answer: ScriptAnswer) {
+        answer(None);
+    }
+    /// Hands the page an event, unless its hold has ended by then. It reaches that page alone and
+    /// moves the keyboard nowhere. `made` gets whether it was handed over.
+    fn input(&self, _: ViewId, _: Input, _: Arc<Hold>, made: Box<dyn FnOnce(bool) + Send>) {
+        made(false);
+    }
     /// Deletes a store with all its data. It fails while a view, or what is left of one, uses it.
     fn delete(&self, store: StoreId);
 }
@@ -162,6 +323,9 @@ pub trait AppEngine: Engine {
     /// of Combine and of the Mac, which is nothing.
     fn open_app(&self, view: ViewId, content: AppContent, place: Place, visible: bool);
     fn go(&self, view: ViewId, to: Go);
+    /// Goes to an address for an agent's step. A [`Led`] with its number says how that ended, unless
+    /// the load failed or a later one took its place.
+    fn lead(&self, view: ViewId, address: String, step: u64);
 }
 
 /// For a platform without an engine: it refuses everything.
@@ -176,10 +340,14 @@ impl Engine for NoEngine {
     fn show(&self, _: ViewId, _: bool) {}
     fn focus(&self, _: Option<ViewId>) {}
     fn close(&self, _: ViewId) {}
+    fn leave(&self, _: ViewId, _: Option<Rested>) {}
+    fn answer(&self, _: ViewId, _: u64, _: Answer) {}
+    fn theme(&self, _: Theme) {}
     fn delete(&self, _: StoreId) {}
 }
 
 impl AppEngine for NoEngine {
     fn open_app(&self, _: ViewId, _: AppContent, _: Place, _: bool) {}
     fn go(&self, _: ViewId, _: Go) {}
+    fn lead(&self, _: ViewId, _: String, _: u64) {}
 }

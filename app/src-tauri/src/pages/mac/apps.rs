@@ -7,21 +7,21 @@ use objc2::runtime::ProtocolObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSAutoresizingMaskOptions;
 use objc2_foundation::{NSString, NSURLRequest, NSURL, NSUUID};
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+use objc2_web_kit::{WKNavigation, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use wry::{WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
 
 use super::super::engine::{AppContent, AppEngine, Go, OpenError, Place, ViewEvent, ViewId};
+use super::copy::{self, Cover};
 use super::delegates::{Home, Navigation, Permissions};
 use super::messages::CONSOLE_SCRIPT;
+use super::title::Title;
 use super::{enforce, no_files, system_version, Entry, MacEngine, Native, Parent, Shared};
 
-fn load(web: &WKWebView, address: &str) -> bool {
-    let Some(url) = NSURL::URLWithString(&NSString::from_str(address)) else {
-        return false;
-    };
+/// None when that is no address.
+fn load(web: &WKWebView, address: &str) -> Option<Retained<WKNavigation>> {
+    let url = NSURL::URLWithString(&NSString::from_str(address))?;
     // SAFETY: a call on a live view, on the main thread.
-    unsafe { web.loadRequest(&NSURLRequest::requestWithURL(&url)) };
-    true
+    unsafe { web.loadRequest(&NSURLRequest::requestWithURL(&url)) }
 }
 
 impl AppEngine for MacEngine {
@@ -34,7 +34,9 @@ impl AppEngine for MacEngine {
             };
             let state = shared.state.get(mtm);
             state.views.borrow_mut().insert(view, entry);
-            state.see_through();
+            if !content.is_copy() {
+                state.see_through();
+            }
             match shared.build_app(view, &content, mtm) {
                 Ok(native) => shared.shown(view, native, mtm),
                 Err(text) => {
@@ -62,6 +64,16 @@ impl AppEngine for MacEngine {
             }
         });
     }
+
+    fn lead(&self, view: ViewId, address: String, step: u64) {
+        self.run_for(view, move |shared, mtm| {
+            let views = shared.state.get(mtm).views.borrow();
+            if let Some(native) = views.get(&view).and_then(|entry| entry.native.as_ref()) {
+                let load = load(&native.web, &address);
+                native.navigation.lead(&native.web, step, address, load);
+            }
+        });
+    }
 }
 
 impl Shared {
@@ -85,8 +97,14 @@ impl Shared {
         // SAFETY: made on the main thread; macOS 14 has a data store by identifier.
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
-            let id = NSUUID::from_bytes(content.store.0);
-            config.setWebsiteDataStore(&WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm));
+            let store = match content.store {
+                Some(store) => {
+                    let id = NSUUID::from_bytes(store.0);
+                    WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm)
+                }
+                None => WKWebsiteDataStore::nonPersistentDataStore(mtm),
+            };
+            config.setWebsiteDataStore(&store);
             // What shows something of the system is off as in any page. Where the engine can't be
             // told, its asking is still refused. The network is the app's, WebRTC included.
             let _ = enforce::switch_off(&config.preferences(), &[]);
@@ -108,6 +126,10 @@ impl Shared {
         let web: Retained<WKWebView> = native.webview().into_super();
         // While the window is resized it stays where it is from the top.
         web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        let cover = content.is_copy().then(|| {
+            copy::prepare(&web, content.scheme);
+            Cover::new(mtm)
+        });
         let home = Home::App(content.app.clone());
         let navigation = Navigation::new(view, home, self.reports.clone(), mtm);
         let app = Some(content.app.clone());
@@ -119,16 +141,21 @@ impl Shared {
             web.setUIDelegate(Some(ProtocolObject::from_ref(&*permissions)));
             enforce::quiet(&web.configuration().preferences());
         }
-        if !load(&web, &content.address) {
+        let title = content
+            .is_copy()
+            .then(|| Title::of(view, web.clone(), self.reports.clone(), mtm));
+        if load(&web, &content.address).is_none() {
             return Err("the page has no address".to_owned());
         }
         Ok(Native {
             view: native,
             web,
-            _navigation: navigation,
+            navigation,
             _permissions: permissions,
-            // The app's own name is on its tab.
-            title: None,
+            // The user's tab has the app's own name on it.
+            title,
+            cover,
+            own: None,
         })
     }
 }

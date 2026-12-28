@@ -104,6 +104,8 @@ use app_urls::{AppUrlConn, AppUrlLane, StreamNote};
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
 use local_changes::{LocalDone, LocalLane};
 use mcp_events::{push_event_streams, DirectEventBudget};
+use page_data::{PageDataConn, PageDataDone, PageDataLane};
+use page_drives::DriveLane;
 use picker::{ClientCreateAnswer, ClientCreateCall, FilesListed};
 use prompt::PromptCall;
 use questions::KeptQuestions;
@@ -120,6 +122,8 @@ mod image_paste;
 mod inbox;
 mod local_changes;
 mod mcp_events;
+mod page_data;
+mod page_drives;
 mod picker;
 mod prompt;
 mod questions;
@@ -133,6 +137,7 @@ mod tracker;
 mod web_pages;
 mod worktrees;
 
+pub use page_drives::PageDriveCall;
 pub use streams::StreamParts;
 
 /// Messages the connection threads may queue before they block.
@@ -255,6 +260,7 @@ struct ConnState {
     result_out: VecDeque<ResultOut>,
     /// The `read_page_file` requests not answered whole yet.
     page_reads: VecDeque<PageRead>,
+    page_data: PageDataConn,
     /// The web pages that changed since the last flush, in whatever space.
     pages_changed: BTreeSet<(SpaceId, String)>,
     app_urls: AppUrlConn,
@@ -1399,6 +1405,7 @@ enum Wake {
     PanelCall(Option<PanelCall>),
     /// A web page was read, one of its files was, or its record was written.
     Page(PageDone),
+    PageData(PageDataDone),
     PageWritten(PageWritten),
     /// A web page's changed files have rested.
     PageDue,
@@ -1813,6 +1820,8 @@ struct Server {
     pending_creates: BTreeMap<(SpaceId, String), PendingCreate>,
     panels: PanelStore,
     page_lane: PageLane,
+    page_data: PageDataLane,
+    drive_lane: DriveLane,
     app_url_lane: AppUrlLane,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
@@ -1963,6 +1972,7 @@ pub async fn serve_watched(
         scratch,
         project_files,
         page_files,
+        page_data,
         loopback,
         panel_timing,
         panel_calls,
@@ -2123,7 +2133,9 @@ pub async fn serve_watched(
         scheduler_dirty: BTreeSet::new(),
         pending_creates: BTreeMap::new(),
         panels: PanelStore::new(panel_timing),
-        page_lane: PageLane::new(Arc::clone(&page_files)),
+        page_lane: PageLane::new(Arc::clone(&page_files), Arc::clone(&page_data)),
+        page_data: PageDataLane::new(Arc::clone(&page_data)),
+        drive_lane: DriveLane::default(),
         app_url_lane: AppUrlLane::new(loopback),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane), lane_trust),
         layout_running: None,
@@ -2138,6 +2150,7 @@ pub async fn serve_watched(
             scratch,
             Arc::clone(&project_files),
             page_files,
+            page_data,
         ),
         served_told: BTreeMap::new(),
         follow_told: BTreeMap::new(),
@@ -3555,6 +3568,7 @@ impl Server {
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
                 Some(note) = self.app_url_lane.notes.recv() => Wake::AppStream(note),
                 Some(done) = self.page_lane.running.next(), if !self.page_lane.running.is_empty() => Wake::Page(done),
+                Some(done) = self.page_data.running.next(), if !self.page_data.running.is_empty() => Wake::PageData(done),
                 done = page_write_next(&mut self.page_lane.writing), if self.page_lane.writing.is_some() => Wake::PageWritten(done),
                 () = &mut self.page_lane.timer, if self.page_lane.armed => Wake::PageDue,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
@@ -3615,6 +3629,7 @@ impl Server {
                 Wake::File(Some(change)) => self.file_changed(change),
                 Wake::File(None) => self.changes = None,
                 Wake::Page(done) => self.page_done(done),
+                Wake::PageData(done) => self.page_data_done(done),
                 Wake::PageWritten(done) => self.page_written(done),
                 Wake::AppStream(note) => self.stream_notes(note),
                 // The settle that follows starts the reads.
@@ -3895,6 +3910,7 @@ impl Server {
                 page_asks_due: false,
                 result_out: VecDeque::new(),
                 page_reads: VecDeque::new(),
+                page_data: PageDataConn::default(),
                 pages_changed: BTreeSet::new(),
                 app_urls: AppUrlConn::default(),
                 results_unwritten,
@@ -4097,6 +4113,12 @@ impl Server {
                     ClientMessage::ApprovePage(ask) => self.approve_page(conn, ask),
                     ClientMessage::AllowPageChanges(ask) => self.allow_page_changes(conn, ask),
                     ClientMessage::RevokePage(ask) => self.revoke_page(conn, ask),
+                    ClientMessage::LoadPageData(ask) => self.load_page_data(conn, ask),
+                    ClientMessage::SavePageData(ask) => self.save_page_data(conn, ask),
+                    ClientMessage::PageDataPart(part) => self.page_data_part(conn, part),
+                    ClientMessage::PageDriven(driven) => self.page_driven(conn, driven),
+                    ClientMessage::PagePart(part) => self.page_part(conn, &part),
+                    ClientMessage::AppUsed(_) => self.app_used(conn),
                     ClientMessage::PasteImage(paste) => self.paste_image(conn, paste),
                     ClientMessage::ImageData(data) => self.image_data(conn, data),
                     ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
@@ -4116,6 +4138,7 @@ impl Server {
                     | ClientMessage::AutomaticReply(_)) => {
                         // What the terminal answers to a key is not to wait behind a download.
                         if matches!(message, ClientMessage::Input(_)) {
+                            self.app_used(conn);
                             if let Some(state) = self.conns.get_mut(&conn) {
                                 state.app_urls.terminal_used(now);
                             }
@@ -4138,6 +4161,7 @@ impl Server {
                 self.image_paste_disconnect(conn);
                 self.delivery.end_channel(conn);
                 self.end_event_streams(conn);
+                self.page_drives_disconnect(conn);
                 self.render.disconnect(conn);
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
@@ -6620,6 +6644,7 @@ impl Server {
         self.image_paste_disconnect(conn);
         self.delivery.end_channel(conn);
         self.end_event_streams(conn);
+        self.page_drives_disconnect(conn);
         self.render.disconnect(conn);
         self.panel_deferred.retain(|item| match item {
             Deferred::Client(call) => call.conn != conn,
@@ -6728,6 +6753,7 @@ impl Server {
                 || !state.mcp_out.is_empty()
                 || !state.pages_changed.is_empty()
                 || state.page_reads.front().is_some_and(PageRead::ready)
+                || state.page_data.ready()
                 || (state.app_urls.owes_lists() && state.watch_unanswered.is_none())
                 || state.app_urls.owes_streams(now)
                 || Self::events_list_changed(state, &self.scheduler).is_some()
@@ -7656,6 +7682,14 @@ impl Server {
                     self.file_reads.push((space, id, reply));
                     self.pump_panels();
                 }
+                return;
+            }
+            PanelCall::DrivePage(call) => {
+                self.drive_page(call);
+                return;
+            }
+            PanelCall::EndPageDrive { agent } => {
+                self.end_page_drive(agent);
                 return;
             }
             PanelCall::SelectedStatus {
@@ -8677,6 +8711,7 @@ impl Server {
             self.queue_terminal_action_replies();
             self.settle_panels();
             self.pump_pages();
+            self.follow_page_data();
             self.pump_app_urls();
             // A removed connection's unwatch can flush a layout.
             for conn in self.driver.take_disconnects() {
@@ -9293,8 +9328,13 @@ impl Server {
                     results = 1;
                     state.results_unwritten.fetch_add(1, Ordering::SeqCst);
                     batch.push(answer);
-                } else if let Some(part) = self.page_lane.next_part(state, &page_trust) {
-                    // A part of a page's file is as large as a result, so it takes its place.
+                } else if let Some(part) = self
+                    .page_lane
+                    .next_part(state, &page_trust)
+                    .or_else(|| state.page_data.next())
+                {
+                    // A part of a page's file, or what a page saved, is as large as a result, so
+                    // it takes its place.
                     results = 1;
                     state.results_unwritten.fetch_add(1, Ordering::SeqCst);
                     batch.push(part);

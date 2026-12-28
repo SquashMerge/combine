@@ -7,6 +7,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -17,8 +19,10 @@ use objc2_foundation::NSString;
 use objc2_web_kit::WKWebView;
 
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::hold::{Hold, HoldEnd};
 use super::super::service::EngineReports;
 use super::border::caught;
+use super::input;
 
 const ESCAPE: u16 = 53;
 
@@ -69,6 +73,31 @@ struct Page {
     view: Retained<NSView>,
     id: ViewId,
     reports: EngineReports,
+    /// The agent that uses it.
+    hold: Option<Arc<Hold>>,
+    /// When the user last used it.
+    used: Cell<Option<Instant>>,
+    /// When they last clicked or typed in it.
+    user_in: Cell<Option<Instant>>,
+    /// When it was last told that they scroll over it, in the events' own time.
+    scrolled: Cell<Option<f64>>,
+}
+
+impl Page {
+    /// The user is in the page now.
+    fn taken_over(&self) {
+        self.user_in.set(Some(Instant::now()));
+        if let Some(hold) = &self.hold {
+            hold.end(HoldEnd::UserTookOver);
+        }
+        // Also between an agent's calls.
+        self.reports
+            .send(EngineEvent::View(self.id, ViewEvent::UserIn));
+    }
+
+    fn heard(&self) -> (ViewId, EngineReports) {
+        (self.id, self.reports.clone())
+    }
 }
 
 #[derive(Default)]
@@ -85,6 +114,28 @@ thread_local! {
     /// When the last Escape was pressed that a page got.
     static ESCAPED: Cell<f64> = const { Cell::new(0.0) };
     static WATCHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The view that has the keyboard from now on. A page that got or lost it is told of.
+fn moved_to(view: *const NSView) {
+    let before = HOLDER.replace(view);
+    if before == view {
+        return;
+    }
+    let told: Vec<_> = KEYBOARD.with_borrow(|keyboard| {
+        let pages = keyboard.pages.iter().filter_map(|page| {
+            let at = Retained::as_ptr(&page.view);
+            let has = at == view;
+            (has || at == before).then(|| {
+                page.used.set(Some(Instant::now()));
+                (page.id, page.reports.clone(), has)
+            })
+        });
+        pages.collect()
+    });
+    for (id, reports, has) in told {
+        reports.send(EngineEvent::View(id, ViewEvent::Keyboard(has)));
+    }
 }
 
 /// Whether `view` keeps the keyboard, whoever asks for it.
@@ -150,6 +201,7 @@ pub fn watch(app: &Retained<NSView>) {
     let mask = NSEventMask::LeftMouseDown
         | NSEventMask::RightMouseDown
         | NSEventMask::OtherMouseDown
+        | NSEventMask::ScrollWheel
         | NSEventMask::KeyDown;
     // SAFETY: the block gives back the event it got, or null.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &seen) };
@@ -159,6 +211,10 @@ pub fn watch(app: &Retained<NSView>) {
 
 /// Looks at an event before the window gets it. False when it goes no further.
 fn pass(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+    if event.r#type() == NSEventType::KeyDown && input::is_made(event) {
+        // An agent's key that its page did nothing with. It was for that page alone.
+        return false;
+    }
     let Some(app) = KEYBOARD
         .with_borrow(|keyboard| keyboard.app.clone().filter(|_| !keyboard.pages.is_empty()))
     else {
@@ -171,12 +227,57 @@ fn pass(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     if event.r#type() == NSEventType::KeyDown {
         return key(event);
     }
+    if event.r#type() == NSEventType::ScrollWheel {
+        scroll(event, &app);
+        return true;
+    }
     press(event, &app);
     true
 }
 
-fn press(event: &NSEvent, app: &Retained<NSView>) {
-    let Some(window) = app.window() else { return };
+/// How often it is told that the user scrolls over a page, in seconds: every turn of a wheel is
+/// many events.
+const SCROLL_EVERY: f64 = 0.5;
+
+fn scroll(event: &NSEvent, app: &Retained<NSView>) {
+    let at = event.timestamp();
+    let Some((view, Some((id, reports)))) = under(event, app) else {
+        return;
+    };
+    let tell = with_page(&view, |page| {
+        page.used.set(Some(Instant::now()));
+        let last = page.scrolled.get();
+        let tell = last.is_none_or(|last| (at - last).abs() >= SCROLL_EVERY);
+        if tell {
+            page.scrolled.set(Some(at));
+        }
+        tell
+    });
+    if tell == Some(true) {
+        reports.send(EngineEvent::View(id, ViewEvent::Used));
+    }
+}
+
+fn with_page<T>(view: &NSView, look: impl FnOnce(&Page) -> T) -> Option<T> {
+    KEYBOARD.with_borrow(|keyboard| {
+        let is = |page: &&Page| std::ptr::eq(&*page.view, view);
+        keyboard.pages.iter().find(is).map(look)
+    })
+}
+
+/// Whether the user is done with a page: it doesn't have the keyboard, and they haven't used it for
+/// this long.
+pub fn rests(view: &NSView, long: Duration) -> bool {
+    let used = with_page(view, |page| page.used.get()).flatten();
+    HOLDER.get() != std::ptr::from_ref(view) && used.is_none_or(|used| used.elapsed() >= long)
+}
+
+/// The page a view shows, and who hears of it. None for Combine's own view.
+type OfPage = Option<(ViewId, EngineReports)>;
+
+/// The view an event is over, when it is Combine's own or a page's, and which page it is.
+fn under(event: &NSEvent, app: &Retained<NSView>) -> Option<(Retained<NSView>, OfPage)> {
+    let window = app.window()?;
     // SAFETY: plain getters of live views.
     let frame = window
         .contentView()
@@ -185,20 +286,34 @@ fn press(event: &NSEvent, app: &Retained<NSView>) {
     while let Some(view) = hit {
         let page = KEYBOARD.with_borrow(|keyboard| {
             let page = keyboard.pages.iter().find(|page| page.view == view);
-            page.map(|page| (page.id, page.reports.clone()))
+            page.map(Page::heard)
         });
         if page.is_some() || view == *app {
-            // A press that only brings the window to the front isn't given to the view.
-            if window.isKeyWindow() || view.acceptsFirstMouse(Some(event)) {
-                HOLDER.set(Retained::as_ptr(&view));
-                if let Some((id, reports)) = page {
-                    reports.send(EngineEvent::View(id, ViewEvent::Pressed));
-                }
-            }
-            return;
+            return Some((view, page));
         }
         // SAFETY: as above.
         hit = unsafe { view.superview() };
+    }
+    None
+}
+
+fn press(event: &NSEvent, app: &Retained<NSView>) {
+    let Some((view, page)) = under(event, app) else {
+        return;
+    };
+    KEYBOARD.with_borrow(|keyboard| {
+        if let Some(page) = keyboard.pages.iter().find(|page| page.view == view) {
+            page.taken_over();
+        }
+    });
+    // A press that only brings the window to the front isn't given to the view.
+    let front = app.window().is_some_and(|window| window.isKeyWindow());
+    if front || view.acceptsFirstMouse(Some(event)) {
+        moved_to(Retained::as_ptr(&view));
+        if let Some((id, reports)) = page {
+            with_page(&view, |page| page.used.set(Some(Instant::now())));
+            reports.send(EngineEvent::View(id, ViewEvent::Pressed));
+        }
     }
 }
 
@@ -219,7 +334,10 @@ fn key(event: &NSEvent) -> bool {
     let page = KEYBOARD.with_borrow(|keyboard| {
         let holds = |page: &&Page| Retained::as_ptr(&page.view) == HOLDER.get();
         let page = keyboard.pages.iter().find(holds);
-        page.map(|page| (page.id, page.reports.clone()))
+        page.map(|page| {
+            page.taken_over();
+            page.heard()
+        })
     });
     let Some((id, reports)) = page else {
         return true;
@@ -246,7 +364,7 @@ fn key(event: &NSEvent) -> bool {
 }
 
 fn give(view: &NSView) {
-    HOLDER.set(view);
+    moved_to(view);
     if let Some(window) = view.window() {
         window.makeFirstResponder(Some(view));
     }
@@ -286,7 +404,31 @@ pub fn give_page(view: &NSView) {
 
 /// A page's view is in the window.
 pub fn add(view: Retained<NSView>, id: ViewId, reports: EngineReports) {
-    KEYBOARD.with_borrow_mut(|keyboard| keyboard.pages.push(Page { view, id, reports }));
+    let page = Page {
+        view,
+        id,
+        reports,
+        hold: None,
+        used: Cell::default(),
+        user_in: Cell::default(),
+        scrolled: Cell::default(),
+    };
+    KEYBOARD.with_borrow_mut(|keyboard| keyboard.pages.push(page));
+}
+
+/// An agent uses a page, or none does any more. A page the user was in for the last `alone` stays
+/// theirs: a click that comes while the agent takes it is one of a page nobody held yet.
+pub fn hold(view: &NSView, hold: Option<Arc<Hold>>, alone: Duration) {
+    KEYBOARD.with_borrow_mut(|keyboard| {
+        let its = |page: &&mut Page| std::ptr::eq(&*page.view, view);
+        if let Some(page) = keyboard.pages.iter_mut().find(its) {
+            let theirs = page.user_in.get().is_some_and(|at| at.elapsed() < alone);
+            if let Some(hold) = hold.as_ref().filter(|_| theirs) {
+                hold.end(HoldEnd::UserTookOver);
+            }
+            page.hold = hold;
+        }
+    });
 }
 
 /// A page can't be typed in any more, since it is hidden or about to go.

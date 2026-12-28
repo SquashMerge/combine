@@ -13,17 +13,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use combine_protocol::{DroppedNotice, JsonRpcMessage, PageHosts, TermId};
+use combine_protocol::{DroppedNotice, JsonRpcMessage, PageHosts, PageTask, TermId};
 use tokio::sync::mpsc::Sender;
 
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, AgentItem, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
-    EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
-    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, Responded,
-    SubscribeRefusal, Subscribed, TokenBucket, TopicList, TrackerCall, TrackerRefusal,
+    sample_lines_json, AgentItem, AskedPage, CallSource, CallerMatch, ClientRender, ConnectionId,
+    EmitRefusal, EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
+    EventType, Kind, ListedKind, PageDriveEnd, PanelApiError, PanelCreate, PanelList, PanelUpdate,
+    PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
+    Responded, SubscribeRefusal, Subscribed, TokenBucket, TopicList, TrackerCall, TrackerRefusal,
 };
 use crate::mcp_server::{
     CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi, RespondArgs, RespondError,
@@ -213,6 +213,11 @@ impl Queue {
 }
 
 impl McpLink {
+    /// The verified terminal the channel was opened for.
+    pub(super) fn follows(&self) -> Option<&TermId> {
+        self.follows.as_ref()
+    }
+
     /// Hands `message` to the tool thread without waiting. `key` is the key of its request id,
     /// which a cancel matches, and `stream` is whether it is an `events/stream`.
     pub(super) fn offer(
@@ -515,6 +520,19 @@ impl PanelApi for SpacePanels {
 
     fn read_file(&self, id: &str) -> std::sync::mpsc::Receiver<()> {
         self.handle.read_file(&self.space.get(), id)
+    }
+
+    fn drive_page(
+        &self,
+        page: AskedPage,
+        task: PageTask,
+    ) -> std::sync::mpsc::Receiver<PageDriveEnd> {
+        self.handle
+            .drive_page(self.conn, &self.space.get(), page, task)
+    }
+
+    fn end_page_drive(&self) {
+        self.handle.end_page_drive(self.conn);
     }
 
     fn list(&self) -> Result<PanelList, PanelApiError> {

@@ -12,6 +12,7 @@ pub mod git_probe;
 pub mod host_id;
 pub mod host_trust;
 pub mod ids_file;
+pub mod page_data;
 pub mod page_files;
 pub mod project_dirs;
 pub mod project_files;

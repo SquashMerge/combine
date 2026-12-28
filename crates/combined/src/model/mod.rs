@@ -2,6 +2,7 @@
 
 mod agent;
 mod agent_session;
+mod base64;
 mod cli_settings;
 mod content_hash;
 mod event_trigger;
@@ -30,6 +31,7 @@ pub use agent::{
     STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
 pub use agent_session::{AgentSession, Foreground, InboxTarget};
+pub use base64::base64;
 pub use cli_settings::{
     parse_host_settings, valid_mcp_tool, ArgWord, CliEntry, EntryState, HostSettings, McpLaunch,
     McpServer, McpTransport, NotFoundExit, OutputFormat, SettingsError, SettingsErrorKind, Slot,

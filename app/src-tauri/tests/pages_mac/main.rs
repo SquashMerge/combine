@@ -23,14 +23,24 @@ mod apps;
 #[cfg(target_os = "macos")]
 mod cases;
 #[cfg(target_os = "macos")]
+mod drives;
+#[cfg(target_os = "macos")]
+mod hidden_apps;
+#[cfg(target_os = "macos")]
 mod net;
 #[cfg(target_os = "macos")]
+mod own;
+#[cfg(target_os = "macos")]
 mod reach;
+#[cfg(target_os = "macos")]
+mod steps;
 #[cfg(target_os = "macos")]
 #[path = "../support/mod.rs"]
 mod support;
 #[cfg(target_os = "macos")]
 mod through;
+#[cfg(target_os = "macos")]
+mod whole_way;
 #[cfg(target_os = "macos")]
 mod window;
 
@@ -49,7 +59,7 @@ mod harness {
     use combined::testing::ShortTempDir;
 
     use super::app::App;
-    use super::{apps, cases, reach, through, window};
+    use super::{apps, cases, drives, hidden_apps, own, reach, steps, through, whole_way, window};
 
     /// What makes this program an app of its own to macOS, and one without a Dock icon.
     #[used]
@@ -59,7 +69,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 17] = [
+    const CASES: [(&str, Case); 40] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -69,6 +79,29 @@ mod harness {
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),
         ("data_lifetime", cases::data_lifetime),
+        (
+            "a_new_version_starts_where_the_old_one_was",
+            own::a_new_version_starts_where_the_old_one_was,
+        ),
+        (
+            "a_page_in_use_waits_with_a_new_version",
+            own::a_page_in_use_waits_with_a_new_version,
+        ),
+        (
+            "a_hidden_page_loads_when_shown",
+            own::a_hidden_page_loads_when_shown,
+        ),
+        ("a_page_saves_and_loads", own::a_page_saves_and_loads),
+        ("a_copy_saves_nowhere", own::a_copy_saves_nowhere),
+        (
+            "a_copy_has_the_colours_of_its_scheme",
+            own::a_copy_has_the_colours_of_its_scheme,
+        ),
+        (
+            "a_page_an_agent_uses_waits",
+            steps::a_page_an_agent_uses_waits,
+        ),
+        ("a_page_follows_the_theme", own::a_page_follows_the_theme),
         // Before the next case, after which this program trusts every certificate.
         ("a_self_signed_app_says_so", apps::a_self_signed_app_says_so),
         ("only_named_sites", reach::only_named_sites),
@@ -76,6 +109,35 @@ mod harness {
         ("never_takes_the_keyboard", window::never_takes_the_keyboard),
         ("revoked_means_gone", window::revoked_means_gone),
         ("crash_and_hang", window::crash_and_hang),
+        ("a_test_copy_is_apart", drives::a_test_copy_is_apart),
+        (
+            "a_copys_picture_is_its_page",
+            drives::a_copys_picture_is_its_page,
+        ),
+        (
+            "a_copy_never_takes_the_keyboard",
+            drives::a_copy_never_takes_the_keyboard,
+        ),
+        ("a_copy_ends", drives::a_copy_ends),
+        ("an_agent_uses_its_copy", steps::an_agent_uses_its_copy),
+        (
+            "a_number_names_one_control_for_good",
+            steps::a_number_names_one_control_for_good,
+        ),
+        (
+            "steps_that_cant_be_done_say_so",
+            steps::steps_that_cant_be_done_say_so,
+        ),
+        (
+            "an_agents_keys_reach_that_page_alone",
+            steps::an_agents_keys_reach_that_page_alone,
+        ),
+        ("user_takes_over", steps::user_takes_over),
+        (
+            "a_click_as_an_agent_takes_the_page_counts",
+            steps::a_click_as_an_agent_takes_the_page_counts,
+        ),
+        ("a_run_of_steps_ends", steps::a_run_of_steps_ends),
         (
             "a_running_app_with_hot_reload",
             apps::a_running_app_with_hot_reload,
@@ -90,6 +152,22 @@ mod harness {
         ),
         ("an_app_of_another_host", through::an_app_of_another_host),
         ("two_apps_on_one_port", through::two_apps_on_one_port),
+        (
+            "a_hidden_page_of_an_app",
+            hidden_apps::a_hidden_page_of_an_app,
+        ),
+        (
+            "a_hidden_page_through_the_forward",
+            hidden_apps::a_hidden_page_through_the_forward,
+        ),
+        (
+            "an_idle_hidden_page_frees_its_ports",
+            hidden_apps::an_idle_hidden_page_frees_its_ports,
+        ),
+        (
+            "from_the_agents_call_to_the_page_and_back",
+            whole_way::from_the_agents_call_to_the_page_and_back,
+        ),
     ];
 
     /// Whether this account is the one logged in at the Mac's screen, also from a background job.
@@ -217,6 +295,12 @@ mod harness {
             let passed = catch_unwind(AssertUnwindSafe(|| {
                 case(&app, &dir);
                 assert!(!app.is_in_front(), "the program came to the front");
+                let left = app.until(|| app.views().is_empty());
+                assert!(
+                    left,
+                    "a page is there after its case: {}",
+                    app.views().len()
+                );
             }));
             let word = if passed.is_ok() { "ok" } else { "FAILED" };
             println!("test {name} ... {word} ({:.1?})", started.elapsed());

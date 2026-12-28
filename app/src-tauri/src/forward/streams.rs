@@ -1,7 +1,7 @@
 //! The bytes of one host session's forwarded connections. Each has two threads, and what is on its
 //! way to the host is bounded, since it shares the connection with what the user types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,7 @@ use std::thread;
 
 use combine_protocol::{
     ClientMessage, HostId, OpenStream, RequestId, StreamClosed, StreamData, StreamEnd, StreamRoom,
-    StreamsArrived, STREAMS_MAX, STREAMS_UP_MAX, STREAM_WINDOW,
+    StreamsArrived, STREAMS_MAX, STREAMS_UP_MAX, STREAM_HEADER, STREAM_WINDOW,
 };
 
 use super::service::Hosts;
@@ -39,7 +39,9 @@ struct Stream {
 #[derive(Default)]
 struct State {
     streams: BTreeMap<u64, Stream>,
-    /// Sent, and not known to have arrived.
+    /// What each frame carries that was sent and isn't known to have arrived, in their order.
+    frames: VecDeque<u32>,
+    /// The bytes of those frames, headers and all: many short ones hold up a key as well.
     under_way: u32,
     ended: bool,
 }
@@ -47,15 +49,18 @@ struct State {
 /// One session with a host, from its start to its end.
 pub struct Session {
     host: HostId,
+    /// The connection it is of. Nothing of it goes through a later one.
+    number: u64,
     hosts: Arc<dyn Hosts>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Session {
-    pub fn new(host: HostId, hosts: Arc<dyn Hosts>) -> Session {
+    pub fn new(host: HostId, number: u64, hosts: Arc<dyn Hosts>) -> Session {
         Session {
             host,
+            number,
             hosts,
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -68,7 +73,7 @@ impl Session {
 
     fn send(&self, message: ClientMessage) {
         // It fails only when the connection is gone, and then `end` comes.
-        let _ = self.hosts.send(&self.host, message);
+        let _ = self.hosts.send(&self.host, self.number, message);
     }
 
     /// Waits until the host takes one more stream. False once `stop` is set or the session ended.
@@ -166,33 +171,36 @@ impl Session {
             }
             let mut rest = &bytes[..read];
             while !rest.is_empty() {
-                let Some(now) = self.claim(id, rest.len()) else {
+                let Some(now) = self.pass(id, rest) else {
                     return;
                 };
-                let (part, later) = rest.split_at(now);
-                self.send(ClientMessage::StreamData(StreamData {
-                    stream: id,
-                    bytes: part.to_vec(),
-                }));
-                rest = later;
+                rest = &rest[now..];
             }
         }
     }
 
-    /// How many of `want` bytes may go now, once some may. None when the stream is over.
-    fn claim(&self, id: u64, want: usize) -> Option<usize> {
+    /// Sends as many of `bytes` as may go now, once some may, and says how many. None when the
+    /// stream is over. Noted and sent under the lock: the host's word that bytes arrived is of the
+    /// frames in the order they went.
+    fn pass(&self, id: u64, bytes: &[u8]) -> Option<usize> {
         let mut state = self.state();
         loop {
             let under_way = state.under_way;
             let stream = state.streams.get_mut(&id).filter(|stream| !stream.over)?;
-            let want = u32::try_from(want).unwrap_or(u32::MAX);
+            let want = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             let now = want
                 .min(stream.left)
-                .min(STREAMS_UP_MAX.saturating_sub(under_way));
+                .min(STREAMS_UP_MAX.saturating_sub(under_way + STREAM_HEADER));
             if now > 0 {
                 stream.left -= now;
-                state.under_way += now;
-                return usize::try_from(now).ok();
+                state.frames.push_back(now);
+                state.under_way += now + STREAM_HEADER;
+                let now = now as usize;
+                self.send(ClientMessage::StreamData(StreamData {
+                    stream: id,
+                    bytes: bytes[..now].to_vec(),
+                }));
+                return Some(now);
             }
             state = self.wait(state);
         }
@@ -247,9 +255,20 @@ impl Session {
         self.changed.notify_all();
     }
 
-    pub fn arrived(&self, bytes: u32) {
+    /// The host has this much more of what the frames carry.
+    pub fn arrived(&self, mut bytes: u32) {
         let mut state = self.state();
-        state.under_way = state.under_way.saturating_sub(bytes);
+        while let Some(first) = state.frames.front_mut() {
+            if *first > bytes {
+                *first -= bytes;
+                state.under_way -= bytes;
+                break;
+            }
+            bytes -= *first;
+            let whole = *first + STREAM_HEADER;
+            state.frames.pop_front();
+            state.under_way -= whole;
+        }
         self.changed.notify_all();
     }
 
@@ -287,5 +306,69 @@ impl Session {
             let _ = stream.socket.shutdown(Shutdown::Both);
         }
         self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use combine_protocol::AppUrl;
+
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// The way to a host, on which a frame of one byte is long.
+    struct Slow(Mutex<Sender<StreamData>>);
+    impl Hosts for Slow {
+        fn is_this_mac(&self, _: &HostId) -> bool {
+            false
+        }
+        fn start(&self, _: &HostId, _: u64, _: &str, _: &AppUrl) -> Option<RequestId> {
+            None
+        }
+        fn send(&self, _: &HostId, _: u64, message: ClientMessage) -> bool {
+            if let ClientMessage::StreamData(data) = message {
+                if data.bytes.len() == 1 {
+                    thread::sleep(Duration::from_millis(300));
+                }
+                let queued = self.0.lock().unwrap();
+                return queued.send(data).is_ok();
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn what_arrived_is_of_the_frames_in_the_order_they_went() {
+        let (tx, queued) = mpsc::channel();
+        let hosts = Arc::new(Slow(Mutex::new(tx)));
+        let session = Arc::new(Session::new(HostId("h".to_owned()), 1, hosts));
+        let at = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tabs = Vec::new();
+        for id in 1..=3 {
+            let tab = TcpStream::connect(at.local_addr().unwrap()).unwrap();
+            let (socket, _) = at.accept().unwrap();
+            let port = (3000, false);
+            session.open(socket, RequestId(1), || id, port, &AtomicBool::default());
+            tabs.push(tab);
+        }
+        // Two short frames are still going when a longer one is there.
+        for (tab, bytes) in tabs.iter_mut().zip([1, 1, 100]) {
+            tab.write_all(&vec![7; bytes]).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut left: Vec<u32> = std::iter::repeat_with(|| queued.recv_timeout(WAIT).unwrap())
+            .map(|data| u32::try_from(data.bytes.len()).unwrap())
+            .take(3)
+            .collect();
+        while !left.is_empty() {
+            let of_all: u32 = left.iter().map(|bytes| bytes + STREAM_HEADER).sum();
+            assert_eq!(session.state().under_way, of_all, "{left:?}");
+            session.arrived(left.remove(0));
+        }
+        assert_eq!(session.state().under_way, 0);
     }
 }

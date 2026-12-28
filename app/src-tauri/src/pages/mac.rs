@@ -8,11 +8,17 @@
 
 mod apps;
 mod border;
+mod copy;
 mod delegates;
 mod enforce;
 mod files;
+mod input;
 mod keyboard;
 mod messages;
+mod picture;
+mod scripts;
+mod scroll;
+mod sdk;
 mod title;
 
 use std::cell::{Cell, RefCell};
@@ -22,12 +28,15 @@ use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::Duration;
 
 use block2::RcBlock;
+use combine_protocol::PageScheme;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAutoresizingMaskOptions, NSPasteboard, NSPasteboardNameDrag, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
@@ -41,18 +50,24 @@ use wry::{
 };
 
 use self::border::{answer, caught, text};
+use self::copy::Cover;
 use self::delegates::{Home, Navigation, Permissions};
 use self::files::Files;
 #[cfg(test)]
 pub use self::keyboard::shortcuts;
 use self::messages::{Messages, CONSOLE_SCRIPT, HANDLER};
+use self::scroll::{Scroll, Spot};
+use self::sdk::Sdk;
 use self::title::Title;
 use super::address::{StoreId, SCHEME};
 use super::console::ConsoleLine;
 use super::engine::{
-    Engine, EngineEvent, NotSupported, OpenError, PageContent, Place, ViewEvent, ViewId,
+    Engine, EngineEvent, Input, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
+    Script, ScriptAnswer, ViewEvent, ViewId,
 };
+use super::hold::Hold;
 use super::rules::policy;
+use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
 
 /// Runs a function on the main thread, after those given before it.
@@ -116,6 +131,10 @@ struct State {
     /// The view Combine's own page is drawn in. Places are given in its terms.
     app: Retained<NSView>,
     views: RefCell<BTreeMap<ViewId, Entry>>,
+    /// The view closed last, and how far it was scrolled, for the one that takes its place.
+    left: RefCell<Option<(ViewId, Vec<Spot>)>>,
+    /// How Combine looks: a number that is another one for each change, and whether it is light.
+    theme: RefCell<(u64, Theme)>,
 }
 
 struct Entry {
@@ -129,9 +148,19 @@ struct Native {
     view: WebView,
     web: Retained<WKWebView>,
     /// WebKit doesn't keep its delegates alive.
-    _navigation: Retained<Navigation>,
+    navigation: Retained<Navigation>,
     _permissions: Retained<Permissions>,
     title: Option<Title>,
+    /// What hides an agent's test copy.
+    cover: Option<Cover>,
+    /// Only a page of a panel has these.
+    own: Option<Own>,
+}
+
+/// What Combine does for a page of its own, and for no app URL.
+struct Own {
+    sdk: Retained<Sdk>,
+    scroll: Retained<Scroll>,
 }
 
 pub struct MacEngine {
@@ -176,6 +205,8 @@ impl MacEngine {
                     State {
                         app,
                         views: RefCell::default(),
+                        left: RefCell::default(),
+                        theme: RefCell::default(),
                     },
                     mtm,
                 ),
@@ -235,7 +266,7 @@ impl Engine for MacEngine {
             if let Some(entry) = state.views.borrow_mut().get_mut(&view) {
                 entry.place = place;
                 if let Some(native) = &entry.native {
-                    state.put(&native.web, place);
+                    state.put(native, place);
                 }
             }
         });
@@ -270,11 +301,115 @@ impl Engine for MacEngine {
     }
 
     fn close(&self, view: ViewId) {
+        let closed = EngineEvent::Closed(view);
+        self.run(Some(closed.clone()), move |shared, mtm| {
+            shared.state.get(mtm).close(view);
+            shared.reports.send(closed);
+        });
+    }
+
+    fn leave(&self, view: ViewId, rested: Option<Rested>) {
         self.run_for(view, move |shared, mtm| {
-            let entry = shared.state.get(mtm).views.borrow_mut().remove(&view);
-            if let Some(native) = entry.and_then(|entry| entry.native) {
-                native.close();
+            let state = shared.state.get(mtm);
+            // Nothing stays borrowed, since WebKit may call back.
+            let (web, scroll) = {
+                let views = state.views.borrow();
+                let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+                let own = native.and_then(|native| native.own.as_ref());
+                let web = native.map(|native| native.web.clone());
+                (web, own.map(|own| own.scroll.clone()))
+            };
+            if let Some(rested) = &rested {
+                let rests = |web: &Retained<WKWebView>| keyboard::rests(web, rested.long);
+                if !rested.is_due() || !web.as_ref().is_none_or(rests) {
+                    return shared.say(view, ViewEvent::Gone(false));
+                }
             }
+            if let (Some(web), Some(scroll), None) = (&web, &scroll, &rested) {
+                let after = Arc::clone(shared);
+                let then = move || {
+                    answer(view, &after.reports, (), || {
+                        after.state.get(mtm).close(view);
+                        after.say(view, ViewEvent::Gone(true));
+                    });
+                };
+                return scroll.look(web, then, mtm);
+            }
+            state.close(view);
+            shared.say(view, ViewEvent::Gone(true));
+        });
+    }
+
+    fn answer(&self, view: ViewId, call: u64, answer: Answer) {
+        self.run_for(view, move |shared, mtm| {
+            let views = shared.state.get(mtm).views.borrow();
+            let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+            if let Some(own) = native.and_then(|native| native.own.as_ref()) {
+                own.sdk.answer(call, answer);
+            }
+        });
+    }
+
+    fn picture(&self, view: ViewId, taken: PictureTaken) {
+        self.run_for(view, move |shared, mtm| {
+            let views = shared.state.get(mtm).views.borrow();
+            match views.get(&view).and_then(|entry| entry.native.as_ref()) {
+                Some(native) => picture::take(&native.web, taken, mtm),
+                None => taken(None),
+            }
+        });
+    }
+
+    fn theme(&self, theme: Theme) {
+        self.run(None, move |shared, mtm| {
+            let state = shared.state.get(mtm);
+            let rev = state.theme.borrow().0 + 1;
+            let told = theme.told(rev);
+            for entry in state.views.borrow().values() {
+                // A test copy stays as it was checked.
+                let native = entry.native.as_ref().filter(|one| one.cover.is_none());
+                if let Some((web, own)) = native.and_then(|one| Some((&one.web, one.own.as_ref()?)))
+                {
+                    look(web, theme.light);
+                    own.sdk.theme((rev, told.clone()));
+                }
+            }
+            state.theme.replace((rev, theme));
+        });
+    }
+
+    fn hold(&self, view: ViewId, hold: Option<Arc<Hold>>, alone: Duration) {
+        self.run_for(view, move |shared, mtm| {
+            let views = shared.state.get(mtm).views.borrow();
+            if let Some(native) = views.get(&view).and_then(|entry| entry.native.as_ref()) {
+                keyboard::hold(&native.web, hold, alone);
+            }
+        });
+    }
+
+    fn script(&self, view: ViewId, script: Script, hold: Option<Arc<Hold>>, answer: ScriptAnswer) {
+        self.run_for(view, move |shared, mtm| {
+            let held = hold.is_none_or(|hold| hold.ended().is_none());
+            let web = shared.state.get(mtm).web(view).filter(|_| held);
+            match web {
+                Some(web) => scripts::run(&web, &script, answer, mtm),
+                None => answer(None),
+            }
+        });
+    }
+
+    fn input(
+        &self,
+        view: ViewId,
+        input: Input,
+        hold: Arc<Hold>,
+        made: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        self.run_for(view, move |shared, mtm| {
+            // The user's own events come on this thread too, so none can be between these two.
+            let web = shared.state.get(mtm).web(view);
+            let web = web.filter(|_| hold.ended().is_none());
+            made(web.is_some_and(|web| input::make(&web, &input)));
         });
     }
 
@@ -305,12 +440,35 @@ impl Engine for MacEngine {
 }
 
 impl State {
+    /// A page's view. Nothing stays borrowed while it is used, since WebKit may call back.
+    fn web(&self, view: ViewId) -> Option<Retained<WKWebView>> {
+        let views = self.views.borrow();
+        let native = views.get(&view)?.native.as_ref()?;
+        Some(native.web.clone())
+    }
+
+    /// Ends a view, and keeps where it was scrolled to for the one that takes its place.
+    fn close(&self, view: ViewId) {
+        let entry = self.views.borrow_mut().remove(&view);
+        if let Some(native) = entry.and_then(|entry| entry.native) {
+            // Nothing goes on where a test copy was.
+            if let (Some(own), None) = (&native.own, &native.cover) {
+                self.left.replace(Some((view, own.scroll.spots())));
+            }
+            native.close();
+        }
+    }
+
     /// Puts a page's view at a place of Combine's page.
-    fn put(&self, web: &WKWebView, place: Place) {
+    fn put(&self, native: &Native, place: Place) {
+        let web = &native.web;
         // SAFETY: plain getters of a live view.
         let Some(parent) = (unsafe { web.superview() }) else {
             return;
         };
+        if let Some(cover) = &native.cover {
+            return cover.put(web, &parent, place);
+        }
         // Combine's page starts below what of the window covers it, its title bar.
         let top = self.app.safeAreaInsets().top;
         let y = if self.app.isFlipped() {
@@ -352,11 +510,28 @@ impl State {
     }
 }
 
+/// Has a page's `prefers-color-scheme` say what Combine looks like, whatever the Mac does.
+fn look(web: &WKWebView, light: bool) {
+    // SAFETY: a constant of AppKit.
+    let name = unsafe {
+        if light {
+            NSAppearanceNameAqua
+        } else {
+            NSAppearanceNameDarkAqua
+        }
+    };
+    web.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+}
+
 impl Native {
     /// Ends the page at once, with its scripts, connections and sound.
     fn close(self) {
         keyboard::remove(&self.web);
         drop(self.title);
+        if let Some(own) = &self.own {
+            own.sdk.end();
+        }
+        drop(self.cover);
         // SAFETY: calls on a live view on the main thread. `_close` ends the page's process
         // without waiting for the view's last reference; without it the drop below does.
         unsafe {
@@ -433,8 +608,14 @@ impl Shared {
         // SAFETY: made on the main thread; macOS 14 has a data store by identifier.
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
-            let id = NSUUID::from_bytes(content.store.0);
-            config.setWebsiteDataStore(&WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm));
+            let store = match content.store {
+                Some(store) => {
+                    let id = NSUUID::from_bytes(store.0);
+                    WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm)
+                }
+                None => WKWebsiteDataStore::nonPersistentDataStore(mtm),
+            };
+            config.setWebsiteDataStore(&store);
             config
         };
         // SAFETY: as above.
@@ -443,7 +624,15 @@ impl Shared {
             self.say(view, ViewEvent::NotOpened(OpenError::NotEnforced(text)));
             return;
         }
-        self.state.get(mtm).see_through();
+        // A test copy goes on from nothing, and changes nothing for the page the user sees.
+        if !content.is_copy() {
+            self.state.get(mtm).see_through();
+        }
+        let left = content.resume.and_then(|_| self.state.get(mtm).left.take());
+        let before = Cell::new(match left {
+            Some((of, spots)) if Some(of) == content.resume => spots,
+            _ => Vec::new(),
+        });
         let shared = Arc::clone(self);
         let rules = super::rules::rule_list(&content.key, &content.hosts);
         // The view is made only once its rules are there.
@@ -459,7 +648,7 @@ impl Shared {
                     // SAFETY: both are live, on the main thread.
                     unsafe { config.userContentController().addContentRuleList(&list) };
                     shared
-                        .build(view, &config, &content, mtm)
+                        .build(view, &config, &content, before.take(), mtm)
                         .map_err(OpenError::Engine)
                 }
                 Err(text) => Err(OpenError::NotEnforced(text)),
@@ -480,7 +669,7 @@ impl Shared {
     fn shown(&self, view: ViewId, native: Native, mtm: MainThreadMarker) {
         let state = self.state.get(mtm);
         if let Some(entry) = state.views.borrow_mut().get_mut(&view) {
-            state.put(&native.web, entry.place);
+            state.put(&native, entry.place);
             native.web.setHidden(!entry.visible);
             let web = Retained::into_super(native.web.clone());
             keyboard::add(web, view, self.reports.clone());
@@ -505,6 +694,7 @@ impl Shared {
         view: ViewId,
         config: &Retained<WKWebViewConfiguration>,
         content: &PageContent,
+        before: Vec<Spot>,
         mtm: MainThreadMarker,
     ) -> Result<Native, String> {
         let state = self.state.get(mtm);
@@ -513,6 +703,24 @@ impl Shared {
             .filter(|parent| parent.window().is_some())
             .ok_or("Combine's window is gone")?;
         self.listen(view, config, mtm);
+        // SAFETY: a getter of this page's own configuration.
+        let controller = unsafe { config.userContentController() };
+        let (theme, light) = {
+            let now = state.theme.borrow();
+            let told = if content.is_copy() {
+                now.1
+                    .in_mode(content.scheme == PageScheme::Light)
+                    .told(now.0)
+            } else {
+                now.1.told(now.0)
+            };
+            ((now.0, told), now.1.light)
+        };
+        let reports = self.reports.clone();
+        let own = Own {
+            sdk: Sdk::give(view, content.saves, theme, &controller, reports, mtm),
+            scroll: Scroll::follow(view, before, &controller, self.reports.clone(), mtm),
+        };
         let files = Files::new(
             view,
             content.files.clone(),
@@ -544,6 +752,13 @@ impl Shared {
         let web = native.webview().into_super();
         // While the window is resized it stays where it is from the top.
         web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        let cover = if content.is_copy() {
+            copy::prepare(&web, content.scheme);
+            Some(Cover::new(mtm))
+        } else {
+            look(&web, light);
+            None
+        };
         let navigation = Navigation::new(
             view,
             Home::Page(content.key.clone()),
@@ -566,9 +781,11 @@ impl Shared {
         Ok(Native {
             view: native,
             web,
-            _navigation: navigation,
+            navigation,
             _permissions: permissions,
             title: Some(title),
+            cover,
+            own: Some(own),
         })
     }
 }

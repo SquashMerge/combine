@@ -5,25 +5,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use combine_protocol::{
-    AllowPageChanges, ApprovePage, ClientMessage, HostId, PageVersion, ReadPageFile, RequestId,
-    RevokePage,
+    AllowPageChanges, AppUsed, ApprovePage, ClientMessage, HostId, LoadPageData, PageDataPart,
+    PageDriven, PagePart, PageVersion, ReadPageFile, RequestId, RevokePage, SavePageData,
 };
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::hosts::outbound::{Outbound, RequestKind};
+use crate::hosts::service::HostsService;
 use crate::hosts::web_pages::PageTraffic;
 use crate::pages::address::PageRef;
-use crate::pages::apps::{is_app, AppsService};
+use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
+use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
 use crate::pages::engine::{AppEngine, Go, NoEngine, Place};
 use crate::pages::fetch::Ask;
+use crate::pages::needs::PagesHandle;
+use crate::pages::sdk;
 use crate::pages::service::{
-    Decision, EngineReports, FromHost, HostReports, Link, PageEvent, PageSink, PagesDirs,
-    PagesQueue, PagesService,
+    Decision, EngineReports, FromHost, Link, PageEvent, PageSink, PagesDirs, PagesQueue,
+    PagesService,
 };
 
 /// The event the webview listens on for everything about its open pages.
 pub const WEB_PAGE_EVENT: &str = "web-page";
 
+#[derive(Clone)]
 struct HostsLink(Arc<Outbound>);
 
 fn message(ask: &Ask, request: RequestId) -> ClientMessage {
@@ -65,6 +70,38 @@ impl Link for HostsLink {
             })
             .ok()
     }
+
+    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId> {
+        self.0
+            .ask_in(&page.host, session, RequestKind::Page, |request| {
+                data(page, key, ask, request)
+            })
+            .ok()
+    }
+
+    fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool {
+        let part = ClientMessage::PageDataPart(PageDataPart { request, bytes });
+        self.0.send_in(host, session, part).is_ok()
+    }
+}
+
+fn data(page: &PageRef, key: &str, ask: &sdk::Ask, request: RequestId) -> ClientMessage {
+    let (space, panel, key) = (page.space.clone(), page.panel.clone(), key.to_owned());
+    match ask {
+        sdk::Ask::Load => ClientMessage::LoadPageData(LoadPageData {
+            request,
+            space,
+            panel,
+            key,
+        }),
+        sdk::Ask::Save(text) => ClientMessage::SavePageData(SavePageData {
+            request,
+            space,
+            panel,
+            key,
+            size: text.len() as u64,
+        }),
+    }
 }
 
 fn decided(page: &PageRef, decision: &Decision, request: RequestId) -> ClientMessage {
@@ -96,6 +133,71 @@ fn decided(page: &PageRef, decision: &Decision, request: RequestId) -> ClientMes
     }
 }
 
+/// The way back to the hosts for what agents do with pages.
+struct AgentsLink {
+    outbound: Arc<Outbound>,
+    is_local: Box<dyn Fn(&HostId) -> bool + Send>,
+}
+
+impl DriveLink for AgentsLink {
+    fn part(&self, host: &HostId, session: u64, part: PagePart) -> bool {
+        let part = ClientMessage::PagePart(part);
+        self.outbound.send_in(host, session, part).is_ok()
+    }
+
+    fn driven(&self, host: &HostId, session: u64, driven: PageDriven) {
+        let sent = self
+            .outbound
+            .send_in(host, session, ClientMessage::PageDriven(driven));
+        if let Err(error) = sent {
+            eprintln!("an agent's page: its answer wasn't sent: {error}");
+        }
+    }
+
+    fn opens_ports(&self, host: &HostId) -> bool {
+        !(self.is_local)(host)
+    }
+}
+
+/// Starts the agents' test copies of pages, each a page of a service of its own, beside `shown`,
+/// the pages the user has open. There are as many copies as `apps` has queues, for the hidden
+/// pages of apps, which get their ways from `ways`. `engine` gives an engine with its folder.
+pub fn start_drives(
+    engine: &dyn Fn(EngineReports, PathBuf) -> Box<dyn AppEngine>,
+    drives: &Drives,
+    shown: PagesHandle,
+    hosts: &HostsService,
+    apps: Vec<AppsQueue>,
+    ways: &(impl Ways + Clone + 'static),
+    cache_dir: &Path,
+) {
+    let link = HostsLink(hosts.outbound());
+    let slots = apps.into_iter().enumerate().map(|(slot, app_queue)| {
+        let queue = PagesQueue::default();
+        let hosts = queue.hosts();
+        let cache = cache_dir.join("page-copies").join(slot.to_string());
+        let drawn = engine(queue.engine(), cache.join("rules"));
+        let dirs = PagesDirs {
+            cache: cache.join("files"),
+            stores: None,
+        };
+        let sink = Box::new(drives.sink(slot));
+        let service = PagesService::start(queue, &dirs, Box::new(link.clone()), sink, drawn);
+        let drawn = engine(app_queue.engine(), cache.join("app-rules"));
+        let (ways, sink) = (Box::new(ways.clone()), Box::new(drives.sink(slot)));
+        CopySlot {
+            service,
+            hosts,
+            apps: Some(AppsService::start(app_queue, None, ways, sink, drawn)),
+        }
+    });
+    let agents = AgentsLink {
+        outbound: hosts.outbound(),
+        is_local: Box::new(hosts.is_local()),
+    };
+    drives.start(slots.collect(), shown, Box::new(agents), Times::default());
+}
+
 pub(super) struct TauriPageSink<R: Runtime>(pub(super) AppHandle<R>);
 
 impl<R: Runtime> PageSink for TauriPageSink<R> {
@@ -107,8 +209,12 @@ impl<R: Runtime> PageSink for TauriPageSink<R> {
 }
 
 /// Hands a host's page traffic to the pages.
-pub fn report(pages: &HostReports, host_id: &HostId, native_session: u64, traffic: PageTraffic) {
+pub fn report(pages: &PageHosts, host_id: &HostId, native_session: u64, traffic: PageTraffic) {
     let said = match traffic {
+        PageTraffic::Drive(ask) => return pages.drives.ask(host_id, native_session, ask),
+        PageTraffic::StopDrive(run) => return pages.drives.stop_run(host_id, run),
+        PageTraffic::AgentGone(agent) => return pages.drives.agent_gone(host_id, agent),
+        PageTraffic::PartArrived(run) => return pages.drives.arrived(host_id, native_session, run),
         PageTraffic::Connected => FromHost::Connected,
         PageTraffic::Disconnected => FromHost::Disconnected,
         PageTraffic::Changed(change) => FromHost::Changed(change),
@@ -116,6 +222,7 @@ pub fn report(pages: &HostReports, host_id: &HostId, native_session: u64, traffi
         PageTraffic::Problem(problem) => FromHost::Problem(problem),
         PageTraffic::Data(data) => FromHost::Data(data),
         PageTraffic::Decided(request) => FromHost::Decided(request),
+        PageTraffic::Arrived(request) => FromHost::Arrived(request),
         PageTraffic::Error {
             request,
             code,
@@ -188,7 +295,7 @@ pub fn start(
         queue,
         &PagesDirs {
             cache: cache.join("files"),
-            stores: data_dir.join("pages").join("stores.json"),
+            stores: Some(data_dir.join("pages").join("stores.json")),
         },
         Box::new(HostsLink(outbound)),
         Box::new(TauriPageSink(app.clone())),
@@ -274,6 +381,13 @@ pub fn reload_page(
     }
 }
 
+/// Tells the pages how Combine looks.
+#[tauri::command]
+pub fn page_theme(pages: State<'_, PagesService>, drives: State<'_, Drives>, theme: sdk::Theme) {
+    drives.theme(&theme);
+    pages.theme(theme);
+}
+
 /// Ends a page. Its data stays.
 #[tauri::command]
 pub fn drop_page(
@@ -334,6 +448,20 @@ pub fn focus_app(pages: State<'_, PagesService>) {
     pages.focus_app();
 }
 
+/// The user clicked or typed in Combine. An agent that tries a page asks the app used last.
+#[tauri::command]
+pub fn app_used(hosts: State<'_, HostsService>) {
+    hosts
+        .outbound()
+        .tell_all(&ClientMessage::AppUsed(AppUsed {}));
+}
+
+/// Ends what an agent does in the page the user has open. It leaves the page alone for a while.
+#[tauri::command]
+pub fn stop_page_drive(drives: State<'_, Drives>, host_id: String, space: String, panel: String) {
+    drives.stop_shown(&page(host_id, space, panel));
+}
+
 /// Sends the host what the user decided about a page. A `decided` event answers it.
 #[tauri::command]
 pub fn decide_page(
@@ -386,6 +514,7 @@ mod tests {
                 hosts: vec!["a.example".to_owned()],
             },
             PageState::Newer { version: version() },
+            PageState::NotNewer,
             PageState::Failed {
                 problem: Problem::NotSupported {
                     why: NotSupported::Platform,
@@ -432,6 +561,10 @@ mod tests {
             PageState::Decided {
                 problem: Some("changed".to_owned()),
             },
+            PageState::Driven {
+                agent: Some("builder".to_owned()),
+            },
+            PageState::Driven { agent: None },
         ];
         let events: Vec<Value> = states
             .into_iter()
@@ -487,6 +620,44 @@ mod tests {
         assert_eq!(sent, wanted);
     }
 
+    #[test]
+    fn a_pages_load_and_save_are_the_daemons_messages() {
+        let page = page("h".to_owned(), "/s".to_owned(), "p".to_owned());
+        let (space, panel, key) = ("/s".to_owned(), "p".to_owned(), "k".to_owned());
+        let request = RequestId(4);
+        let load = ClientMessage::LoadPageData(LoadPageData {
+            request,
+            space: space.clone(),
+            panel: panel.clone(),
+            key: key.clone(),
+        });
+        assert_eq!(data(&page, "k", &sdk::Ask::Load, request), load);
+        let save = ClientMessage::SavePageData(SavePageData {
+            request,
+            space,
+            panel,
+            key,
+            size: 3,
+        });
+        let ask = sdk::Ask::Save("[1]".to_owned());
+        assert_eq!(data(&page, "k", &ask, request), save);
+    }
+
+    #[test]
+    fn the_webviews_theme_is_read() {
+        let args = contract()["pageThemeInvoke"]["args"].clone();
+        let theme: sdk::Theme = serde_json::from_value(args["theme"].clone()).expect("a theme");
+        assert!(theme.light);
+        let names: Vec<&str> = theme.colors.keys().map(String::as_str).collect();
+        let mut wanted = sdk::COLOURS;
+        wanted.sort_unstable();
+        assert_eq!(names, wanted);
+        assert!(theme.other.keys().eq(theme.colors.keys()));
+        for (name, value) in &theme.colors {
+            assert!(theme.told(1).contains(&format!("\"{name}\":\"{value}\"")));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn combines_shortcuts_are_the_webviews() {
@@ -525,5 +696,284 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Everything there is that sends much to a host at once, over a connection that takes nothing:
+    /// a key typed then has at most 64 KiB ahead of it, all of them and what is around them counted.
+    #[test]
+    fn a_typed_key_waits_behind_at_most_64_kib_whoever_sends() {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use combine_protocol::{AppUrl, AttachmentId, Input, StreamData, WireMessage};
+
+        use super::super::app_urls::Connections;
+        use crate::forward::service::{ForwardQueue, ForwardService, FromHost as FromApps, Way};
+        use crate::hosts::outbound::Outgoing;
+        use crate::pages::engine::{Picture, ViewEvent};
+        use crate::pages::sdk::Ask as FromPage;
+        use crate::pages::testing::{page as page_of, DriveRig, Rig, LONG_TIMES};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        const MOST: usize = 64 * 1024;
+
+        let host = page_of("p").host;
+        let outbound = Arc::new(Outbound::default());
+        let (tx, queued) = mpsc::channel();
+        let _registration = outbound.register(&host, tx);
+        let next = || match queued.recv_timeout(WAIT).expect("a message") {
+            Outgoing::Message(message) => message,
+            _ => panic!("no message"),
+        };
+
+        // An app URL of the host, open on this Mac.
+        let queue = ForwardQueue::default();
+        let reports = queue.hosts();
+        let (said_tx, said) = mpsc::channel();
+        let connections = Connections {
+            outbound: Arc::clone(&outbound),
+            is_local: Box::new(|_| false),
+        };
+        let sink = Box::new(move |_, way| drop(said_tx.send(way)));
+        let forwards = ForwardService::start(queue, Arc::new(connections), sink);
+        reports.send(&host, 1, FromApps::Connected);
+        let port = crate::forward::listen::free_port();
+        let app = AppUrl::parse("App", &format!("http://localhost:{port}"), &[]).unwrap();
+        forwards.open(host.clone(), "/s".to_owned(), app);
+        let ClientMessage::StartForward(start) = next() else {
+            panic!("no forward");
+        };
+        reports.send(&host, 1, FromApps::Started(start.request));
+        while said.recv_timeout(WAIT).expect("news of the way") != Way::Open {}
+        // A page in a tile, and the test copies of two agents.
+        let mut rig = Rig::saving(Box::new(HostsLink(Arc::clone(&outbound))));
+        let shown = rig.shown("one", &[]);
+        let agents = AgentsLink {
+            outbound: Arc::clone(&outbound),
+            is_local: Box::new(|_| false),
+        };
+        // They give up on the picture while all of it waits, and still say what was done.
+        let times = Times {
+            all: Duration::from_secs(2),
+            ..LONG_TIMES
+        };
+        let drives = DriveRig::over(times, Box::new(agents));
+
+        // One of them writes a few bytes at a time, each of which is a frame, with a header of its
+        // own.
+        std::thread::spawn(move || {
+            let mut tab = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = tab.set_nodelay(true);
+            for _ in 0..500 {
+                let _ = tab.write_all(b"7");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let _ = tab.write_all(&vec![7; 1_000_000]);
+        });
+        for _ in 0..3 {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut tab = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let _ = tab.write_all(&vec![7; 1_000_000]);
+            });
+        }
+        let ask = FromPage::Save(format!("\"{}\"", "x".repeat(900_000)));
+        rig.view(shown, ViewEvent::Asked { call: 1, ask });
+        for (slot, run) in [(0, 1), (1, 2)] {
+            drives.ask(run, run, "copy", &[]);
+            let (view, _) = drives.fetched(slot, "copy", &[]);
+            for _ in 0..200 {
+                let line = ConsoleLine {
+                    level: Level::Log,
+                    text: "x".repeat(1_000),
+                    source: None,
+                    line: None,
+                };
+                drives.view(slot, view, ViewEvent::Console(line));
+            }
+            drives.view(slot, view, ViewEvent::Loaded);
+            drives.wants_picture(slot)(Some(Picture {
+                width: 400,
+                height: 300,
+                jpeg: vec![7; 500_000],
+            }));
+        }
+
+        let bytes = |message: &ClientMessage| message.encode().unwrap().len();
+        let mut ahead = Vec::new();
+        let (mut streams, mut saved, mut answers, mut told) = (0, 0, 0, 0);
+        let (mut talks, mut receipts) = (false, 0);
+        let mut quiet = Instant::now();
+        // Until all of them have sent what they may, and a while longer.
+        while told < 2 || quiet.elapsed() < Duration::from_millis(500) {
+            assert!(quiet.elapsed() < WAIT, "{streams} {saved} {answers} {told}");
+            let message = match queued.recv_timeout(Duration::from_millis(50)) {
+                Ok(Outgoing::Message(message)) => message,
+                Ok(Outgoing::Receipts) => {
+                    receipts += 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            quiet = Instant::now();
+            match &message {
+                ClientMessage::StreamData(_) => streams += bytes(&message),
+                ClientMessage::PageDataPart(part) => saved += part.bytes.len(),
+                ClientMessage::PagePart(part) => answers += part.bytes.len(),
+                ClientMessage::PageDriven(_) => told += 1,
+                // And its program says as much, a byte at a time.
+                ClientMessage::OpenStream(open) if !talks => {
+                    talks = true;
+                    for _ in 0..2_000 {
+                        let bytes = vec![7];
+                        let stream = open.stream;
+                        let data = StreamData { stream, bytes };
+                        reports.send(&host, 1, FromApps::Data(data));
+                    }
+                }
+                _ => {}
+            }
+            ahead.push(message);
+        }
+        let key = ClientMessage::Input(Input {
+            attachment: AttachmentId(1),
+            bytes: b"x".to_vec(),
+        });
+        outbound.send_untracked(&host, key.clone()).unwrap();
+        loop {
+            match next() {
+                message if message == key => break,
+                message => ahead.push(message),
+            }
+        }
+        let all: usize = ahead.iter().map(bytes).sum();
+        // Each of them had as much on its way as it may.
+        let most = combine_protocol::STREAMS_UP_MAX as usize;
+        // A frame carries something, so its header alone doesn't fill the last bytes.
+        assert!((most - 13..=most).contains(&streams), "{streams}");
+        assert_eq!(saved, combine_protocol::PAGE_SAVE_PART);
+        assert_eq!(answers, combine_protocol::PAGE_PART_MAX);
+        // What this app says of the bytes that came is one item, of which the writer sends at most
+        // two groups of 1 KiB before the key.
+        assert_eq!(receipts, 1);
+        assert!(all + 2 * 1024 <= MOST, "{all} bytes are ahead of the key");
+    }
+
+    /// A tab opens and closes between the host's new connection and the word of it: the new one hears
+    /// of its app URL only when the way is stopped in it as well.
+    #[test]
+    fn an_app_url_is_asked_for_in_the_connection_that_hears_of_its_end() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use combine_protocol::AppUrl;
+
+        use super::super::app_urls::Connections;
+        use crate::forward::service::{ForwardQueue, ForwardService, FromHost as FromApps, Way};
+        use crate::hosts::outbound::Outgoing;
+
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let host = HostId("h".to_owned());
+        let outbound = Arc::new(Outbound::default());
+        let queue = ForwardQueue::default();
+        let reports = queue.hosts();
+        let (said_tx, said) = mpsc::channel();
+        let connections = Connections {
+            outbound: Arc::clone(&outbound),
+            is_local: Box::new(|_| false),
+        };
+        let sink = Box::new(move |way, what| drop(said_tx.send((way, what))));
+        let forwards = ForwardService::start(queue, Arc::new(connections), sink);
+        let port = crate::forward::listen::free_port();
+        let app = AppUrl::parse("App", &format!("http://localhost:{port}"), &[]).unwrap();
+        let open = || {
+            let way = forwards.open(host.clone(), "/s".to_owned(), app.clone());
+            assert_eq!(said.recv_timeout(WAIT), Ok((way, Way::Waiting)));
+            way
+        };
+
+        let (tx, first) = mpsc::channel();
+        let _before = outbound.register(&host, tx);
+        reports.send(&host, 1, FromApps::Connected);
+        let (tx, second) = mpsc::channel();
+        let _after = outbound.register(&host, tx);
+        forwards.close(open());
+        let stays = open();
+        assert_eq!(first.try_iter().count(), 0);
+        assert_eq!(second.try_iter().count(), 0);
+
+        reports.send(&host, 2, FromApps::Connected);
+        while said.recv_timeout(WAIT).expect("news of the way") != (stays, Way::Waiting) {}
+        let asked = second.recv_timeout(WAIT).expect("the way is asked for");
+        let Outgoing::Message(ClientMessage::StartForward(start)) = asked else {
+            panic!("no forward: {asked:?}");
+        };
+        forwards.close(stays);
+        let Ok(Outgoing::Message(ClientMessage::StopForward(stop))) = second.recv_timeout(WAIT)
+        else {
+            panic!("not stopped");
+        };
+        assert_eq!(stop.forward, start.request);
+        assert_eq!(second.try_iter().count(), 0);
+    }
+
+    /// The host is back before the pages' and the forwards' threads heard that it was away.
+    #[test]
+    fn nothing_of_a_connection_goes_through_the_one_after_it() {
+        use combine_protocol::{AppUrl, PageOutcome, PageRefusal, StreamEnd};
+        use std::sync::mpsc;
+
+        use super::super::app_urls::Connections;
+        use crate::forward::service::Hosts;
+        use crate::hosts::outbound::Outgoing;
+
+        let host = HostId("h".to_owned());
+        let outbound = Arc::new(Outbound::default());
+        let agents = AgentsLink {
+            outbound: Arc::clone(&outbound),
+            is_local: Box::new(|_| false),
+        };
+        let forwards = Connections {
+            outbound: Arc::clone(&outbound),
+            is_local: Box::new(|_| false),
+        };
+        let pages = HostsLink(Arc::clone(&outbound));
+        let shown = page("h".to_owned(), "/s".to_owned(), "p".to_owned());
+        let app = AppUrl::parse("App", "http://localhost:3000", &[]).unwrap();
+        // Which of them the connection took, but for what is told of a run.
+        let send = |session| {
+            let text = sdk::Ask::Save("1".to_owned());
+            let bytes = vec![7];
+            let part = PagePart { run: 1, bytes };
+            let why = PageRefusal::Busy;
+            let outcome = PageOutcome::Refused { why };
+            agents.driven(&host, session, PageDriven { run: 1, outcome });
+            let end = ClientMessage::StreamEnd(StreamEnd { stream: 1 });
+            [
+                agents.part(&host, session, part),
+                Link::part(&pages, &host, session, RequestId(1), vec![7]),
+                forwards.send(&host, session, end),
+                // What the part is of, and what the stream is.
+                pages.data(&shown, session, "key", &text).is_some(),
+                forwards.start(&host, session, "/s", &app).is_some(),
+            ]
+        };
+        let (tx, first) = mpsc::channel();
+        let before = outbound.register(&host, tx);
+        assert_eq!(send(1), [true; 5]);
+        assert_eq!(first.try_iter().count(), 6);
+        // Another took its place, and the first is still to be told that it is over.
+        let (tx, second) = mpsc::channel();
+        let _after = outbound.register(&host, tx);
+        assert_eq!(send(1), [false; 5]);
+        assert_eq!(second.try_iter().count(), 0);
+        drop(before);
+        assert_eq!(send(2), [true; 5]);
+        let went: Vec<Outgoing> = second.try_iter().collect();
+        assert_eq!(went.len(), 6);
+        assert_eq!(first.try_iter().count(), 0);
     }
 }

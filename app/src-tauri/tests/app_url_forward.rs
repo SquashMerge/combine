@@ -93,6 +93,12 @@ impl Rig {
         self.listed(true);
     }
 
+    /// The way ended, and the page that used it is gone.
+    fn left(&self, way: WayId) {
+        self.client.ways.left(way);
+        self.until_closed();
+    }
+
     fn way(&self) -> WayId {
         let (host, space) = (HostId(HOST.to_owned()), self.daemon.space().0);
         self.client.ways.open(host, space, self.app.clone())
@@ -111,12 +117,16 @@ impl Rig {
 
     /// The program, reached through the app's port.
     fn opened(program: u16) -> Rig {
+        Rig::with_way(program).0
+    }
+
+    fn with_way(program: u16) -> (Rig, WayId) {
         let rig = Rig::new(program);
         rig.listed(false);
         rig.approve();
-        rig.way();
+        let way = rig.way();
         rig.until(&Way::Open);
-        rig
+        (rig, way)
     }
 
     fn connect(&self) -> TcpStream {
@@ -154,7 +164,7 @@ fn a_url_of_the_repository_opens_no_port_before_the_click_and_none_after_it_is_g
     assert!(TcpStream::connect(("127.0.0.1", rig.port)).is_err());
     rig.client.ways.close(early);
     rig.approve();
-    rig.way();
+    let way = rig.way();
     rig.until(&Way::Open);
     assert_eq!(rig.get("/"), b"hello");
     // Somebody takes it out of the file.
@@ -164,7 +174,7 @@ fn a_url_of_the_repository_opens_no_port_before_the_click_and_none_after_it_is_g
     )
     .unwrap();
     rig.until(&Way::Blocked(Blocked::Removed));
-    rig.until_closed();
+    rig.left(way);
 }
 
 /// What a page with hot reload does: a long connection both ways that brings each change, beside
@@ -298,10 +308,10 @@ fn a_host_that_goes_and_comes_back_closes_the_port_and_opens_it_again() {
     let program = program(|mut stream| {
         let _ = stream.write_all(b"hello");
     });
-    let mut rig = Rig::opened(program);
+    let (mut rig, way) = Rig::with_way(program);
     rig.daemon.stop();
     rig.until(&Way::Waiting);
-    rig.until_closed();
+    rig.left(way);
     rig.daemon.start();
     rig.until(&Way::Open);
     assert_eq!(rig.get("/"), b"hello");

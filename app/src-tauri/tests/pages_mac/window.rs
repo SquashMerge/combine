@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::app::{page_ref, App, Rig};
 
-const MOMENT: Duration = Duration::from_millis(400);
+pub const MOMENT: Duration = Duration::from_millis(400);
 
 /// Whether `view`, or a view in it, gets the keys.
 pub fn has_keyboard(app: &App, view: &WKWebView) -> bool {
@@ -30,7 +30,7 @@ fn now() -> f64 {
 }
 
 /// Presses a key and lets it go.
-fn key(app: &App, typed: &str, code: u16, flags: NSEventModifierFlags) {
+pub fn key(app: &App, typed: &str, code: u16, flags: NSEventModifierFlags) {
     let typed = NSString::from_str(typed);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event =
@@ -101,7 +101,7 @@ pub fn types_nowhere(app: &App, why: &str) {
 }
 
 /// What the terminal's stand-in in Combine's own page got.
-fn terminal(app: &App) -> Value {
+pub fn terminal(app: &App) -> Value {
     app.js(&app.main_view(), "return window.got")
 }
 

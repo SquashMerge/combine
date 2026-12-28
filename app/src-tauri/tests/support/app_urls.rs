@@ -102,7 +102,7 @@ impl Hosts for ToHosts {
     fn is_this_mac(&self, _: &HostId) -> bool {
         false
     }
-    fn start(&self, host: &HostId, space: &str, app: &AppUrl) -> Option<RequestId> {
+    fn start(&self, host: &HostId, session: u64, space: &str, app: &AppUrl) -> Option<RequestId> {
         let message = |request| {
             ClientMessage::StartForward(StartForward {
                 request,
@@ -112,9 +112,10 @@ impl Hosts for ToHosts {
             })
         };
         let outbound = self.outbound.get()?;
-        outbound.send(host, RequestKind::AppUrl, message).ok()
+        let asked = outbound.ask_in(host, session, RequestKind::AppUrl, message);
+        asked.ok()
     }
-    fn send(&self, host: &HostId, message: ClientMessage) -> bool {
+    fn send(&self, host: &HostId, session: u64, message: ClientMessage) -> bool {
         let message = match message {
             ClientMessage::OpenStream(mut open) => {
                 open.port = self.ports[&open.port];
@@ -123,7 +124,7 @@ impl Hosts for ToHosts {
             other => other,
         };
         let outbound = self.outbound.get();
-        outbound.is_some_and(|outbound| outbound.send_untracked(host, message).is_ok())
+        outbound.is_some_and(|outbound| outbound.send_in(host, session, message).is_ok())
     }
 }
 
@@ -154,6 +155,48 @@ pub fn check_out(daemon: &PanelDaemon, urls: &[AppUrl], ports: &Ports) {
     fs::write(dir.join("settings.json"), text).unwrap();
 }
 
+/// Connects the app's real host service to a daemon that runs. `sink` gets what the daemon says.
+pub fn connect(
+    scratch: &ScratchDir,
+    daemon: &PanelDaemon,
+    sink: Arc<dyn LayoutSink>,
+) -> HostsService {
+    let folder = scratch.path.join("client");
+    write_hosts(
+        &folder,
+        serde_json::json!([{ "name": "core", "socket": daemon.checked_socket() }]),
+    );
+    let mut deps = ServiceDeps::system(sink, Arc::new(NoSpawns), Arc::new(NoTerminals));
+    deps.connector_for = Box::new(|host| match &host.transport {
+        Transport::Local { socket } => Arc::new(LocalSocketConnector::new(
+            socket.clone(),
+            SocketGuardEnv::from_process(),
+        )),
+        Transport::Ssh { .. } => panic!("this test never runs ssh"),
+    });
+    HostsService::start(&folder, deps, Arc::new(NoSnapshots))
+}
+
+/// Asks for the daemon's space once the host is there.
+pub fn watch(service: &HostsService, daemon: &PanelDaemon) {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let message = |request| {
+            let space = daemon.space().0;
+            ClientMessage::WatchLayout(WatchLayout { request, space })
+        };
+        let outbound = service.outbound();
+        if outbound
+            .send(&daemon.host_id, RequestKind::Layout, message)
+            .is_ok()
+        {
+            return;
+        }
+        assert!(Instant::now() < end, "the host never came");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The app's side of a daemon: its connection, and the forward over it.
 pub struct Client {
     pub service: HostsService,
@@ -167,11 +210,6 @@ pub struct Client {
 impl Client {
     /// Connects to a daemon that runs, and watches its project's space.
     pub fn new(scratch: &ScratchDir, daemon: &PanelDaemon, ports: Ports, news: WaySink) -> Client {
-        let folder = scratch.path.join("client");
-        write_hosts(
-            &folder,
-            serde_json::json!([{ "name": "core", "socket": daemon.checked_socket() }]),
-        );
         let queue = ForwardQueue::default();
         let (lists_tx, lists) = mpsc::channel();
         let sink = Arc::new(ToWays {
@@ -184,45 +222,16 @@ impl Client {
             ports: ports.clone(),
         };
         let ways = Arc::new(ForwardService::start(queue, Arc::new(hosts), news));
-        let mut deps = ServiceDeps::system(sink, Arc::new(NoSpawns), Arc::new(NoTerminals));
-        deps.connector_for = Box::new(|host| match &host.transport {
-            Transport::Local { socket } => Arc::new(LocalSocketConnector::new(
-                socket.clone(),
-                SocketGuardEnv::from_process(),
-            )),
-            Transport::Ssh { .. } => panic!("this test never runs ssh"),
-        });
-        let service = HostsService::start(&folder, deps, Arc::new(NoSnapshots));
+        let service = connect(scratch, daemon, sink);
         assert!(outbound.set(service.outbound()).is_ok());
-        let client = Client {
+        watch(&service, daemon);
+        Client {
             service,
             ways,
             lists,
             host: daemon.host_id.clone(),
             space: daemon.space().0,
             ports,
-        };
-        client.watch();
-        client
-    }
-
-    /// Asks for the space once the host is there.
-    fn watch(&self) {
-        let end = Instant::now() + DEADLINE;
-        loop {
-            let message = |request| {
-                let space = self.space.clone();
-                ClientMessage::WatchLayout(WatchLayout { request, space })
-            };
-            let outbound = self.service.outbound();
-            if outbound
-                .send(&self.host, RequestKind::Layout, message)
-                .is_ok()
-            {
-                return;
-            }
-            assert!(Instant::now() < end, "the host never came");
-            thread::sleep(Duration::from_millis(20));
         }
     }
 

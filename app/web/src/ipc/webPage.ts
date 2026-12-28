@@ -2,15 +2,18 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { type OpenedPage, parseWebPageEvent, type WebPageEvent } from '../model/webPage';
 import {
+  APP_USED_COMMAND,
   CLEAR_PAGE_DATA_COMMAND,
   DECIDE_PAGE_COMMAND,
   DROP_PAGE_COMMAND,
   FOCUS_APP_COMMAND,
   FOCUS_PAGE_COMMAND,
   OPEN_PAGE_COMMAND,
+  PAGE_THEME_COMMAND,
   PLACE_PAGE_COMMAND,
   RELOAD_PAGE_COMMAND,
   SHOW_PAGE_COMMAND,
+  STOP_PAGE_DRIVE_COMMAND,
   WEB_PAGE_EVENT,
 } from './names';
 import type { WebPagePort } from './port';
@@ -32,6 +35,9 @@ export function createTauriWebPagePort(): WebPagePort {
     async reload(page) {
       await invoke(RELOAD_PAGE_COMMAND, named(page));
     },
+    async theme(theme) {
+      await invoke(PAGE_THEME_COMMAND, { theme });
+    },
     async drop(page) {
       await invoke(DROP_PAGE_COMMAND, named(page));
     },
@@ -43,6 +49,12 @@ export function createTauriWebPagePort(): WebPagePort {
     },
     async focusApp() {
       await invoke(FOCUS_APP_COMMAND);
+    },
+    async appUsed() {
+      await invoke(APP_USED_COMMAND);
+    },
+    async stopDrive({ hostId, space, panel }) {
+      await invoke(STOP_PAGE_DRIVE_COMMAND, { hostId, space, panel });
     },
     async decide(page, decision) {
       await invoke(DECIDE_PAGE_COMMAND, { ...named(page), decision });
