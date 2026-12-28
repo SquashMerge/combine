@@ -7,7 +7,7 @@ A small daemon (`combined`) runs on each agent host, owns the terminals through 
 ## What you can do
 
 - **Work across machines in one window.** See every host's spaces (grouped by project folder) in one rail, add or close spaces from the app, and follow agents with badges (blocked, errored, or unviewed done) and in-app notices when one becomes blocked or errored. Switching spaces restores your exact tiles and tabs without stopping terminals.
-- **Let agents build panels beside their terminals.** Register `combine mcp` in a project and agents can draw Mermaid diagrams (checked headless before you see them), write Markdown notes, show ad-hoc tables or logs, and place live plugin panels.
+- **Let agents build panels beside their terminals.** Register `combine mcp` and agents can draw Mermaid diagrams (checked headless before you see them), write Markdown notes, show ad-hoc tables or logs, and place live plugin panels.
 - **Keep live views of your tools next to the code.** Set up the bundled starter plugins for GitHub (`gh`), Jira (`acli`) and Linear (MCP) from the app's **Plugins** screen or with `combine plugin setup`, or write your own. Lists and details work across plugins: click a GitHub pull request to view its detail, checks, diff and related Jira issue, or click a row without a detail panel placed to inspect it in a popup.
 - **Review changes and answer on the spot.** See what changed in a project's files against a branch or commit, comment on lines of a diff, a passage of a note or a node of a diagram, and send the comments to an agent. The **Tracker** lists what your agents need from you, over all your machines.
 - **Stay in control of what runs.** Nothing from a repository runs on its own. You approve CLI commands, MCP servers and tools, and plugin installs explicitly, and a review names each one before you confirm. A plugin panel runs only once its execution manifest is approved: placing one from the picker, or an agent creating one, approves it only when every space setting it reads is a value you already approved; otherwise you review and approve it.
@@ -16,7 +16,7 @@ A small daemon (`combined`) runs on each agent host, owns the terminals through 
 
 1. Follow [docs/install.md](docs/install.md) to install `herdr-core`, `combined`, `combine`, the daemon service and the Combine app, then add your hosts to `hosts.json`. Install the starter plugins you want from **Plugins…** in the app, or on the host with `combine plugin setup github`, `jira`, or `linear`.
 2. Open Combine and pick a space — or click **New space…** in the rail to create one (you can also start an agent directly with `~/.local/bin/herdr-core run --bg claude`).
-3. Register the MCP server per project so agents in that space can create panels (`claude mcp add --scope project combine -- combine mcp`, or add `combine mcp` to `.mcp.json`).
+3. Register the MCP server on each agent host so your agents can create panels (`claude mcp add --scope user combine -- combine mcp`; [docs/install.md](docs/install.md#register-the-mcp-server) has Codex, OpenCode and Antigravity, and one project only).
 4. Read the [User guide](docs/guide.md) to learn spaces, panels, starter plugins, approvals, shortcuts and troubleshooting, or the [Plugin guide](docs/plugins.md) to write your own plugin.
 
 ## Install
