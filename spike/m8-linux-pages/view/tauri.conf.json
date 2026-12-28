@@ -1,0 +1,12 @@
+{
+  "productName": "ViewTrial",
+  "identifier": "example.trial.view",
+  "version": "0.0.0",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "label": "main", "title": "View trial", "width": 1000, "height": 700 }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'" }
+  },
+  "bundle": { "active": true, "targets": ["appimage"], "icon": ["icons/icon.png"] }
+}

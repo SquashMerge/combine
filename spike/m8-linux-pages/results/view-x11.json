@@ -1,0 +1,253 @@
+{
+ "first events": [
+  {
+   "event": "parent",
+   "of": "GtkBox",
+   "window": false
+  },
+  {
+   "event": "navigate",
+   "id": "one",
+   "ok": true,
+   "to": "combine-page://k555/index.html"
+  },
+  {
+   "event": "served",
+   "id": "one",
+   "uri": "combine-page://k555/index.html"
+  },
+  {
+   "event": "SECRET CALLED"
+  },
+  {
+   "event": "navigate",
+   "id": "bare",
+   "ok": true,
+   "to": "combine-page://k555/index.html"
+  },
+  {
+   "event": "served",
+   "id": "bare",
+   "uri": "combine-page://k555/index.html"
+  },
+  {
+   "event": "pressed",
+   "id": "one",
+   "made up": false
+  },
+  {
+   "event": "navigate",
+   "id": "two",
+   "ok": true,
+   "to": "combine-page://k555/index.html"
+  },
+  {
+   "event": "served",
+   "id": "two",
+   "uri": "combine-page://k555/index.html"
+  },
+  {
+   "event": "pressed",
+   "id": "one",
+   "made up": false
+  }
+ ],
+ "window at": [
+  140,
+  107
+ ],
+ "the app's page alone; seen through its hole": [
+  "#203040",
+  "#f6f5f4"
+ ],
+ "open": {
+  "done": "open"
+ },
+ "loaded": {
+  "event": "loaded",
+  "id": "one"
+ },
+ "views": {
+  "done": "state",
+  "minimum": 0,
+  "views": {
+   "app": [
+    0,
+    0,
+    1000,
+    700,
+    true,
+    false
+   ],
+   "one": [
+    0,
+    0,
+    500,
+    400,
+    true,
+    false
+   ]
+  },
+  "window": [
+   1000,
+   700
+  ]
+ },
+ "page on top: in it, its corners' own pixels, one pixel outside each side": [
+  "#22aa66",
+  "#22aa66",
+  "#22aa66",
+  "#203040",
+  "#203040",
+  "#203040",
+  "#203040"
+ ],
+ "the page tries the app's command": {
+  "app": "TypeError: Load failed",
+  "handlers": "undefined",
+  "http": "TypeError: Load failed",
+  "internals": "undefined",
+  "ipc": "undefined",
+  "opener": "null",
+  "parent": true,
+  "post": "ReferenceError: Can't find variable: webkit",
+  "scheme": "TypeError: Load failed",
+  "tauri": "undefined"
+ },
+ "the app's page calls it": "secret",
+ "without policy and filter": {
+  "app": "TypeError: Load failed",
+  "handlers": "undefined",
+  "http": 200,
+  "internals": "undefined",
+  "ipc": "undefined",
+  "opener": "null",
+  "parent": true,
+  "post": "ReferenceError: Can't find variable: webkit",
+  "scheme": "TypeError: Load failed",
+  "tauri": "undefined"
+ },
+ "calls that came": [
+  {
+   "event": "SECRET CALLED"
+  }
+ ],
+ "moved and smaller: in it, where it was": [
+  "#22aa66",
+  "#22aa66",
+  "#f6f5f4",
+  "#f6f5f4"
+ ],
+ "views then": [
+  0,
+  0,
+  300,
+  200,
+  true,
+  false
+ ],
+ "its own size": [
+  300,
+  200,
+  300
+ ],
+ "under, the app's menu over it: page, menu, canvas": [
+  "#22aa66",
+  "#ff8800",
+  "#203040"
+ ],
+ "presses on the menu and in the hole went to": {
+  "app": 2,
+  "page": 0
+ },
+ "on top again, a press there went to": {
+  "app": 2,
+  "page": 1
+ },
+ "20 moves with order changes, ms each": [
+  0.0,
+  2.0
+ ],
+ "typed in the app's field": "app",
+ "pages call focus(), a page opens: typed": {
+  "app": "appmore",
+  "one": "",
+  "two": ""
+ },
+ "pressed the page, typed": {
+  "app": "appmore",
+  "one": "page"
+ },
+ "the app takes the keyboard back": {
+  "app": "appmorex",
+  "one": "page"
+ },
+ "two pages": [
+  "#aa2266",
+  "#22aa66"
+ ],
+ "one hidden": [
+  [
+   "#203040"
+  ],
+  "hidden"
+ ],
+ "half outside the window; the page is #aa2266": {
+  "left": "#aa2266",
+  "right": "#aa2266",
+  "bottom": "#203040",
+  "top": "#ffffff",
+  "bottom, cut to the window": "#aa2266"
+ },
+ "window made smaller than the pages ask for": [
+  [
+   700,
+   500
+  ],
+  [
+   0,
+   0,
+   700,
+   500,
+   true,
+   true
+  ],
+  [
+   0,
+   0,
+   500,
+   400,
+   true,
+   false
+  ],
+  [
+   700,
+   500
+  ]
+ ],
+ "and back": [
+  [
+   1000,
+   700
+  ],
+  [
+   1000,
+   700
+  ],
+  500
+ ],
+ "picture of a page under the app's": {
+  "done": "picture",
+  "size": [
+   500,
+   400
+  ]
+ },
+ "closed: the hole": [
+  "#f6f5f4"
+ ],
+ "allowed site, unnamed site": [
+  200,
+  "TypeError: Load failed"
+ ]
+}

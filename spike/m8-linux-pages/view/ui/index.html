@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>app</title>
+<style>
+html,body{margin:0;height:100%;background:transparent;font:16px sans-serif}
+/* The canvas is painted by one element with a hole where the page is, as Combine's own page does. */
+#canvas{position:fixed;inset:0;background:#203040;clip-path:polygon(evenodd,0 0,100% 0,100% 100%,0 100%,0 0,300px 100px,800px 100px,800px 500px,300px 500px,300px 100px)}
+#menu{position:fixed;left:400px;top:200px;width:200px;height:150px;background:#ff8800;display:none}
+#t{position:fixed;left:20px;top:20px;width:240px}
+</style>
+<div id="canvas"></div><input id="t"><div id="menu">menu</div>
+<script>
+window.log=[];
+for(const k of ['mousedown','keydown','wheel'])addEventListener(k,e=>log.push([k,e.isTrusted,e.key||Math.round(e.clientX)+','+Math.round(e.clientY)]),true);
+</script>

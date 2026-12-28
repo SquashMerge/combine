@@ -1,0 +1,408 @@
+{
+ "version": "2.52.6",
+ "backend": "GdkWaylandDisplay",
+ "on the screen: page, app": [
+  "#22aa66",
+  "#223344"
+ ],
+ "focus at the start": "app",
+ "page calls focus() ten times a second; typed text": [
+  "app",
+  "hello",
+  "",
+  false
+ ],
+ "after a reload": [
+  "app",
+  "helloworld"
+ ],
+ "a real press on the page's button": [
+  "page",
+  [
+   "made up",
+   "made up",
+   "made up",
+   "made up key",
+   "made up key",
+   "made up key",
+   "made up"
+  ],
+  [
+   [
+    "mousemove",
+    true,
+    "110,70",
+    false
+   ],
+   [
+    "focus",
+    true,
+    "",
+    false
+   ],
+   [
+    "mousedown",
+    true,
+    "110,70",
+    true
+   ],
+   [
+    "focus",
+    true,
+    "",
+    true
+   ],
+   [
+    "click",
+    true,
+    "110,70",
+    true
+   ]
+  ]
+ ],
+ "real typing in the page": [
+  "abc",
+  [
+   "real key",
+   "real key",
+   "real key"
+  ]
+ ],
+ "app's shortcut while the page has the keyboard": [
+  [
+   "k"
+  ],
+  [
+   "keydown",
+   true,
+   "Control",
+   true
+  ]
+ ],
+ "a key that is no shortcut": [
+  "keydown",
+  true,
+  "k",
+  true
+ ],
+ "page hidden while it has the keyboard": "nobody",
+ "typed then": [
+  "helloworld",
+  "abc"
+ ],
+ "made-up click": [
+  "page",
+  [
+   "made up"
+  ],
+  [
+   [
+    "mousemove",
+    true,
+    "110,70",
+    false
+   ],
+   [
+    "mousedown",
+    true,
+    "110,70",
+    true
+   ],
+   [
+    "focus",
+    true,
+    "",
+    true
+   ],
+   [
+    "focus",
+    true,
+    "",
+    true
+   ],
+   [
+    "focus",
+    true,
+    "",
+    true
+   ],
+   [
+    "click",
+    true,
+    "110,70",
+    true
+   ]
+  ]
+ ],
+ "made-up clicks with the keyboard kept": [
+  "app",
+  "app",
+  [],
+  "mousemove,mousedown,click,mousedown,blur,focus,click",
+  "typed went to",
+  "mn",
+  ""
+ ],
+ "made-up keys, the app has the keyboard": [
+  "app",
+  [
+   "hi",
+   [
+    [
+     "keydown",
+     true,
+     "h"
+    ],
+    [
+     "input",
+     true,
+     "h"
+    ],
+    [
+     "keyup",
+     true,
+     "h"
+    ],
+    [
+     "keydown",
+     true,
+     "i"
+    ],
+    [
+     "input",
+     true,
+     "i"
+    ],
+    [
+     "keyup",
+     true,
+     "i"
+    ],
+    [
+     "keydown",
+     true,
+     "Enter"
+    ],
+    [
+     "keyup",
+     true,
+     "Enter"
+    ]
+   ]
+  ],
+  "mn"
+ ],
+ "made-up scroll": [
+  162,
+  1
+ ],
+ "made-up hover": "rgb(255, 0, 0)",
+ "made-up press on a list": [
+  [
+   [
+    "option menu"
+   ]
+  ],
+  [
+   "trial"
+  ]
+ ],
+ "a script's own click()": [
+  [
+   [
+    "click",
+    false,
+    "0,0",
+    true
+   ]
+  ],
+  "made up"
+ ],
+ "text at once": "all at once \u00fc",
+ "on top: frames, ticks a second, visibility; picture": [
+  [
+   28,
+   9,
+   "visible"
+  ],
+  "rgb(20, 80, 160)",
+  {
+   "size": [
+    500,
+    400
+   ],
+   "ms": 7,
+   "pixel": "#1450a0"
+  }
+ ],
+ "page under the app's: the screen in the hole": "#1450a0",
+ "under the app's page: frames, ticks a second, visibility; picture": [
+  [
+   42,
+   9,
+   "visible"
+  ],
+  "rgb(22, 80, 160)",
+  {
+   "size": [
+    500,
+    400
+   ],
+   "ms": 5,
+   "pixel": "#1650a0"
+  }
+ ],
+ "no hole: the screen": "#223344",
+ "wholly covered by the app's page: frames, ticks a second, visibility; picture": [
+  [
+   43.5,
+   9.5,
+   "visible"
+  ],
+  "rgb(24, 80, 160)",
+  {
+   "size": [
+    500,
+    400
+   ],
+   "ms": 3,
+   "pixel": "#1850a0"
+  }
+ ],
+ "hidden widget: frames, ticks a second, visibility; picture": [
+  [
+   0,
+   1,
+   "hidden"
+  ],
+  "rgb(25, 80, 160)",
+  {
+   "size": [
+    500,
+    400
+   ],
+   "ms": 2,
+   "pixel": "#1950a0"
+  }
+ ],
+ "copy in an off-screen window: frames, ticks a second, visibility; picture": [
+  [
+   44,
+   9.5,
+   "visible"
+  ],
+  "rgb(26, 80, 160)",
+  {
+   "size": [
+    1400,
+    900
+   ],
+   "ms": 3,
+   "pixel": "#1a50a0"
+  }
+ ],
+ "clicks and keys in the off-screen copy": [
+  "False",
+  [
+   "q",
+   [
+    [
+     "mousemove",
+     true,
+     "110,70",
+     false
+    ],
+    [
+     "mousedown",
+     true,
+     "110,70",
+     true
+    ],
+    [
+     "focus",
+     true,
+     "",
+     true
+    ],
+    [
+     "click",
+     true,
+     "110,70",
+     true
+    ],
+    [
+     "blur",
+     true,
+     "",
+     true
+    ],
+    [
+     "focus",
+     true,
+     "",
+     true
+    ],
+    [
+     "keydown",
+     true,
+     "q",
+     true
+    ],
+    [
+     "input",
+     true,
+     "q",
+     true
+    ],
+    [
+     "keyup",
+     true,
+     "q",
+     true
+    ]
+   ]
+  ]
+ ],
+ "window minimised: frames, ticks a second, visibility; picture": [
+  [
+   43.5,
+   9,
+   "visible"
+  ],
+  "rgb(28, 80, 160)",
+  {
+   "size": [
+    500,
+    400
+   ],
+   "ms": 3,
+   "pixel": "#1c50a0"
+  }
+ ],
+ "off-screen copy, window minimised: frames, ticks a second, visibility; picture": [
+  [
+   41.5,
+   9.5,
+   "visible"
+  ],
+  "rgb(29, 80, 160)",
+  {
+   "size": [
+    1400,
+    900
+   ],
+   "ms": 9,
+   "pixel": "#1d50a0"
+  }
+ ],
+ "web processes now, and after the test copy is gone": 3,
+ "a script of ours as a ping, 5 s": "ERROR no answer",
+ "a page that loops: told as not responding": [
+  false,
+  24.0,
+  "the app's page answers",
+  2
+ ],
+ "ended by us": "terminated-by-api",
+ "loads again": true
+}

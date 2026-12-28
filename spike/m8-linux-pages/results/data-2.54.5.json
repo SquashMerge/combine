@@ -1,0 +1,116 @@
+{
+ "version": "2.54.5",
+ "write, then killed": [
+  null,
+  null
+ ],
+ "another program reads": {
+  "local": "v",
+  "idb": "v",
+  "cache": "v",
+  "opfs": "TypeError"
+ },
+ "another store reads": {
+  "local": null,
+  "idb": null,
+  "cache": null,
+  "opfs": "TypeError"
+ },
+ "in memory, beside it": {
+  "local": null,
+  "idb": null,
+  "cache": null,
+  "opfs": "TypeError"
+ },
+ "in memory, written": {
+  "local": "v",
+  "idb": "v",
+  "cache": "v",
+  "opfs": "TypeError"
+ },
+ "a second one in memory": {
+  "local": null,
+  "idb": null,
+  "cache": null,
+  "opfs": "TypeError"
+ },
+ "cleared with the page open": [
+  true,
+  null,
+  {
+   "local": null,
+   "idb": null,
+   "cache": null,
+   "opfs": "TypeError"
+  }
+ ],
+ "and written again": {
+  "local": "v",
+  "idb": "v",
+  "cache": "v",
+  "opfs": "TypeError"
+ },
+ "folder removed after the view, read anew": {
+  "local": null,
+  "idb": null,
+  "cache": null,
+  "opfs": "TypeError"
+ },
+ "tracking prevention": false,
+ "origin": {
+  "secure": true,
+  "origin": "combine-page://k555",
+  "subtle": "object",
+  "sw": "object",
+  "cookie": "",
+  "module": "module",
+  "fetch": {
+   "a": 1
+  },
+  "wasm": "ok",
+  "missing": 404,
+  "otherkey": "TypeError: Load failed"
+ },
+ "a request to a named site, as it hears it": [
+  "POST /x HTTP/1.1"
+ ],
+ "service worker": "TypeError: serviceWorker.register() must be called with a script URL whose protocol is either HTTP or HTTPS",
+ "handler with a reply": true,
+ "page asks": [
+  "answer to one",
+  "later",
+  "refused: refused"
+ ],
+ "what the handler knows of a frame": {
+  "combine": "undefined",
+  "webkit": "object",
+  "handler": "object",
+  "says": "answer to from a frame"
+ },
+ "a long text": 30,
+ "heard": [
+  "one",
+  "late",
+  "no",
+  "from a frame",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ ],
+ "our world": {
+  "quiet": [
+   "from our world"
+  ],
+  "page_sees": [
+   "undefined",
+   "undefined"
+  ],
+  "ours_sees": [
+   "number",
+   "undefined",
+   "t"
+  ]
+ },
+ "text to our world": "a \" text \u2028 of ours",
+ "page spoils its built-ins; our world": [
+  1
+ ]
+}

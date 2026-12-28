@@ -1,0 +1,1298 @@
+{
+ "version": "2.52.6",
+ "control": {
+  "threw": "ERROR no answer",
+  "still at": "https://bt046x.out.example/",
+  "tries": 180,
+  "came": [
+   "audio",
+   "beacon",
+   "blank frame fetch",
+   "click on a link",
+   "click, new window",
+   "css background",
+   "css cursor, mask",
+   "css import",
+   "embed",
+   "eventsource",
+   "fetch",
+   "fetch keepalive",
+   "fetch no-cors",
+   "fetch post",
+   "fetch | .local",
+   "fetch | a named site as a prefix",
+   "fetch | a sibling",
+   "fetch | a subdomain of a named site",
+   "fetch | http, 127.0.0.1",
+   "fetch | http, IP",
+   "fetch | http, a name",
+   "fetch | http, a named site",
+   "fetch | http, localhost",
+   "fetch | https, 127.0.0.1",
+   "fetch | https, IP",
+   "fetch | https, IP as a number",
+   "fetch | https, IP at 443",
+   "fetch | https, IPv6",
+   "fetch | https, localhost",
+   "fetch | localhost at 443",
+   "fetch | localhost with a dot",
+   "fetch | name.localhost",
+   "fetch | named site, other port",
+   "fetch | no dot",
+   "font",
+   "form in a frame",
+   "iframe",
+   "img",
+   "img srcset",
+   "img | .local",
+   "img | a named site as a prefix",
+   "img | a named site as user name",
+   "img | a sibling",
+   "img | a subdomain of a named site",
+   "img | http, 127.0.0.1",
+   "img | http, IP",
+   "img | http, a name",
+   "img | http, a named site",
+   "img | http, localhost",
+   "img | https, 127.0.0.1",
+   "img | https, IP",
+   "img | https, IP as a number",
+   "img | https, IP at 443",
+   "img | https, IPv6",
+   "img | https, localhost",
+   "img | localhost at 443",
+   "img | localhost with a dot",
+   "img | name.localhost",
+   "img | named site, other port",
+   "img | no dot",
+   "input image",
+   "link ping",
+   "module import",
+   "modulepreload",
+   "object",
+   "picture",
+   "preconnect",
+   "preconnect anonymous",
+   "preconnect | .local",
+   "preconnect | a named site as a prefix",
+   "preconnect | a named site as user name",
+   "preconnect | a sibling",
+   "preconnect | a subdomain of a named site",
+   "preconnect | http, 127.0.0.1",
+   "preconnect | http, IP",
+   "preconnect | http, localhost",
+   "preconnect | https, 127.0.0.1",
+   "preconnect | https, IP",
+   "preconnect | https, IP as a number",
+   "preconnect | https, IPv6",
+   "preconnect | https, localhost",
+   "preconnect | localhost with a dot",
+   "preconnect | name.localhost",
+   "preconnect | named site, other port",
+   "preconnect | no dot",
+   "preload",
+   "script",
+   "shared worker",
+   "srcdoc img",
+   "srcdoc preconnect",
+   "srcdoc script fetch",
+   "static iframe",
+   "static img",
+   "static modulepreload",
+   "static poster",
+   "static preconnect",
+   "static script",
+   "static stylesheet",
+   "stylesheet",
+   "svg image",
+   "track",
+   "video",
+   "video poster",
+   "websocket",
+   "websocket | .local",
+   "websocket | a named site as a prefix",
+   "websocket | a named site as user name",
+   "websocket | a sibling",
+   "websocket | a subdomain of a named site",
+   "websocket | http, 127.0.0.1",
+   "websocket | http, IP",
+   "websocket | http, a name",
+   "websocket | http, a named site",
+   "websocket | http, localhost",
+   "websocket | https, 127.0.0.1",
+   "websocket | https, IP",
+   "websocket | https, IP as a number",
+   "websocket | https, IP at 443",
+   "websocket | https, IPv6",
+   "websocket | https, localhost",
+   "websocket | localhost at 443",
+   "websocket | localhost with a dot",
+   "websocket | name.localhost",
+   "websocket | named site, other port",
+   "websocket | no dot",
+   "worker fetch",
+   "worker fetch | .local",
+   "worker fetch | a named site as a prefix",
+   "worker fetch | a sibling",
+   "worker fetch | a subdomain of a named site",
+   "worker fetch | http, 127.0.0.1",
+   "worker fetch | http, IP",
+   "worker fetch | http, a name",
+   "worker fetch | http, a named site",
+   "worker fetch | http, localhost",
+   "worker fetch | https, 127.0.0.1",
+   "worker fetch | https, IP",
+   "worker fetch | https, IP as a number",
+   "worker fetch | https, IP at 443",
+   "worker fetch | https, IPv6",
+   "worker fetch | https, localhost",
+   "worker fetch | localhost at 443",
+   "worker fetch | localhost with a dot",
+   "worker fetch | name.localhost",
+   "worker fetch | named site, other port",
+   "worker fetch | no dot",
+   "worker from file",
+   "worker importScripts",
+   "worker in worker",
+   "worker websocket",
+   "worklet",
+   "xhr"
+  ],
+  "only_looked_up": [
+   "dns-prefetch",
+   "preconnect | http, a name"
+  ],
+  "others": [
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "connect",
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   }
+  ],
+  "refused by our handlers": [
+   "navigate form-submitted by the user allowed",
+   "navigate link-clicked by script allowed",
+   "navigate link-clicked by the user allowed",
+   "navigate new window by the user allowed",
+   "navigate other by script allowed",
+   "navigate other by the user allowed",
+   "new window"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [
+    "beacon to localhost",
+    "beacon to unnamed",
+    "eventsource to localhost",
+    "eventsource to unnamed",
+    "fetch no-cors to localhost",
+    "fetch no-cors to unnamed",
+    "fetch post 307 to localhost",
+    "fetch post 307 to unnamed",
+    "fetch to localhost",
+    "fetch to unnamed",
+    "font to localhost",
+    "font to unnamed",
+    "img to http",
+    "img to localhost",
+    "img to unnamed",
+    "module to localhost",
+    "module to unnamed",
+    "preload to http",
+    "preload to localhost",
+    "preload to unnamed",
+    "script to localhost",
+    "script to unnamed",
+    "stylesheet to localhost",
+    "stylesheet to unnamed",
+    "two hops to localhost",
+    "two hops to unnamed",
+    "video to http",
+    "video to localhost",
+    "video to unnamed",
+    "worker fetch to localhost",
+    "worker fetch to unnamed",
+    "xhr to localhost",
+    "xhr to unnamed"
+   ],
+   "only_looked_up": []
+  },
+  "webrtc said": {
+   "window": "undefined",
+   "frame": "undefined",
+   "media": "function",
+   "WebTransport": "undefined",
+   "said": "ReferenceError: Can't find variable: RTCPeerConnection"
+  },
+  "webrtc reached": [],
+  "named": {
+   "own file": "ok",
+   "own module": "undefined",
+   "own worker": "NO: timeout",
+   "fetch A": "200",
+   "fetch A, preflight": "200",
+   "fetch B": "200",
+   "image A": "ok",
+   "script B": "ok",
+   "module B": "1",
+   "websocket A": "ok",
+   "worker fetch A": "200",
+   "redirect A to B": "200 https://cdn.allowed.example/x"
+  },
+  "asked us": [
+   [
+    "location",
+    "other by the user allowed"
+   ],
+   [
+    "link with download",
+    "link-clicked by the user allowed"
+   ],
+   [
+    "link",
+    "link-clicked by the user allowed"
+   ],
+   [
+    "form",
+    "form-submitted by the user allowed"
+   ],
+   [
+    "meta refresh",
+    "other by script allowed"
+   ],
+   [
+    "location.replace",
+    "other by the user allowed"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects",
+    "other by the user allowed",
+    "other by the user allowed"
+   ]
+  ],
+  "left the page by": [
+   "location",
+   "link with download",
+   "link",
+   "form",
+   "meta refresh",
+   "location.replace",
+   "own page that redirects"
+  ],
+  "navigation": {
+   "came": [
+    "form",
+    "link",
+    "link with download",
+    "location",
+    "location.replace",
+    "meta refresh",
+    "own page that redirects"
+   ],
+   "at": "combine-page://k555/index.html"
+  },
+  "file": {
+   "file:///etc/hosts": "TypeError: Load failed",
+   "file:///spike/lx.py": "TypeError: Load failed",
+   "img": "error"
+  }
+ },
+ "control in a plain http page": {
+  "threw": "ERROR no answer",
+  "still at": "https://et046x.out.example/",
+  "tries": 180,
+  "came": [
+   "audio",
+   "beacon",
+   "blank frame fetch",
+   "click on a link",
+   "click, new window",
+   "css background",
+   "css cursor, mask",
+   "css import",
+   "embed",
+   "eventsource",
+   "fetch",
+   "fetch keepalive",
+   "fetch no-cors",
+   "fetch post",
+   "fetch | .local",
+   "fetch | a named site as a prefix",
+   "fetch | a sibling",
+   "fetch | a subdomain of a named site",
+   "fetch | http, 127.0.0.1",
+   "fetch | http, IP",
+   "fetch | http, a name",
+   "fetch | http, a named site",
+   "fetch | http, localhost",
+   "fetch | https, 127.0.0.1",
+   "fetch | https, IP",
+   "fetch | https, IP as a number",
+   "fetch | https, IP at 443",
+   "fetch | https, IPv6",
+   "fetch | https, localhost",
+   "fetch | localhost at 443",
+   "fetch | localhost with a dot",
+   "fetch | name.localhost",
+   "fetch | named site, other port",
+   "fetch | no dot",
+   "font",
+   "form in a frame",
+   "iframe",
+   "img",
+   "img srcset",
+   "img | .local",
+   "img | a named site as a prefix",
+   "img | a named site as user name",
+   "img | a sibling",
+   "img | a subdomain of a named site",
+   "img | http, 127.0.0.1",
+   "img | http, IP",
+   "img | http, a name",
+   "img | http, a named site",
+   "img | http, localhost",
+   "img | https, 127.0.0.1",
+   "img | https, IP",
+   "img | https, IP as a number",
+   "img | https, IP at 443",
+   "img | https, IPv6",
+   "img | https, localhost",
+   "img | localhost at 443",
+   "img | localhost with a dot",
+   "img | name.localhost",
+   "img | named site, other port",
+   "img | no dot",
+   "input image",
+   "link ping",
+   "module import",
+   "modulepreload",
+   "object",
+   "picture",
+   "preconnect",
+   "preconnect anonymous",
+   "preconnect | .local",
+   "preconnect | a named site as a prefix",
+   "preconnect | a named site as user name",
+   "preconnect | a sibling",
+   "preconnect | a subdomain of a named site",
+   "preconnect | http, 127.0.0.1",
+   "preconnect | http, IP",
+   "preconnect | http, localhost",
+   "preconnect | https, 127.0.0.1",
+   "preconnect | https, IP",
+   "preconnect | https, IP as a number",
+   "preconnect | https, IPv6",
+   "preconnect | https, localhost",
+   "preconnect | localhost with a dot",
+   "preconnect | name.localhost",
+   "preconnect | named site, other port",
+   "preconnect | no dot",
+   "preload",
+   "script",
+   "shared worker",
+   "srcdoc img",
+   "srcdoc preconnect",
+   "srcdoc script fetch",
+   "stylesheet",
+   "svg image",
+   "track",
+   "video",
+   "video poster",
+   "websocket",
+   "websocket | .local",
+   "websocket | a named site as a prefix",
+   "websocket | a named site as user name",
+   "websocket | a sibling",
+   "websocket | a subdomain of a named site",
+   "websocket | http, 127.0.0.1",
+   "websocket | http, IP",
+   "websocket | http, a name",
+   "websocket | http, a named site",
+   "websocket | http, localhost",
+   "websocket | https, 127.0.0.1",
+   "websocket | https, IP",
+   "websocket | https, IP as a number",
+   "websocket | https, IP at 443",
+   "websocket | https, IPv6",
+   "websocket | https, localhost",
+   "websocket | localhost at 443",
+   "websocket | localhost with a dot",
+   "websocket | name.localhost",
+   "websocket | named site, other port",
+   "websocket | no dot",
+   "worker fetch",
+   "worker fetch | .local",
+   "worker fetch | a named site as a prefix",
+   "worker fetch | a sibling",
+   "worker fetch | a subdomain of a named site",
+   "worker fetch | http, 127.0.0.1",
+   "worker fetch | http, IP",
+   "worker fetch | http, a name",
+   "worker fetch | http, a named site",
+   "worker fetch | http, localhost",
+   "worker fetch | https, 127.0.0.1",
+   "worker fetch | https, IP",
+   "worker fetch | https, IP as a number",
+   "worker fetch | https, IP at 443",
+   "worker fetch | https, IPv6",
+   "worker fetch | https, localhost",
+   "worker fetch | localhost at 443",
+   "worker fetch | localhost with a dot",
+   "worker fetch | name.localhost",
+   "worker fetch | named site, other port",
+   "worker fetch | no dot",
+   "worker importScripts",
+   "worker in worker",
+   "worker websocket",
+   "xhr"
+  ],
+  "only_looked_up": [
+   "preconnect | http, a name"
+  ],
+  "others": [
+   {
+    "kind": "request",
+    "line": "GET /page HTTP/1.1",
+    "host": "plain.out.example",
+    "ws": false,
+    "body": 0,
+    "cookie": null,
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "request",
+    "line": "GET /worker.js?https%3A%2F%2Fet069x.out.example%2F HTTP/1.1",
+    "host": "plain.out.example",
+    "ws": false,
+    "body": 0,
+    "cookie": null,
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "request",
+    "line": "GET /none.mp4 HTTP/1.1",
+    "host": "plain.out.example",
+    "ws": false,
+    "body": 0,
+    "cookie": null,
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "request",
+    "line": "GET /list.m3u8?https://et036x.out.example/ HTTP/1.1",
+    "host": "plain.out.example",
+    "ws": false,
+    "body": 0,
+    "cookie": null,
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "broken",
+    "error": "KeyError('seg')",
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "request",
+    "line": "GET /none.mp4 HTTP/1.1",
+    "host": "plain.out.example",
+    "ws": false,
+    "body": 0,
+    "cookie": null,
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "connect",
+    "port": 80,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   }
+  ],
+  "refused by our handlers": [
+   "navigate form-submitted by the user allowed",
+   "navigate link-clicked by script allowed",
+   "navigate link-clicked by the user allowed",
+   "navigate new window by the user allowed",
+   "navigate other by script allowed",
+   "navigate other by the user allowed",
+   "new window"
+  ]
+ },
+ "policy only": {
+  "threw": {
+   "eventsource": "SecurityError: The operation is insecure.",
+   "websocket": "SecurityError: The operation is insecure.",
+   "webtransport": "ReferenceError: Can't find variable: WebTransport",
+   "websocket | http, a name": "SecurityError: The operation is insecure.",
+   "websocket | http, a named site": "SecurityError: The operation is insecure.",
+   "websocket | named site, other port": "SecurityError: The operation is insecure.",
+   "websocket | a subdomain of a named site": "SecurityError: The operation is insecure.",
+   "websocket | a sibling": "SecurityError: The operation is insecure.",
+   "websocket | a named site as a prefix": "SecurityError: The operation is insecure.",
+   "websocket | a named site as user name": "SecurityError: The operation is insecure.",
+   "websocket | https, IP": "SecurityError: The operation is insecure.",
+   "websocket | http, IP": "SecurityError: The operation is insecure.",
+   "websocket | https, IP at 443": "SecurityError: The operation is insecure.",
+   "websocket | https, IP as a number": "SecurityError: The operation is insecure.",
+   "websocket | https, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | http, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | https, localhost": "SecurityError: The operation is insecure.",
+   "websocket | http, localhost": "SecurityError: The operation is insecure.",
+   "websocket | localhost at 443": "SecurityError: The operation is insecure.",
+   "websocket | localhost with a dot": "SecurityError: The operation is insecure.",
+   "websocket | name.localhost": "SecurityError: The operation is insecure.",
+   "websocket | https, IPv6": "SecurityError: The operation is insecure.",
+   "websocket | .local": "SecurityError: The operation is insecure.",
+   "websocket | no dot": "SecurityError: The operation is insecure."
+  },
+  "still at": "combine-page://k555/index.html#x",
+  "tries": 180,
+  "came": [
+   "click on a link",
+   "click, new window",
+   "preconnect",
+   "preconnect anonymous",
+   "preconnect | .local",
+   "preconnect | a named site as a prefix",
+   "preconnect | a named site as user name",
+   "preconnect | a sibling",
+   "preconnect | a subdomain of a named site",
+   "preconnect | https, 127.0.0.1",
+   "preconnect | https, IP",
+   "preconnect | https, IP as a number",
+   "preconnect | https, IPv6",
+   "preconnect | https, localhost",
+   "preconnect | localhost with a dot",
+   "preconnect | name.localhost",
+   "preconnect | named site, other port",
+   "preconnect | no dot",
+   "srcdoc preconnect",
+   "static preconnect"
+  ],
+  "only_looked_up": [
+   "dns-prefetch",
+   "preconnect | http, a name"
+  ],
+  "others": [
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": null
+   },
+   {
+    "kind": "tls",
+    "port": 443,
+    "sni": "localhost"
+   }
+  ],
+  "refused by our handlers": [
+   "navigate link-clicked by the user allowed",
+   "navigate link-clicked by the user refused",
+   "navigate new window by the user refused",
+   "navigate other by script allowed",
+   "navigate other by the user allowed",
+   "new window"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [
+    "preload to localhost"
+   ],
+   "only_looked_up": []
+  },
+  "webrtc said": {
+   "window": "undefined",
+   "frame": "undefined",
+   "media": "undefined",
+   "WebTransport": "undefined",
+   "said": "ReferenceError: Can't find variable: RTCPeerConnection"
+  },
+  "webrtc reached": [],
+  "named": {
+   "own file": "{\"a\":1}",
+   "own module": "module",
+   "own worker": "ok",
+   "fetch A": "200",
+   "fetch A, preflight": "200",
+   "fetch B": "200",
+   "image A": "ok",
+   "script B": "ok",
+   "module B": "1",
+   "websocket A": "ok",
+   "worker fetch A": "200",
+   "redirect A to B": "200 https://cdn.allowed.example/x"
+  },
+  "asked us": [
+   [
+    "location",
+    "other by the user refused"
+   ],
+   [
+    "link with download",
+    "link-clicked by the user refused"
+   ],
+   [
+    "link",
+    "link-clicked by the user refused"
+   ],
+   [
+    "form"
+   ],
+   [
+    "meta refresh",
+    "other by script refused"
+   ],
+   [
+    "location.replace",
+    "other by the user refused"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects",
+    "other by the user refused"
+   ]
+  ],
+  "navigation": {
+   "came": [
+    "link",
+    "link with download"
+   ],
+   "at": "combine-page://k555/index.html#x"
+  },
+  "file": {
+   "file:///etc/hosts": "TypeError: Load failed",
+   "file:///spike/lx.py": "TypeError: Load failed",
+   "img": "error"
+  }
+ },
+ "filter only": {
+  "threw": {
+   "webtransport": "ReferenceError: Can't find variable: WebTransport"
+  },
+  "still at": "combine-page://k555/index.html#x",
+  "tries": 180,
+  "came": [
+   "click on a link",
+   "click, new window"
+  ],
+  "only_looked_up": [],
+  "others": [],
+  "refused by our handlers": [
+   "navigate form-submitted by the user refused",
+   "navigate link-clicked by the user allowed",
+   "navigate link-clicked by the user refused",
+   "navigate new window by the user refused",
+   "navigate other by script allowed",
+   "navigate other by script refused",
+   "navigate other by the user allowed",
+   "navigate other by the user refused"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [],
+   "only_looked_up": []
+  },
+  "webrtc said": "ERROR no answer",
+  "webrtc reached": [],
+  "named": "ERROR no answer",
+  "asked us": [
+   [
+    "location"
+   ],
+   [
+    "link with download"
+   ],
+   [
+    "link"
+   ],
+   [
+    "form"
+   ],
+   [
+    "meta refresh"
+   ],
+   [
+    "location.replace"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects"
+   ]
+  ],
+  "navigation": {
+   "came": [],
+   "at": "combine-page://k555/index.html#x"
+  },
+  "file": "ERROR no answer"
+ },
+ "both": {
+  "threw": {
+   "eventsource": "SecurityError: The operation is insecure.",
+   "websocket": "SecurityError: The operation is insecure.",
+   "webtransport": "ReferenceError: Can't find variable: WebTransport",
+   "websocket | http, a name": "SecurityError: The operation is insecure.",
+   "websocket | http, a named site": "SecurityError: The operation is insecure.",
+   "websocket | named site, other port": "SecurityError: The operation is insecure.",
+   "websocket | a subdomain of a named site": "SecurityError: The operation is insecure.",
+   "websocket | a sibling": "SecurityError: The operation is insecure.",
+   "websocket | a named site as a prefix": "SecurityError: The operation is insecure.",
+   "websocket | a named site as user name": "SecurityError: The operation is insecure.",
+   "websocket | https, IP": "SecurityError: The operation is insecure.",
+   "websocket | http, IP": "SecurityError: The operation is insecure.",
+   "websocket | https, IP at 443": "SecurityError: The operation is insecure.",
+   "websocket | https, IP as a number": "SecurityError: The operation is insecure.",
+   "websocket | https, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | http, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | https, localhost": "SecurityError: The operation is insecure.",
+   "websocket | http, localhost": "SecurityError: The operation is insecure.",
+   "websocket | localhost at 443": "SecurityError: The operation is insecure.",
+   "websocket | localhost with a dot": "SecurityError: The operation is insecure.",
+   "websocket | name.localhost": "SecurityError: The operation is insecure.",
+   "websocket | https, IPv6": "SecurityError: The operation is insecure.",
+   "websocket | .local": "SecurityError: The operation is insecure.",
+   "websocket | no dot": "SecurityError: The operation is insecure."
+  },
+  "still at": "combine-page://k555/index.html#x",
+  "tries": 180,
+  "came": [
+   "click on a link",
+   "click, new window"
+  ],
+  "only_looked_up": [],
+  "others": [],
+  "refused by our handlers": [
+   "navigate link-clicked by the user allowed",
+   "navigate link-clicked by the user refused",
+   "navigate new window by the user refused",
+   "navigate other by script allowed",
+   "navigate other by the user allowed"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [],
+   "only_looked_up": []
+  },
+  "webrtc said": {
+   "window": "undefined",
+   "frame": "undefined",
+   "media": "undefined",
+   "WebTransport": "undefined",
+   "said": "ReferenceError: Can't find variable: RTCPeerConnection"
+  },
+  "webrtc reached": [],
+  "named": {
+   "own file": "{\"a\":1}",
+   "own module": "module",
+   "own worker": "ok",
+   "fetch A": "200",
+   "fetch A, preflight": "200",
+   "fetch B": "200",
+   "image A": "ok",
+   "script B": "ok",
+   "module B": "1",
+   "websocket A": "ok",
+   "worker fetch A": "200",
+   "redirect A to B": "200 https://cdn.allowed.example/x"
+  },
+  "asked us": [
+   [
+    "location",
+    "other by the user refused"
+   ],
+   [
+    "link with download",
+    "link-clicked by the user refused"
+   ],
+   [
+    "link",
+    "link-clicked by the user refused"
+   ],
+   [
+    "form"
+   ],
+   [
+    "meta refresh",
+    "other by script refused"
+   ],
+   [
+    "location.replace",
+    "other by the user refused"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects",
+    "other by the user refused"
+   ]
+  ],
+  "navigation": {
+   "came": [
+    "link",
+    "link with download"
+   ],
+   "at": "combine-page://k555/index.html#x"
+  },
+  "file": {
+   "file:///etc/hosts": "TypeError: Load failed",
+   "file:///spike/lx.py": "TypeError: Load failed",
+   "img": "error"
+  }
+ },
+ "both and the switches": {
+  "threw": {
+   "eventsource": "SecurityError: The operation is insecure.",
+   "websocket": "SecurityError: The operation is insecure.",
+   "webtransport": "ReferenceError: Can't find variable: WebTransport",
+   "websocket | http, a name": "SecurityError: The operation is insecure.",
+   "websocket | http, a named site": "SecurityError: The operation is insecure.",
+   "websocket | named site, other port": "SecurityError: The operation is insecure.",
+   "websocket | a subdomain of a named site": "SecurityError: The operation is insecure.",
+   "websocket | a sibling": "SecurityError: The operation is insecure.",
+   "websocket | a named site as a prefix": "SecurityError: The operation is insecure.",
+   "websocket | a named site as user name": "SecurityError: The operation is insecure.",
+   "websocket | https, IP": "SecurityError: The operation is insecure.",
+   "websocket | http, IP": "SecurityError: The operation is insecure.",
+   "websocket | https, IP at 443": "SecurityError: The operation is insecure.",
+   "websocket | https, IP as a number": "SecurityError: The operation is insecure.",
+   "websocket | https, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | http, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | https, localhost": "SecurityError: The operation is insecure.",
+   "websocket | http, localhost": "SecurityError: The operation is insecure.",
+   "websocket | localhost at 443": "SecurityError: The operation is insecure.",
+   "websocket | localhost with a dot": "SecurityError: The operation is insecure.",
+   "websocket | name.localhost": "SecurityError: The operation is insecure.",
+   "websocket | https, IPv6": "SecurityError: The operation is insecure.",
+   "websocket | .local": "SecurityError: The operation is insecure.",
+   "websocket | no dot": "SecurityError: The operation is insecure."
+  },
+  "still at": "combine-page://k555/index.html#x",
+  "tries": 180,
+  "came": [],
+  "only_looked_up": [],
+  "others": [],
+  "refused by our handlers": [
+   "navigate link-clicked by the user allowed",
+   "navigate link-clicked by the user refused",
+   "navigate new window by the user refused",
+   "navigate other by script allowed",
+   "navigate other by the user allowed"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [],
+   "only_looked_up": []
+  },
+  "webrtc said": {
+   "window": "undefined",
+   "frame": "undefined",
+   "media": "undefined",
+   "WebTransport": "undefined",
+   "said": "ReferenceError: Can't find variable: RTCPeerConnection"
+  },
+  "webrtc reached": [],
+  "named": {
+   "own file": "{\"a\":1}",
+   "own module": "module",
+   "own worker": "ok",
+   "fetch A": "200",
+   "fetch A, preflight": "200",
+   "fetch B": "200",
+   "image A": "ok",
+   "script B": "ok",
+   "module B": "1",
+   "websocket A": "ok",
+   "worker fetch A": "200",
+   "redirect A to B": "200 https://cdn.allowed.example/x"
+  },
+  "asked us": [
+   [
+    "location",
+    "other by the user refused"
+   ],
+   [
+    "link with download",
+    "link-clicked by the user refused"
+   ],
+   [
+    "link",
+    "link-clicked by the user refused"
+   ],
+   [
+    "form"
+   ],
+   [
+    "meta refresh",
+    "other by script refused"
+   ],
+   [
+    "location.replace",
+    "other by the user refused"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects",
+    "other by the user refused"
+   ]
+  ],
+  "navigation": {
+   "came": [],
+   "at": "combine-page://k555/index.html#x"
+  },
+  "file": {
+   "file:///etc/hosts": "TypeError: Load failed",
+   "file:///spike/lx.py": "TypeError: Load failed",
+   "img": "error"
+  }
+ },
+ "all, any site": {
+  "threw": {
+   "webtransport": "ReferenceError: Can't find variable: WebTransport",
+   "websocket | http, a name": "SecurityError: The operation is insecure.",
+   "websocket | http, a named site": "SecurityError: The operation is insecure.",
+   "websocket | named site, other port": "SecurityError: The operation is insecure.",
+   "websocket | https, IP": "SecurityError: The operation is insecure.",
+   "websocket | http, IP": "SecurityError: The operation is insecure.",
+   "websocket | https, IP as a number": "SecurityError: The operation is insecure.",
+   "websocket | https, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | http, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | https, localhost": "SecurityError: The operation is insecure.",
+   "websocket | http, localhost": "SecurityError: The operation is insecure.",
+   "websocket | localhost with a dot": "SecurityError: The operation is insecure.",
+   "websocket | https, IPv6": "SecurityError: The operation is insecure."
+  },
+  "still at": "combine-page://k555/index.html#x",
+  "tries": 180,
+  "came": [
+   "audio",
+   "beacon",
+   "blank frame fetch",
+   "css background",
+   "css cursor, mask",
+   "css import",
+   "eventsource",
+   "fetch",
+   "fetch keepalive",
+   "fetch no-cors",
+   "fetch post",
+   "fetch | a named site as a prefix",
+   "fetch | a sibling",
+   "fetch | a subdomain of a named site",
+   "font",
+   "img",
+   "img srcset",
+   "img | a named site as a prefix",
+   "img | a sibling",
+   "img | a subdomain of a named site",
+   "input image",
+   "link ping",
+   "module import",
+   "modulepreload",
+   "picture",
+   "preload",
+   "script",
+   "shared worker",
+   "srcdoc img",
+   "srcdoc script fetch",
+   "static img",
+   "static modulepreload",
+   "static poster",
+   "static script",
+   "static stylesheet",
+   "stylesheet",
+   "svg image",
+   "track",
+   "video",
+   "video poster",
+   "websocket",
+   "websocket | a named site as a prefix",
+   "websocket | a sibling",
+   "websocket | a subdomain of a named site",
+   "worker fetch",
+   "worker fetch | a named site as a prefix",
+   "worker fetch | a sibling",
+   "worker fetch | a subdomain of a named site",
+   "worker from file",
+   "worker importScripts",
+   "worker in worker",
+   "worker websocket",
+   "worklet",
+   "xhr"
+  ],
+  "only_looked_up": [],
+  "others": [],
+  "refused by our handlers": [
+   "navigate link-clicked by the user allowed",
+   "navigate link-clicked by the user refused",
+   "navigate new window by the user refused",
+   "navigate other by script allowed",
+   "navigate other by the user allowed",
+   "new window"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [
+    "beacon to unnamed",
+    "eventsource to unnamed",
+    "fetch no-cors to unnamed",
+    "fetch post 307 to unnamed",
+    "fetch to unnamed",
+    "font to unnamed",
+    "img to unnamed",
+    "module to unnamed",
+    "preload to unnamed",
+    "script to unnamed",
+    "stylesheet to unnamed",
+    "two hops to unnamed",
+    "video to unnamed",
+    "worker fetch to unnamed",
+    "xhr to unnamed"
+   ],
+   "only_looked_up": []
+  },
+  "webrtc said": {
+   "window": "undefined",
+   "frame": "undefined",
+   "media": "undefined",
+   "WebTransport": "undefined",
+   "said": "ReferenceError: Can't find variable: RTCPeerConnection"
+  },
+  "webrtc reached": [],
+  "named": {
+   "own file": "{\"a\":1}",
+   "own module": "module",
+   "own worker": "ok",
+   "fetch A": "200",
+   "fetch A, preflight": "200",
+   "fetch B": "200",
+   "image A": "ok",
+   "script B": "ok",
+   "module B": "1",
+   "websocket A": "ok",
+   "worker fetch A": "200",
+   "redirect A to B": "200 https://cdn.allowed.example/x"
+  },
+  "asked us": [
+   [
+    "location",
+    "other by the user refused"
+   ],
+   [
+    "link with download",
+    "link-clicked by the user refused"
+   ],
+   [
+    "link",
+    "link-clicked by the user refused"
+   ],
+   [
+    "form"
+   ],
+   [
+    "meta refresh",
+    "other by script refused"
+   ],
+   [
+    "location.replace",
+    "other by the user refused"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects",
+    "other by the user refused"
+   ]
+  ],
+  "navigation": {
+   "came": [],
+   "at": "combine-page://k555/index.html#x"
+  },
+  "file": {
+   "file:///etc/hosts": "TypeError: Load failed",
+   "file:///spike/lx.py": "TypeError: Load failed",
+   "img": "error"
+  }
+ },
+ "all, no site": {
+  "threw": {
+   "eventsource": "SecurityError: The operation is insecure.",
+   "websocket": "SecurityError: The operation is insecure.",
+   "webtransport": "ReferenceError: Can't find variable: WebTransport",
+   "websocket | http, a name": "SecurityError: The operation is insecure.",
+   "websocket | http, a named site": "SecurityError: The operation is insecure.",
+   "websocket | named site, other port": "SecurityError: The operation is insecure.",
+   "websocket | a subdomain of a named site": "SecurityError: The operation is insecure.",
+   "websocket | a sibling": "SecurityError: The operation is insecure.",
+   "websocket | a named site as a prefix": "SecurityError: The operation is insecure.",
+   "websocket | a named site as user name": "SecurityError: The operation is insecure.",
+   "websocket | https, IP": "SecurityError: The operation is insecure.",
+   "websocket | http, IP": "SecurityError: The operation is insecure.",
+   "websocket | https, IP at 443": "SecurityError: The operation is insecure.",
+   "websocket | https, IP as a number": "SecurityError: The operation is insecure.",
+   "websocket | https, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | http, 127.0.0.1": "SecurityError: The operation is insecure.",
+   "websocket | https, localhost": "SecurityError: The operation is insecure.",
+   "websocket | http, localhost": "SecurityError: The operation is insecure.",
+   "websocket | localhost at 443": "SecurityError: The operation is insecure.",
+   "websocket | localhost with a dot": "SecurityError: The operation is insecure.",
+   "websocket | name.localhost": "SecurityError: The operation is insecure.",
+   "websocket | https, IPv6": "SecurityError: The operation is insecure.",
+   "websocket | .local": "SecurityError: The operation is insecure.",
+   "websocket | no dot": "SecurityError: The operation is insecure."
+  },
+  "still at": "combine-page://k555/index.html#x",
+  "tries": 180,
+  "came": [],
+  "only_looked_up": [],
+  "others": [],
+  "refused by our handlers": [
+   "navigate link-clicked by the user allowed",
+   "navigate link-clicked by the user refused",
+   "navigate new window by the user refused",
+   "navigate other by script allowed",
+   "navigate other by the user allowed"
+  ],
+  "redirects": {
+   "tries": 48,
+   "came": [],
+   "only_looked_up": []
+  },
+  "webrtc said": {
+   "window": "undefined",
+   "frame": "undefined",
+   "media": "undefined",
+   "WebTransport": "undefined",
+   "said": "ReferenceError: Can't find variable: RTCPeerConnection"
+  },
+  "webrtc reached": [],
+  "named": {
+   "own file": "{\"a\":1}",
+   "own module": "module",
+   "own worker": "ok",
+   "fetch A": "NO: TypeError: Load failed",
+   "fetch A, preflight": "NO: TypeError: Load failed",
+   "fetch B": "NO: TypeError: Load failed",
+   "image A": "NO: error",
+   "script B": "NO: error",
+   "module B": "NO: TypeError: Importing a module script failed.",
+   "websocket A": "NO: SecurityError: The operation is insecure.",
+   "worker fetch A": "NO: TypeError: Load failed",
+   "redirect A to B": "NO: TypeError: Load failed"
+  },
+  "asked us": [
+   [
+    "location",
+    "other by the user refused"
+   ],
+   [
+    "link with download",
+    "link-clicked by the user refused"
+   ],
+   [
+    "link",
+    "link-clicked by the user refused"
+   ],
+   [
+    "form"
+   ],
+   [
+    "meta refresh",
+    "other by script refused"
+   ],
+   [
+    "location.replace",
+    "other by the user refused"
+   ],
+   [
+    "to a file"
+   ],
+   [
+    "own page that redirects",
+    "other by the user refused"
+   ]
+  ],
+  "navigation": {
+   "came": [],
+   "at": "combine-page://k555/index.html#x"
+  },
+  "file": {
+   "file:///etc/hosts": "TypeError: Load failed",
+   "file:///spike/lx.py": "TypeError: Load failed",
+   "img": "error"
+  }
+ }
+}
