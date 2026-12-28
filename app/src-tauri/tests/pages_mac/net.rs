@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -241,7 +242,9 @@ fn tls(dir: &std::path::Path) -> Arc<ServerConfig> {
         .output()
         .expect("openssl runs");
     assert!(made.status.success(), "openssl made no certificate");
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the protocol versions")
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from_pem_file(certificate).expect("a certificate")],
