@@ -25,9 +25,12 @@ function item(id: string, patch: Partial<TrackerItem> = {}): TrackerItem {
     writtenMs: NOW - 120 * MINUTE,
     checkedMs: NOW - 12 * MINUTE,
     statusMs: NOW - 120 * MINUTE,
+    wait: null,
     doneBy: null,
     postponedUntilMs: null,
     start: null,
+    answer: null,
+    answerTo: null,
     ...patch,
   };
 }
@@ -82,8 +85,12 @@ describe('the list is read', () => {
     ['a link to a panel with no ID', (bad) => (bad.links = [{ panel: { title: 'Plan' } }])],
     ['an unknown presence', (bad) => (bad.owner.presence = 'asleep')],
     ['a time that is none', (bad) => (bad.statusMs = '1')],
+    ['a number for its wait', (bad) => (bad.wait = 43)],
+    ['no word of a wait', (bad) => delete bad.wait],
     ['an unknown doer', (bad) => (bad.doneBy = 'nobody')],
     ['a thread that can not be read', (bad) => (bad.start.requests[0].phase = 'asleep')],
+    ['no word of an answer', (bad) => delete bad.answer],
+    ['an answer that can not be read', (bad) => (bad.answer = { ...bad.start, hold: 'asleep' })],
   ])('leaves out an item with %s, and keeps the others and the host', (_, spoil) => {
     const items = fixtureItems();
     spoil(items[1]);
@@ -460,7 +467,7 @@ describe('what waits in each space (#540)', () => {
   const HERE_ID = spaceKeyId({ hostId: HOST_A, path: '/src/widgets' });
   const OTHER_ID = spaceKeyId({ hostId: HOST_A, path: '/src/other' });
   const asked = (path: string): Question => ({
-    space: path, panel: 'notes', request: '1' as DecimalU64, title: null, text: 'Now?', askedMs: NOW, agent: null, closed: false,
+    space: path, panel: 'notes', request: '1' as DecimalU64, asking: 1, title: null, text: 'Now?', askedMs: NOW, agent: null, cut: false, closed: false,
   });
   const counts = (...hosts: HostView[]) => {
     const { waiting, waitingIn } = trackerView(hosts, NOW);
@@ -502,11 +509,12 @@ describe('questions of agents (#503)', () => {
     space: '/src/widgets',
     panel: 'notes',
     request: request as DecimalU64,
+    asking: 1,
     title: 'Release notes',
     text: `Question ${request}`,
     askedMs: NOW - 60 * MINUTE,
     agent: HERE,
-    closed: false,
+    cut: false, closed: false,
     ...patch,
   });
   const waitingItem = (id: string, statusMs: number) => item(id, { status: 'waiting_on_operator', statusMs });
@@ -568,6 +576,19 @@ describe('questions of agents (#503)', () => {
     expect(agents.groups.map(({ count, rows }) => [count, keys(rows)])).toEqual([[2, ['q7', 'q8']]]);
     expect(space.waiting).toBe(101);
   });
+});
+
+it.each([undefined, 'no', 0])('leaves out a question that says %s of being cut, and keeps the other', (cut) => {
+  const json = JSON.parse(JSON.stringify(loadFixtureSnapshot()));
+  json.hosts[0].questions[0].cut = cut;
+  json.hosts[0].questions[1].cut = true;
+  expect(parseHostsSnapshot(json).hosts[0]?.questions?.map((each) => [each.request, each.cut])).toEqual([['43', true]]);
+});
+
+it.each([undefined, '1', -1, 0.5])('leaves out a question whose place is %s, and keeps the other', (asking) => {
+  const json = JSON.parse(JSON.stringify(loadFixtureSnapshot()));
+  json.hosts[0].questions[0].asking = asking;
+  expect(parseHostsSnapshot(json).hosts[0]?.questions?.map((each) => each.request)).toEqual(['43']);
 });
 
 it('takes a number of questions that is no count as none', () => {

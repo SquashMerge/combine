@@ -1,8 +1,8 @@
-//! Which requests are questions that wait for the user, and the one line each is listed with.
+//! Which requests are questions that wait for the user, with all that was asked.
 
 use combined::core::{
-    add_request, finish_send, open_questions, question_title, respond, short_line, take_prompt,
-    OpenQuestion, Response, ResponsePhase, SendOutcome,
+    add_request, answer_question, cut_text, finish_send, open_questions, question_title, respond,
+    short_line, take_prompt, OpenQuestion, Response, ResponsePhase, SendOutcome, ThreadRefusal,
 };
 use combined::model::{SpaceId, Thread};
 
@@ -33,7 +33,13 @@ fn only_a_request_that_waits_for_the_user_is_a_question() {
         sent(&mut thread, id);
     }
     answer(&mut thread, 2, ResponsePhase::Progress, "working", 10);
-    answer(&mut thread, 3, ResponsePhase::NeedsReply, "First?", 20);
+    answer(
+        &mut thread,
+        3,
+        ResponsePhase::NeedsReply,
+        "First?\n\n- one\n- two",
+        20,
+    );
     answer(&mut thread, 4, ResponsePhase::Reply, "Here", 30);
     answer(&mut thread, 5, ResponsePhase::NeedsReply, "Which?", 40);
     answer(&mut thread, 5, ResponsePhase::Done, "Never mind", 50);
@@ -44,10 +50,21 @@ fn only_a_request_that_waits_for_the_user_is_a_question() {
         open,
         [OpenQuestion {
             request: 3,
-            text: "First?".to_owned(),
+            asking: 1,
+            text: "First?\n\n- one\n- two".to_owned(),
             asked_ms: 20
         }]
     );
+
+    // The next one of the same request, asked at the same time, is another.
+    answer(&mut thread, 3, ResponsePhase::NeedsReply, "Sure?", 20);
+    let asked = open_questions(&thread).next().unwrap();
+    assert_eq!((asked.request, asked.asking), (3, 2));
+    let stale = answer_question(&mut thread, 3, Some(1), "yes", None, 21);
+    assert_eq!(stale, Err(ThreadRefusal::AnotherQuestion));
+    answer_question(&mut thread, 3, Some(2), "yes", None, 21).unwrap();
+    answer(&mut thread, 3, ResponsePhase::NeedsReply, "Really?", 22);
+    assert_eq!(open_questions(&thread).next().unwrap().asking, 4);
 }
 
 #[test]
@@ -66,11 +83,19 @@ fn a_title_with_nothing_to_see_is_none() {
 }
 
 #[test]
-fn a_question_is_one_short_line() {
+fn a_title_is_one_short_line() {
     assert_eq!(short_line("  a\n\n b\t\u{1b}c \u{2028}d ", 20), "a b c d");
     assert_eq!(short_line("abcdef", 6), "abcdef");
     assert_eq!(short_line("abcdefg", 6), "abc…");
     // A character is never cut.
     assert_eq!(short_line("éééé", 6), "é…");
     assert_eq!(short_line("", 6), "");
+}
+
+#[test]
+fn a_text_keeps_its_start() {
+    assert_eq!(cut_text("a\nbcd", 5), None);
+    assert_eq!(cut_text("a\nbcde", 5), Some("a\n…".to_owned()));
+    // A character is never cut.
+    assert_eq!(cut_text("éééé", 6), Some("é…".to_owned()));
 }

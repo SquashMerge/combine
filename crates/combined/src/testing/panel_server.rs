@@ -161,7 +161,7 @@ impl ThreadStore for HeldThreads {
         held.then(|_| stored).boxed()
     }
 
-    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, ()> {
+    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, bool> {
         self.inner.recovered(space, panel)
     }
 }

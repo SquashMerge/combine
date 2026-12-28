@@ -120,10 +120,10 @@ impl ThreadStore for FsThreadStore {
         stored.map(|stored| stored.unwrap_or(false)).boxed()
     }
 
-    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, ()> {
+    fn recovered(&self, space: &SpaceId, panel: &str) -> BoxFuture<'static, bool> {
         let (reply, recovered) = oneshot::channel();
         self.queue(Job::Recovered(key(space, panel), reply));
-        recovered.map(drop).boxed()
+        recovered.map(|done| done.is_ok()).boxed()
     }
 }
 

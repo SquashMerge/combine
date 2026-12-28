@@ -393,9 +393,12 @@ mod tests {
             written_ms: 1,
             checked_ms: 1,
             status_ms: 1,
+            wait: None,
             done_by: None,
             postponed_until_ms: None,
             start: None,
+            answer: None,
+            answer_to: None,
         };
         let list = |items| DaemonMessage::Tracker(Tracker { items });
         assert_eq!(written(list(Some(vec![item]))), list(None));

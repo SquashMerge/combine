@@ -34,6 +34,10 @@ pub struct TrackerItem {
     pub checked_ms: u64,
     /// Since when it has its status.
     pub status_ms: u64,
+    /// The number of the last time it waited for the user, which an `answer` names (version 29).
+    /// Each time it waits anew has another, and none is ever used again.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub wait: Option<u64>,
     /// Who finished it, set for the status `done`.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub done_by: Option<ItemDoneBy>,
@@ -44,6 +48,13 @@ pub struct TrackerItem {
     /// The Start the user pressed, as the thread that carries it.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub start: Option<PanelThread>,
+    /// The user's answer to it, as the thread that carries it (version 29). Its one message is the
+    /// user's own words, which end in `…` where the list had no room for all of them.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub answer: Option<PanelThread>,
+    /// The `wait` that `answer` is for: another than the item's once the item has asked anew.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub answer_to: Option<u64>,
 }
 
 /// The questions agents of the host have asked the user about panels and that wait for an answer,
@@ -61,11 +72,15 @@ pub struct Question {
     pub space: String,
     pub panel: String,
     pub request: u64,
+    /// Which of the request's questions it is, higher for each later one (version 29).
+    pub asking: u64,
     /// The panel's title, cut to one short line.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub title: Option<String>,
-    /// What the agent asked, cut to one short line.
+    /// What the agent asked, with its lines.
     pub text: String,
+    /// `text` is only the start of it, for want of room (version 29).
+    pub cut: bool,
     pub asked_ms: u64,
     /// The agent an answer goes to.
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -156,6 +171,30 @@ pub enum ItemAction {
     },
     /// Ends that at once.
     BringBack,
+    /// Tells the owner, whose terminal the user saw as `terminal`, the user's answer to an item
+    /// that waits for them (version 29).
+    Answer {
+        terminal: TermId,
+        /// The item's `wait` as the user saw it. Refused when the item has asked anew since.
+        wait: u64,
+        text: String,
+        /// The item's `postponed_until_ms` as the user saw it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        postponed_until_ms: Option<u64>,
+    },
+    /// Has the answer whose request is `answer` sent again, which only waits or may have been sent.
+    /// Refused once it is gone.
+    SendAnswerAgain {
+        terminal: TermId,
+        answer: u64,
+        /// The item's `postponed_until_ms` as the user saw it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        postponed_until_ms: Option<u64>,
+    },
+    /// Withdraws the answer whose request is `answer`, and no other one.
+    DropAnswer {
+        answer: u64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -167,6 +206,9 @@ enum ActionTag {
     Reopen,
     Postpone,
     BringBack,
+    Answer,
+    SendAnswerAgain,
+    DropAnswer,
 }
 
 // Flat, as the thread actions are: serde's decoder for a tagged enum keeps the whole object in a
@@ -176,6 +218,9 @@ struct FlatAction {
     #[serde(rename = "type")]
     tag: ActionTag,
     terminal: Option<TermId>,
+    wait: Option<u64>,
+    answer: Option<u64>,
+    text: Option<String>,
     until_ms: Option<u64>,
     postponed_until_ms: Option<u64>,
 }
@@ -205,6 +250,20 @@ impl TryFrom<FlatAction> for ItemAction {
                 until_ms: shown(flat.until_ms.ok_or("missing field `until_ms`")?)?,
             },
             ActionTag::BringBack => ItemAction::BringBack,
+            ActionTag::Answer => ItemAction::Answer {
+                terminal: flat.terminal.ok_or("missing field `terminal`")?,
+                wait: flat.wait.ok_or("missing field `wait`")?,
+                text: flat.text.ok_or("missing field `text`")?,
+                postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
+            },
+            ActionTag::SendAnswerAgain => ItemAction::SendAnswerAgain {
+                terminal: flat.terminal.ok_or("missing field `terminal`")?,
+                answer: flat.answer.ok_or("missing field `answer`")?,
+                postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
+            },
+            ActionTag::DropAnswer => ItemAction::DropAnswer {
+                answer: flat.answer.ok_or("missing field `answer`")?,
+            },
         })
     }
 }
@@ -214,4 +273,24 @@ impl TryFrom<FlatAction> for ItemAction {
 pub struct ItemSet {
     pub request: RequestId,
     pub item: u64,
+}
+
+/// The user's answer to a question of `questions` (version 29): `question` is its `request`, and
+/// `asking` which one of that, and
+/// `terminal` its agent's as the user saw it. Needs `watch_terminals`, not the space. Answered `question_answered` or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerQuestion {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub question: u64,
+    pub asking: u64,
+    pub terminal: TermId,
+    pub text: String,
+}
+
+/// The answer was taken into the panel's thread, which types it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswered {
+    pub request: RequestId,
 }

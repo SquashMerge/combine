@@ -64,6 +64,7 @@ export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';
 export const SEND_PROMPT_COMMAND = 'send_prompt';
 export const END_SUBSCRIPTION_COMMAND = 'end_subscription';
 export const ACT_ON_ITEM_COMMAND = 'act_on_item';
+export const ANSWER_QUESTION_COMMAND = 'answer_question';
 export const CSP_PROBE_REPORT_COMMAND = 'csp_probe_report';
 export const APP_SETTINGS_COMMAND = 'app_settings';
 export const SET_APP_SETTINGS_COMMAND = 'set_app_settings';

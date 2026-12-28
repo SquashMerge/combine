@@ -191,6 +191,21 @@ export interface TerminalActionPort {
    * snapshot. `expected` binds the call to a session as it does for `endTerminal`.
    */
   actOnItem(hostId: HostId, item: DecimalU64, action: ItemAction, expected: ActionSession): Promise<void>;
+  /**
+   * Answers a question an agent asked on a panel; resolves when the host has stored the answer in the
+   * panel's thread, and rejects with TerminalActionError. `question` is the request that asks it,
+   * `asking` which of its questions, and `terminal` its agent's as the user saw it.
+   */
+  answerQuestion(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    question: DecimalU64,
+    asking: number,
+    terminal: TermId,
+    text: string,
+    expected: ActionSession,
+  ): Promise<void>;
 }
 
 export interface PromptPort {

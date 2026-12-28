@@ -1,10 +1,10 @@
 //! Where a host's end, remove, prompt, image paste, end-subscription and tracker item traffic goes:
 //! ended and removed terminals, sent prompts, pasted images, ended subscriptions, items set,
-//! refusals, and the end of the session.
+//! answered questions, refusals, and the end of the session.
 
 use combine_protocol::{
-    ErrorCode, ImagePasted, ItemSet, PromptSent, RequestId, SubscriptionEnded, TerminalEnded,
-    TerminalRemoved,
+    ErrorCode, ImagePasted, ItemSet, PromptSent, QuestionAnswered, RequestId, SubscriptionEnded,
+    TerminalEnded, TerminalRemoved,
 };
 
 /// One thing a host's daemon said about an end, remove, prompt, end-subscription or tracker item
@@ -23,6 +23,8 @@ pub enum TerminalActionReply {
     SubscriptionEnded(SubscriptionEnded),
     /// The daemon did what the user asked for on a tracker item, or found it done.
     ItemSet(ItemSet),
+    /// The daemon took the user's answer to an agent's question on a panel.
+    QuestionAnswered(QuestionAnswered),
     /// The daemon refused the request. `message` is trimmed external text.
     Error {
         request: RequestId,

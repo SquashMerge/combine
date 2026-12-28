@@ -61,10 +61,16 @@ export function actionSessionOf(host: HostView): ActionSession | null {
 /** The subscription to stop: a terminal's, or that of a session with no terminal. */
 export type SubscriptionTarget = TermId | { session: string };
 
-/** What the user does to a tracker item. Start names the terminal the row showed as its agent's. */
+/**
+ * What the user does to a tracker item. Start and an answer name the terminal the row showed as its
+ * agent's; `answer` is the request of the answer that is sent again or dropped.
+ */
 export type ItemAction =
   | { type: 'start'; terminal: TermId; postponed_until_ms?: number }
   | { type: 'drop_start' }
+  | { type: 'answer'; terminal: TermId; wait: DecimalU64; text: string; postponed_until_ms?: number }
+  | { type: 'send_answer_again'; terminal: TermId; answer: DecimalU64; postponed_until_ms?: number }
+  | { type: 'drop_answer'; answer: DecimalU64 }
   | { type: 'done' }
   | { type: 'reopen' }
   | { type: 'postpone'; until_ms: number }
@@ -86,6 +92,7 @@ export type TerminalActionEvent =
       ended: boolean;
     }
   | { kind: 'item_set'; hostId: string; request: DecimalU64; item: DecimalU64 }
+  | { kind: 'question_answered'; hostId: string; request: DecimalU64 }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
@@ -138,6 +145,8 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
     }
     case 'item_set':
       return { kind: 'item_set', hostId, request: parseDecimalU64(r['request']), item: parseDecimalU64(r['item']) };
+    case 'question_answered':
+      return { kind: 'question_answered', hostId, request: parseDecimalU64(r['request']) };
     case 'error':
       return {
         kind: 'error',
@@ -150,7 +159,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       return { kind: 'disconnected', hostId };
     default:
       throw new ModelError(
-        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "error" or "disconnected"',
+        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "question_answered", "error" or "disconnected"',
       );
   }
 }

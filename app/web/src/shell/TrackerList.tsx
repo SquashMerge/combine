@@ -28,6 +28,8 @@ export interface TrackerListProps {
   onOpen: (entry: TrackerEntry, opener: HTMLElement) => void;
   /** The key of a question pressed whose panel turned out to be gone. */
   goneQuestion?: string | null | undefined;
+  /** Why the user's answer wasn't sent, by the row's key: it may come once the popup is closed. */
+  answerErrors?: ReadonlyMap<string, string> | undefined;
   /** Set for the rail: every row is one line that opens the popup, with its space's name when `spaces` is set. */
   lines?: { spaces: boolean };
   onShowTerminal?: (space: SpaceKey, terminal: TermId) => void;
@@ -91,7 +93,7 @@ const arrived = (item: TrackerRow['item'], action: ItemAction, nowMs: number): b
   return !isPostponed(item, nowMs);
 };
 
-export function TrackerList({ view, all = view, presses, onOpen, goneQuestion, lines, onShowTerminal, onShowSpace, onShowQuestion, openAtFirst = OPEN_IN_RAIL, now: clock = Date.now, folds, onFold, scroller, section, header }: TrackerListProps) {
+export function TrackerList({ view, all = view, presses, onOpen, goneQuestion, answerErrors, lines, onShowTerminal, onShowSpace, onShowQuestion, openAtFirst = OPEN_IN_RAIL, now: clock = Date.now, folds, onFold, scroller, section, header }: TrackerListProps) {
   // The row whose times to postpone to are shown, and what is typed for one of its own.
   const [choosing, setChoosing] = useState<Choosing & { key: string } | null>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -242,7 +244,7 @@ export function TrackerList({ view, all = view, presses, onOpen, goneQuestion, l
   const act = (row: TrackerRow, action: ItemAction, keyed: boolean): void => {
     if (row.session === null) return;
     growing.current = row.key;
-    const moves = action.type !== 'start' && action.type !== 'drop_start';
+    const moves = !['start', 'drop_start', 'send_answer_again', 'drop_answer'].includes(action.type);
     leaving.current = moves ? { row: row.key, action, keyed } : null;
     presses.act(row, action, () => {
       newestShow.current(row.key);
@@ -286,16 +288,17 @@ export function TrackerList({ view, all = view, presses, onOpen, goneQuestion, l
               key={row.key}
               row={row}
               space={lines.spaces}
-              error={isQuestion(row) ? (row.key === goneQuestion ? PANEL_GONE : null) : presses.pressOf(row)?.error ?? null}
+              error={(isQuestion(row) ? (row.key === goneQuestion ? PANEL_GONE : null) : presses.pressOf(row)?.error) ?? answerErrors?.get(row.key) ?? null}
               onOpen={(opener) => onOpen(row, opener)}
             />
           ) : isQuestion(row) ? (
-            <Question key={row.key} row={row} gone={row.key === goneQuestion} onShow={() => onShowQuestion?.(row)} />
+            <Question key={row.key} row={row} error={row.key === goneQuestion ? PANEL_GONE : answerErrors?.get(row.key) ?? null} onShow={() => onShowQuestion?.(row)} />
           ) : (
             <Row
               key={row.key}
               row={row}
               press={presses.pressOf(row)}
+              answerError={answerErrors?.get(row.key) ?? null}
               onOpen={(opener) => onOpen(row, opener)}
               onShow={() => {
                 if (row.place.kind === 'terminal') onShowTerminal?.(row.place.space, row.place.terminal);
@@ -355,8 +358,8 @@ interface LineProps {
 /** One line for an item or a question: how it stands, its title and its age. What is cut is in the popup. */
 function Line({ row, space, error, onOpen }: LineProps) {
   const { about, offline } = row;
-  const title = isQuestion(row) ? row.question.text : row.item.title;
-  const stands = isQuestion(row) ? [] : [row.until, row.started?.label, row.doneBy];
+  const title = isQuestion(row) ? row.brief : row.item.title;
+  const stands = isQuestion(row) ? [] : [row.until, row.started?.label, row.answered?.label, row.doneBy];
   const more = [title, row.line.slice(0, -1).join(' · '), about.times, ...stands, offline].filter((part) => part != null).join('\n');
   return (
     <li className="tracker-row" data-place={row.key} data-dimmed={offline === null ? undefined : 'true'}>
@@ -383,6 +386,7 @@ function Line({ row, space, error, onOpen }: LineProps) {
 interface RowProps {
   row: TrackerRow;
   press: ItemPress | null;
+  answerError: string | null;
   onOpen: (opener: HTMLElement) => void;
   onShow: () => void;
   onAct: (action: ItemAction, keyed: boolean) => void;
@@ -393,7 +397,7 @@ interface RowProps {
 }
 
 /** An item in a tile: its title opens the popup, and what can be done with it is at hand. */
-function Row({ row, onOpen, onShow, ...controls }: RowProps) {
+function Row({ row, answerError, onOpen, onShow, ...controls }: RowProps) {
   const { item, offline, about } = row;
   const line = <span>{row.line.slice(0, -1).join(' · ')} <span className="tracker-age">· {row.line.at(-1)}</span></span>;
   return (
@@ -408,6 +412,7 @@ function Row({ row, onOpen, onShow, ...controls }: RowProps) {
       )}
       <ItemNotes row={row} />
       <ItemControls row={row} {...controls} />
+      {answerError !== null && <p className="tracker-error" role="alert">{answerError}</p>}
     </li>
   );
 }
@@ -415,7 +420,7 @@ function Row({ row, onOpen, onShow, ...controls }: RowProps) {
 const PANEL_GONE = "This panel isn't there any more";
 
 /** A question an agent waits with (#503): the whole row goes to its panel. */
-function Question({ row, gone, onShow }: { row: QuestionRow; gone: boolean; onShow: () => void }) {
+function Question({ row, error, onShow }: { row: QuestionRow; error: string | null; onShow: () => void }) {
   const { offline } = row;
   return (
     <li className="tracker-row" data-place={row.key} data-dimmed={offline === null ? undefined : 'true'}>
@@ -434,14 +439,14 @@ function Question({ row, gone, onShow }: { row: QuestionRow; gone: boolean; onSh
           if (offline === null) onShow();
         }}
       >
-        <span className="tracker-question-text">{row.question.text}</span>
+        <span className="tracker-question-text">{row.brief}</span>
         <span className="tracker-line">
           <span className="tracker-question-panel">{row.line[0]}</span>
           {` · ${row.line.slice(1, -1).join(' · ')} `}<span className="tracker-age">· {row.line.at(-1)}</span>
         </span>
         {offline !== null && <span className="visually-hidden">{offline}</span>}
       </button>
-      {gone && <p className="tracker-error" role="alert">{PANEL_GONE}</p>}
+      {error !== null && <p className="tracker-error" role="alert">{error}</p>}
     </li>
   );
 }

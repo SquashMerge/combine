@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use combine_app::hosts::attachments::{StreamDelivery, StreamId, TerminalSink};
 use combine_app::hosts::config::Transport;
+use combine_app::hosts::dock::badge_count;
 use combine_app::hosts::local::{LocalSocketConnector, SocketGuardEnv};
 use combine_app::hosts::model::{
     ConnectionState, ExpectedSession, HostView, HostsSnapshot, TrackerItemView,
@@ -421,6 +422,46 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
     refused(item, other, "The item's agent has changed");
     let first = rig.host().tracker[0].id.0;
     refused(first, start(), "The item isn't a to-do any more");
+
+    // An answer goes the same way, and its item waits no longer.
+    let answer = |wait: u64, text: &str| ItemAction::Answer {
+        terminal: term.clone(),
+        wait,
+        text: text.to_string(),
+        postponed_until_ms: None,
+    };
+    refused(
+        item,
+        answer(1, "Five"),
+        "The item doesn't wait for you any more",
+    );
+    let asked = add(
+        &rig.daemon,
+        "Pick a number",
+        daemon::ItemStatus::WaitingOnOperator,
+    );
+    let host = rig.wait("the item that waits", |host| {
+        host.tracker.iter().any(|item| item.id.0 == asked)
+    });
+    let item = host.tracker.iter().find(|item| item.id.0 == asked);
+    let wait = item.and_then(|item| item.wait).expect("a wait").0;
+    assert_eq!(badge_count(&rig.service.snapshot()).count(0), 2);
+    set(asked, answer(wait, "Five\nor six"));
+    let host = rig.wait("the answer to be typed", |host| {
+        let mut items = host.tracker.iter();
+        items.any(|item| item.id.0 == asked && item.status == ItemStatus::InProgress)
+    });
+    assert_eq!(badge_count(&rig.service.snapshot()).count(0), 1);
+    let item = host.tracker.iter().find(|item| item.id.0 == asked);
+    let thread = item.and_then(|item| item.answer.as_ref()).expect("answer");
+    assert!(matches!(
+        &thread.requests[0].messages[0],
+        IpcThreadMessage::User { text, delivery: ThreadDelivery::Sent, .. } if text == "Five\nor six"
+    ));
+    let prompts = rig.daemon.control.prompts();
+    assert!(prompts[1].text.contains("Five\nor six"), "{prompts:?}");
+    let answer = thread.requests[0].id.0;
+    set(asked, ItemAction::DropAnswer { answer });
 
     rig.service.stop();
     rig.daemon.stop();

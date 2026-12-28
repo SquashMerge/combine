@@ -1,15 +1,17 @@
 //! Tauri commands and the event for ending and removing a terminal, sending it a prompt, ending its
-//! event subscription and acting on a tracker item: the five requests, and the `terminal-actions` event that carries their answers, refusals and the end of the session.
+//! event subscription, acting on a tracker item and answering a question: the six requests, and the `terminal-actions` event that carries their answers, refusals and the end of the session.
 //! Request IDs cross as `DecimalU64`.
 //!
 //! Space and terminal IDs cross unchanged, because the webview names them back to the daemon.
 //! A refusal's text is trimmed.
 
 use combine_protocol::{
-    ActOnItem, ClientMessage, EndSubscription, EndTerminal, ErrorCode, HostId, ItemAction,
-    PromptOutcome, RemoveTerminal, RequestId, SendPrompt, TermId,
+    ActOnItem, AnswerQuestion, ClientMessage, EndSubscription, EndTerminal, ErrorCode, HostId,
+    ItemAction, PromptOutcome, RemoveTerminal, RequestId, SendPrompt, TermId,
 };
-use serde::Serialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::hosts::model::{DecimalU64, ExpectedSession};
@@ -65,6 +67,10 @@ pub enum IpcTerminalActionEvent {
         request: DecimalU64,
         item: DecimalU64,
     },
+    QuestionAnswered {
+        host_id: String,
+        request: DecimalU64,
+    },
     Error {
         host_id: String,
         request: DecimalU64,
@@ -116,6 +122,12 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
             request: set.request.into(),
             item: DecimalU64(set.item),
         },
+        TerminalActionReply::QuestionAnswered(answered) => {
+            IpcTerminalActionEvent::QuestionAnswered {
+                host_id,
+                request: answered.request.into(),
+            }
+        }
         TerminalActionReply::Error {
             request,
             code,
@@ -181,12 +193,54 @@ fn end_subscription_message(
     }
 }
 
-fn item_message(item: DecimalU64, action: ItemAction) -> impl FnOnce(RequestId) -> ClientMessage {
+/// An action as the webview gives it: as the daemon takes it, but for `wait` and `answer`, which
+/// are decimal strings there.
+pub struct WebItemAction(ItemAction);
+
+impl<'de> Deserialize<'de> for WebItemAction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut action = Value::deserialize(deserializer)?;
+        for name in ["wait", "answer"] {
+            if let Some(number) = action.get_mut(name) {
+                let DecimalU64(id) =
+                    serde_json::from_value(number.take()).map_err(D::Error::custom)?;
+                *number = id.into();
+            }
+        }
+        let action = serde_json::from_value(action).map_err(D::Error::custom)?;
+        Ok(WebItemAction(action))
+    }
+}
+
+fn item_message(
+    item: DecimalU64,
+    WebItemAction(action): WebItemAction,
+) -> impl FnOnce(RequestId) -> ClientMessage {
     move |request| {
         ClientMessage::ActOnItem(ActOnItem {
             request,
             item: item.0,
             action,
+        })
+    }
+}
+
+fn question_message(
+    space: String,
+    panel: String,
+    (question, asking): (DecimalU64, u64),
+    terminal: String,
+    text: String,
+) -> impl FnOnce(RequestId) -> ClientMessage {
+    move |request| {
+        ClientMessage::AnswerQuestion(AnswerQuestion {
+            request,
+            space,
+            panel,
+            question: question.0,
+            asking,
+            terminal: TermId(terminal),
+            text,
         })
     }
 }
@@ -283,10 +337,35 @@ pub fn act_on_item(
     service: State<'_, HostsService>,
     host_id: String,
     item: DecimalU64,
-    action: ItemAction,
+    action: WebItemAction,
     expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
     act(&service, host_id, &expected, item_message(item, action))
+}
+
+/// Answers the question an agent asked about a panel, on the same terms as `end_terminal`.
+/// `question` is the request that asks it, `asking` which of its questions, and `terminal`
+/// its agent's as the user saw it. The answer arrives as a `terminal-actions` event:
+/// `question_answered`, or a refusal.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn answer_question(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    question: DecimalU64,
+    asking: u64,
+    terminal: String,
+    text: String,
+    expected: ExpectedSession,
+) -> Result<DecimalU64, String> {
+    act(
+        &service,
+        host_id,
+        &expected,
+        question_message(space, panel, (question, asking), terminal, text),
+    )
 }
 
 #[cfg(test)]
@@ -295,10 +374,10 @@ mod tests {
     use std::sync::Arc;
 
     use combine_protocol::{
-        ImagePasted, ItemSet, PromptSent, RequestId, SubscriptionEnded, TerminalEnded,
-        TerminalRemoved,
+        ImagePasted, ItemSet, PromptSent, QuestionAnswered, RequestId, SubscriptionEnded,
+        TerminalEnded, TerminalRemoved,
     };
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     use super::*;
     use crate::hosts::outbound::{Outbound, Outgoing};
@@ -328,6 +407,10 @@ mod tests {
             stringify!(end_subscription)
         );
         assert_eq!(contract["commands"]["actOnItem"], stringify!(act_on_item));
+        assert_eq!(
+            contract["commands"]["answerQuestion"],
+            stringify!(answer_question)
+        );
     }
 
     #[test]
@@ -403,6 +486,15 @@ mod tests {
                 ),
             ),
             (
+                "question_answered",
+                reply_event(
+                    &host,
+                    TerminalActionReply::QuestionAnswered(QuestionAnswered {
+                        request: RequestId(9_007_199_254_741_005),
+                    }),
+                ),
+            ),
+            (
                 "error",
                 reply_event(
                     &host,
@@ -436,6 +528,7 @@ mod tests {
                 "image_pasted",
                 "item_set",
                 "prompt_sent",
+                "question_answered",
                 "removed",
                 "subscription_ended"
             ]
@@ -575,6 +668,61 @@ mod tests {
             build(json!({ "type": "bring_back" })),
             expected(ItemAction::BringBack)
         );
+        let answer = json!({ "type": "answer", "terminal": "hc:t8", "wait": "9007199254740993", "text": "Five.\nThen stop.", "postponed_until_ms": 7 });
+        assert_eq!(
+            build(answer),
+            expected(ItemAction::Answer {
+                terminal: TermId("hc:t8".to_string()),
+                wait: 9_007_199_254_740_993,
+                text: "Five.\nThen stop.".to_string(),
+                postponed_until_ms: Some(7),
+            })
+        );
+        assert_eq!(
+            build(
+                json!({ "type": "send_answer_again", "terminal": "hc:t8", "answer": "9007199254740993", "postponed_until_ms": 7 })
+            ),
+            expected(ItemAction::SendAnswerAgain {
+                terminal: TermId("hc:t8".to_string()),
+                answer: 9_007_199_254_740_993,
+                postponed_until_ms: Some(7),
+            })
+        );
+        assert_eq!(
+            build(json!({ "type": "drop_answer", "answer": "9007199254740993" })),
+            expected(ItemAction::DropAnswer {
+                answer: 9_007_199_254_740_993
+            })
+        );
+        for number in [
+            json!({ "type": "answer", "terminal": "hc:t8", "wait": 43, "text": "Five" }),
+            json!({ "type": "drop_answer", "answer": 43 }),
+        ] {
+            assert!(serde_json::from_value::<WebItemAction>(number).is_err());
+        }
+    }
+
+    #[test]
+    fn answer_question_builds_its_request() {
+        let build = question_message(
+            "/work".into(),
+            "plan".into(),
+            (DecimalU64(42), 3),
+            "hc:t8".into(),
+            "Five".into(),
+        );
+        assert_eq!(
+            build(RequestId(7)),
+            ClientMessage::AnswerQuestion(AnswerQuestion {
+                request: RequestId(7),
+                space: "/work".to_string(),
+                panel: "plan".to_string(),
+                question: 42,
+                asking: 3,
+                terminal: TermId("hc:t8".to_string()),
+                text: "Five".to_string(),
+            })
+        );
     }
 
     /// The commands invoked through Tauri's mock runtime with the arguments the webview sends
@@ -652,6 +800,7 @@ mod tests {
             let app = mock_builder()
                 .invoke_handler(tauri::generate_handler![
                     act_on_item,
+                    answer_question,
                     end_subscription,
                     end_terminal,
                     remove_terminal,
@@ -694,6 +843,7 @@ mod tests {
                 names,
                 [
                     "act_on_item",
+                    "answer_question",
                     "end_subscription",
                     "end_terminal",
                     "remove_terminal",

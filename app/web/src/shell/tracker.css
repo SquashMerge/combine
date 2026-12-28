@@ -302,6 +302,19 @@
   overflow-wrap: anywhere;
 }
 
+/* What the user answered: all of it in the popup, two lines in a row. */
+.tracker-words {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tracker-row > .tracker-words {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 .tracker-popup .tracker-note {
   color: var(--text-muted);
 }
@@ -395,6 +408,8 @@
 }
 
 .tracker-detail {
+  /* What is around it scrolls, not the detail by itself. */
+  flex: none;
   font-size: 14px;
   line-height: 22px;
   overflow-x: auto;
@@ -426,14 +441,149 @@
 
 /* One item or question in full (#540), in the box the other popups have (shell.css). */
 .detail-modal.tracker-popup {
-  width: min(600px, 100%);
+  width: min(720px, 100%);
+  container-type: inline-size;
 }
 
 .detail-modal.tracker-popup[data-placed] {
-  width: min(600px, 100vw - 24px);
+  width: min(720px, 100vw - 24px);
 }
 
-.tracker-popup p {
+/* From its top, so that Next stays under the pointer when the one after it is shorter (#546). */
+.detail-modal-backdrop[data-through] {
+  align-items: flex-start;
+  padding-top: max(12px, 8vh);
+}
+
+.tracker-popup > .detail-modal-header {
+  flex: none;
+}
+
+.tracker-popup h2 {
+  flex: 1 1 auto;
+}
+
+.tracker-steps {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tracker-steps > button {
+  min-height: 24px;
+  padding: 0 8px;
+  color: var(--text);
+}
+
+/* Two rows, not four: the room is for what is read. */
+@container (min-width: 500px) {
+  .tracker-popup .tracker-about {
+    grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 2fr);
+  }
+}
+
+/* Where they would leave the title too little room they go above it, and stay in place there too. */
+@container (max-width: 560px) {
+  .detail-modal-header:has(> .tracker-steps) {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .detail-modal-header:has(> .tracker-steps) > h2 {
+    order: 1;
+    flex-basis: 100%;
+  }
+
+  .tracker-steps {
+    flex: 1 1 0;
+  }
+
+  .tracker-steps > span {
+    margin-right: auto;
+  }
+}
+
+/* The detail scrolls and this doesn't, so what is answered and the button stay in sight (#546). */
+.tracker-answer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--raised);
+}
+
+.tracker-answer > textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 52px;
+  max-height: max(76px, (var(--popup-height, 100vh) - 24px) * 0.3);
+  padding: 6px 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  resize: vertical;
+}
+
+/* A low popup has two lines each for the title and the answer, and the rest for what is read. */
+[data-sized="height"] > .tracker-answer > textarea {
+  height: clamp(54px, var(--popup-height) * 0.12, 76px);
+}
+
+/* With a height of its own it can be asked for it. In a low one the button goes beside the box. */
+.detail-modal.tracker-popup[data-sized="height"] {
+  container-type: size;
+}
+
+@container (max-height: 460px) {
+  .tracker-answer {
+    flex-flow: row wrap;
+    align-items: center;
+  }
+
+  .tracker-answer > textarea {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .tracker-answer > .request-buttons {
+    flex: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .tracker-answer > p {
+    flex-basis: 100%;
+  }
+}
+
+.tracker-popup[data-sized="height"] > .detail-modal-header h2 {
+  max-height: max(52px, var(--popup-height) - 348px);
+}
+
+@media (max-height: 560px) {
+  .detail-modal-backdrop[data-through] {
+    padding-top: 12px;
+  }
+
+  .tracker-answer > textarea {
+    height: 54px;
+  }
+
+  .tracker-popup > .detail-modal-header h2 {
+    max-height: 52px;
+  }
+}
+
+.tracker-answer + .tracker-popup-controls {
+  max-height: 34%;
+}
+
+.tracker-popup p:not(.tracker-detail p) {
   margin: 0;
 }
 

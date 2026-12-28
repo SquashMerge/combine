@@ -674,6 +674,12 @@ impl SessionPhase for LivePhase {
                             events
                                 .terminal_action_reply(host_id, TerminalActionReply::ItemSet(set));
                         }
+                        DaemonMessage::QuestionAnswered(answered) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::QuestionAnswered(answered),
+                            );
+                        }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
                         }

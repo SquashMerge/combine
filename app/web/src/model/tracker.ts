@@ -4,12 +4,12 @@
  * agent's text, so a link's words are made here, from its address.
  */
 import type { HostView, ItemLink, ItemStatus, Question, SpaceView, TerminalSummary, TrackerItem } from './hosts';
-import { type HostId, type TermId, compareDecimalU64 } from './ids';
-import { type RequestView, appName, isUnfinished, requestView } from './panelThreads';
+import { type DecimalU64, type HostId, type TermId, compareDecimalU64 } from './ids';
+import { type PanelThread, type RequestView, appName, isUnfinished, lastAsked, requestView } from './panelThreads';
 import { isPostponed, untilText } from './postpone';
 import { agoText } from './records';
 import { type SpaceKey, folderName, spaceKeyId } from './space';
-import { type ActionSession, actionSessionOf } from './terminalActions';
+import { type ActionSession, type ItemAction, actionSessionOf } from './terminalActions';
 import { openableUrl } from './urls';
 
 /** A group of the list: a status, or what the user has put off until later. */
@@ -56,9 +56,20 @@ export interface ItemLinkView {
   off: string | null;
 }
 
-/** How the Start the user pressed is doing. */
+/** How the Start or the answer the user sent is doing. */
 export interface StartView extends Pick<RequestView, 'label' | 'note' | 'spinner' | 'disabled'> {
-  buttons: { action: 'start' | 'drop_start'; label: string }[];
+  buttons: { action: ItemAction['type']; label: string }[];
+}
+
+export interface AnswerView extends StartView {
+  /** The request that carries it: what Send again and Drop answer are for. */
+  request: DecimalU64;
+  /** The item waits for the user again, and this answers what it asked before. */
+  earlier: boolean;
+  /** What the user wrote. The host may have had no room for all of it: it then ends in `…`. */
+  words: string;
+  /** It waits, is being sent or was, and needs nothing from the user: its item doesn't count as waiting. */
+  underway: boolean;
 }
 
 export interface TrackerRow {
@@ -83,13 +94,21 @@ export interface TrackerRow {
   start: { off: string | null } | null;
   /** Takes the Start button's place once it was pressed. */
   started: StartView | null;
+  /** The answer box, on an item that waits for the user and has no answer on its way; `off` is why it can't be sent. */
+  answer: { off: string | null } | null;
+  /** Takes the box's place once an answer was sent. */
+  answered: AnswerView | null;
 }
 
-/** A question an agent waits for the user with, on a panel (#503). It is answered there. */
+/** A question an agent waits for the user with, on a panel (#503). */
 export interface QuestionRow {
   key: string;
   hostId: HostId;
   question: Question;
+  /** One line of it, for a row. */
+  brief: string;
+  session: ActionSession | null;
+  answer: { off: string | null };
   /** Set while the host isn't connected: the row is dimmed, can't be pressed and doesn't count. */
   offline: string | null;
   about: About;
@@ -240,19 +259,30 @@ function itemLinkView(link: ItemLink, space: SpaceKey, off: string | null): Item
   return { text: `Panel: ${name}`, title: `Shows the panel ${id}`, to: { kind: 'panel', space, panel: id, name }, off };
 }
 
-/** What a Start shows, from the words of a panel's request. No other agent can be chosen here. */
-function startedView(
+/** What of the item an unfinished request is for, and how to send it again or drop it. */
+interface Sent {
+  thread: PanelThread | null;
+  again: ItemAction['type'];
+  drop: { action: ItemAction['type']; label: string };
+}
+
+/** What a Start or an answer names of its item, as the user sees it. */
+export const asSeen = ({ owner, postponedUntilMs }: TrackerItem): { terminal: TermId; postponed_until_ms?: number } | null =>
+  (owner === null ? null : { terminal: owner.terminal, ...(postponedUntilMs === null ? {} : { postponed_until_ms: postponedUntilMs }) });
+
+/** What a Start or an answer shows, from the words of a panel's request. No other agent can be chosen here. */
+function sentView(
   host: HostView,
   listed: Listed,
   item: TrackerItem,
+  { thread, again, drop }: Sent,
   off: string | null,
   actionsOff: string | null,
   nowMs: number,
   idleSince: IdleSince,
 ): StartView | null {
-  const thread = item.start;
   const request = thread?.requests.filter(isUnfinished).at(-1);
-  if (item.status !== 'todo' || thread === null || request === undefined) return null;
+  if (thread === null || request === undefined) return null;
   // An agent that left the space, or whose terminal ID a new backend may have given away, is no longer there.
   const left = item.owner?.presence === 'gone' || item.owner?.presence === 'moved';
   const there = left ? [] : (listed.spaces.get(item.space)?.terminals ?? []);
@@ -267,10 +297,51 @@ function startedView(
     spinner,
     disabled,
     buttons: buttons.flatMap(({ action }): StartView['buttons'] => {
-      if (action === 'close') return [{ action: 'drop_start', label: 'Drop request' }];
-      const again = (action === 'send' || action === 'send_again') && off === null;
-      return again ? [{ action: 'start', label: 'Send again' }] : [];
+      if (action === 'close') return [drop];
+      return (action === 'send' || action === 'send_again') && off === null ? [{ action: again, label: 'Send again' }] : [];
     }),
+  };
+}
+
+const bytesOf = (text: string): number => new TextEncoder().encode(text).length;
+/** The host cuts an answer to 128 bytes at the least, and up to three less where a character would be split. */
+const CUT_MIN_BYTES = 125;
+
+/** Whether the host has the answer that was sent to it as `text`. Its list may have cut that. */
+export const sameWords = ({ words }: AnswerView, text: string): boolean =>
+  words === text || (words.endsWith('…') && bytesOf(words) >= CUT_MIN_BYTES && bytesOf(text) > bytesOf(words) && text.startsWith(words.slice(0, -1)));
+
+const DROP_ANSWER = { action: 'drop_answer', label: 'Drop answer' } as const;
+/** Why an answer that wasn't typed won't be without the user. */
+const NOT_SENT: ReadonlySet<PanelThread['hold']> = new Set<PanelThread['hold']>(['no_agent', 'gone', 'other_program', 'old']);
+
+/** How the user's answer stands. The host takes one that was sent away once the item waits again. */
+function answerView(
+  item: TrackerItem,
+  actionsOff: string | null,
+  view: (sent: Sent) => StartView | null,
+): AnswerView | null {
+  const thread = item.answer;
+  const request = thread?.requests.at(-1);
+  const words = request === undefined ? undefined : lastAsked(request);
+  if (thread === null || request === undefined || words?.from !== 'user') return null;
+  if (item.status === 'todo' || item.status === 'done') return null;
+  const { text, delivery } = words;
+  const about = { request: request.id, earlier: item.status === 'waiting_on_operator' && item.answerTo !== item.wait, words: text };
+  if (delivery === 'sent') {
+    const label = `Sent to ${appName(thread.agent, 'the agent')}`;
+    return { label, note: actionsOff, spinner: false, disabled: actionsOff !== null, buttons: [], ...about, underway: true };
+  }
+  const stands = view({ thread, again: 'send_answer_again', drop: DROP_ANSWER });
+  if (stands === null) return null;
+  const queued = delivery === 'queued';
+  const dropped = stands.buttons.some(({ action }) => action === 'drop_answer');
+  return {
+    ...stands,
+    // A request being sent has no button to drop it; an answer that isn't typed yet can always be.
+    buttons: queued && !dropped ? [...stands.buttons, DROP_ANSWER] : stands.buttons,
+    ...about,
+    underway: delivery === 'sending' || (queued && !NOT_SENT.has(thread.hold) && thread.otherApp === null),
   };
 }
 
@@ -287,9 +358,13 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   const agent = ownerView(listed, item);
   const off = startOff(actionsOff, agent, appName(item.owner));
   const postponed = isPostponed(item, nowMs);
-  const view = startedView(host, listed, item, off, actionsOff, nowMs, idleSince);
-  // The daemon keeps a postponed item's Start only once it was typed: it is told, not sent again.
-  const started = view === null || !postponed ? view : { ...view, buttons: view.buttons.filter(({ action }) => action === 'drop_start') };
+  const sent = (what: Sent) => sentView(host, listed, item, what, off, actionsOff, nowMs, idleSince);
+  // The daemon keeps a postponed item's Start or answer only once it was typed: it is told, not sent again.
+  const told = <View extends StartView>(view: View | null): View | null => (view === null || !postponed ? view
+    : { ...view, buttons: view.buttons.filter(({ action }) => action === 'drop_start' || action === 'drop_answer') });
+  const started = item.status !== 'todo' ? null
+    : told(sent({ thread: item.start, again: 'start', drop: { action: 'drop_start', label: 'Drop request' } }));
+  const answered = told(answerView(item, actionsOff, sent));
   const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
   const spaceOff = listed.spaces.has(item.space) ? null : SPACE_GONE;
   const age = agoText(item.checkedMs, nowMs);
@@ -308,6 +383,8 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
     until: postponed ? untilText(item.postponedUntilMs!, nowMs) : null,
     start: item.status === 'todo' && started === null && !postponed ? { off } : null,
     started,
+    answer: item.status === 'waiting_on_operator' && answered === null && !postponed ? { off } : null,
+    answered,
   };
 }
 
@@ -316,15 +393,28 @@ const bare = (ago: string): string => ago.replace(/ ago$/, '');
 export const questionKey = (hostId: HostId, { space, panel, request }: Question): string =>
   JSON.stringify([hostId, space, panel, request]);
 
+/** The most characters a row, its tooltip and its name for a screen reader have of a question. */
+const BRIEF = 300;
+function briefOf(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim();
+  const start = [...line.slice(0, 2 * BRIEF)].slice(0, BRIEF).join('');
+  return start === line ? line : `${start}…`;
+}
+
 function questionRow(host: HostView, listed: Listed, hostId: HostId, question: Question, several: boolean, nowMs: number): QuestionRow {
   const space = listed.spaces.get(question.space)?.name ?? folderName(question.space);
-  const offline = actionSessionOf(host) === null ? `${host.name} is offline` : null;
-  const agent = ownerView(listed, { owner: question.agent }).text;
+  const session = actionSessionOf(host);
+  const offline = session === null ? `${host.name} is offline` : null;
+  const owner = ownerView(listed, { owner: question.agent });
+  const agent = owner.text;
   const asked = agoText(question.askedMs, nowMs);
   return {
     key: questionKey(hostId, question),
     hostId,
     question,
+    brief: briefOf(question.text),
+    session,
+    answer: { off: startOff(offline, owner, appName(question.agent)) },
     offline,
     about: { space, host: host.name, agent, times: `Asked ${asked}`, age: bare(asked) },
     place: placeOf(listed, hostId, { owner: question.agent, space: question.space }, offline),
@@ -338,7 +428,19 @@ function questionRow(host: HostView, listed: Listed, hostId: HostId, question: Q
   };
 }
 
-const sinceMs = (entry: TrackerEntry): number => (isQuestion(entry) ? entry.question.askedMs : entry.item.statusMs);
+/** Since when it waits, or has its status. */
+export const sinceMs = (entry: TrackerEntry): number => (isQuestion(entry) ? entry.question.askedMs : entry.item.statusMs);
+
+/** What an entry asks now, as an answer to it names that: another each time its agent asks anew. */
+export const askedNow = (entry: TrackerEntry): string | null =>
+  (isQuestion(entry) ? String(entry.question.asking) : entry.item.wait);
+
+const idOf = (entry: TrackerEntry): DecimalU64 => (isQuestion(entry) ? entry.question.request : entry.item.id);
+
+/** The order of one host's rows in a group. */
+const inOrder = (a: TrackerEntry, b: TrackerEntry): number =>
+  sinceMs(a) - sinceMs(b) || Number(isQuestion(a)) - Number(isQuestion(b)) || compareDecimalU64(idOf(a), idOf(b));
+
 export const groupOf = (entry: TrackerEntry): GroupKey =>
   isQuestion(entry) ? 'waiting_on_operator' : entry.until === null ? entry.item.status : 'postponed';
 
@@ -346,15 +448,44 @@ export const spaceOf = (entry: TrackerEntry): SpaceKey =>
   ({ hostId: entry.hostId, path: isQuestion(entry) ? entry.question.space : entry.item.space });
 export const groupLabel = (status: GroupKey): string => GROUPS.find((group) => group.status === status)!.label;
 
+/** Whether it counts as waiting for the user. */
+const waits = (row: TrackerEntry): boolean =>
+  row.offline === null && groupOf(row) === 'waiting_on_operator' && (isQuestion(row) || row.answered?.underway !== true);
+
 /** What of these waits for the user, by space: the one rule for the header's number and for the spaces' own. */
 function waitingBySpace(rows: readonly TrackerEntry[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const row of rows) {
-    if (row.offline !== null || groupOf(row) !== 'waiting_on_operator') continue;
+    if (!waits(row)) continue;
     const id = spaceKeyId(spaceOf(row));
     counts.set(id, (counts.get(id) ?? 0) + 1);
   }
   return counts;
+}
+
+/** What waits for the user in a space, as its number counts it, what has waited longest first. */
+export function waitingRows({ groups }: TrackerView, space: SpaceKey): TrackerEntry[] {
+  const id = spaceKeyId(space);
+  const rows = groups.find(({ status }) => status === 'waiting_on_operator')?.rows ?? [];
+  return rows.filter((row) => waits(row) && spaceKeyId(spaceOf(row)) === id);
+}
+
+/** Where an entry is among what waits, and what is before and after it. */
+export interface TrackerSteps {
+  position: string;
+  previous: TrackerEntry | null;
+  next: TrackerEntry | null;
+}
+
+/** `shown` is the one shown, as it waited last: once it doesn't any more, its neighbours are still those of its place. */
+export function stepsAt(waiting: readonly TrackerEntry[], shown: TrackerEntry): TrackerSteps {
+  const at = waiting.findIndex((row) => row.key === shown.key);
+  const next = at === -1 ? waiting.filter((row) => inOrder(row, shown) < 0).length : at + 1;
+  return {
+    position: at !== -1 ? `${at + 1} of ${waiting.length}` : waiting.length === 0 ? 'Nothing else waiting' : `${waiting.length} more waiting`,
+    previous: waiting[(at === -1 ? next : at) - 1] ?? null,
+    next: waiting[next] ?? null,
+  };
 }
 
 /**
@@ -375,10 +506,9 @@ export function trackerView(
     if (items.length === 0 && questions.length === 0) return [];
     const listed = listedOf(host);
     const own = items.map((item) => rowOf(host, listed, hostId, item, several, nowMs, idleSince));
-    own.sort((a, b) => compareDecimalU64(a.item.id, b.item.id));
-    return [...own, ...questions.map((question) => questionRow(host, listed, hostId, question, several, nowMs))];
+    return [...own, ...questions.map((question) => questionRow(host, listed, hostId, question, several, nowMs))].sort(inOrder);
   });
-  // The sort is stable: equal times stay in the order of hosts, then of IDs.
+  // The sort is stable: equal times stay in the order of hosts, then of `inOrder`.
   rows.sort((a, b) => sinceMs(a) - sinceMs(b));
   const unlisted = hosts.reduce((sum, host) => (actionSessionOf(host) === null ? sum
     : sum + Math.max(0, (host.questionsTotal ?? 0) - (host.questions?.length ?? 0))), 0);
@@ -403,9 +533,9 @@ export function trackerView(
   };
 }
 
-/** The items of an offline host stay in their group's number; its questions don't. */
-const countOf = (rows: readonly TrackerEntry[]): number =>
-  rows.filter((row) => !isQuestion(row) || row.offline === null).length;
+/** The items of an offline host stay in their group's number; its questions don't, nor does an item with an answer on its way. */
+const countOf = (rows: readonly TrackerEntry[]): number => rows.filter((row) => (isQuestion(row) ? row.offline === null
+  : groupOf(row) !== 'waiting_on_operator' || row.answered?.underway !== true)).length;
 
 const UNSENT = "The newest list couldn't be sent, so this may be old";
 
@@ -414,7 +544,16 @@ const unsentText = ({ hostId, name, tracker = [] }: HostView): TrackerView['unse
   text: tracker.length === 0 ? `The list of ${name} couldn't be sent.` : `The newest list of ${name} couldn't be sent, so what shows may be old.`,
 });
 
-/** Why a row that was listed isn't any more. It has gone only where its host is there and sent all it has. */
+/** Whether a row that isn't listed has gone: only where its host is there and sent all it has. */
+export function isGone({ lists }: TrackerView, row: TrackerEntry): boolean {
+  const list = lists.get(row.hostId);
+  return list?.live === true && (isQuestion(row) ? list.questions : list.items);
+}
+
+/** What a question says once the user has answered it here. */
+export const ANSWERED = 'You answered this question. Its panel shows how the answer stands.';
+
+/** Why a row that was listed isn't any more. */
 export function missingText({ lists }: TrackerView, row: TrackerEntry): string {
   const list = lists.get(row.hostId);
   if (list === undefined || !list.live) return `${list?.name ?? row.about.host} is offline. This is how it was.`;

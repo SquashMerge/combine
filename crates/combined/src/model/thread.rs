@@ -22,9 +22,13 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_ms: Option<u64>,
     /// The panel's title when an agent last asked about it: a space at rest hasn't read its
-    /// panels, and the question is listed all the same.
+    /// panels, and the question is listed all the same. Of the user's answer to a Tracker item:
+    /// the item's title when they gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Of the user's answer to a Tracker item: the item's `wait` it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<u64>,
 }
 
 impl Thread {
@@ -37,6 +41,7 @@ impl Thread {
             drafts: Vec::new(),
             hidden_ms: None,
             title: None,
+            wait: None,
         }
     }
 }

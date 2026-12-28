@@ -1,5 +1,5 @@
 //! A request thread (#378) as it crosses to the webview: a panel's in a `panels-changed` event, and
-//! a tracker item's Start in the hosts snapshot. Request IDs cross as `DecimalU64`; times are
+//! a tracker item's Start and answer in the hosts snapshot. Request IDs cross as `DecimalU64`; times are
 //! milliseconds since the epoch and cross as numbers.
 //!
 //! What the user and the agent wrote crosses unchanged, line breaks included, because the

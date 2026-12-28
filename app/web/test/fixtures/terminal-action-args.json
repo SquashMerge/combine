@@ -1,5 +1,5 @@
 {
-  "note": "The arguments the webview sends to end_terminal, remove_terminal, send_prompt, end_subscription and act_on_item, by their camelCase names. terminalActions.test.ts checks the web sends exactly these; app/src-tauri's commands::terminal_actions tests invoke each command with them through Tauri's mock runtime, and with a wrongly typed `expected` to prove the command reads it.",
+  "note": "The arguments the webview sends to end_terminal, remove_terminal, send_prompt, end_subscription, act_on_item and answer_question, by their camelCase names. terminalActions.test.ts checks the web sends exactly these; app/src-tauri's commands::terminal_actions tests invoke each command with them through Tauri's mock runtime, and with a wrongly typed `expected` to prove the command reads it.",
   "commands": {
     "end_terminal": {
       "args": {
@@ -38,8 +38,20 @@
       "args": {
         "hostId": "host-1",
         "item": "9007199254740993",
-        "action": { "type": "start", "terminal": "hc:t12" },
+        "action": { "type": "answer", "terminal": "hc:t12", "wait": "9007199254740995", "text": "Five times." },
         "expected": { "connectionNumber": "5", "instance": "core-a" }
+      }
+    },
+    "answer_question": {
+      "args": {
+        "hostId": "host-1",
+        "space": "/work",
+        "panel": "plan",
+        "question": "9007199254740993",
+        "asking": 3,
+        "terminal": "hc:t12",
+        "text": "Five times.\nThen give up.",
+        "expected": { "connectionNumber": "6", "instance": "core-a" }
       }
     }
   }

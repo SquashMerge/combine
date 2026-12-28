@@ -533,7 +533,7 @@ function view(
 }
 
 /** The user's last message on a request, whose delivery says how far the request got. */
-function lastAsked(request: PanelRequest) {
+export function lastAsked(request: PanelRequest) {
   return [...request.messages].reverse().find((message) => message.from === 'user');
 }
 

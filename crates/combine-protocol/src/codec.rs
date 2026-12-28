@@ -52,7 +52,7 @@ use crate::space_management::{SpaceManagement, SpaceManagementResult};
 use crate::threads::{
     PanelThreadAction, PanelThreadDone, PanelThreadPush, SavePanelDraft, SendPanelRequest,
 };
-use crate::tracker::{ActOnItem, ItemSet, Questions, Tracker};
+use crate::tracker::{ActOnItem, AnswerQuestion, ItemSet, QuestionAnswered, Questions, Tracker};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -330,6 +330,7 @@ impl sealed::Sealed for ClientMessage {
                         Self::PanelThreadAction(parse::<PanelThreadAction>(text)?)
                     }
                     "act_on_item" => Self::ActOnItem(parse::<ActOnItem>(text)?),
+                    "answer_question" => Self::AnswerQuestion(parse::<AnswerQuestion>(text)?),
                     "save_panel_draft" => Self::SavePanelDraft(parse::<SavePanelDraft>(text)?),
                     "page_version" => Self::PageVersion(parse::<PageVersion>(text)?),
                     "read_page_file" => Self::ReadPageFile(parse::<ReadPageFile>(text)?),
@@ -501,6 +502,7 @@ impl sealed::Sealed for DaemonMessage {
                     "tracker" => Self::Tracker(parse::<Tracker>(text)?),
                     "questions" => Self::Questions(parse::<Questions>(text)?),
                     "item_set" => Self::ItemSet(parse::<ItemSet>(text)?),
+                    "question_answered" => Self::QuestionAnswered(parse::<QuestionAnswered>(text)?),
                     "page_files" => Self::PageFiles(parse::<PageFiles>(text)?),
                     "page_problem" => Self::PageProblem(parse::<PageProblem>(text)?),
                     "page_approved" => Self::PageApproved(parse::<PageApproved>(text)?),

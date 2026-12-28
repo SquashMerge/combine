@@ -32,6 +32,10 @@ pub struct TrackerItem {
     pub checked_ms: u64,
     /// Since when it has its status.
     pub status_ms: u64,
+    /// The last time it waited for the user, from the daemon's ID counter: the user's answer is to
+    /// that. `None` when it never waited, and until a new time has its number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<u64>,
     /// Until when the user has put an open item off, as the client gave it. The daemon never acts
     /// on the time.
     #[serde(

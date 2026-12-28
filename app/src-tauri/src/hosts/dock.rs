@@ -6,9 +6,10 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use combine_protocol::{AgentState, ItemStatus};
+use combine_protocol::{AgentState, ItemStatus, ThreadDelivery, ThreadHold};
 
 use super::model::{ConnectionState, HostView, HostsSnapshot};
+use super::threads::{IpcPanelThread, IpcThreadMessage};
 
 /// The shortest time between two sets of the badge (a starting value).
 pub const DOCK_INTERVAL_MS: u64 = 250;
@@ -47,8 +48,42 @@ impl Wanted {
     }
 }
 
-/// What the badge shows: what needs the user. Blocked agents, tracker items that wait for them
-/// and aren't postponed, and questions agents asked about a panel, each a thing of its own.
+/// Whether an answer goes to its agent without the user: it waits its turn, is being sent or was.
+/// The web's `answerView` (`model/tracker.ts`) has the same rule for the spaces' numbers.
+fn underway(answer: &IpcPanelThread) -> bool {
+    let last = answer
+        .requests
+        .last()
+        .and_then(|request| request.messages.last());
+    let Some(IpcThreadMessage::User { delivery, .. }) = last else {
+        return false;
+    };
+    match delivery {
+        ThreadDelivery::Sending | ThreadDelivery::Sent => true,
+        ThreadDelivery::Unsure => false,
+        ThreadDelivery::Queued => {
+            answer.other_app.is_none()
+                && match answer.hold {
+                    Some(
+                        ThreadHold::NoAgent
+                        | ThreadHold::Gone
+                        | ThreadHold::OtherProgram
+                        | ThreadHold::Old,
+                    ) => false,
+                    None
+                    | Some(
+                        ThreadHold::PanelUnavailable
+                        | ThreadHold::Blocked
+                        | ThreadHold::Busy
+                        | ThreadHold::NotSaved,
+                    ) => true,
+                }
+        }
+    }
+}
+
+/// What the badge shows: what needs the user. Blocked agents, tracker items that wait for them,
+/// aren't postponed and have no answer on its way, and questions agents asked about a panel, each a thing of its own.
 pub fn badge_count(snapshot: &HostsSnapshot) -> Wanted {
     let mut wanted = Wanted {
         now: blocked_count(snapshot).saturating_add(question_count(snapshot)),
@@ -57,7 +92,8 @@ pub fn badge_count(snapshot: &HostsSnapshot) -> Wanted {
     // Over the same hosts as [`blocked_count`].
     let waiting = live_hosts(snapshot)
         .flat_map(|host| &host.tracker)
-        .filter(|item| item.status == ItemStatus::WaitingOnOperator);
+        .filter(|item| item.status == ItemStatus::WaitingOnOperator)
+        .filter(|item| !item.answer.as_ref().is_some_and(underway));
     for item in waiting {
         match item.postponed_until_ms {
             Some(until) => wanted.later.push(until),
@@ -265,9 +301,12 @@ mod tests {
             written_ms: 1,
             checked_ms: 1,
             status_ms: 1,
+            wait: None,
             done_by: None,
             postponed_until_ms: None,
             start: None,
+            answer: None,
+            answer_to: None,
         }
     }
 
@@ -355,6 +394,57 @@ mod tests {
         ]);
         assert_eq!(blocked_count(&snapshot), 1, "an item is no blocked agent");
         assert_eq!(badge_count(&snapshot).count(0), 4);
+    }
+
+    #[test]
+    fn an_item_with_an_answer_on_its_way_doesnt_count() {
+        use crate::hosts::threads::IpcThreadRequest;
+        use combine_protocol::{ThreadOrigin, ThreadPhase};
+        let answered = |delivery, hold, other_app: Option<&str>| TrackerItemView {
+            answer: Some(IpcPanelThread {
+                agent: None,
+                hold,
+                other_app: other_app.map(str::to_string),
+                requests: vec![IpcThreadRequest {
+                    id: DecimalU64(2),
+                    origin: ThreadOrigin::User,
+                    reached: false,
+                    phase: ThreadPhase::Open,
+                    progress: None,
+                    messages: vec![IpcThreadMessage::User {
+                        text: "Five".to_string(),
+                        at_ms: 1,
+                        queued_ms: 1,
+                        delivery,
+                    }],
+                    created_ms: 1,
+                    updated_ms: 1,
+                    anchor: None,
+                }],
+                drafts: Vec::new(),
+            }),
+            ..item(ItemStatus::WaitingOnOperator)
+        };
+        use ThreadDelivery::{Queued, Sending, Sent, Unsure};
+        for (delivery, hold, other_app, counts) in [
+            (Queued, None, None, 0),
+            (Queued, Some(ThreadHold::Blocked), None, 0),
+            (Queued, Some(ThreadHold::Busy), None, 0),
+            (Queued, Some(ThreadHold::NotSaved), None, 0),
+            (Sending, None, None, 0),
+            (Sent, None, None, 0),
+            (Unsure, None, None, 1),
+            (Queued, Some(ThreadHold::NoAgent), None, 1),
+            (Queued, Some(ThreadHold::Gone), None, 1),
+            (Queued, Some(ThreadHold::OtherProgram), None, 1),
+            (Queued, Some(ThreadHold::Old), None, 1),
+            (Queued, Some(ThreadHold::Blocked), Some("codex"), 1),
+        ] {
+            let mut host = host("a", HOST_A, ConnectionState::Connected, true, &[]);
+            host.tracker = vec![answered(delivery, hold, other_app)];
+            let wanted = badge_count(&snapshot(vec![host]));
+            assert_eq!(wanted.count(0), counts, "{delivery:?} {hold:?}");
+        }
     }
 
     #[test]

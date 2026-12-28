@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    AboutThread, Anchor, ChooseWorktree, ClientMessage, CreateAndPlace, CreateParams,
-    DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend, ErrorCode, ItemText, NoteBlock,
-    Only, OwnerPresence, PanelSummary, PanelThread, PanelThreadAction, PartAnchor, PartKind,
-    PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said, SavePanelDraft,
-    ScalarValue, SendPanelRequest, Subject, TermId, TextPart, ThreadAction, ThreadDelivery,
-    ThreadHold, ThreadMessage, ThreadPhase, WatchTerminals,
+    AboutThread, Anchor, AnswerQuestion, ChooseWorktree, ClientMessage, CreateAndPlace,
+    CreateParams, DaemonMessage, DiffAnchor, DiffSide, DraftPlace, DraftSend, ErrorCode, ItemText,
+    NoteBlock, Only, OwnerPresence, PanelSummary, PanelThread, PanelThreadAction, PartAnchor,
+    PartKind, PassageAnchor, Questions, QuotedLine, Renderer, ReopenPanel, RequestId, Said,
+    SavePanelDraft, ScalarValue, SendPanelRequest, Subject, TermId, TextPart, ThreadAction,
+    ThreadDelivery, ThreadHold, ThreadMessage, ThreadPhase, WatchTerminals,
 };
 use combined::adapters::fs::thread_store::FsThreadStore;
 use combined::core::{
@@ -2759,6 +2759,20 @@ impl Watcher {
         message
     }
 
+    fn answer(&mut self, message: AnswerQuestion) -> Result<(), (ErrorCode, String)> {
+        let request = message.request;
+        self.client.send(&ClientMessage::AnswerQuestion(message));
+        loop {
+            match self.next() {
+                DaemonMessage::QuestionAnswered(done) if done.request == request => return Ok(()),
+                DaemonMessage::Error(error) if error.request == Some(request) => {
+                    return Err((error.code, error.message))
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn wait(&mut self, until: impl Fn(&Questions) -> bool) -> Questions {
         loop {
             if let Some(questions) = self.questions.as_ref().filter(|list| until(list)) {
@@ -2821,7 +2835,7 @@ fn a_question_reaches_every_watching_window_until_it_is_answered() {
     );
     assert_eq!(
         (question.title.as_deref(), question.text.as_str()),
-        (Some("Checks"), "Three or five?")
+        (Some("Checks"), "Three\n or  five?")
     );
     assert!(!question.closed);
     let agent = question.agent.as_ref().unwrap();
@@ -2928,4 +2942,144 @@ fn a_hundred_of_the_oldest_questions_are_sent_and_all_are_counted() {
     let ids: Vec<u64> = listed.questions.iter().map(|one| one.request).collect();
     let oldest: Vec<u64> = (1..51).chain(100..150).collect();
     assert_eq!(ids, oldest);
+}
+
+/// An answer to the first question of a request.
+fn answers(rig: &Rig, panel: &str, question: u64, text: &str) -> AnswerQuestion {
+    AnswerQuestion {
+        request: RequestId(500),
+        space: rig.home.0.clone(),
+        panel: panel.to_owned(),
+        question,
+        asking: 1,
+        terminal: rig.term.clone(),
+        text: text.to_owned(),
+    }
+}
+
+/// From a window that watches no space.
+#[test]
+fn a_question_is_answered_from_the_list_once() {
+    let rig = rig();
+    let mut watcher = Watcher::open(&rig.server.socket);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    let early = watcher.answer(answers(&rig, PANEL, id, "five"));
+    let answered = Err((
+        ErrorCode::InvalidRequest,
+        "that question was already answered".to_owned(),
+    ));
+    assert_eq!(early, answered, "nothing was asked");
+    asks(&rig, id, "Three\nor five?");
+    watcher.wait(|list| list.total == 1);
+    let (code, _) = watcher.answer(answers(&rig, PANEL, id, "")).unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    let second = watcher.answer(answers(&rig, PANEL, id + 100, "five"));
+    assert_eq!(second.unwrap_err().0, ErrorCode::InvalidRequest);
+    for panel in ["none", ".item/1", ".answer/1"] {
+        let refused = watcher.answer(answers(&rig, panel, id, "five"));
+        assert_eq!(refused.unwrap_err().0, ErrorCode::UnknownPanel);
+    }
+
+    assert_eq!(
+        watcher.answer(answers(&rig, PANEL, id, "five\nor six")),
+        Ok(())
+    );
+    assert_eq!(
+        watcher.answer(answers(&rig, PANEL, id, "five\nor six")),
+        answered
+    );
+    watcher.wait(|list| list.total == 0);
+    window.delivered(PANEL, &[Sent, Sent]);
+    rig.server.wait_prompts(2);
+    std::thread::sleep(QUIET);
+    let prompts = rig.server.control.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let typed = format!("\n[request {id}, answer to the question] five\nor six");
+    assert!(prompts[1].text.contains(&typed), "{}", prompts[1].text);
+
+    let mut blind = Watcher::open(&rig.server.socket);
+    blind.client = WireClient::open(&rig.server.socket).0;
+    asks(&rig, id, "Sure?");
+    let (_, why) = blind.answer(answers(&rig, PANEL, id, "yes")).unwrap_err();
+    assert_eq!(why, "the connection doesn't watch terminals");
+
+    // The answer to the first question is none to the second.
+    let asking = watcher.wait(|list| list.total == 1).questions[0].asking;
+    assert_eq!(asking, 3);
+    let (_, why) = watcher
+        .answer(answers(&rig, PANEL, id, "five\nor six"))
+        .unwrap_err();
+    assert_eq!(
+        why,
+        "The agent has asked something else since. Read it before you answer."
+    );
+    let yes = AnswerQuestion {
+        asking,
+        ..answers(&rig, PANEL, id, "yes")
+    };
+    assert_eq!(watcher.answer(yes), Ok(()));
+    rig.server.wait_prompts(3);
+}
+
+#[test]
+fn an_answer_from_the_list_ends_a_held_send() {
+    let rig = rig();
+    let mut watcher = Watcher::open(&rig.server.socket);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    asks(&rig, id, "Which?");
+    watcher.wait(|list| list.total == 1);
+    rig.server.control.answer_next_send(FakeSendAnswer::Blocked);
+    window.ask(PANEL, "and?", Some(&rig.term));
+    window.held(PANEL, ThreadHold::Blocked);
+    rig.stays_at(2);
+    assert_eq!(watcher.answer(answers(&rig, PANEL, id, "five")), Ok(()));
+    window.delivered(PANEL, &[Sent, Sent, Sent]);
+}
+
+/// Another window sends a request about the panel to a second agent, which gets the thread.
+#[test]
+fn an_answer_goes_only_to_the_agent_the_user_saw() {
+    let rig = rig();
+    let mut watcher = Watcher::open(&rig.server.socket);
+    let mut window = rig.window();
+    let id = window.ask(PANEL, "why?", Some(&rig.term));
+    window.delivered(PANEL, &[Sent]);
+    asks(&rig, id, "Which?");
+    let shown = watcher.wait(|list| list.total == 1).questions[0].clone();
+    assert_eq!(shown.agent.unwrap().terminal, rig.term);
+    let other = rig.agent(AgentState::Idle);
+    window.ask(PANEL, "and?", Some(&other));
+    window.delivered(PANEL, &[Sent, Sent]);
+    let refused = watcher.answer(answers(&rig, PANEL, id, "five"));
+    let (code, why) = refused.unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    assert!(why.starts_with("The panel's agent has changed."), "{why}");
+    rig.stays_at(2);
+    // Seen again, it goes to the one it names.
+    let now = AnswerQuestion {
+        terminal: other.clone(),
+        ..answers(&rig, PANEL, id, "five")
+    };
+    assert_eq!(watcher.answer(now), Ok(()));
+    rig.server.wait_prompts(3);
+    assert_eq!(rig.server.control.prompts()[2].term, other);
+}
+
+/// Its answer would wait where nobody sees it, so the user is sent to the panel.
+#[test]
+fn a_question_without_its_agent_is_answered_on_the_panel() {
+    let mut rig = rig();
+    let thread = asked(&rig, PANEL, 7, 1);
+    rig.stop();
+    rig.seed(&thread);
+    rig.server.restart();
+    let mut watcher = Watcher::open(&rig.server.socket);
+    watcher.wait(|list| list.total == 1);
+    let refused = watcher.answer(answers(&rig, PANEL, 7, "five"));
+    assert!(refused.unwrap_err().1.starts_with("The panel has no agent"));
+    assert_eq!(watcher.wait(|_| true).total, 1);
 }

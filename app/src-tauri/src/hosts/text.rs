@@ -52,6 +52,16 @@ pub fn whole_text(raw: &str) -> String {
     display_text_within(raw, usize::MAX, usize::MAX)
 }
 
+/// Text of several lines, with its line breaks, tabs and spaces: every other separator is a space.
+pub fn lines_text(raw: &str) -> String {
+    let safe = |c| match c {
+        '\n' | '\t' => c,
+        c if is_separator(c) => ' ',
+        c => c,
+    };
+    raw.chars().map(safe).collect()
+}
+
 /// Text of at most `max_chars` is kept whole; longer text is cut to `cut_chars`, any trailing
 /// space dropped, and ends in [`TRUNCATION_MARK`].
 fn display_text_within(raw: &str, max_chars: usize, cut_chars: usize) -> String {
@@ -165,6 +175,14 @@ mod tests {
             format!("{long} y")
         );
         assert_eq!(whole_text("\u{2067}\n"), EMPTY_TEXT);
+    }
+
+    #[test]
+    fn lines_text_keeps_lines_and_cleans_the_rest() {
+        assert_eq!(
+            lines_text("One?\n\n\t- a  b\r\n\u{202E}c\u{1b}[0m\u{2028}"),
+            "One?\n\n\t- a  b \n c [0m "
+        );
     }
 
     #[test]

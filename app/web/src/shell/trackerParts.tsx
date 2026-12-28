@@ -3,7 +3,7 @@ import { type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, us
 import type { GlyphShape } from '../model/glyphs';
 import { POSTPONE_CHOICES, fieldRange, typedUntil } from '../model/postpone';
 import type { ItemAction } from '../model/terminalActions';
-import type { GroupKey, ItemLinkView, TrackerRow } from '../model/tracker';
+import { type GroupKey, type ItemLinkView, type TrackerRow, asSeen } from '../model/tracker';
 import type { ItemPress } from './trackerPresses';
 
 export const STATUS_GLYPHS: Readonly<Record<GroupKey, GlyphShape>> = {
@@ -24,20 +24,24 @@ export interface Choosing {
   refused: string | null;
 }
 
-/** Who finished it, until when it is put off, and how its Start stands. */
-export function ItemNotes({ row: { item, doneBy, until, started } }: { row: TrackerRow }) {
+/** Who finished it, until when it is put off, and how its Start or the user's answer stands. */
+export function ItemNotes({ row: { item, doneBy, until, started, answered } }: { row: TrackerRow }) {
+  const sent = started ?? answered;
   return (
     <>
       {doneBy !== null && <p className="tracker-note">{doneBy}</p>}
       {until !== null && (
         <p className="tracker-note" title={new Date(item.postponedUntilMs!).toLocaleString()}>{until}</p>
       )}
-      {started !== null && (
-        <p className="tracker-note" data-dimmed={started.disabled ? 'true' : undefined}>
-          {started.spinner && <span className="request-spinner" aria-hidden="true" />}
-          <span className="tracker-label">{started.label}</span>
-          {started.note !== null && <> {started.note}</>}
+      {sent !== null && (
+        <p className="tracker-note" data-dimmed={sent.disabled ? 'true' : undefined}>
+          {sent.spinner && <span className="request-spinner" aria-hidden="true" />}
+          <span className="tracker-label">{sent.label}</span>
+          {sent.note !== null && <> {sent.note}</>}
         </p>
+      )}
+      {answered !== null && (
+        <p className="tracker-note tracker-words">{answered.earlier ? 'Your answer to what it asked before' : 'Your answer'}: <span className="tracker-label">{answered.words}</span></p>
       )}
     </>
   );
@@ -46,6 +50,8 @@ export function ItemNotes({ row: { item, doneBy, until, started } }: { row: Trac
 interface ItemControlsProps {
   row: TrackerRow;
   press: ItemPress | null;
+  /** An answer to it is on its way. */
+  answering?: boolean;
   onAct: (action: ItemAction, keyed: boolean) => void;
   onFollow: (to: ItemLinkView['to']) => void;
   now: () => number;
@@ -57,11 +63,10 @@ interface ItemControlsProps {
 }
 
 /** The links and the buttons, the times to postpone to, and why the last press did nothing. */
-export function ItemControls({ row, press, onAct, onFollow, now, choosing, onChoosing, before }: ItemControlsProps) {
+export function ItemControls({ row, press, answering = false, onAct, onFollow, now, choosing, onChoosing, before }: ItemControlsProps) {
   const { item, started, actionsOff } = row;
   const id = useId();
-  const busy = press?.out === true;
-  const terminal = item.owner?.terminal;
+  const busy = press?.out === true || answering;
   const postponeButton = useRef<HTMLButtonElement>(null);
   const shown = canPostpone(row) ? choosing : null;
   // Only the press that opens the choices moves the focus to them, not a row drawn anew.
@@ -69,7 +74,8 @@ export function ItemControls({ row, press, onAct, onFollow, now, choosing, onCho
 
   const action = (name: ItemAction['type'], label: string, off: string | null) => (
     <button
-      key={label}
+      // Another answer's button is another one, so that a press begun on the first does nothing.
+      key={name === 'send_answer_again' || name === 'drop_answer' ? `${label} ${row.answered?.request}` : label}
       type="button"
       data-act={name}
       // aria-disabled, not disabled: a button that goes off under the user's key keeps the focus.
@@ -79,12 +85,16 @@ export function ItemControls({ row, press, onAct, onFollow, now, choosing, onCho
       onKeyDown={noRepeat}
       onClick={(event: MouseEvent) => {
         if (off !== null || busy) return;
-        if (name === 'postpone') return;
-        if (name !== 'start') onAct({ type: name }, event.detail === 0);
-        else if (terminal !== undefined) {
-          const seen = item.postponedUntilMs ?? undefined;
-          onAct({ type: 'start', terminal, ...(seen === undefined ? {} : { postponed_until_ms: seen }) }, event.detail === 0);
-        }
+        if (name === 'postpone' || name === 'answer') return;
+        const keyed = event.detail === 0;
+        const seen = asSeen(item);
+        if (name === 'send_answer_again' || name === 'drop_answer') {
+          if (row.answered === null) return;
+          const { request: answer } = row.answered;
+          if (name === 'drop_answer') onAct({ type: name, answer }, keyed);
+          else if (seen !== null) onAct({ type: name, ...seen, answer }, keyed);
+        } else if (name !== 'start') onAct({ type: name }, keyed);
+        else if (seen !== null) onAct({ type: name, ...seen }, keyed);
       }}
     >
       {label}
@@ -114,7 +124,7 @@ export function ItemControls({ row, press, onAct, onFollow, now, choosing, onCho
         <span className="tracker-actions">
           {before}
           {row.start !== null && action('start', 'Start', row.start.off)}
-          {started?.buttons.map((button) => action(button.action, button.label, actionsOff))}
+          {(started ?? row.answered)?.buttons.map((button) => action(button.action, button.label, actionsOff))}
           {row.until !== null && action('bring_back', 'Bring back', actionsOff)}
           {item.status !== 'done' && row.until === null && (
             <button

@@ -138,9 +138,8 @@ async fn a_failed_write_is_tried_again_until_it_lands() {
     );
     let recovered = store.recovered(&kept.space, "kept");
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), recovered)
-        .await
-        .unwrap();
+    let recovered = tokio::time::timeout(Duration::from_secs(30), recovered).await;
+    assert!(recovered.unwrap());
     assert!(store.stored(&kept.space, "kept").await);
     assert_eq!(FsThreadStore::new(root.clone()).load(), vec![kept.clone()]);
 

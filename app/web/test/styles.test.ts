@@ -172,11 +172,14 @@ describe('comments on a Markdown document', () => {
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
-      // The one query allowed, once, in shell.css: a tab's × hides only where a pointer can hover to
-      // bring it back.
+      // Two kinds of query are allowed. In shell.css, once: a tab's × hides only where a pointer can hover
+      // to bring it back. In tracker.css, by size alone: the popup is laid out anew where it is low or narrow.
       const hoverRule = /@media \(hover: hover\) \{\s*\.tab-wrap:not\(:hover\)[^{}]*> \.tab-close \{[^{}]*\}\s*\}/;
       const stripped = stripComments(css);
-      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '') : stripped;
+      // Only on its own, not inside another: each block is taken out whole, and what is in it is looked at too.
+      const sizeQuery = /^@(?:container|media) \((?:min|max)-(?:width|height): \d+px\) \{\n((?: .*\n|\n)*)\}$/gm;
+      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '')
+        : file === 'src/shell/tracker.css' ? stripped.replace(sizeQuery, '$1') : stripped;
       expect(flat, file).not.toMatch(/@(?:media|supports|layer|container)/);
     }
     expect(rules.some((r) => r.declarations['box-sizing'] !== undefined && /^(?:\*|html|body)$/.test(r.selector))).toBe(

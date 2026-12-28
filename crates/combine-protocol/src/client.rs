@@ -25,7 +25,7 @@ use crate::plugins::{CreateParams, ScalarValue};
 use crate::space_management::SpaceManagement;
 use crate::spawn::SpawnSource;
 use crate::threads::{PanelThreadAction, SavePanelDraft, SendPanelRequest};
-use crate::tracker::ActOnItem;
+use crate::tracker::{ActOnItem, AnswerQuestion};
 
 /// The client's first frame. See the handshake in [`crate::client_handshake`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1279,6 +1279,7 @@ pub enum ClientMessage {
     PanelThreadAction(PanelThreadAction),
     SavePanelDraft(SavePanelDraft),
     ActOnItem(ActOnItem),
+    AnswerQuestion(AnswerQuestion),
     PageVersion(PageVersion),
     ReadPageFile(ReadPageFile),
     ApprovePage(ApprovePage),
@@ -1368,6 +1369,7 @@ impl ClientMessage {
             Self::SendPanelRequest(_) => "send_panel_request",
             Self::PanelThreadAction(_) => "panel_thread_action",
             Self::ActOnItem(_) => "act_on_item",
+            Self::AnswerQuestion(_) => "answer_question",
             Self::SavePanelDraft(_) => "save_panel_draft",
             Self::PageVersion(_) => "page_version",
             Self::ReadPageFile(_) => "read_page_file",

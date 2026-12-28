@@ -34,13 +34,14 @@ interface TrackerSectionProps {
   presses: ItemPresses;
   onOpen: (entry: TrackerEntry, opener: HTMLElement) => void;
   goneQuestion?: string | null | undefined;
+  answerErrors?: ReadonlyMap<string, string> | undefined;
   state: TrackerRailState;
   onState: (change: (state: TrackerRailState) => TrackerRailState) => void;
   now?: (() => number) | undefined;
 }
 
 export const TrackerSection = memo(function TrackerSection({
-  view, space, presses, onOpen, goneQuestion, state, onState, now,
+  view, space, presses, onOpen, goneQuestion, answerErrors, state, onState, now,
 }: TrackerSectionProps) {
   const id = useId();
   const { folded, filter, folds, asked } = state;
@@ -176,6 +177,7 @@ export const TrackerSection = memo(function TrackerSection({
             presses={presses}
             onOpen={onOpen}
             goneQuestion={goneQuestion}
+            answerErrors={answerErrors}
             lines={{ spaces: filter === 'all' }}
             folds={folds}
             onFold={(status, open) => onState((current) => ({ ...current, folds: new Map(current.folds).set(status, open) }))}

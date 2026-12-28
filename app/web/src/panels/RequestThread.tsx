@@ -764,7 +764,7 @@ export function focusText(field: HTMLTextAreaElement, on: Pick<CommentBox, 'id' 
 }
 
 /** Copies `text`, and says that it did or why it didn't, until the text changes. */
-function CopyText({ text }: { text: string }) {
+export function CopyText({ text }: { text: string }) {
   const [copied, setCopied] = useState<{ text: string; said: string } | null>(null);
   const copy = async (): Promise<void> => {
     let said = 'Copied';
