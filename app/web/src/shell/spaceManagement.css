@@ -22,7 +22,9 @@
   margin-inline: -4px;
   padding-inline: 4px;
   padding-bottom: 4px;
-  overflow: auto;
+  /* Text breaks and the fields shrink, so nothing is to be seen at the side. macOS 15 showed a scroll
+     bar there all the same for a long host name, which the list of hosts cuts off. */
+  overflow: hidden auto;
 }
 
 .space-management__toolbar,

@@ -1,6 +1,6 @@
 # Running the Combine daemon
 
-`combined` is the daemon: one per agent host, running as you. `SPEC.md`, "Hosts and connections" and "Persistence", is the design; this page is how to install and check it. You run the commands below yourself; Combine doesn't. (Setting up a Mac from the app, which will do the same after you confirm it, is still being built.)
+`combined` is the daemon: one per agent host, running as you. `SPEC.md`, "Hosts and connections" and "Persistence", is the design; this page is how to install and check it. You run the commands below yourself. To have the app set up a Mac instead, after you confirm it, see [Set up this Mac from the app](install.md#set-up-this-mac-from-the-app).
 
 To install from a release, on macOS or Linux, follow [install.md](install.md); it also has the systemd user unit for Linux. This page builds from source on macOS.
 
@@ -71,7 +71,11 @@ The app's Plugins screen runs `combine` from the folder that holds the real `com
 ```sh
 launchctl bootout gui/$(id -u)/com.squashmerge.combined
 rm ~/Library/LaunchAgents/com.squashmerge.combined.plist
+rm /opt/homebrew/bin/combined /opt/homebrew/bin/combine
+rm -r /opt/homebrew/share/doc/combined
 ```
+
+These are the paths of Install, above. The app, its list of machines, your data and your agents' settings stay. For those, and for a Mac that was set up from the app, see [Remove Combine from a Mac](install.md#remove-combine-from-a-mac).
 
 ## Starting herdr-core
 

@@ -3060,7 +3060,8 @@ export function App({
   }, []);
   const setup = useSetup(setupPort, () => {
     if (!paletteShown.current) openSetup();
-  });
+    // Its page shows the license.
+  }, () => about?.noticeRead());
   // Until the app says whether it can, nothing offers it, nor the guide in its place.
   const setupUnknown = setup !== null && setup.state === null && setup.error === null;
   const canSetUp = setup !== null && setup.state !== null && setup.state.now.kind !== 'unavailable';

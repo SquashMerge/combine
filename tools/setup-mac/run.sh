@@ -51,10 +51,10 @@ gone() { # Combine's own files; herdr-core stays
   launchctl bootout "$domain/$label" 2>/dev/null; sleep 3
   rm -rf "$plist" "$HOME/.local/bin/"combine* "$data/com.squashmerge.combine" "$data/com.squashmerge.combined"
 }
-# Clicks the switch of `combined` in System Settings. Its place is that of the runners' screen.
-flip() {
+# Sets the switch of `combined` in System Settings to 0 or 1. Its place is that of the runners' screen.
+flip() { # <screenshot> <0 or 1>
   open "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"; sleep 10
-  "$work/click" 0.805 0.649; sleep 5
+  check "the switch is $1" "$work/click" 0.805 0.649 "$2"; sleep 5
   screencapture -x "$out/$1.png" 2>&1
   killall "System Settings" 2>/dev/null; sleep 2
 }
@@ -86,14 +86,14 @@ check "New space has a live terminal" new_space "$out/own-again.json" second
 check "the core is the same" [ "$core" = "$(shasum "$HOME/.local/bin/herdr-core" "$HOME/.local/share/herdr-core/active/"*/Contents/MacOS/herdr-core)" ]
 
 part "switched_off in Login Items & Extensions"
-flip off; gone
+flip off 0; gone
 unpack; plan off-plan; check "set_up: without a file nobody knows" [ "$kind" = set_up ]
 helper run "$id" >"$out/off-run.json"; echo "exit $?"; cat "$out/off-run.json"
 check "failed: switched off" grep -q '"switched_off"' "$out/off-run.json"
 check "not started" eval '! loaded'
 plan off-again; check "stop" [ "$kind" = stop ]
 check "because it is switched off, and nothing else" [ "$(found <"$out/off-again.json")" = switched_off ]
-flip on
+flip on 1
 sleep 5
 # macOS loads the service itself when it is switched on.
 plan on-again; check "connect" [ "$kind" = connect ]
