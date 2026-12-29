@@ -349,6 +349,17 @@ fn space_management_roundtrip() {
 }
 
 #[test]
+fn first_space_on_an_unwritten_document() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run(
+        "first_space_on_an_unwritten_document",
+        daemon_lane::first_space,
+    );
+}
+
+#[test]
 fn two_panels_recover_across_a_herdr_core_restart() {
     if herdr_core_target::lane().is_err() {
         return;

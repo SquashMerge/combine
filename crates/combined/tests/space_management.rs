@@ -1086,8 +1086,9 @@ fn cas_rebases_only_known_conflicts() {
 #[test]
 fn precommit_refusals_are_effect_free() {
     for (version, bad, no_method, expected) in [
-        (0, "null", false, Code::LayoutMissing),
+        // Deleted. One that was never written is `the_first_space_writes_the_document`'s.
         (42, "null", false, Code::LayoutMissing),
+        (0, r#"{"spaces":[]}"#, false, Code::LayoutUnreadable),
         (1, r#"{"spaces":42}"#, false, Code::LayoutUnreadable),
         (
             1,
@@ -1131,6 +1132,111 @@ fn precommit_refusals_are_effect_free() {
         );
     }
     assert!(rig.update(|core| core.requests.is_empty()));
+}
+
+/// A core whose document was never written, as on a new machine.
+fn unwritten() -> Rig {
+    let rig = Rig::new();
+    rig.update(|core| {
+        core.version = 0;
+        core.document = "null".into();
+    });
+    rig
+}
+
+#[test]
+fn the_first_space_writes_the_document() {
+    let rig = unwritten();
+    let mut client = rig.client();
+    // Nothing but Create does.
+    refused(call(&mut client, 1, Op::Inventory {}), Code::LayoutMissing);
+    refused(call(&mut client, 2, preview("a")), Code::LayoutMissing);
+    refused(call(&mut client, 3, inspect("a")), Code::LayoutMissing);
+    // Nor a Create that can't go on.
+    let gone = rig.scratch.path().join("gone");
+    refused(call(&mut client, 4, create(gone)), Code::InvalidDirectory);
+    assert!(rig.effect_methods().is_empty());
+
+    let Reply::Created { space, .. } = call(&mut client, 5, create(rig.folder())) else {
+        panic!("expected the first space");
+    };
+    let entry = |space: &ManagedSpace| json!({"id": space.id, "name": space.name, "folder": space.folder, "tabs": []});
+    rig.update(|core| {
+        assert_eq!(core.effects[0].1["version"], 0);
+        assert_eq!(
+            core.effects[0].1["value"],
+            json!({"spaces": [entry(&space)]})
+        );
+    });
+    // The next one is added to it.
+    let Reply::Created { space: second, .. } = call(&mut client, 6, create(rig.folder())) else {
+        panic!("expected the second space");
+    };
+    assert_eq!(
+        rig.effect_methods(),
+        ["doc.set", "terminal.run", "doc.set", "terminal.run"]
+    );
+    rig.update(|core| {
+        assert_eq!(core.version, 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&core.document).unwrap(),
+            json!({"spaces": [entry(&space), entry(&second)]})
+        );
+    });
+}
+
+#[test]
+fn a_document_somebody_else_writes_first_wins() {
+    // Written, written and deleted, or not one: each between the read and the write.
+    for (version, theirs, expected) in [
+        (1, r#"{"theirs":1.0100,"spaces":[]}"#, None),
+        (2, "null", Some(Code::LayoutMissing)),
+        (1, r#"["else"]"#, Some(Code::LayoutUnreadable)),
+    ] {
+        let rig = unwritten();
+        rig.next("doc.set", move |core, request| {
+            core.version = version;
+            core.document = theirs.into();
+            core.respond(request)
+        });
+        let mut client = rig.client();
+        let answer = call(&mut client, 1, create(rig.folder()));
+        if let Some(expected) = expected {
+            refused(answer, expected);
+            assert!(rig.effect_methods().is_empty());
+            rig.update(|core| assert_eq!(core.document, theirs));
+            continue;
+        }
+        let Reply::Created { space, .. } = answer else {
+            panic!("expected the space in their document");
+        };
+        assert_eq!(rig.effect_methods(), ["doc.set", "terminal.run"]);
+        rig.update(|core| {
+            assert_eq!(core.version, 2);
+            assert!(core.document.starts_with(r#"{"theirs":1.0100,"spaces":[{"#));
+            assert!(core.document.contains(&space.id));
+        });
+    }
+}
+
+#[test]
+fn an_unknown_answer_to_the_first_document_is_not_tried_again() {
+    for landed in [true, false] {
+        let rig = unwritten();
+        rig.next("doc.set", move |core, request| {
+            if landed {
+                core.respond(request);
+            }
+            FrameReply::Disconnect
+        });
+        let mut client = rig.client();
+        let answer = call(&mut client, 1, create(rig.folder()));
+        assert!(matches!(answer, Reply::CommitUnknown { .. }), "{answer:?}");
+        rig.update(|core| {
+            assert_eq!(core.requests, ["doc.get", "doc.set"]);
+            assert_eq!(core.version, u64::from(landed));
+        });
+    }
 }
 
 #[test]
