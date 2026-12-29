@@ -1143,6 +1143,12 @@ impl Evaluation {
         !self.pending && self.problem.is_none() && self.launch.is_some()
     }
 
+    /// Whether the panel also runs for a connection that has none of its keys selected: a page
+    /// can offer something to select, where a kind's view would be empty.
+    fn runs_unselected(&self) -> bool {
+        !self.reads.is_empty() && self.manifest.as_ref().is_some_and(|manifest| manifest.page)
+    }
+
     fn resolved_independent(&self) -> bool {
         self.hash.is_some() && self.reads.is_empty()
     }
@@ -1359,6 +1365,18 @@ impl PanelSched {
             failed_in: None,
             checkout: None,
         }
+    }
+}
+
+impl PanelSched {
+    fn runs_unselected(&self) -> bool {
+        self.eval.as_ref().is_some_and(Evaluation::runs_unselected)
+    }
+
+    /// Whether `target` has no input: nothing is selected, and the panel needs something.
+    fn lacks_input(&self, target: &TargetState) -> bool {
+        let selection = target.selection.as_ref();
+        selection.is_some_and(|context| context.state.is_empty()) && !self.runs_unselected()
     }
 }
 
@@ -3252,6 +3270,7 @@ impl Scheduler {
                         &member.follows,
                         context.state.clone(),
                         context.last.clone(),
+                        panel.runs_unselected(),
                     )
                 });
                 defined.is_some()
@@ -3354,16 +3373,18 @@ impl Scheduler {
         {
             self.remove_target(&key);
         }
+        let unselected = self.panel(panel).is_some_and(PanelSched::runs_unselected);
         // A clear can be followed by a restore in the same turn. Even an identical final
         // input cannot leave the previous admission alive across the intervening empty view.
-        let emptied = member.emptied.contains(&connection);
+        // For a page a clear is another selection like any other.
+        let emptied = !unselected && member.emptied.contains(&connection);
         if emptied {
             self.clear_client_target(&key);
         }
         let Some(entry) = self.panel_mut(panel) else {
             return;
         };
-        let input = if current && !context.state.is_empty() {
+        let input = if current && (unselected || !context.state.is_empty()) {
             entry
                 .eval
                 .as_ref()
@@ -3469,12 +3490,7 @@ impl Scheduler {
             return ClientView::Unavailable;
         };
         let fallback = target.fallback && self.kind_fallback_approved(panel, entry, eval);
-        if (target.eligible || fallback)
-            && target
-                .selection
-                .as_ref()
-                .is_some_and(|context| context.state.is_empty())
-        {
+        if (target.eligible || fallback) && entry.lacks_input(target) {
             let generation = (target.generation != 0).then_some(target.generation);
             return ClientView::Empty { generation };
         }
@@ -3546,10 +3562,8 @@ impl Scheduler {
             return Err(SelectionReadRefusal::Gone);
         }
         if !(target.eligible || target.fallback)
-            || target
-                .selection
-                .as_ref()
-                .is_none_or(|context| context.state.is_empty())
+            || target.selection.is_none()
+            || entry.lacks_input(target)
         {
             return Err(SelectionReadRefusal::Gone);
         }
@@ -3604,7 +3618,7 @@ impl Scheduler {
             .explicit_incarnation
             .ok_or(SelectionReadRefusal::NotReady)?;
         let context = bindings
-            .validate(&eval.reads, state, last)
+            .validate(&eval.reads, state, last, eval.runs_unselected())
             .ok_or(SelectionReadRefusal::InvalidInput)?;
         let input = effective_input(eval, panel.revision, Some(&context), None)
             .ok_or(SelectionReadRefusal::NotReady)?;
@@ -3918,17 +3932,14 @@ impl Scheduler {
         }
         let (audience, target) = if entry.dependent {
             // A settled clear can retire a draw before the connection is sent a new offer.
-            // Other callers still need a nonempty current_client_target.
+            // Other callers still need a current_client_target with an input.
             if target_generation == Some(offered_generation)
                 && entry.clients.get(&connection).is_some_and(|target| {
                     target.eligible
                         && target.ever_admitted
                         && target.drawn.is_none()
                         && target.generation >= offered_generation
-                        && target
-                            .selection
-                            .as_ref()
-                            .is_some_and(|context| context.state.is_empty())
+                        && entry.lacks_input(target)
                 })
             {
                 return Ok(None);

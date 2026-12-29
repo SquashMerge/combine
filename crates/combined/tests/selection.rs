@@ -2504,3 +2504,314 @@ fn s1_disconnect_isolation() {
         applied(true)
     );
 }
+
+/// Pages, which a build without `test-support` can't use yet.
+#[cfg(feature = "test-support")]
+mod pages {
+    use super::*;
+
+    /// A plugin whose page selects and follows these keys, with these kinds of its own.
+    fn page_plugin(name: &str, hash: char, kinds: &[(&str, Value)], keys: Value) -> LoadedPlugin {
+        let mut page = json!({"title": "Map", "loader": "l.js", "page": "pages/map"});
+        combined::core::allow_page_types();
+        page.as_object_mut()
+            .unwrap()
+            .extend(keys.as_object().unwrap().clone());
+        installed(name, hash, kinds, json!({"map": page}))
+    }
+
+    fn refused_by_schema(outcome: SelectionOutcome) -> bool {
+        matches!(
+            outcome,
+            SelectionOutcome::Refused(SelectionRefusal::InvalidSchema(_))
+        )
+    }
+
+    #[test]
+    fn a_key_only_the_page_follows_runs_nothing() {
+        let keys = json!({
+            "selects": ["layer"], "follows": ["file", "layer"], "loads_for": ["file"]
+        });
+        let mut rig = Rig::ready(
+            vec![page_plugin("maps", 'm', &[], keys)],
+            &[("map", "maps@1/map")],
+        );
+        let revision = rig.revision("map");
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "layer", gesture(json!("core"))),
+            applied(true)
+        );
+        let view = turn.view(CLIENT, "map", revision).unwrap();
+        assert_eq!(
+            view.follows,
+            ["file"],
+            "its loader gets the keys of loads_for"
+        );
+        assert!(view.values.is_empty() && view.last.is_none());
+        assert_eq!(
+            turn.apply(CLIENT, "file", gesture(json!("a.rs"))),
+            no_setter(),
+            "following a key doesn't set it"
+        );
+    }
+
+    #[test]
+    fn a_page_never_puts_out_a_key() {
+        let text = json!({"type": "string", "pattern": "(?s)^.{1,1024}$"});
+        let number = json!({"type": "number"});
+        let selects = json!({"selects": ["picked"]});
+        let page = page_plugin("maps", 'm', &[], selects.clone());
+        let own_number = page_plugin("own", 'o', &[("n", setter("picked", number.clone()))], {
+            selects.clone()
+        });
+
+        // No kind: a text of 1 to 1,024 characters.
+        let mut rig = Rig::ready(vec![page.clone()], &[("map", "maps@1/map")]);
+        let mut turn = rig.turn();
+        for wrong in [
+            json!(""),
+            json!("é".repeat(1_025)),
+            json!(1),
+            json!({"a": 1}),
+        ] {
+            assert!(refused_by_schema(turn.apply(
+                CLIENT,
+                "picked",
+                gesture(wrong)
+            )));
+        }
+        let long = json!(format!("{}\n", "é".repeat(1_023)));
+        assert_eq!(turn.apply(CLIENT, "picked", gesture(long)), applied(true));
+
+        // The plugin's own kind, which no panel fills. Between two pages the first ID counts.
+        let both = vec![page.clone(), own_number.clone()];
+        let mut rig = Rig::ready(both.clone(), &[("a", "own@1/map"), ("b", "maps@1/map")]);
+        let mut turn = rig.turn();
+        assert!(refused_by_schema(turn.apply(
+            CLIENT,
+            "picked",
+            gesture(json!("x"))
+        )));
+        assert_eq!(
+            turn.apply(CLIENT, "picked", gesture(json!(1))),
+            applied(true)
+        );
+        // The first page goes: the other one takes over with its own schema, which clears the value.
+        rig.panels.close(&rig.space, "a", NOW).unwrap();
+        let (reports, mut turn) = rig.reconcile();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].reason, ClearReason::AgreedSchemaChanged);
+        assert_eq!(
+            turn.apply(CLIENT, "picked", gesture(json!("x"))),
+            applied(true)
+        );
+        let mut rig = Rig::ready(both, &[("a", "maps@1/map"), ("b", "own@1/map")]);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!("x"))),
+            applied(true)
+        );
+
+        // Another plugin's kind: the page takes its schema, and one that differs changes nothing.
+        let list = single(json!({"type": "boolean"}));
+        for other in ["maps@1/map", "own@1/map"] {
+            let plugins = vec![page.clone(), own_number.clone(), list.clone()];
+            let mut rig = Rig::ready(plugins, &[("a", other), ("list", "example@1/list")]);
+            let mut turn = rig.turn();
+            assert_eq!(
+                turn.apply(CLIENT, "picked", gesture(json!(true))),
+                applied(true)
+            );
+            for wrong in [json!("x"), json!(1)] {
+                assert!(refused_by_schema(turn.apply(
+                    CLIENT,
+                    "picked",
+                    gesture(wrong)
+                )));
+            }
+            // The kind goes. What is left is the page's own schema.
+            rig.panels.close(&rig.space, "list", NOW).unwrap();
+            let (reports, _) = rig.reconcile();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].reason, ClearReason::AgreedSchemaChanged);
+        }
+
+        // The same schema: the value stays when the kind goes, and goes with the last setter.
+        let mut rig = Rig::ready(
+            vec![page.clone(), single(text)],
+            &[("list", "example@1/list"), ("map", "maps@1/map")],
+        );
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!("x"))),
+            applied(true)
+        );
+        rig.panels.close(&rig.space, "list", NOW).unwrap();
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", restore(json!("y"))),
+            SelectionOutcome::IgnoredOccupied
+        );
+        rig.panels.close(&rig.space, "map", NOW).unwrap();
+        let (reports, mut turn) = rig.reconcile();
+        assert_eq!(reports[0].reason, ClearReason::LastSetterLost);
+        assert_eq!(
+            turn.apply(CLIENT, "picked", gesture(json!("x"))),
+            no_setter()
+        );
+    }
+
+    #[test]
+    fn a_page_sets_a_followed_key_only_as_its_kind_has_it() {
+        let boolean = json!({"type": "boolean"});
+        let detail = kind("combine/log@1", json!({"reads": "unfollowed"}));
+        let reader = |name: &str, hash, reads: Value| {
+            installed(
+                name,
+                hash,
+                &[("detail", detail.clone())],
+                json!({"lens": {
+                    "title": "Lens", "loader": "l.js", "kind": format!("{name}@1/detail"), "reads": reads
+                }}),
+            )
+        };
+        let list = single(boolean.clone());
+        let other = installed(
+            "other",
+            'c',
+            &[("list", setter("picked", json!({"type": "integer"})))],
+            json!({"list": panel("other@1/list")}),
+        );
+        let selects = json!({"selects": ["picked"]});
+        let plugins = vec![
+            list,
+            other,
+            reader("one", 'd', json!(["example@1/list"])),
+            reader("two", 'e', json!(["other@1/list"])),
+            page_plugin("maps", 'm', &[], selects.clone()),
+            page_plugin(
+                "own",
+                'f',
+                &[("n", setter("picked", json!({"type": "number"})))],
+                selects,
+            ),
+        ];
+
+        // Only a panel that follows the kind is here: the page sets the key by that kind's schema.
+        let mut rig = Rig::ready(plugins.clone(), &[("a", "maps@1/map"), ("b", "one@1/lens")]);
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "picked", gesture(json!(true))),
+            applied(true)
+        );
+        assert!(refused_by_schema(turn.apply(
+            CLIENT,
+            "picked",
+            gesture(json!("x"))
+        )));
+        // A page whose own kind differs from it can't, and leaves the place to one that can.
+        let mut rig = Rig::ready(plugins.clone(), &[("a", "own@1/map"), ("b", "one@1/lens")]);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(1))),
+            no_setter()
+        );
+        let entries = [("a", "own@1/map"), ("b", "one@1/lens"), ("c", "maps@1/map")];
+        let mut rig = Rig::ready(plugins.clone(), &entries);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(true))),
+            applied(true)
+        );
+        // Kinds that disagree stay so, with and without a kind that sets the key.
+        let entries = [
+            ("a", "maps@1/map"),
+            ("b", "one@1/lens"),
+            ("c", "two@1/lens"),
+        ];
+        let mut rig = Rig::ready(plugins.clone(), &entries);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(true))),
+            no_setter()
+        );
+        let entries = [
+            ("a", "maps@1/map"),
+            ("b", "example@1/list"),
+            ("c", "two@1/lens"),
+        ];
+        let mut rig = Rig::ready(plugins, &entries);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(true))),
+            SelectionOutcome::Refused(SelectionRefusal::Disagrees {
+                key: "picked".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_page_keeps_its_keys_while_the_lockfile_cant_be_used() {
+        let keys = json!({"selects": ["picked"], "follows": ["picked"], "loads_for": ["picked"]});
+        let own = [("n", setter("picked", json!({"type": "number"})))];
+        let page = page_plugin("maps", 'm', &own, keys.clone());
+        let mut rig = Rig::ready(vec![page.clone()], &[("map", "maps@1/map")]);
+        let revision = rig.revision("map");
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(1))),
+            applied(true)
+        );
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        rig.lock(Ok(Some(stored(b"{"))));
+        let turn = rig.turn();
+        let view = turn.view(CLIENT, "map", revision).unwrap();
+        assert_eq!(view.follows, ["picked"]);
+        assert_eq!(view.values["picked"], non_null(json!(1)));
+        rig.trust(vec![unavailable(page)]);
+        rig.turn();
+        // Another copy still declares the kind, but which one counts isn't known: the schema stays.
+        let text = [("n", setter("picked", json!({"type": "string"})))];
+        rig.trust(vec![page_plugin("maps", 'o', &text, keys.clone())]);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(2))),
+            applied(true)
+        );
+        // The type has no such keys any more, which also an unusable lockfile doesn't hide.
+        rig.trust(vec![page_plugin("maps", 'n', &own, json!({}))]);
+        let (reports, turn) = rig.reconcile();
+        assert_eq!(reports[0].reason, ClearReason::LastSetterLost);
+        assert!(turn
+            .view(CLIENT, "map", revision)
+            .unwrap()
+            .follows
+            .is_empty());
+    }
+
+    #[test]
+    fn a_page_loses_a_key_with_its_kind_while_the_lockfile_cant_be_used() {
+        let keys = json!({"selects": ["picked"]});
+        let own = [("n", setter("picked", json!({"type": "number"})))];
+        let page = page_plugin("maps", 'm', &own, keys.clone());
+        let mut rig = Rig::ready(vec![page], &[("map", "maps@1/map")]);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!(1))),
+            applied(true)
+        );
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        rig.lock(Ok(Some(stored(b"{"))));
+        rig.turn();
+        // The plugin still selects the key, but has no kind for it any more.
+        rig.trust(vec![page_plugin("maps", 'n', &[], keys)]);
+        let (reports, mut turn) = rig.reconcile();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].reason, ClearReason::LastSetterLost);
+        assert_eq!(reports[0].previous_value, non_null(json!(1)));
+        for value in [json!(1), json!("x")] {
+            assert_eq!(turn.apply(CLIENT, "picked", gesture(value)), no_setter());
+        }
+        // Once the lockfile can be used, the key takes a text.
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        rig.lock(Ok(None));
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!("x"))),
+            applied(true)
+        );
+    }
+}

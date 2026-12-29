@@ -7502,3 +7502,86 @@ fn an_approved_decimal_setting_survives_trust_json() {
     assert!(ratio_approved(&reopened, &space, &read));
     assert!(!ratio_approved(&reopened, &space, &neighbour));
 }
+
+#[test]
+fn a_page_that_cant_be_used_yet_sets_no_key() {
+    use combine_protocol::{SelectionReason, SelectionRefusalCode, SelectionSetOutcome};
+
+    let mut world = World::start();
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"maps","release":"1.0.0","kinds":["list","detail"],"panels":{
+                "map":{"title":"Map","page":"pages/map","loader":"l.js","selects":["picked"]},
+                "list":{"title":"List","kind":"maps@1/list","loader":"l.js"},
+                "lens":{"title":"Lens","kind":"maps@1/detail","reads":["maps@1/list"],"loader":"l.js"}}}"#,
+            ),
+            ("l.js", plugin_support::LOADER),
+            ("pages/map/index.html", "<h1>map</h1>"),
+            (
+                "kinds/list.json",
+                r#"{"version":1,"title":"List","record":"combine/log@1","selection":{"sets":"picked",
+                "value":"/text","schema":{"type":"string"}},"view":{}}"#,
+            ),
+            (
+                "kinds/detail.json",
+                r#"{"version":1,"title":"Detail","record":"combine/log@1","view":{}}"#,
+            ),
+        ],
+    );
+    world.panel("lens", "maps@1/lens");
+    world.panel("map", "maps@1/map");
+    world.watch_entry("lens", |p| p.state == PanelState::Untrusted);
+    world.approve_directly("lens");
+    world.panels_until(|panels| {
+        let entry = |id: &str| panels.panels.iter().find(|panel| panel.id == id);
+        let reads = entry("lens").and_then(|panel| panel.plugin.as_ref());
+        let error = entry("map").and_then(|panel| panel.error.as_ref());
+        reads.is_some_and(|plugin| plugin.selection_empty)
+            && error.is_some_and(|error| error.code == "plugin_unavailable")
+    });
+    for (request, reason) in [
+        (1_900, SelectionReason::Restore),
+        (1_901, SelectionReason::Gesture),
+    ] {
+        let outcome = set_selection(
+            &world.space,
+            &mut world.client,
+            request,
+            "picked",
+            json!("x"),
+            reason,
+            None,
+        );
+        assert!(
+            matches!(
+                outcome,
+                SelectionSetOutcome::Refused {
+                    code: SelectionRefusalCode::UnknownKey,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(world.engine.runs(), 0);
+    // The kind's own list sets it.
+    world.panel("list", "maps@1/list");
+    world.entry_until("list", |p| p.state == PanelState::Untrusted);
+    let outcome = set_selection(
+        &world.space,
+        &mut world.client,
+        1_902,
+        "picked",
+        json!("x"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(
+        matches!(outcome, SelectionSetOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    assert!(world.engine.wait_for_runs(1));
+}

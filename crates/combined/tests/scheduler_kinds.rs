@@ -1158,3 +1158,301 @@ fn kind_listing_waits_for_the_first_trust_snapshot() {
     assert_eq!(sched.kind_listing(&space).unwrap().len(), 8);
     assert!(sched.space_kind(&space, &list).unwrap().is_ok());
 }
+
+const MAPS: &str = r#"{"version":1,"name":"maps","release":"1.0.0","panels":{"map":{
+"title":"Map","page":"pages/map","loader":"l.js","refresh":{"interval_secs":60},
+"selects":["file","layer"],"follows":["file","layer"],"loads_for":["file"]}}}"#;
+
+const FIRST: ConnectionId = ConnectionId(1);
+const SECOND: ConnectionId = ConnectionId(2);
+
+/// The page of a plugin, whose loader runs for `file`.
+struct PageRig(Rig);
+
+impl PageRig {
+    fn new() -> PageRig {
+        combined::core::allow_page_types();
+        let mut rig = Rig::new(&base_list());
+        rig.trust.install(
+            Scope::Host,
+            &[
+                ("plugin.json", MAPS),
+                ("l.js", LOADER),
+                ("pages/map/index.html", "<h1>map</h1>"),
+            ],
+        );
+        rig.sync();
+        rig.panels(&[("map", "maps@1/map")]);
+        assert!(rig.runs.is_empty(), "nothing runs before the approval");
+        rig.approve_all();
+        PageRig(rig)
+    }
+
+    fn select(&mut self, connection: ConnectionId, key: &str, value: serde_json::Value) {
+        let rig = &mut self.0;
+        let mut turn = rig
+            .selections
+            .scheduling_turn(&rig.space, &rig.panels, &mut rig.sched)
+            .unwrap();
+        let gesture = SelectionOperation::Gesture(NonNullSelectionValue::from_json(value));
+        let applied = turn.apply(connection, key, gesture).unwrap();
+        assert!(
+            matches!(
+                applied,
+                combined::core::SelectionOutcome::Applied {
+                    value_changed: true,
+                    ..
+                }
+            ),
+            "{applied:?}"
+        );
+        let batch = turn.seal();
+        rig.sched
+            .apply_selection_turn(
+                batch,
+                Millis(NOW),
+                Scheduler::publication_context(&mut rig.bus, WALL, &mut || Some(7)),
+            )
+            .unwrap();
+        rig.step();
+    }
+
+    /// The one run that is under way, and what its loader is told is selected.
+    fn run(&mut self) -> (RunOrder, serde_json::Value) {
+        assert_eq!(self.0.runs.len(), 1);
+        let order = self.0.runs.pop().unwrap();
+        let selection = order.s2.selection.as_ref().unwrap();
+        let told = serde_json::json!(selection.state);
+        (order, told)
+    }
+
+    /// Ends the run with this value, or fails it.
+    fn finish(&mut self, order: &RunOrder, value: Option<&str>) {
+        let rig = &mut self.0;
+        let output = match value {
+            Some(value) => LoaderOutput::Returned(
+                serde_json::json!({"type": "combine/page@1", "records": [value]}).to_string(),
+            ),
+            None => LoaderOutput::Returned("[]".to_owned()),
+        };
+        let completion = order.s2.validation.validate(
+            RecordTypeRegistry::shipped().unwrap(),
+            &LoaderRun {
+                output,
+                trace: Trace::default(),
+                finished_ms: WALL,
+                stream: None,
+            },
+        );
+        rig.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            Millis(NOW),
+            Scheduler::publication_context(&mut rig.bus, WALL, &mut || Some(7)),
+        );
+        rig.step();
+    }
+
+    /// What the connection's app is told: the value it has, and how it is marked.
+    fn shown(&self, connection: ConnectionId) -> Option<(String, LastGoodMark)> {
+        let rig = &self.0;
+        let told = rig
+            .sched
+            .client_announcements(&rig.space, connection, Millis(NOW));
+        assert!(!told["map"].selection_empty, "a page is never told so");
+        let result = told["map"].result.as_ref()?;
+        let good = rig
+            .sched
+            .current_client_result(&rig.space, "map", connection, result.result_id)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&good.text).unwrap();
+        let value = value["records"][0].as_str().unwrap().to_owned();
+        let mark = match (result.failed, result.stale) {
+            (true, _) => LastGoodMark::Failed,
+            (false, true) => LastGoodMark::Stale,
+            (false, false) => LastGoodMark::Current,
+        };
+        Some((value, mark))
+    }
+
+    fn tick(&mut self, at: u64) {
+        self.0.sched.tick(Millis(at));
+        self.0.step();
+    }
+}
+
+fn shown(value: &str, mark: LastGoodMark) -> Option<(String, LastGoodMark)> {
+    Some((value.to_owned(), mark))
+}
+
+#[test]
+fn a_page_loads_with_nothing_selected() {
+    use combined::model::Provenance;
+    use serde_json::json;
+    use LastGoodMark::{Current, Failed, Stale};
+
+    let mut page = PageRig::new();
+    // Never set. The first run fails, and Retry runs it again.
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}));
+    page.finish(&order, None);
+    assert_eq!(page.shown(FIRST), None);
+    let space = page.0.space.clone();
+    let retried = page
+        .0
+        .sched
+        .retry_failed(&space, "map", FIRST, order.generation, Millis(NOW));
+    assert!(retried.unwrap().is_some());
+    page.0.step();
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}));
+    page.finish(&order, Some("overview"));
+    assert_eq!(page.shown(FIRST), shown("overview", Current));
+
+    // A key the page only follows runs nothing.
+    page.select(FIRST, "layer", json!("core"));
+    assert!(page.0.runs.is_empty());
+    assert_eq!(page.shown(FIRST), shown("overview", Current));
+
+    // Set: the old value is out of date until the run ends.
+    page.select(FIRST, "file", json!("a.rs"));
+    assert_eq!(page.shown(FIRST), shown("overview", Stale));
+    let (order, told) = page.run();
+    assert_eq!(told, json!({"file": "a.rs"}));
+    page.finish(&order, Some("a"));
+    assert_eq!(page.shown(FIRST), shown("a", Current));
+
+    // Cleared: what it had for nothing selected comes back, out of date until the run ends.
+    page.select(FIRST, "file", json!(null));
+    assert_eq!(page.shown(FIRST), shown("overview", Stale));
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}));
+    page.finish(&order, Some("overview 2"));
+    assert_eq!(page.shown(FIRST), shown("overview 2", Current));
+
+    // Refresh, as the tile sends it.
+    let told = page
+        .0
+        .sched
+        .client_announcements(&space, FIRST, Millis(NOW));
+    let result = told["map"].result.clone().unwrap();
+    let revision = page.0.sched.statuses(&space, Millis(NOW))[0].revision;
+    let generation = result.target_generation.unwrap();
+    let offer = Some((revision, generation, result.result_id));
+    let refresh = |page: &mut PageRig, provenance, at| {
+        let draw = (result.result_id, Some(generation), provenance);
+        let refreshed =
+            page.0
+                .sched
+                .refresh_from_view(&space, "map", FIRST, draw, offer, Millis(at));
+        page.0.step();
+        refreshed.unwrap()
+    };
+    assert_eq!(refresh(&mut page, Provenance::Automatic, NOW), None);
+    assert!(refresh(&mut page, Provenance::Gesture, NOW).is_some());
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}));
+    page.finish(&order, None);
+    assert_eq!(page.shown(FIRST), shown("overview 2", Failed));
+
+    // The interval.
+    page.tick(NOW + 59_999);
+    assert!(page.0.runs.is_empty());
+    page.tick(NOW + 60_000);
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}));
+    page.finish(&order, Some("overview 3"));
+    assert_eq!(page.shown(FIRST), shown("overview 3", Current));
+}
+
+#[test]
+fn a_cleared_page_keeps_its_old_value_until_the_run_ends() {
+    use serde_json::json;
+    use LastGoodMark::{Current, Stale};
+
+    let mut page = PageRig::new();
+    // The run for nothing selected is overtaken, so there is no result of it to go back to.
+    let (first, _) = page.run();
+    page.select(FIRST, "file", json!("a.rs"));
+    let (order, _) = page.run();
+    page.finish(&first, Some("overview"));
+    assert_eq!(page.shown(FIRST), None);
+    page.finish(&order, Some("a"));
+    page.select(FIRST, "file", json!(null));
+    assert_eq!(page.shown(FIRST), shown("a", Stale));
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}));
+    page.finish(&order, Some("overview"));
+    assert_eq!(page.shown(FIRST), shown("overview", Current));
+}
+
+#[test]
+fn each_window_has_its_pages_result() {
+    use serde_json::json;
+    use LastGoodMark::Current;
+
+    let mut page = PageRig::new();
+    let (order, _) = page.run();
+    page.finish(&order, Some("overview"));
+    page.0.sched.connect_selection(SECOND);
+    page.0.sched.invalidate_selection(&page.0.space.clone());
+    page.0.step();
+    let (order, told) = page.run();
+    assert_eq!(told, json!({}), "the second window has nothing selected");
+    page.finish(&order, Some("overview 2"));
+    page.select(FIRST, "file", json!("a.rs"));
+    let (order, _) = page.run();
+    page.finish(&order, Some("a"));
+    page.select(SECOND, "file", json!("b.rs"));
+    let (order, _) = page.run();
+    page.finish(&order, Some("b"));
+    assert_eq!(page.shown(FIRST), shown("a", Current));
+    assert_eq!(page.shown(SECOND), shown("b", Current));
+    page.select(SECOND, "file", json!(null));
+    let (order, _) = page.run();
+    page.finish(&order, Some("overview 3"));
+    assert_eq!(page.shown(FIRST), shown("a", Current));
+    assert_eq!(page.shown(SECOND), shown("overview 3", Current));
+}
+
+#[test]
+fn an_agent_names_nothing_selected_only_for_a_page() {
+    use combined::core::{ExplicitStatus, SelectionReadRefusal, SelectionRefreshRefusal};
+
+    let mut page = PageRig::new();
+    let (order, _) = page.run();
+    page.finish(&order, Some("overview"));
+    let space = page.0.space.clone();
+    let sched = &mut page.0.sched;
+    sched
+        .refresh_explicit(&space, "map", BTreeMap::new(), None, Millis(NOW))
+        .unwrap();
+    page.0.step();
+    let (order, told) = page.run();
+    assert_eq!(told, serde_json::json!({}));
+    page.finish(&order, Some("mine"));
+    let status = page
+        .0
+        .sched
+        .explicit_status(&space, "map", BTreeMap::new(), None);
+    let Ok(ExplicitStatus::Attempt { last, .. }) = status else {
+        panic!("no attempt: {status:?}");
+    };
+    assert_eq!(last.unwrap().outcome, RunOutcome::Ok);
+    assert_eq!(
+        page.shown(FIRST),
+        shown("overview", LastGoodMark::Current),
+        "the window keeps its own"
+    );
+
+    let mut rig = Rig::running(&base_list(), "follows", "jira@2/follows");
+    let refused = rig
+        .sched
+        .refresh_explicit(&space, "follows", BTreeMap::new(), None, Millis(NOW));
+    assert_eq!(
+        refused,
+        Err(SelectionRefreshRefusal::Input(
+            SelectionReadRefusal::InvalidInput
+        ))
+    );
+}

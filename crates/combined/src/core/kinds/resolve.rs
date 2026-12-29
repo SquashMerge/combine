@@ -7,10 +7,10 @@ use super::installed::KindIndex;
 use super::{Kind, BUILT_IN_KIND_MAJOR};
 use crate::core::plugins::{
     chosen_install, installed_releases, installs_named, is_built_in_reference, mismatched_pin,
-    scope_word, usable_install, LockInput, Resolved,
+    page_types_allowed, scope_word, usable_install, LockInput, Resolved,
 };
 use crate::core::trust::{ManifestRead, PanelKinds, Problem, ProblemCode};
-use crate::model::{ApprovedPlugin, KindRef, PluginInstall, PluginRef, RefreshPolicy};
+use crate::model::{ApprovedPlugin, KindRef, PageType, PluginInstall, PluginRef, RefreshPolicy};
 use crate::ports::LoadedPlugin;
 
 /// The kinds the panel type of `resolved` fills and follows, in `space`: the kind it fills first,
@@ -263,6 +263,16 @@ pub(crate) struct SelectionKinds {
     default_pending: bool,
     detail_sources: Vec<SelectionBinding>,
     detail_role: Option<bool>,
+    page: Option<PageKeys>,
+}
+
+/// The keys of a page type, which fills no kind.
+#[derive(Debug)]
+struct PageKeys {
+    reference: PluginRef,
+    loads_for: Vec<String>,
+    /// Each key it sets, with the plugin's own kind that sets it, if there is one.
+    selects: Vec<(String, Option<Arc<Kind>>)>,
 }
 
 #[derive(Debug)]
@@ -342,6 +352,59 @@ impl SelectionKinds {
             None
         }
     }
+
+    /// The keys a page type's loader runs again for.
+    pub(crate) fn page_loads(&self) -> impl Iterator<Item = &str> {
+        let page = self.page.iter();
+        page.flat_map(|page| page.loads_for.iter().map(String::as_str))
+    }
+
+    /// The keys a page type sets, each with the plugin's own kind that sets it.
+    pub(crate) fn page_selects(&self) -> impl Iterator<Item = (&str, Option<&Arc<Kind>>)> {
+        let page = self.page.iter();
+        page.flat_map(|page| page.selects.iter())
+            .map(|(key, kind)| (key.as_str(), kind.as_ref()))
+    }
+}
+
+/// The keys of the page type `reference` names. Without usable lock evidence they are those held
+/// before that the type still has, each with the schema it had. A key whose own kind the plugin no
+/// longer declares goes, and gets no other schema before the lockfile can be used.
+fn page_keys(
+    held: Option<PageKeys>,
+    reference: &PluginRef,
+    page: &PageType,
+    plugin: &ApprovedPlugin,
+    lock: Option<&LockInput<'_>>,
+    index: &KindIndex,
+) -> Option<PageKeys> {
+    if lock.is_none() {
+        let mut held = held.filter(|held| held.reference == *reference)?;
+        held.loads_for.retain(|key| page.loads_for.contains(key));
+        let declared = |kind: &Arc<Kind>| {
+            let kinds = &plugin.manifest.kinds;
+            kinds.iter().any(|name| name == kind.id().kind())
+        };
+        held.selects
+            .retain(|(key, own)| page.selects.contains(key) && own.as_ref().is_none_or(declared));
+        return Some(held);
+    }
+    // An install refuses a plugin whose own kinds set one key with different schemas.
+    let own_kind = |key: &String| {
+        index
+            .plugin_kinds(&plugin.hash)
+            .find(|kind| kind.selection().and_then(|s| s.sets()) == Some(key))
+            .cloned()
+    };
+    Some(PageKeys {
+        reference: reference.clone(),
+        loads_for: page.loads_for.clone(),
+        selects: page
+            .selects
+            .iter()
+            .map(|key| (key.clone(), own_kind(key)))
+            .collect(),
+    })
 }
 
 /// Merge one member's binding facts. Unlike K2's runnable resolver, unavailable input
@@ -382,12 +445,20 @@ pub(crate) fn resolve_selection_kinds(
         return;
     };
     let Some(fill) = &panel.kind else {
+        let before = held.page.take();
         *held = SelectionKinds {
             detail_role: Some(false),
+            page: panel
+                .page
+                .as_ref()
+                // A page that can't be used yet has no part in the selection.
+                .filter(|_| page_types_allowed())
+                .and_then(|page| page_keys(before, reference, page, plugin, lock, index)),
             ..SelectionKinds::default()
         };
         return;
     };
+    held.page = None;
     let bind = |reference: &KindRef, previous: Option<SelectionBinding>| {
         let previous = previous.and_then(|binding| binding.kind);
         let (kind, unavailable) = if reference.plugin == "combine" {
