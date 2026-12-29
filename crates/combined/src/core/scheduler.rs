@@ -4454,7 +4454,12 @@ impl Scheduler {
             Err(stopped) => {
                 let (facts, problem) = *stopped;
                 match problem.code {
-                    ProblemCode::PluginUnavailable => Ok(facts.hash.unwrap_or_default()),
+                    // Its files can't be used now, and may be again.
+                    ProblemCode::PluginUnavailable
+                        if facts.availability == Some(Availability::Unavailable) =>
+                    {
+                        Ok(facts.hash.unwrap_or_default())
+                    }
                     _ => Err(refuse("plugin", problem.message)),
                 }
             }

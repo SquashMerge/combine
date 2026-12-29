@@ -332,7 +332,8 @@ fn unknown_member(
 fn record(value: &StrictValue) -> Result<KindRecord, KindRefusal> {
     match value {
         StrictValue::String(name) => match RecordType::from_name(name) {
-            None => Err(KindRefusal::UnknownRecordType),
+            // A page's value isn't a record, so no View could show it.
+            None | Some(RecordType::Page) => Err(KindRefusal::UnknownRecordType),
             Some(record_type @ (RecordType::Row | RecordType::Series)) => {
                 Err(KindRefusal::DescriptorDependent(record_type))
             }

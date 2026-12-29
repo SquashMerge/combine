@@ -133,6 +133,7 @@ impl Scheduler {
             commands: Vec::new(),
             tools: Vec::new(),
             kinds: Vec::new(),
+            pages: false,
         };
         let (mut commands, mut tools, mut kinds) =
             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -174,6 +175,7 @@ impl Scheduler {
                 }
                 *room -= bytes;
                 offer.panels.push(shown);
+                offer.pages |= eval.manifest.as_ref().is_some_and(|m| m.page);
                 commands.extend(updated.adds.commands);
                 tools.extend(updated.adds.tools);
                 kinds.extend(updated.adds.kind);

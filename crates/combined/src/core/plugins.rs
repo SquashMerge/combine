@@ -14,7 +14,8 @@ use super::event_triggers::check_on_event;
 use super::kinds::{Kind, KindRecord};
 use super::params::ParamLevel;
 use super::records::{
-    ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry, RunDescriptor, Schema, SchemaRoot,
+    ColumnSpec, Descriptor, DescriptorSpec, RecordType, RecordTypeRegistry, RunDescriptor, Schema,
+    SchemaRoot,
 };
 use super::threads::is_worktree_path;
 use super::trust::{Problem, ProblemCode};
@@ -34,13 +35,15 @@ fn refuse(detail: String) -> ManifestError {
 
 /// Phase 2 of the manifest checks, for each panel type in byte order: what it `produces` against
 /// the record types this daemon ships, then `min_minor`, then its descriptor. A panel type that
-/// fills a kind has none of these checks: its kind decides them.
+/// fills a kind or draws its own page has none of these checks: its kind decides them, or its
+/// result is always `combine/page@1`, which no type names itself.
 pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
     let registry = RecordTypeRegistry::shipped()
         .map_err(|error| refuse(format!("the record types failed to load: {error}")))?;
     for (t, panel) in &manifest.panels {
         if let Some(produces) = &panel.produces {
-            if registry.lookup(produces).is_none() {
+            let known = registry.lookup(produces);
+            if known.is_none_or(|known| known == RecordType::Page) {
                 return Err(refuse(format!(
                     "panels.{t}.produces must be one of {PRODUCES}"
                 )));
@@ -70,10 +73,13 @@ pub fn panel_descriptor(
     panel: &PanelType,
 ) -> Result<Descriptor, ManifestError> {
     let shape = |what: &str| refuse(format!("panels.{panel_type}: {what}"));
-    let Some(produces) = &panel.produces else {
-        return Err(refuse(format!(
-            "panels.{panel_type} fills a kind, which decides its record type: use kind_descriptor"
-        )));
+    let produces = match (&panel.produces, &panel.page) {
+        (Some(produces), _) => produces.as_str(),
+        (None, Some(_)) => RecordType::Page.name(),
+        (None, None) => {
+            let kind = "which decides its record type: use kind_descriptor";
+            return Err(refuse(format!("panels.{panel_type} fills a kind, {kind}")));
+        }
     };
     let paging = match &panel.paging {
         None => None,
@@ -514,6 +520,19 @@ pub fn resolve<'a>(
             ),
         )));
     };
+    // This Combine can install and approve such a type, but not draw it yet.
+    if panel_type.page.is_some() && !page_types_allowed() {
+        return Err(Box::new((
+            facts_of(reference, Availability::Installed, Some(install)),
+            Problem::new(
+                ProblemCode::PluginUnavailable,
+                format!(
+                    "{} of {name} {} ({word}) draws its own page, which isn't ready in this Combine",
+                    reference.panel_type, install.release
+                ),
+            ),
+        )));
+    }
     Ok(Resolved {
         install,
         plugin: Arc::clone(plugin),
@@ -521,6 +540,26 @@ pub fn resolve<'a>(
         panel_type_name: reference.panel_type.clone(),
         facts: facts_of(reference, Availability::Installed, Some(install)),
     })
+}
+
+#[cfg(feature = "test-support")]
+static PAGE_TYPES_ALLOWED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lets this test process resolve page types, which [`resolve`] refuses until they are ready.
+#[cfg(feature = "test-support")]
+pub fn allow_page_types() {
+    PAGE_TYPES_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-support")]
+fn page_types_allowed() -> bool {
+    PAGE_TYPES_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn page_types_allowed() -> bool {
+    false
 }
 
 /// What this host has of a plugin, as `<release> <scope word>` for the host's install and then

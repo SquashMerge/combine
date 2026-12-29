@@ -1,5 +1,6 @@
 import { type MouseEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { PluginManagementPort } from '../ipc/port';
+import { PAGE_LINE } from '../model/approval';
 import type { HostsSnapshot } from '../model/hosts';
 import type { HostId } from '../model/ids';
 import {
@@ -1224,7 +1225,7 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean, ch
         <Unchecked names={review.unchecked} />
         {review.notes.map((note, index) => (
           <p key={index} className="plugins__note">
-            {note.type === 'new_major' ? (
+            {note.type === 'draws_panels' ? PAGE_LINE : note.type === 'new_major' ? (
               <>This is {note.to > note.from ? 'a new' : 'an older'} major version. Panels made with{' '}
                 <Host value={`${review.target.name}@${note.from}`} /> will show "Plugin missing" until you add them again.</>
             ) : note.type === 'pins_may_break' ? (
@@ -1242,12 +1243,14 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean, ch
 }
 
 /** What approving the panels covers that their earlier approvals didn't. */
-function NewlyAllowed({ updated: { commands, tools, kinds } }: { updated: UpdatedPanels }) {
+function NewlyAllowed({ updated: { commands, tools, kinds, pages } }: { updated: UpdatedPanels }) {
+  const page = pages && <p>{PAGE_LINE}</p>;
   if (commands.length + tools.length + kinds.length === 0) {
-    return <p>The update lets them use no new command or tool.</p>;
+    return <>{page}<p>The update lets them use no new command or tool.</p></>;
   }
   return (
     <>
+      {page}
       <p>New with the update, and covered when you approve the panels:</p>
       <ul aria-label="New with the update">
         {commands.length > 0 && <li>CLI sources they can run: <Names values={commands} /></li>}

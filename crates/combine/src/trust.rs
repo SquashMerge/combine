@@ -157,6 +157,7 @@ fn block(panel: &Panel, shown: &Shown) -> Vec<String> {
         manifest.reference()
     )];
     lines.push(format!("  plugin: {}", manifest.plugin_line()));
+    lines.extend(execution_manifest::page_line(manifest));
     lines.push(execution_manifest::capabilities_line(manifest));
     lines.push(execution_manifest::paging_line(manifest));
     lines.extend(execution_manifest::kind_lines(manifest));

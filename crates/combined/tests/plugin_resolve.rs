@@ -37,6 +37,7 @@ fn loaded(scope: Scope, name: &str, release: &str, hash: char) -> LoadedPlugin {
             manifest,
             hash,
             loaders: BTreeMap::from([("l.js".to_owned(), Arc::from("export default 1;"))]),
+            page_files: BTreeMap::new(),
             kinds: BTreeMap::new(),
         })),
     }
@@ -534,4 +535,109 @@ mod event_namespace {
         assert!(refused.declarations.is_empty());
         assert_eq!(refused.digest, None);
     }
+}
+
+fn page_manifest(release: &str) -> Value {
+    json!({ "version": 1, "name": "board", "release": release, "panels": {
+        "week": { "title": "Week", "page": "pages/week", "loader": "l.js" } } })
+}
+
+#[test]
+fn a_page_type_goes_without_the_checks_of_record_types() {
+    let manifest = parse_plugin_manifest(page_manifest("1.0.0").to_string().as_bytes()).unwrap();
+    assert_eq!(check_plugin(&manifest), Ok(()));
+    // A plugin says it with `page`, never by the type's name.
+    let named = json!({ "title": "Week", "produces": "combine/page@1", "loader": "l.js" });
+    let mut manifest = page_manifest("1.0.0");
+    manifest["panels"]["week"] = named;
+    let manifest = parse_plugin_manifest(manifest.to_string().as_bytes()).unwrap();
+    let refused = check_plugin(&manifest).unwrap_err().detail;
+    assert!(
+        refused.starts_with("panels.week.produces must be one of "),
+        "{refused}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_page_type_is_not_ready() {
+    use combine_protocol::PanelState;
+    use combined::core::{
+        DependentCacheLimits, PluginPanelEntry, Scheduler, SchedulerEffect, SchedulerSettings,
+    };
+    use combined::model::{Millis, PluginPanelFile, SpaceFile, SpaceId};
+    use combined::ports::HostTrust;
+    use combined::testing::FixedHostTrust;
+
+    const NOT_READY: &str =
+        "week of board 1.0.0 (for this host) draws its own page, which isn't ready in this Combine";
+    let trust = FixedHostTrust::new();
+    let hash = trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", &page_manifest("1.0.0").to_string()),
+            ("l.js", "export default () => 1;"),
+            ("pages/week/index.html", "<p>week</p>"),
+        ],
+    );
+    let plugins = trust.current().plugins;
+    let (facts, problem) = *resolve(
+        &reference("board@1/week"),
+        SPACE,
+        &plugins,
+        &LockInput::Missing,
+    )
+    .unwrap_err();
+    assert_eq!(problem.code, ProblemCode::PluginUnavailable);
+    assert_eq!(problem.message, NOT_READY);
+    // It is installed, so nothing says the plugin is missing.
+    assert_eq!(facts.availability, Some(Availability::Installed));
+    assert_eq!(facts.hash.as_deref(), Some(hash.as_str()));
+
+    let mut scheduler = Scheduler::new_selection_aware(
+        SchedulerSettings::production(),
+        DependentCacheLimits::default(),
+    );
+    let space = SpaceId(SPACE.into());
+    scheduler.add_space(&space);
+    scheduler.trust_changed(trust.current(), Millis(0), 0);
+    for file in [SpaceFile::Lock, SpaceFile::Settings] {
+        scheduler.apply_space_file(&space, file, Ok(None), Millis(0), 0);
+    }
+    let file = PluginPanelFile {
+        reference: reference("board@1/week"),
+        params: BTreeMap::new(),
+    };
+    // An agent makes one, and the user places one.
+    for refused in [
+        scheduler.check_create(&space, &file),
+        scheduler.check_place(&space, &file),
+    ] {
+        let refused = refused.unwrap_err();
+        assert_eq!(
+            (refused.field, refused.message.as_str()),
+            ("plugin", NOT_READY)
+        );
+    }
+    // One found in a repository.
+    scheduler.set_panels(
+        &space,
+        vec![PluginPanelEntry {
+            id: "week".to_owned(),
+            revision: 1,
+            file,
+            created_by: None,
+        }],
+        Millis(0),
+        0,
+    );
+    let status = scheduler.statuses(&space, Millis(0)).remove(0);
+    assert_eq!(status.state, PanelState::Failed);
+    assert_eq!(status.problem.unwrap().message, NOT_READY);
+    assert!(status.trust.is_none() && status.run.is_none());
+    let effects = scheduler.drain_effects();
+    let runs = effects
+        .iter()
+        .any(|effect| matches!(effect, SchedulerEffect::Run(_)));
+    assert!(!runs, "nothing runs");
 }

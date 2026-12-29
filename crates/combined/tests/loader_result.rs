@@ -3035,3 +3035,98 @@ fn a_registry_kind_pages_by_its_own_key() {
         RunReport::Valid(_)
     ));
 }
+
+/// What the run of a page's loader that returned `text` comes to.
+fn page_run(text: impl Into<String>) -> RunReport {
+    let run = run_of(LoaderOutput::Returned(text.into()));
+    finish_run(registry(), &plain("combine/page@1"), &run)
+}
+
+fn page_result(records: &Value) -> String {
+    json!({"type": "combine/page@1", "records": records}).to_string()
+}
+
+/// What `ctx.check` says of a page's result.
+fn page_problem(text: &str) -> Option<String> {
+    let schema = registry().schema(RecordType::Page);
+    result_problem(schema, "combine/page@1", text)
+}
+
+#[test]
+fn a_page_value_is_any_json() {
+    let large = "x".repeat(600_000);
+    for value in [
+        Value::Null,
+        json!(false),
+        json!(1.5),
+        json!("text"),
+        json!([]),
+        json!([1, [2], {"a": null}]),
+        json!({"ref": 1, "ext": {"other": true}, "url": "not a url"}),
+        // Neither a record's cap nor a string's.
+        json!({ "text": large }),
+        nested(30, json!(1)),
+    ] {
+        let text = page_result(&json!([value]));
+        match page_run(text.clone()) {
+            RunReport::Valid(valid) => {
+                assert_eq!(valid.records, [value]);
+                assert_eq!(valid.outcome(), ResultOutcome::Complete);
+            }
+            RunReport::Failed(failed) => panic!("{failed:?}"),
+        }
+        assert_eq!(page_problem(&text), None);
+    }
+    // The depth of a result still holds.
+    let deep = failure(page_run(page_result(&json!([nested(31, json!(1))]))));
+    assert_eq!(deep.code, RunErrorCode::InvalidOutput);
+}
+
+#[test]
+fn a_page_result_is_one_value() {
+    for (records, count) in [(json!([1, 2]), 2), (json!([]), 0)] {
+        let text = page_result(&records);
+        let failed = failure(page_run(text.clone()));
+        assert_eq!(failed.code, RunErrorCode::InvalidOutput);
+        assert_eq!(failed.pointer.as_deref(), Some("/records"));
+        let says = format!("holds {count} records; a page's result holds exactly one, of any JSON");
+        assert!(failed.summary.ends_with(&says), "{}", failed.summary);
+        assert!(page_problem(&text).expect("a problem").contains(&says));
+    }
+
+    // One value in an array and an array as the value look alike.
+    for bare in ["[]", "[1]", r#"[{"a":1}]"#] {
+        let failed = failure(page_run(bare));
+        assert_eq!(failed.code, RunErrorCode::InvalidOutput);
+        let says = "an array alone isn't a page's result, since it could be the value itself: return ok(\"combine/page@1\", value)";
+        assert_eq!(failed.summary, says);
+        assert!(page_problem(bare).expect("a problem").contains(says));
+    }
+
+    let empty = page_result(&json!([""])).len();
+    let filled = |bytes: usize| page_result(&json!(["x".repeat(bytes - empty)]));
+    assert_eq!(filled(RESULT_MAX_BYTES).len(), RESULT_MAX_BYTES);
+    assert!(matches!(
+        page_run(filled(RESULT_MAX_BYTES)),
+        RunReport::Valid(_)
+    ));
+    let failed = failure(page_run(filled(RESULT_MAX_BYTES + 1)));
+    assert_eq!(failed.code, RunErrorCode::InvalidOutput);
+
+    // With no value, what the loader says went wrong is the answer.
+    let errors = json!({"type": "combine/page@1", "records": [],
+        "errors": [{"source": "gh", "code": "source_failed", "message": "down"}]});
+    let RunReport::Valid(valid) = page_run(errors.to_string()) else {
+        panic!("the errors are the loader's own");
+    };
+    assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+}
+
+#[test]
+fn nothing_but_a_run_gives_a_pages_value() {
+    let refused = refusal(records(&plain("combine/page@1"), vec![json!(1)]));
+    assert_eq!(
+        refused.summary,
+        "combine/page@1 is only for a plugin panel type that draws its own page"
+    );
+}

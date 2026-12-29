@@ -42,6 +42,7 @@ fn manifest() -> ExecutionManifest {
         ]),
         settings: BTreeMap::from([("jira.project".to_owned(), json!("PROJ"))]),
         kind: None,
+        page: false,
         reads: Vec::new(),
     }
 }
@@ -608,6 +609,7 @@ fn evaluate(inputs: &Inputs) -> (ExecutionManifest, String) {
             manifest,
             hash: hash.clone(),
             loaders,
+            page_files: BTreeMap::new(),
             kinds: BTreeMap::new(),
         })),
     }];
@@ -781,6 +783,7 @@ fn what_an_approval_for_every_space_covers_is_all_but_the_space() {
                 });
             }),
         ),
+        ("a page of its own", Box::new(|m| m.page = true)),
         (
             "the kind",
             Box::new(|m| {
@@ -1280,5 +1283,19 @@ fn only_the_newest_candidates_are_tried() {
     assert_eq!(
         view.value_derived_approval(&changed, "other", &params),
         None
+    );
+}
+
+#[test]
+fn only_a_page_is_named_in_the_manifest() {
+    let without = manifest().canonical_json();
+    assert!(!without.contains("page\""), "{without}");
+    let page = ExecutionManifest {
+        page: true,
+        ..manifest()
+    };
+    assert_eq!(
+        page.canonical_json(),
+        without.replace(r#""kind":null,"#, r#""kind":null,"page":true,"#)
     );
 }

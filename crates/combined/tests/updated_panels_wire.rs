@@ -436,6 +436,7 @@ fn an_update_offers_the_panels_in_use_of_every_space_and_one_click_approves_them
     assert_eq!(offered.panels.iter().filter(|p| there_too(p)).count(), 1);
     assert!(offered.panels.iter().any(|panel| panel.title == "Items"));
     assert_eq!(offered.more, 0);
+    assert!(!offered.pages);
     let nothing_new = [&offered.commands, &offered.tools, &offered.kinds];
     assert!(nothing_new.iter().all(|names| names.is_empty()));
 
@@ -589,6 +590,7 @@ fn a_change_of_another_plugins_kind_asks_by_itself() {
         commands: Vec::new(),
         tools: Vec::new(),
         kinds: Vec::new(),
+        pages: false,
     };
     let space = rig.world.space.clone();
     let waiting = rig.world.wait_manifest("p").manifest_hash;
@@ -617,6 +619,7 @@ fn unoffered(rig: &mut Rig, approved: &str) -> UpdatedPanels {
         commands: Vec::new(),
         tools: Vec::new(),
         kinds: Vec::new(),
+        pages: false,
     }
 }
 
@@ -970,4 +973,54 @@ fn a_restart_after_the_update_asks_one_by_one() {
     let left = rig.approve_all(&offered);
     assert_eq!(left[0].reason, NotApprovedReason::Changed);
     assert_eq!(rig.state("p"), PanelState::Untrusted);
+}
+
+/// `acme` with the panel type `items` drawing the page `text`, changed by `edit`.
+fn paged(release: &str, text: &str, edit: impl FnOnce(&mut Value)) -> Vec<(String, String)> {
+    let mut files = acme(release, |manifest| {
+        manifest["panels"]["items"] = json!({
+            "title": "Items", "page": "pages/items", "loader": "l.js",
+            "follows": ["day", "week"], "loads_for": ["day"] });
+        edit(&mut manifest["panels"]["items"]);
+    });
+    files.push(("pages/items/index.html".into(), text.into()));
+    files
+}
+
+#[test]
+fn a_type_that_becomes_a_page_asks_alone() {
+    combined::core::allow_page_types();
+    let mut rig = rig();
+    rig.in_use("items", "acme@1/items", json!({}));
+    rig.in_use("log", "acme@1/log", json!({}));
+
+    // The type becomes a page: only the other panel is among those approved together.
+    let offered = rig.update(paged("1.1.0", "one", |_| {}));
+    assert_eq!(names(&offered), ["log"]);
+    assert!(!offered.unwrap().pages);
+    assert_eq!(names(&rig.listed()), ["log"]);
+    assert_eq!(rig.state("items"), PanelState::Untrusted);
+    rig.approve("items");
+
+    // Other code of a page the user approved already, and other keys it is only told of.
+    let changed = paged("1.2.0", "two", |page| page["selects"] = json!(["day"]));
+    let offered = rig.update(changed);
+    let mut found = names(&offered);
+    found.sort_unstable();
+    assert_eq!(found, ["items", "log"]);
+    let offered = offered.unwrap();
+    assert!(offered.pages, "the app says what a page may do");
+    assert_eq!(rig.approve_all(&offered), []);
+    assert_ne!(rig.state("items"), PanelState::Untrusted);
+
+    // Its loader runs again for another key.
+    let more = paged("1.3.0", "two", |page| {
+        page["loads_for"] = json!(["day", "week"])
+    });
+    assert_eq!(names(&rig.review(more).1), ["log"]);
+
+    // A page that becomes a kind's panel again.
+    let offered = rig.review(plain("1.4.0")).1;
+    assert_eq!(names(&offered), ["log"]);
+    assert!(!offered.unwrap().pages);
 }

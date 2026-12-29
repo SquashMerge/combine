@@ -24,10 +24,11 @@ use crate::kinds::{
     canonical_json, check_kinds, Kind, KindRecord, KindSelection, Paging, PagingMode,
 };
 use crate::plugin_manifest::{
-    check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, sha256_hex,
-    valid_plugin_segment, PanelType, ParamFormat, ParamKind, ParamProperty, ParamSchema,
-    PluginEvent, PluginManifest, RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX,
-    PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_PATH_MAX_BYTES,
+    check_file_budgets, check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash,
+    sha256_hex, valid_plugin_segment, ManifestError, PanelType, ParamFormat, ParamKind,
+    ParamProperty, ParamSchema, PluginEvent, PluginManifest, RefreshPolicy, PAGE_FILE_MAX_BYTES,
+    PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_PATH_MAX_BYTES,
+    PLUGIN_READ_MAX_BYTES,
 };
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
@@ -153,7 +154,9 @@ impl Walker {
     }
 
     /// Reads the file once. The open neither follows a symlink nor waits on a FIFO put there
-    /// after the walk, and the opened file must be the regular file the walk saw.
+    /// after the walk, and the opened file must be the regular file the walk saw. Any file may be
+    /// as large as a page's: [`check_file_budgets`] applies the other limits once plugin.json is
+    /// parsed.
     fn read_file(&mut self, path: &Path, relative: &str, seen: &fs::Metadata) -> Step<()> {
         self.read_file_with(path, relative, seen, |e| {
             Stop::Failed(format!("cannot read {}: {e}", path.display()))
@@ -182,23 +185,23 @@ impl Walker {
         }
         let too_big = |size: usize| {
             Stop::Refused(format!(
-                "{relative} is {size} bytes; a plugin file is at most {PLUGIN_FILE_MAX_BYTES}"
+                "{relative} is {size} bytes; a plugin file is at most {PLUGIN_FILE_MAX_BYTES}, and a page's {PAGE_FILE_MAX_BYTES}"
             ))
         };
-        if opened.len() > PLUGIN_FILE_MAX_BYTES as u64 {
+        if opened.len() > PAGE_FILE_MAX_BYTES as u64 {
             return Err(too_big(usize::try_from(opened.len()).unwrap_or(usize::MAX)));
         }
         let mut bytes = Vec::new();
-        file.take(PLUGIN_FILE_MAX_BYTES as u64 + 1)
+        file.take(PAGE_FILE_MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
-        if bytes.len() > PLUGIN_FILE_MAX_BYTES {
+        if bytes.len() > PAGE_FILE_MAX_BYTES {
             return Err(too_big(bytes.len()));
         }
         self.total += bytes.len();
-        if self.total > PLUGIN_BYTES_MAX {
+        if self.total > PLUGIN_READ_MAX_BYTES {
             return refused(format!(
-                "the plugin's files are {} bytes; the limit is {PLUGIN_BYTES_MAX}",
+                "the plugin's files are {} bytes; the limit is {PLUGIN_READ_MAX_BYTES}, a page's files included",
                 self.total
             ));
         }
@@ -249,19 +252,22 @@ fn check_tree(dir: &Path, tree: &Tree) -> Step<Checked> {
         .iter()
         .find(|(path, _)| *path == MANIFEST_FILE)
         .map_or(&[][..], |(_, bytes)| *bytes);
-    let checked = parse_plugin_manifest(manifest_bytes)
-        .and_then(|manifest| check_plugin(&manifest).map(|()| manifest))
+    let unusable = |e: ManifestError| {
+        Stop::Refused(format!(
+            "{} can't be used ({}): {}",
+            dir.join(MANIFEST_FILE).display(),
+            e.kind.as_str(),
+            e.detail
+        ))
+    };
+    let manifest = parse_plugin_manifest(manifest_bytes).map_err(unusable)?;
+    let sizes = refs.iter().map(|(path, bytes)| (*path, bytes.len()));
+    check_file_budgets(&manifest, sizes).map_err(|e| Stop::Refused(e.detail))?;
+    let (manifest, kinds) = check_plugin(&manifest)
+        .map(|()| manifest)
         .and_then(|manifest| check_loader_files(&manifest, &refs).map(|()| manifest))
         .and_then(|manifest| check_kinds(&manifest, &refs).map(|kinds| (manifest, kinds)))
-        .map_err(|e| {
-            Stop::Refused(format!(
-                "{} can't be used ({}): {}",
-                dir.join(MANIFEST_FILE).display(),
-                e.kind.as_str(),
-                e.detail
-            ))
-        })?;
-    let (manifest, kinds) = checked;
+        .map_err(unusable)?;
     Ok(Checked {
         manifest,
         kinds,
@@ -701,6 +707,22 @@ fn key_changed(was: &Kind, now: &Kind) -> bool {
 fn panel_subject(panel: &PanelType) -> String {
     if let Some(produces) = &panel.produces {
         return produces.clone();
+    }
+    if let Some(page) = &panel.page {
+        let mut text = format!("draws its own page from {}", page.folder);
+        for (word, keys) in [
+            ("selects", &page.selects),
+            ("follows", &page.follows),
+            ("loads for", &page.loads_for),
+        ] {
+            if !keys.is_empty() {
+                text.push_str(&format!(", {word} {}", keys.join(" and ")));
+            }
+        }
+        if let Some(without) = &page.without_pages {
+            text.push_str(&format!(", {without} where pages can't be shown"));
+        }
+        return text;
     }
     let Some(kind) = &panel.kind else {
         return String::new();

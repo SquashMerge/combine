@@ -44,10 +44,11 @@ use crate::core::{
     KIND_VIEW_BUDGET,
 };
 use crate::model::{
-    check_loader_files, parse_plugin_manifest_with_events, parse_trust_file, plugin_hash,
-    valid_plugin_path, ApprovedPlugin, ManifestApproval, ManifestErrorKind, PluginInstall,
-    PluginManifest, PopupApproval, TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval,
-    PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
+    check_file_budgets, check_loader_files, parse_plugin_manifest_with_events, parse_trust_file,
+    plugin_hash, valid_plugin_path, ApprovedPlugin, ManifestApproval, ManifestErrorKind,
+    PageFileInfo, PluginInstall, PluginManifest, PopupApproval, TrustFile, TrustFileError,
+    TrustFileErrorKind, ValueApproval, PAGE_FILE_MAX_BYTES, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX,
+    PLUGIN_READ_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError, ViewCheck,
@@ -778,6 +779,7 @@ struct VerifiedFiles {
     manifest: PluginManifest,
     loaders: BTreeMap<String, Arc<str>>,
     kinds: BTreeMap<String, Arc<[u8]>>,
+    page_files: BTreeMap<String, PageFileInfo>,
     definitions: Vec<Kind>,
 }
 
@@ -788,6 +790,7 @@ impl VerifiedFiles {
             hash: install.hash.clone(),
             loaders: self.loaders,
             kinds: self.kinds,
+            page_files: self.page_files,
         }
     }
 }
@@ -820,11 +823,12 @@ fn load_plugin(
         }
         let stamp = Stamp::of(&meta);
         let mut bytes = Vec::new();
-        file.take(PLUGIN_FILE_MAX_BYTES as u64 + 1)
+        // plugin.json, which says which files are a page's, isn't read yet.
+        file.take(PAGE_FILE_MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| Refusal::Io(error.kind()))?;
         total += bytes.len();
-        if bytes.len() > PLUGIN_FILE_MAX_BYTES || total > PLUGIN_BYTES_MAX {
+        if bytes.len() > PAGE_FILE_MAX_BYTES || total > PLUGIN_READ_MAX_BYTES {
             return Err(Refusal::Foreign);
         }
         fingerprint.push((path.clone(), stamp));
@@ -849,6 +853,8 @@ fn load_plugin(
     };
     let manifest = parse_plugin_manifest_with_events(manifest_bytes, check_event_schema)
         .map_err(manifest_error)?;
+    let sizes = refs.iter().map(|(path, bytes)| (*path, bytes.len()));
+    check_file_budgets(&manifest, sizes).map_err(|_| Refusal::Foreign)?;
     check_plugin(&manifest).map_err(manifest_error)?;
     check_loader_files(&manifest, &refs).map_err(manifest_error)?;
     let definitions = parse_plugin_kinds(&manifest, &refs).map_err(manifest_error)?;
@@ -876,10 +882,12 @@ fn load_plugin(
                 .map(|(_, bytes)| (name.clone(), Arc::<[u8]>::from(*bytes)))
         })
         .collect();
+    let page_files = PageFileInfo::of(&manifest, &refs);
     let verified = VerifiedFiles {
         manifest,
         loaders,
         kinds,
+        page_files,
         definitions,
     };
     Ok((fingerprint, verified))

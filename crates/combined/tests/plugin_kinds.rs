@@ -179,6 +179,7 @@ fn installed(
             manifest,
             hash,
             loaders: BTreeMap::from([("l.js".to_owned(), Arc::from("export default 1;"))]),
+            page_files: BTreeMap::new(),
             kinds: kinds
                 .iter()
                 .map(|(name, text)| ((*name).to_owned(), Arc::from(text.as_bytes())))

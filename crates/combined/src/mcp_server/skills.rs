@@ -53,7 +53,7 @@ static PANELS: [SkillFile; 1] = [SkillFile {
     text: include_str!("skills/panels/SKILL.md"),
 }];
 
-static LOADERS: [SkillFile; 12] = [
+static LOADERS: [SkillFile; 13] = [
     SkillFile {
         path: "SKILL.md",
         mime_type: MARKDOWN,
@@ -78,6 +78,7 @@ static LOADERS: [SkillFile; 12] = [
     ),
     schema_file("references/diff.json", RecordType::Diff.schema_text()),
     schema_file("references/object.json", RecordType::Object.schema_text()),
+    schema_file("references/page.json", RecordType::Page.schema_text()),
     schema_file(
         "references/envelope.json",
         RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT,

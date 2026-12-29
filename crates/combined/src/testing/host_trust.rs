@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::adapters::fs::host_trust::check_event_schema;
 use crate::model::{
     parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ManifestApproval, Origin,
-    PluginInstall, PopupApproval, Scope, TrustFile, ValueApproval,
+    PageFileInfo, PluginInstall, PopupApproval, Scope, TrustFile, ValueApproval,
 };
 use crate::ports::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError,
@@ -216,6 +216,7 @@ fn loaded(scope: Scope, files: &[(&str, &str)]) -> LoadedPlugin {
                 .map(|(_, text)| (name.clone(), Arc::<[u8]>::from(text.as_bytes())))
         })
         .collect();
+    let page_files = PageFileInfo::of(&manifest, &refs);
     let install = PluginInstall {
         scope,
         name: manifest.name.clone(),
@@ -228,6 +229,7 @@ fn loaded(scope: Scope, files: &[(&str, &str)]) -> LoadedPlugin {
         hash,
         loaders,
         kinds,
+        page_files,
     });
     LoadedPlugin {
         install,

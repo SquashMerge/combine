@@ -88,6 +88,7 @@ fn installed(name: &str, hash: char, kinds: &[(&str, Value)], panels: Value) -> 
             manifest,
             hash,
             loaders: BTreeMap::from([("l.js".to_owned(), Arc::from("export default 1;"))]),
+            page_files: BTreeMap::new(),
             kinds: kinds
                 .iter()
                 .map(|(kind, definition)| {

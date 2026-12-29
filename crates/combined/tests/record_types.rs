@@ -9,7 +9,7 @@ use combined::core::{
 };
 use serde_json::{json, Value};
 
-const SHIPPED: [(&str, &str); 11] = [
+const SHIPPED: [(&str, &str); 12] = [
     ("row", include_str!("../src/core/records/schemas/row.json")),
     (
         "issue",
@@ -43,6 +43,10 @@ const SHIPPED: [(&str, &str); 11] = [
     (
         "object",
         include_str!("../src/core/records/schemas/object.json"),
+    ),
+    (
+        "page",
+        include_str!("../src/core/records/schemas/page.json"),
     ),
     (
         "envelope",
@@ -89,6 +93,7 @@ fn the_registry_holds_the_types_in_order() {
         "combine/pull_request_detail@1",
         "combine/diff@1",
         "combine/object@1",
+        "combine/page@1",
     ];
     assert_eq!(RecordType::ALL.len(), names.len());
     for (at, record_type) in RecordType::ALL.into_iter().enumerate() {
@@ -124,6 +129,7 @@ fn the_registry_holds_the_types_in_order() {
             (false, false, true),
             (false, false, false),
             (false, false, false),
+            (false, false, false),
         ]
     );
     assert_eq!(
@@ -153,7 +159,9 @@ fn every_shipped_schema_loads_in_the_subset() {
     assert_eq!(SHIPPED.len(), RecordType::ALL.len() + 1);
     for (name, text) in SHIPPED {
         let loaded = Schema::load(text).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(loaded.json()["type"], "object", "{name}");
+        // A page's value is any JSON.
+        let root = (name != "page").then(|| json!("object"));
+        assert_eq!(loaded.json().get("type"), root.as_ref(), "{name}");
         assert!(!text.contains("$ref"), "{name}");
     }
     assert_eq!(SCHEMA_KEYWORDS.len(), 18);
@@ -1005,7 +1013,7 @@ fn descriptor_checks_follow_the_manifest_rules() {
     );
     assert_eq!(
         DescriptorRefusal::UnknownType.message(),
-        "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1 and combine/object@1"
+        "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1 and combine/page@1"
     );
 
     let row = |columns| DescriptorSpec {

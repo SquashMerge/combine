@@ -178,7 +178,7 @@ fn combined_connect_relays_only_frames_and_exits_0_when_the_daemon_closes() {
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
     let (mut bridge, welcome) = BridgeClient::open(&scratch, &socket);
-    assert_eq!(welcome.protocol_version, 30);
+    assert_eq!(welcome.protocol_version, 31);
     // An undecodable frame makes the daemon answer and close; stdin stays open.
     bridge.send_bytes(&frame(1, b"not json"));
     match bridge.recv() {
@@ -215,7 +215,7 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
     let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
-    for older in [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
+    for older in [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] {
         let mut bridge = BridgeClient::spawn(&scratch, &socket);
         bridge.send(&ClientMessage::Hello(combine_protocol::Hello {
             protocol_version: older,
@@ -224,7 +224,7 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
             bridge.recv(),
             DaemonMessage::Error(ErrorMessage {
                 code: ErrorCode::VersionMismatch,
-                message: format!("protocol version mismatch: client {older}, daemon 30"),
+                message: format!("protocol version mismatch: client {older}, daemon 31"),
                 request: None,
                 attachment: None,
             })

@@ -29,10 +29,12 @@ pub enum RecordType {
     PullRequestDetail,
     Diff,
     Object,
+    /// The one value of a panel type that draws its own page.
+    Page,
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 10] = [
+    pub const ALL: [RecordType; 11] = [
         RecordType::Row,
         RecordType::Issue,
         RecordType::PullRequest,
@@ -43,6 +45,7 @@ impl RecordType {
         RecordType::PullRequestDetail,
         RecordType::Diff,
         RecordType::Object,
+        RecordType::Page,
     ];
 
     /// The registry name, such as `combine/row@1`.
@@ -58,6 +61,7 @@ impl RecordType {
             RecordType::PullRequestDetail => "combine/pull_request_detail@1",
             RecordType::Diff => "combine/diff@1",
             RecordType::Object => "combine/object@1",
+            RecordType::Page => "combine/page@1",
         }
     }
 
@@ -79,6 +83,7 @@ impl RecordType {
             RecordType::PullRequestDetail => "pull_request_detail",
             RecordType::Diff => "diff",
             RecordType::Object => "object",
+            RecordType::Page => "page",
         }
     }
 
@@ -103,6 +108,7 @@ impl RecordType {
             RecordType::PullRequestDetail => include_str!("schemas/pull_request_detail.json"),
             RecordType::Diff => include_str!("schemas/diff.json"),
             RecordType::Object => include_str!("schemas/object.json"),
+            RecordType::Page => include_str!("schemas/page.json"),
         }
     }
 
@@ -195,6 +201,7 @@ fn build() -> Result<RecordTypeRegistry, SchemaError> {
             Schema::load(RecordType::PullRequestDetail.schema_text())?,
             Schema::load(RecordType::Diff.schema_text())?,
             Schema::load(RecordType::Object.schema_text())?,
+            Schema::load(RecordType::Page.schema_text())?,
         ],
         envelope: Schema::load(RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT)?,
     })

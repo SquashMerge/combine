@@ -1,5 +1,5 @@
 import { type ReactNode, useId } from 'react';
-import { type ExactValue, type ParsedManifest, jsonText } from '../model/approval';
+import { type ExactValue, PAGE_LINE, type ParsedManifest, jsonText } from '../model/approval';
 import {
   type ApprovalPart, type ApprovalSummary, type Difference, type SummaryValue, type ValueSource, approvalSummary, folderName,
   mergedSummary, nameInWords, titleNamesType,
@@ -263,6 +263,7 @@ export function Summary({ parts, names }: { parts: readonly [SheetPart, ...Sheet
           </p>
         </section>
       )}
+      {parts.some(({ manifest }) => manifest.page) && <p>{PAGE_LINE}</p>}
       <dl>
         {plugin.scope === 'project' && (
           <Row label="Plugin"><p><Data value={plugin.name} /> is installed for this project only</p></Row>
