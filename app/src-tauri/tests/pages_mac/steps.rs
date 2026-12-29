@@ -260,6 +260,7 @@ pub fn a_number_names_one_control_for_good(app: &App, dir: &Path) {
         <i style="display:contents">in cm</i> <select><option>a</option><option>b</option></select></label>
       <p id="weight">Weight <span style="display:none">secret hint</span> in kg</p><input aria-labelledby="weight">
       <span id="depth" hidden>Depth</span><input aria-labelledby="depth">
+      <button id="set" aria-labelledby="set unit">Set <span style="display:none">secret hint</span></button><span id="unit">load</span>
       <iframe srcdoc="<select aria-label='Framed'><option>a</option><option>b</option></select>"></iframe>"#;
     rig.put("p", &[], &[("index.html", page)]);
     let shown = rig.shown("p");
@@ -283,7 +284,7 @@ pub fn a_number_names_one_control_for_good(app: &App, dir: &Path) {
     let read = runs.says(1, SHOWN);
     let [one, two, size, framed] =
         ["One", "Two", "Size in cm", "Framed"].map(|name| control(&read, name).control);
-    for labelled in ["Weight in kg", "Depth"] {
+    for labelled in ["Weight in kg", "Depth", "Set load"] {
         control(&read, labelled);
     }
     runs.done(2, SHOWN, vec![press(one), choose(size), choose(framed)]);
@@ -315,7 +316,7 @@ pub fn a_number_names_one_control_for_good(app: &App, dir: &Path) {
     ask_for(&rig, 7, 8, "p", read_all(SHOWN));
     let read = copies.report(app, 7).0;
     let now = &read.view.as_ref().expect("a view").controls;
-    assert_eq!(now.len(), 4, "{now:?}");
+    assert_eq!(now.len(), 7, "{now:?}");
     let old = [one, two, size, framed];
     assert!(now.iter().all(|now| !old.contains(&now.control)), "{now:?}");
     refused(8, press(two));

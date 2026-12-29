@@ -89,9 +89,9 @@ impl Session {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn send(&self, message: ClientMessage) {
-        // It fails only when the connection is gone, and then `end` comes.
-        let _ = self.hosts.send(&self.host, self.number, message);
+    /// False when nothing goes to the host any more; `end` comes once the connection is gone.
+    fn send(&self, message: ClientMessage) -> bool {
+        self.hosts.send(&self.host, self.number, message)
     }
 
     /// Waits until the host takes one more stream. False once `stop` is set or the session ended.
@@ -152,13 +152,16 @@ impl Session {
                 over: false,
                 writing: true,
             };
-            state.streams.insert(id, stream);
-            self.send(ClientMessage::OpenStream(OpenStream {
+            let opens = ClientMessage::OpenStream(OpenStream {
                 forward,
                 stream: id,
                 port,
                 v6,
-            }));
+            });
+            if !self.send(opens) {
+                return;
+            }
+            state.streams.insert(id, stream);
             id
         };
         let (up, down) = (Arc::clone(self), Arc::clone(self));
@@ -422,6 +425,21 @@ mod tests {
         }
     }
 
+    /// A connection that takes nothing more.
+    struct Gone;
+
+    impl Hosts for Gone {
+        fn is_this_mac(&self, _: &HostId) -> bool {
+            false
+        }
+        fn start(&self, _: &HostId, _: u64, _: &str, _: &AppUrl) -> Option<RequestId> {
+            None
+        }
+        fn send(&self, _: &HostId, _: u64, _: ClientMessage) -> bool {
+            false
+        }
+    }
+
     #[test]
     fn a_closed_stream_counts_until_the_tab_has_the_rest_or_takes_none() {
         let (session, _sent) = session();
@@ -447,11 +465,26 @@ mod tests {
         };
         let mut reads = open(1);
         let mut all = Vec::new();
+        reads.set_read_timeout(Some(WAIT)).unwrap();
         reads.read_to_end(&mut all).unwrap();
         assert_eq!(all.len(), 16 * 1024 * 1024);
         gone(1);
         let _stops = open(2);
         gone(2);
+    }
+
+    #[test]
+    fn a_stream_the_connection_doesnt_take_has_no_place() {
+        let hosts: Arc<dyn Hosts> = Arc::new(Gone);
+        let session = Arc::new(Session::new(HostId("h".to_owned()), 1, hosts));
+        let at = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tab = TcpStream::connect(at.local_addr().unwrap()).unwrap();
+        let (socket, _) = at.accept().unwrap();
+        let port = (3000, false);
+        session.open(socket, RequestId(1), || 1, port, &AtomicBool::default());
+        assert_eq!(session.port_of(1), None);
+        tab.set_read_timeout(Some(WAIT)).unwrap();
+        assert_eq!(tab.read(&mut [0; 1]).unwrap(), 0);
     }
 
     #[test]

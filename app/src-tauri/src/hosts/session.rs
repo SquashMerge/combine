@@ -1717,6 +1717,65 @@ mod tests {
     }
 
     #[test]
+    fn an_app_url_stream_that_never_went_out_ends_the_link() {
+        use combine_protocol::OpenStream;
+        let (tx, _rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let (mut rig, attempted, fail) = start_faulted_after(events, WriteFault::Write, 1);
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        let opens = |stream| {
+            ClientMessage::OpenStream(OpenStream {
+                forward: RequestId(9),
+                stream,
+                port: 3000,
+                v6: false,
+            })
+        };
+        // The first is being written, and the second waits behind it.
+        rig.outbound.send_untracked(&host, opens(1)).unwrap();
+        attempted.recv_timeout(Duration::from_secs(1)).unwrap();
+        rig.outbound.send_untracked(&host, opens(2)).unwrap();
+        fail.send(()).unwrap();
+        assert_eq!(
+            rig.ended.recv_timeout(Duration::from_secs(1)).unwrap(),
+            SessionEnd::Closed
+        );
+        assert_peer_closed(&mut rig.daemon, "the link is closed");
+    }
+
+    #[test]
+    fn receipts_are_not_kept_for_a_writer_that_is_gone() {
+        use combine_protocol::StreamsArrived;
+        let (tx, _rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let (mut rig, attempted, fail) = start_faulted_after(events, WriteFault::Write, 1);
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        let arrived = || {
+            let arrived = ClientMessage::StreamsArrived(StreamsArrived { bytes: 5 });
+            rig.outbound.send_untracked(&host, arrived)
+        };
+        // They wait behind a message whose loss doesn't end the link.
+        let watch = |request| ClientMessage::WatchTerminals(WatchTerminals { request });
+        rig.outbound
+            .send(&host, RequestKind::Terminals, watch)
+            .unwrap();
+        attempted.recv_timeout(Duration::from_secs(1)).unwrap();
+        arrived().unwrap();
+        assert!(!rig.outbound.no_receipts(&host));
+        fail.send(()).unwrap();
+        let until = Instant::now() + WAIT;
+        while !rig.outbound.no_receipts(&host) {
+            assert!(Instant::now() < until, "they are kept");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(arrived().is_err());
+        assert!(rig.outbound.no_receipts(&host));
+        assert!(rig.ended.try_recv().is_err(), "the link is still there");
+    }
+
+    #[test]
     fn detail_unwatch_failure_closes_the_original_link_even_when_drained() {
         use combine_protocol::UnwatchLayout;
         const TOKEN: &str = "0123456789abcdef0123456789abcdef";

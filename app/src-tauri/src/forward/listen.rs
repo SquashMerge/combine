@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,8 +43,13 @@ pub trait Accept: Send + Sync {
 pub struct Port {
     stop: Arc<AtomicBool>,
     accept: Arc<dyn Accept>,
+    /// What each thread waits for before it accepts anything; without it, it ends.
+    gates: Vec<Sender<()>>,
     threads: Vec<(SocketAddr, JoinHandle<()>)>,
 }
+
+/// Starts a named thread.
+type Start<'a> = &'a mut dyn FnMut(String, Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>;
 
 /// Whether something answers there. A program that listens on every address answers too, though
 /// the system would let another take the one address from it.
@@ -64,10 +70,20 @@ fn no_port(port: u16, error: &io::Error) -> NoPort {
 }
 
 /// Listens on both addresses of every one of `ports`, or on none: nothing is accepted before all
-/// are had. The error names the port it is about.
+/// are had and their threads stand. The error names the port it is about.
 pub fn open_all(
     ports: &[u16],
     accept: impl Fn(u16) -> Arc<dyn Accept>,
+) -> Result<Vec<Port>, (u16, NoPort)> {
+    open_with(ports, accept, &mut |name, run| {
+        thread::Builder::new().name(name).spawn(run)
+    })
+}
+
+fn open_with(
+    ports: &[u16],
+    accept: impl Fn(u16) -> Arc<dyn Accept>,
+    start: Start,
 ) -> Result<Vec<Port>, (u16, NoPort)> {
     let mut bound = Vec::new();
     for port in ports {
@@ -80,8 +96,15 @@ pub fn open_all(
             }
         }
     }
-    let start = |(port, listeners)| run_all(port, listeners, accept(port)).map_err(|e| (port, e));
-    bound.into_iter().map(start).collect()
+    let mut open = Vec::new();
+    for (port, listeners) in bound {
+        let threads = run_all(port, listeners, accept(port), start);
+        open.push(threads.map_err(|error| (port, NoPort::Failed(error.to_string())))?);
+    }
+    for gate in open.iter_mut().flat_map(|port| port.gates.drain(..)) {
+        let _ = gate.send(());
+    }
+    Ok(open)
 }
 
 fn bind(port: u16) -> io::Result<Vec<(SocketAddr, TcpListener)>> {
@@ -98,18 +121,24 @@ fn run_all(
     port: u16,
     listeners: Vec<(SocketAddr, TcpListener)>,
     accept: Arc<dyn Accept>,
-) -> Result<Port, NoPort> {
+    start: Start,
+) -> io::Result<Port> {
     let mut open = Port {
         stop: Arc::new(AtomicBool::new(false)),
         accept,
+        gates: Vec::new(),
         threads: Vec::new(),
     };
     for (at, listener) in listeners {
         let (stop, accept) = (Arc::clone(&open.stop), Arc::clone(&open.accept));
-        let thread = thread::Builder::new()
-            .name(format!("app URL port {port}"))
-            .spawn(move || run(&listener, at.is_ipv6(), &stop, &*accept))
-            .map_err(|error| NoPort::Failed(error.to_string()))?;
+        let (gate, opened) = mpsc::channel();
+        open.gates.push(gate);
+        let run = move || {
+            if opened.recv().is_ok() {
+                run(&listener, at.is_ipv6(), &stop, &*accept);
+            }
+        };
+        let thread = start(format!("app URL port {port}"), Box::new(run))?;
         open.threads.push((at, thread));
     }
     Ok(open)
@@ -132,6 +161,7 @@ fn run(listener: &TcpListener, v6: bool, stop: &AtomicBool, accept: &dyn Accept)
 impl Drop for Port {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.gates.clear();
         self.accept.wake();
         for (at, thread) in self.threads.drain(..) {
             // The thread waits for a connection; this is the last one.
@@ -193,7 +223,7 @@ pub fn free_port() -> u16 {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::sync::mpsc::{channel, Sender};
+    use std::sync::mpsc::channel;
     use std::sync::Mutex;
 
     use super::*;
@@ -284,6 +314,32 @@ mod tests {
         assert!(matches!(opened, Err((port, NoPort::Taken(_))) if port == second));
         assert_eq!(accepts.get(), 0);
         assert!(TcpStream::connect(("127.0.0.1", first)).is_err());
+    }
+
+    #[test]
+    fn nothing_is_accepted_when_a_thread_of_the_ports_cant_start() {
+        let (first, second) = (free(), free());
+        let (took, takes) = accept();
+        let mut tabs = Vec::new();
+        let mut started = 0;
+        let opened = open_with(&[first, second], |_| took.clone(), &mut |name, run| {
+            started += 1;
+            if started == 4 {
+                // A tab that asks just then, with time for the others to take it.
+                tabs.push(TcpStream::connect(("127.0.0.1", first)).unwrap());
+                thread::sleep(Duration::from_millis(50));
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            thread::Builder::new().name(name).spawn(run)
+        });
+        assert!(matches!(opened, Err((port, NoPort::Failed(_))) if port == second));
+        assert_eq!(tabs.len(), 1);
+        assert!(takes.try_recv().is_err());
+        for port in [first, second] {
+            for address in ["127.0.0.1", "::1"] {
+                assert!(TcpStream::connect((address, port)).is_err());
+            }
+        }
     }
 
     #[test]

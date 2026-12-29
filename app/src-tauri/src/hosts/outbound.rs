@@ -2230,6 +2230,8 @@ impl Registration {
                     ClientMessage::SpaceManagement(_) | ClientMessage::PluginManagement(_),
                 ) => close = true,
                 Outgoing::Batch(batch) if batch.retires_detail => close = true,
+                // The host never hears of it, so only the end of the session gives its place back.
+                Outgoing::Message(ClientMessage::OpenStream(_)) => close = true,
                 Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) => {
                     if let Some(slot) = slot.as_mut() {
                         slot.refreshes.remove(&refresh.request.0);

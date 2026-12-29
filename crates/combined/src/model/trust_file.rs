@@ -236,11 +236,12 @@ fn install_key(install: &PluginInstall) -> (u8, &str, &str) {
     }
 }
 
-/// The record just added, which the caps don't drop.
+/// What was just added, which the caps don't drop.
 #[derive(Clone, Copy)]
 enum Kept<'a> {
     Nothing,
-    Approval(&'a str),
+    /// The hashes of all approvals of one write.
+    Approvals(&'a BTreeSet<String>),
     Popup(&'a str),
     Value(&'a ValueApproval),
     Page(&'a PageRecord),
@@ -350,22 +351,48 @@ impl TrustFile {
     /// user approval only once none of them is left. The new record stays, however old its `at_ms`
     /// is, but for an agent's that only a user's record could make room for.
     pub fn with_approval(&self, approval: ManifestApproval) -> TrustFile {
-        if self.approval(&approval.hash).is_some() {
-            return self.clone();
-        }
-        let origin = approval.origin;
-        let hash = approval.hash.clone();
-        let kept = Kept::Approval(&hash);
+        self.adding(vec![approval])
+    }
+
+    /// The file with all of `approvals` in it, as [`TrustFile::with_approval`] adds one: none of
+    /// them makes room for another. None when a user's don't all fit.
+    pub fn with_approvals(&self, approvals: Vec<ManifestApproval>) -> Option<TrustFile> {
+        let next = self.adding(approvals);
+        let fits = [Origin::User, Origin::Agent]
+            .into_iter()
+            .all(|origin| next.approvals_of(origin) <= APPROVALS_PER_ORIGIN_MAX);
+        (fits && !next.encoded_len_over_max()).then_some(next)
+    }
+
+    fn approvals_of(&self, origin: Origin) -> usize {
+        let of = |record: &&ManifestApproval| record.origin == origin;
+        self.manifests.iter().filter(of).count()
+    }
+
+    /// It is past a cap only when what was added is too much by itself.
+    fn adding(&self, approvals: Vec<ManifestApproval>) -> TrustFile {
+        let hashes: BTreeSet<String> = approvals.iter().map(|a| a.hash.clone()).collect();
+        let kept = Kept::Approvals(&hashes);
         let mut next = self.clone();
-        next.manifests.push(approval);
-        next = next.sorted();
-        let count = |file: &TrustFile, origin: Origin| {
-            file.manifests.iter().filter(|r| r.origin == origin).count()
-        };
-        while count(&next, origin) > APPROVALS_PER_ORIGIN_MAX {
-            next.evict_approval(origin, kept);
+        let mut by = Origin::Agent;
+        for approval in approvals {
+            if next.approval(&approval.hash).is_none() {
+                if approval.origin == Origin::User {
+                    by = Origin::User;
+                }
+                next.manifests.push(approval);
+            }
         }
-        next.shrink(kept, origin);
+        if next.manifests.len() == self.manifests.len() {
+            return next;
+        }
+        next = next.sorted();
+        for origin in [Origin::User, Origin::Agent] {
+            while next.approvals_of(origin) > APPROVALS_PER_ORIGIN_MAX
+                && next.evict_approval(origin, kept)
+            {}
+        }
+        next.shrink(kept, by);
         next
     }
 
@@ -466,7 +493,7 @@ impl TrustFile {
     }
 
     fn evict_approval(&mut self, origin: Origin, kept: Kept) -> bool {
-        let is_kept = |hash: &str| matches!(kept, Kept::Approval(kept) if kept == hash);
+        let is_kept = |hash: &str| matches!(kept, Kept::Approvals(kept) if kept.contains(hash));
         evict_oldest(
             &mut self.manifests,
             |record| record.at_ms,

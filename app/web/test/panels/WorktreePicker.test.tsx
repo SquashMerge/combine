@@ -446,14 +446,14 @@ describe('while the menu is open', () => {
     expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([ONE]);
   });
 
-  it('does not count one that is still here as left out', async () => {
+  it('says how many the list left out, also with some of them still here', async () => {
     vi.useFakeTimers();
     const panel = mount();
     await open(panel);
     await act(async () => vi.advanceTimersByTime(LIST_AGAIN_MS));
     await act(async () => panel.port.worktreeLists[1]!.resolve({ worktrees: [OWN], leftOut: 3 }));
     expect(names()).toEqual(['main', 'feat/one', '1a2b3c4 (no branch)']);
-    expect(menu()!.textContent).toContain("1 older worktree isn't listed.");
+    expect(menu()!.textContent).toContain("3 older worktrees aren't listed.");
   });
 
   it('takes a new worktree in at its place while the rows still move', async () => {
@@ -505,14 +505,13 @@ describe('a panel whose worktree is gone', () => {
     expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([TWO]);
   });
 
-  it('knows one named without /private before anything of it was read', async () => {
+  it('does not call one gone that the list may have by another name', async () => {
     const panel = mount({ summary: summaryOf('/tmp/app-two', '10', null) });
     await open(panel);
     expect(menu()!.textContent).not.toContain('is gone');
-    expect(row('1a2b3c4 (no branch)').getAttribute('aria-selected')).toBe('true');
-    fireEvent.keyDown(field(), { key: 'Enter' });
-    expect(menu()).toBeNull();
-    expect(panel.port.worktreeChoices).toEqual([]);
+    expect(menu()!.textContent).not.toContain("isn't among those listed");
+    fireEvent.click(row('1a2b3c4 (no branch)'));
+    expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([TWO]);
   });
 
   it('shows it again once it is made again', async () => {
@@ -603,13 +602,12 @@ describe('two worktrees whose paths differ in /private only', () => {
     expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([TWO]);
   });
 
-  it('are one when the list has only the other', async () => {
+  it('are two also when the list has only the other', async () => {
     const panel = mount({ summary: summaryOf(TWIN) });
     await open(panel, [OWN, tree(TWO, { branch: 'real' })]);
-    expect(row('real').getAttribute('aria-selected')).toBe('true');
+    expect(row('real').getAttribute('aria-selected')).toBe('false');
     fireEvent.click(row('real'));
-    expect(panel.port.worktreeChoices).toEqual([]);
-    expect(menu()).toBeNull();
+    expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([TWO]);
   });
 });
 
