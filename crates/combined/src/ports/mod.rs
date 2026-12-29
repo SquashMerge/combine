@@ -79,10 +79,10 @@ pub use mcp::{
     McpTool, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
 };
 pub use monotonic::Monotonic;
-pub use page_data::{PageDataError, PageDataStore, PAGE_DATA_FILE};
+pub use page_data::{is_page_data_file, DataPlace, PageDataError, PageDataStore, PAGE_DATA_FILE};
 pub use page_files::{
-    PageFile, PageFiles, PageProblem, PageScan, PAGE_DEPTH_MAX, PAGE_DIR, PAGE_FILES_MAX,
-    PAGE_FILE_MAX_BYTES, PAGE_INDEX, PAGE_MAX_BYTES, PAGE_PATH_MAX_BYTES,
+    PageFile, PageFiles, PageProblem, PageScan, PanelIdentity, PAGE_DEPTH_MAX, PAGE_DIR,
+    PAGE_FILES_MAX, PAGE_FILE_MAX_BYTES, PAGE_INDEX, PAGE_MAX_BYTES, PAGE_PATH_MAX_BYTES,
 };
 pub use plugin_host::{NoPluginHost, PluginHost, PluginHostError};
 pub use project_dirs::{DirRefusal, ProjectDirs};

@@ -6,14 +6,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::adapters::fs::host_trust::check_event_schema;
 use crate::model::{
-    parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ManifestApproval, Origin,
-    PageFileInfo, PluginInstall, PopupApproval, Scope, TrustFile, ValueApproval,
+    parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ContentHash, ManifestApproval,
+    Origin, PageFileInfo, PluginInstall, PopupApproval, Scope, TrustFile, ValueApproval,
 };
 use crate::ports::{
-    HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, PageFile, PageWrite, TrustState, TrustWriteError,
 };
 
 struct State {
@@ -24,6 +25,8 @@ struct State {
     fail_records: bool,
     writes: usize,
     staged: Vec<LoadedPlugin>,
+    /// The files of the installs, by the plugin's hash and the path.
+    store: BTreeMap<(String, String), Vec<u8>>,
     hooks: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -50,6 +53,7 @@ impl FixedHostTrust {
                 fail_records: false,
                 writes: 0,
                 staged: Vec::new(),
+                store: BTreeMap::new(),
                 hooks: Vec::new(),
             }),
         }
@@ -110,8 +114,17 @@ impl FixedHostTrust {
             plugin.install.scope != install.scope || plugin.install.name != install.name
         });
         plugins.push(loaded);
+        for (path, text) in files {
+            self.change_stored(&hash, path, text);
+        }
         self.set(file, plugins);
         hash
+    }
+
+    /// Writes over a file in the copy of the plugin `hash`, which nobody is told of.
+    pub fn change_stored(&self, hash: &str, path: &str, text: &str) {
+        let at = (hash.to_string(), path.to_string());
+        self.state().store.insert(at, text.as_bytes().to_vec());
     }
 
     /// Removes the install of the plugin `name` in `scope` from the loaded plugins, as an
@@ -290,6 +303,12 @@ impl HostTrust for FixedHostTrust {
         let state = self.state();
         let same = |copy: &&LoadedPlugin| copy.install == *install;
         state.staged.iter().find(same).cloned()
+    }
+
+    fn read_page_file(&self, hash: &str, path: &str, file: &PageFile) -> Option<Vec<u8>> {
+        let state = self.state();
+        let bytes = state.store.get(&(hash.to_string(), path.to_string()))?;
+        (ContentHash(Sha256::digest(bytes).into()) == file.hash).then(|| bytes.clone())
     }
 
     fn forget_value(&self, approval: &ValueApproval) -> Result<(), TrustWriteError> {

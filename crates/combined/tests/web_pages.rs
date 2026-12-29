@@ -4,8 +4,8 @@
 
 use combine_protocol::PageHosts;
 use combined::core::{
-    page_version, PageAsk, PageMade, WebPageRefusal, WebPages, PAGE_CHANGED_MAX, PAGE_QUIET_MS,
-    PAGE_WAIT_MAX_MS,
+    page_version, PageAsk, PageMade, PagePanel, WebPageRefusal, WebPages, PAGE_CHANGED_MAX,
+    PAGE_QUIET_MS, PAGE_WAIT_MAX_MS,
 };
 use combined::model::{ContentHash, Millis, PageGrant, SpaceId, TrustFile};
 use combined::ports::{PageFile, PageProblem, PageScan, PageWrite};
@@ -651,4 +651,20 @@ fn a_problem_is_not_another_version() {
     rig.scanned(Ok(index("1")));
     assert!(rig.settle());
     assert_eq!(rig.refusal(&version), None);
+}
+
+/// As in a daemon that has just started, before `trust.json` was read.
+#[test]
+fn a_plugins_panel_that_nobody_evaluated_yet_may_be_a_page() {
+    let mut pages = WebPages::default();
+    assert!(!pages.is_plugins(&space(), "p"));
+    let now = Some((1, PagePanel::Unsettled(None)));
+    pages.plugins.set(&space(), "p", now);
+    assert!(pages.is_plugins(&space(), "p"));
+    let file = TrustFile::empty();
+    let found = pages.version_files(&space(), "p", None, &file);
+    assert_eq!(found.unwrap_err(), WebPageRefusal::NoVersion);
+    let now = Some((1, PagePanel::NoPage));
+    pages.plugins.set(&space(), "p", now);
+    assert!(!pages.is_plugins(&space(), "p"));
 }

@@ -26,7 +26,7 @@ mod watch;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -107,6 +107,8 @@ struct Env {
     pub(super) submit_guard: bool,
     /// The core's id when the backend started, if `hello` carried a usable one.
     pub(super) core_id: Option<String>,
+    /// The core's version, from the last `hello`: a core that restarts may be another release.
+    pub(super) version: Mutex<String>,
     #[cfg(feature = "test-support")]
     pub(super) control: Arc<control::Shared>,
 }
@@ -128,6 +130,8 @@ impl Env {
         if opened.0.hello().core_id != self.core_id {
             return Err(OpenFailure::CoreChanged);
         }
+        let version = opened.0.hello().version.clone();
+        *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
         Ok(opened)
     }
 
@@ -170,7 +174,6 @@ impl Env {
 
 pub struct HerdrCoreBackend {
     env: Arc<Env>,
-    version: String,
     naming: Mutex<JoinSet<()>>,
 }
 
@@ -204,17 +207,18 @@ impl HerdrCoreBackend {
                 file_put: hello.has_method("terminal.put"),
                 submit_guard: hello.has_feature(send::SUBMIT_GUARD_FEATURE),
                 core_id: hello.core_id,
+                version: Mutex::new(hello.version),
                 #[cfg(feature = "test-support")]
                 control: Arc::new(control::Shared::default()),
             }),
-            version: hello.version,
             naming: Mutex::new(JoinSet::new()),
         }
     }
 
-    /// The core's version, from `hello`.
-    pub fn version(&self) -> &str {
-        &self.version
+    /// The core's version, from the last `hello`.
+    pub fn version(&self) -> String {
+        let version = self.env.version.lock();
+        version.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The address of a terminal on this machine, before any call goes out.
@@ -307,6 +311,10 @@ impl TerminalBackend for HerdrCoreBackend {
 
     fn instance(&self) -> Option<String> {
         self.env.core_id.clone()
+    }
+
+    fn core_version(&self) -> Option<String> {
+        Some(self.version())
     }
 
     fn supports_space_management(&self) -> bool {
@@ -639,6 +647,7 @@ mod tests {
         _dir: Dir,
         socket: PathBuf,
         core_id: Arc<Mutex<String>>,
+        version: Arc<Mutex<String>>,
         connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
         accept: JoinHandle<()>,
         /// Every request body the core was sent, in arrival order.
@@ -655,12 +664,14 @@ mod tests {
             let socket = dir.0.join("core.sock");
             let listener = UnixListener::bind(&socket).expect("bind");
             let core_id = Arc::new(Mutex::new(core_id.to_string()));
+            let version = Arc::new(Mutex::new("0.1.21".to_string()));
             let connections = Arc::new(Mutex::new(Vec::new()));
             let requests = Arc::new(Mutex::new(Vec::new()));
             let silent_send = Arc::new(AtomicBool::new(false));
             let silent_list = Arc::new(AtomicBool::new(false));
             let accept = tokio::spawn({
                 let core_id = Arc::clone(&core_id);
+                let version = Arc::clone(&version);
                 let connections = Arc::clone(&connections);
                 let requests = Arc::clone(&requests);
                 let silent_send = Arc::clone(&silent_send);
@@ -671,6 +682,7 @@ mod tests {
                         let connection = tokio::spawn(serve(
                             stream,
                             id,
+                            version.lock().expect("version").clone(),
                             Arc::clone(&requests),
                             Arc::clone(&silent_send),
                             Arc::clone(&silent_list),
@@ -683,6 +695,7 @@ mod tests {
                 _dir: dir,
                 socket,
                 core_id,
+                version,
                 connections,
                 accept,
                 requests,
@@ -719,6 +732,7 @@ mod tests {
     async fn serve(
         mut stream: UnixStream,
         core_id: String,
+        version: String,
         requests: Arc<Mutex<Vec<Value>>>,
         silent_send: Arc<AtomicBool>,
         silent_list: Arc<AtomicBool>,
@@ -730,7 +744,7 @@ mod tests {
             "id": 0,
             "result": {
                 "generation": 1,
-                "version": "0.1.21",
+                "version": version,
                 "framed": true,
                 "core": {"id": core_id, "name": "scripted"},
                 "methods": [
@@ -792,6 +806,26 @@ mod tests {
         HerdrCoreBackend::connect(core.config())
             .await
             .expect("connect")
+    }
+
+    /// The list of terminals is empty before and after, so nothing else is told.
+    #[tokio::test]
+    async fn a_core_that_comes_back_as_another_release_is_told_of() {
+        let core = ScriptedCore::start("core-a");
+        let backend = connected(&core).await;
+        let mut watch = backend.watch().await.expect("watch");
+        *core.version.lock().expect("version") = "0.1.22".to_string();
+        // Another connection may see the new release before the watch does.
+        backend.list().await.expect("list");
+        core.drop_connections();
+        let told = tokio::time::timeout(Duration::from_secs(10), watch.next()).await;
+        assert_eq!(told.expect("told in time"), Some(TermEvent::OtherRelease));
+        assert_eq!(backend.core_version().as_deref(), Some("0.1.22"));
+
+        // The same release again is no news.
+        core.drop_connections();
+        let told = tokio::time::timeout(Duration::from_millis(300), watch.next()).await;
+        assert!(told.is_err(), "{told:?}");
     }
 
     #[tokio::test]

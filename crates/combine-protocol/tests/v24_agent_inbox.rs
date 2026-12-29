@@ -88,7 +88,9 @@ fn a_list_with_an_inbox_delivery_a_refusal_and_sessions_round_trips() {
             backend: BackendInfo {
                 id: "b".into(),
                 instance: None,
+                version: None,
             },
+            daemon_version: None,
         }),
         LIST,
     );

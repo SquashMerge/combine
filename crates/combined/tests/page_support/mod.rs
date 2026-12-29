@@ -7,20 +7,21 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AllowPageChanges, AppUsed, ApprovePage, ClientMessage, DaemonMessage, DrivePage, ErrorCode,
-    LoadPageData, McpCaller, PageAskReason, PageChanged, PageDataPart, PageDriven, PageFiles,
-    PageOutcome, PagePart, PageRefusal, PageReport, PageSummary, PageVersion, Panels, ReadPageFile,
-    RequestId, RevokePage, SavePageData, TermId, WatchLayout, WatchTerminals, PAGE_PART_MAX,
-    PAGE_SAVE_PART,
+    ExecutionManifest, GetExecutionManifest, LoadPageData, McpCaller, PageAskReason, PageChanged,
+    PageDataPart, PageDriven, PageFiles, PageOutcome, PagePart, PageRefusal, PageReport,
+    PageSummary, PageVersion, Panels, ReadPageFile, RequestId, RevokePage, SavePageData, TermId,
+    WatchLayout, WatchTerminals, PAGE_PART_MAX, PAGE_SAVE_PART,
 };
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::adapters::fs::host_trust::FsHostTrust;
+use combined::adapters::fs::page_data::FsPageData;
 use combined::model::{parse_trust_file, PageGrant, PageRecord, SpaceId, TrustFile};
-use combined::ports::PageDataStore;
+use combined::ports::{DataPlace, PageDataError, PageDataStore};
 use combined::testing::{PanelServer, PanelServerConfig, ShortTempDir, WireClient, ANSWER_WAIT};
 use serde_json::{json, Value};
 
@@ -198,9 +199,11 @@ pub fn ok(result: ToolResult) -> Value {
 pub struct App {
     client: WireClient,
     space: String,
+    /// What the app says of a plugin's page when it loads and saves.
+    pub edition: Option<String>,
     next: u64,
     panels: Option<Panels>,
-    changed: Vec<PageChanged>,
+    pub changed: Vec<PageChanged>,
     /// What the daemon said of the agents' use of pages.
     drives: VecDeque<DaemonMessage>,
     /// The parts of answers that arrived there: of which run, and how long.
@@ -209,11 +212,12 @@ pub struct App {
 }
 
 impl App {
-    fn open(socket: &Path, project: &Project) -> App {
+    pub fn open(socket: &Path, project: &Project) -> App {
         let (client, _) = WireClient::open(socket);
         let mut app = App {
             client,
             space: project.space.0.clone(),
+            edition: None,
             next: 0,
             panels: None,
             changed: Vec::new(),
@@ -278,6 +282,7 @@ impl App {
             }
             DaemonMessage::Layout(layout) => of(layout.request),
             DaemonMessage::Error(error) => of(error.request),
+            DaemonMessage::ExecutionManifest(reply) => of(Some(reply.request)),
             DaemonMessage::PageFiles(reply) => of(Some(reply.request)),
             DaemonMessage::PageProblem(reply) => of(Some(reply.request)),
             DaemonMessage::PageData(reply) => of(Some(reply.request)),
@@ -287,6 +292,8 @@ impl App {
             DaemonMessage::AppUrlsSaved(reply) => of(Some(reply.request)),
             DaemonMessage::AppUrlApproved(reply) => of(Some(reply.request)),
             DaemonMessage::PageDataArrived(reply) => of(Some(reply.request)),
+            DaemonMessage::PanelClosed(reply) => of(Some(reply.request)),
+            DaemonMessage::PanelReopened(reply) => of(Some(reply.request)),
             _ => None,
         };
         if let Some(request) = request {
@@ -376,6 +383,17 @@ impl App {
         self.asked_nothing();
     }
 
+    /// Waits for the panel to have this title.
+    pub fn titled(&mut self, title: &str) {
+        let has = |panels: &Panels| {
+            let mut panels = panels.panels.iter();
+            panels.any(|panel| panel.id == PAGE && panel.title.as_deref() == Some(title))
+        };
+        while !self.panels.as_ref().is_some_and(has) {
+            self.take();
+        }
+    }
+
     fn known(&self) -> Option<PageSummary> {
         let panels = &self.panels.as_ref()?.panels;
         let page = panels.iter().find(|panel| panel.id == PAGE)?;
@@ -402,6 +420,13 @@ impl App {
         self.page(|page| page.version.is_some() && page.ask == Some(why))
     }
 
+    /// The panel's revision, as last told.
+    pub fn revision(&self) -> Option<u64> {
+        let panels = &self.panels.as_ref()?.panels;
+        let panel = panels.iter().find(|panel| panel.id == PAGE)?;
+        Some(panel.revision)
+    }
+
     /// Waits for the panel to be told of no more.
     pub fn gone(&mut self) {
         while self.panels.is_none() || self.known().is_some() {
@@ -416,6 +441,22 @@ impl App {
                 return self.changed.drain(..=at).next_back().unwrap();
             }
             self.take();
+        }
+    }
+
+    /// What the panel would run, once the daemon knows.
+    pub fn manifest(&mut self) -> Option<ExecutionManifest> {
+        let space = self.space.clone();
+        match self.ask(|request| {
+            ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request,
+                space,
+                panel: PAGE.to_owned(),
+            })
+        }) {
+            DaemonMessage::ExecutionManifest(manifest) => Some(manifest),
+            DaemonMessage::Error(_) => None,
+            other => panic!("{other:?}"),
         }
     }
 
@@ -512,6 +553,7 @@ impl App {
             space: self.space.clone(),
             panel: PAGE.to_owned(),
             key: key.to_owned(),
+            edition: self.edition.clone(),
             size,
         }));
         request
@@ -551,7 +593,13 @@ impl App {
 
     pub fn send_load(&mut self, key: &str) -> RequestId {
         let request = self.request();
-        self.client.send(&load_data(request, &self.space, key));
+        self.client.send(&ClientMessage::LoadPageData(LoadPageData {
+            request,
+            space: self.space.clone(),
+            panel: PAGE.to_owned(),
+            key: key.to_owned(),
+            edition: self.edition.clone(),
+        }));
         request
     }
 
@@ -601,6 +649,7 @@ pub fn load_data(request: RequestId, space: &str, key: &str) -> ClientMessage {
         space: space.to_owned(),
         panel: PAGE.to_owned(),
         key: key.to_owned(),
+        edition: None,
     })
 }
 
@@ -623,7 +672,11 @@ pub struct SlowReader {
 
 impl SlowReader {
     pub fn open(rig: &PageRig) -> SlowReader {
-        let stream = connect_and_never_read(&rig.server.socket);
+        SlowReader::at(&rig.server.socket)
+    }
+
+    pub fn at(socket: &Path) -> SlowReader {
+        let stream = connect_and_never_read(socket);
         stream.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
         SlowReader { stream, reader }
@@ -653,5 +706,79 @@ impl SlowReader {
                 other => panic!("{other:?}"),
             }
         }
+    }
+}
+
+/// The real store, which can be held: a save then stops before its last question, and a load after
+/// it has read.
+#[derive(Default)]
+pub struct Held {
+    inner: FsPageData,
+    /// Whether it is held, and whether something stopped at that.
+    gate: Mutex<(bool, bool)>,
+    turned: Condvar,
+}
+
+impl Held {
+    pub fn hold(&self) {
+        *self.gate.lock().unwrap() = (true, false);
+    }
+
+    fn stop_here(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.0 {
+            gate.1 = true;
+            self.turned.notify_all();
+        }
+        let _gate = self.turned.wait_while(gate, |gate| gate.0).unwrap();
+    }
+
+    pub fn wait_stopped(&self) {
+        let gate = self.gate.lock().unwrap();
+        let (_gate, late) = self
+            .turned
+            .wait_timeout_while(gate, ANSWER_WAIT, |gate| !gate.1)
+            .unwrap();
+        assert!(!late.timed_out(), "nothing was read or saved");
+    }
+
+    pub fn release(&self) {
+        self.gate.lock().unwrap().0 = false;
+        self.turned.notify_all();
+    }
+}
+
+impl PageDataStore for Held {
+    fn load(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        place: &DataPlace,
+    ) -> Result<Option<Vec<u8>>, PageDataError> {
+        let found = self.inner.load(space, panel, place);
+        self.stop_here();
+        found
+    }
+
+    fn save(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        place: &DataPlace,
+        json: &[u8],
+        may: &dyn Fn() -> bool,
+    ) -> Result<(), PageDataError> {
+        self.inner.save(space, panel, place, json, &|| {
+            self.stop_here();
+            may()
+        })
+    }
+
+    fn note(&self, space: &SpaceId, panel: &str) {
+        self.inner.note(space, panel);
+    }
+
+    fn remove(&self, space: &SpaceId, panel: &str) {
+        self.inner.remove(space, panel);
     }
 }

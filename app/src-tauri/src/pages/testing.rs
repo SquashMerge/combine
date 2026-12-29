@@ -344,6 +344,7 @@ impl Rig {
                         changed_more: 0,
                         problem: None,
                         key: Some((*key).to_owned()),
+                        plugin: None,
                     })),
                     ..panel(id)
                 };
@@ -368,6 +369,7 @@ impl Rig {
             version: version.map(str::to_owned),
             allowed,
             key: version.map(|_| self.key.clone()),
+            edition: None,
             problem: false,
         }));
     }
@@ -380,6 +382,7 @@ impl Rig {
             version: Some(version.to_owned()),
             allowed: true,
             key: Some(self.key.clone()),
+            edition: None,
             problem,
         }));
     }
@@ -449,6 +452,7 @@ impl Rig {
             panel: page.panel,
             version: version.to_owned(),
             key: self.key.clone(),
+            edition: None,
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
             files,
         }));
@@ -740,6 +744,7 @@ impl DriveRig {
             panel: page("p").panel,
             version,
             key: "key".to_owned(),
+            edition: None,
             hosts: Vec::new(),
         };
         let what = PageTask::Check {
@@ -756,6 +761,7 @@ impl DriveRig {
             panel: of.panel,
             version: version(text, hosts),
             key: "key".to_owned(),
+            edition: None,
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
         };
         self.ask_of(driven, what, run, agent);
@@ -783,6 +789,7 @@ impl DriveRig {
             version: Some(version.to_owned()),
             allowed,
             key: Some(key.to_owned()),
+            edition: None,
             problem: false,
         };
         self.hosts.send(&of.host, 1, FromHost::Changed(changed));
@@ -811,6 +818,7 @@ impl DriveRig {
             panel: of.panel.clone(),
             version: version(text, hosts),
             key: "key".to_owned(),
+            edition: None,
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
             files: vec![PageFileInfo {
                 path: "index.html".to_owned(),
@@ -844,6 +852,7 @@ impl DriveRig {
             panel: of.panel,
             version: version_of(&[], files),
             key: "key".to_owned(),
+            edition: None,
             hosts: Vec::new(),
             files: files.iter().map(file).collect(),
         };

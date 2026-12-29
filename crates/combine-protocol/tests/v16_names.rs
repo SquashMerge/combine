@@ -55,7 +55,9 @@ fn the_example_round_trips_with_both_names() {
         backend: BackendInfo {
             id: "herdr-core".into(),
             instance: Some("4bcff4a58f4d97d505396e5a43a807e6".into()),
+            version: None,
         },
+        daemon_version: None,
     });
     let bytes = message.encode().unwrap();
     assert_eq!(&bytes[5..], EXAMPLE.as_bytes());

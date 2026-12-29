@@ -1159,6 +1159,7 @@ mod queue_tests {
             submit_guard: false,
             file_put: false,
             core_id: None,
+            version: Mutex::new("0.1.21".to_string()),
             control: Arc::new(control::Shared::default()),
         })
     }

@@ -934,7 +934,9 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 backend: BackendInfo {
                     id: s("backend-a"),
                     instance: Some(s("0123abcd")),
+                    version: None,
                 },
+                daemon_version: None,
             }),
             control_frame(
                 r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null,"name":"zsh"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"],"name":"trellis","sessions":[]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
@@ -1423,7 +1425,9 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 backend: BackendInfo {
                     id: s("backend-a"),
                     instance: Some(s("0123abcd")),
+                    version: None,
                 },
+                daemon_version: None,
             }),
             control_frame(
                 r#"{"type":"terminals","request":null,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"prompt_refusal":null,"name":"zsh"},{"id":"t9","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"prompt","prompt_refusal":null,"name":"claude"},{"id":"t10","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"stream","prompt_refusal":null,"name":"claude"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8","t9","t10"],"name":"trellis","sessions":[]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,

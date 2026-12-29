@@ -6,7 +6,7 @@
 //! the difference, with `Restarted` for every survivor. After the configured number of
 //! failures every cached running terminal is reported `Lost`, and the retries go on. A
 //! subscription that finds another core behind the socket ends the stream instead: nothing the
-//! cache holds is true of that core.
+//! cache holds is true of that core. A subscription that finds another release says so first.
 
 use std::sync::Arc;
 
@@ -76,6 +76,8 @@ async fn run(
     tx: mpsc::UnboundedSender<TermEvent>,
 ) {
     let mut subscription = first;
+    // Its own, since other connections to the core may have seen the new release before.
+    let mut version = subscription.connection.hello().version.clone();
     loop {
         let ended = pump(&env, &mut subscription, &mut state, &tx).await;
         let mode = match ended {
@@ -108,6 +110,13 @@ async fn run(
                 }
             }
         };
+        let now = &subscription.connection.hello().version;
+        if version != *now {
+            version.clone_from(now);
+            if tx.send(TermEvent::OtherRelease).is_err() {
+                return;
+            }
+        }
         for event in state.reseed(&subscription.snapshot, mode) {
             if tx.send(event).is_err() {
                 return;
@@ -319,6 +328,7 @@ mod tests {
             submit_guard: false,
             file_put: false,
             core_id: None,
+            version: Mutex::new("0.1.21".to_string()),
             control: Arc::new(control::Shared::default()),
         };
         let mut state = WatchState::default();

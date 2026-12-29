@@ -85,14 +85,32 @@ pub struct PageScan {
     pub files: Result<Vec<PageFile>, PageProblem>,
 }
 
+/// What a panel's folder is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelIdentity {
+    /// There is none, or something else is there.
+    Missing,
+    /// The disk doesn't tell it from another.
+    Unknown,
+    /// As [`PageScan::folder`] has it.
+    Is(String),
+}
+
 /// Looks at the pages of a space's panels. Every call blocks. A symbolic link is never followed,
 /// neither to the page nor within it.
 pub trait PageFiles: Send + Sync {
     /// Reads and hashes the page of `panel`, within the limits.
     fn scan(&self, space: &SpaceId, panel: &str) -> PageScan;
 
+    fn identity(&self, space: &SpaceId, panel: &str) -> PanelIdentity;
+
     /// The identity of the panel's folder, as [`PageScan::folder`] has it.
-    fn folder(&self, space: &SpaceId, panel: &str) -> Option<String>;
+    fn folder(&self, space: &SpaceId, panel: &str) -> Option<String> {
+        match self.identity(space, panel) {
+            PanelIdentity::Is(folder) => Some(folder),
+            PanelIdentity::Missing | PanelIdentity::Unknown => None,
+        }
+    }
 
     /// The bytes of `file`, or `None` when the file isn't the one the scan found any more, or the
     /// panel's folder isn't the one with the identity `folder`.

@@ -493,7 +493,9 @@ mod tests {
                 backend: BackendInfo {
                     id: backend.into(),
                     instance: instance.map(str::to_owned),
+                    version: None,
                 },
+                daemon_version: None,
             }),
         )
         .unwrap();

@@ -17,10 +17,12 @@ use futures::stream::FuturesUnordered;
 use tokio::time::{Instant, Sleep};
 
 use super::{ConnState, ConnectionId, PanelOut, Server, APPROVALS_MAX};
-use crate::core::{CreateLanding, PageMade, SaveReport, WebPageRefusal, WebPages, PANEL_FILE};
+use crate::core::{
+    CreateLanding, PageMade, PageStore, SaveReport, WebPageRefusal, WebPages, PANEL_FILE,
+};
 use crate::model::{SpaceId, TrustFile};
 use crate::ports::{
-    HostTrust, PageDataStore, PageFile, PageFiles, PageProblem, PageScan, PageWrite,
+    HostTrust, PageDataStore, PageFile, PageFiles, PageProblem, PageScan, PageWrite, PanelIdentity,
     TrustWriteError,
 };
 
@@ -55,8 +57,12 @@ pub(super) struct PageRead {
     space: SpaceId,
     panel: String,
     version: String,
+    /// Which approved install of a plugin the read began with.
+    edition: Option<String>,
     /// The identity of the folder that version was approved in.
     folder: String,
+    /// Where the bytes of a plugin's page are.
+    store: Option<PageStore>,
     file: PageFile,
     state: ReadState,
 }
@@ -105,6 +111,13 @@ pub(super) enum PageDone {
         conn: ConnectionId,
         serial: u64,
         bytes: Option<Vec<u8>>,
+    },
+    /// A look at the folder of a plugin's panel; `None` when it told nothing.
+    Folder {
+        space: SpaceId,
+        panel: String,
+        look: u64,
+        found: Option<PanelIdentity>,
     },
     /// A task that panicked, which must not leave its page or its request waiting.
     ScanLost {
@@ -176,8 +189,12 @@ impl PageLane {
             .and_then(|rest| rest.strip_prefix('/'));
         match below.and_then(|rest| rest.split_once('/')) {
             Some((panel, crate::ports::PAGE_DIR)) => self.pages.changed(space, panel, now),
+            Some((panel, PANEL_FILE)) => self.pages.plugins.folder_changed(space, panel),
             Some(_) => {}
-            None => self.pages.all_changed(space, now),
+            None => {
+                self.pages.all_changed(space, now);
+                self.pages.plugins.folders_changed(space);
+            }
         }
     }
 
@@ -257,6 +274,16 @@ impl PageLane {
         }
     }
 
+    /// Whether the version may load now, as what the read began with.
+    fn read_standing(&self, read: &PageRead, file: &TrustFile) -> Result<(), WebPageRefusal> {
+        let version = Some(read.version.as_str());
+        let now = self
+            .pages
+            .version_files(&read.space, &read.panel, version, file)?;
+        let same = now.edition == read.edition.as_deref();
+        same.then_some(()).ok_or(WebPageRefusal::PanelNotApproved)
+    }
+
     /// The next part of the connection's first read, or the error that ends it. Whether the
     /// version may load is asked again for every part.
     pub(super) fn next_part(
@@ -266,10 +293,7 @@ impl PageLane {
     ) -> Option<DaemonMessage> {
         let read = state.page_reads.front_mut().filter(|read| read.ready())?;
         let request = read.request;
-        let standing =
-            self.pages
-                .version_files(&read.space, &read.panel, Some(&read.version), file);
-        if let Err(refusal) = standing {
+        if let Err(refusal) = self.read_standing(read, file) {
             let error = page_error(&read.panel, request, refusal);
             state.page_reads.pop_front();
             return Some(DaemonMessage::Error(error));
@@ -302,7 +326,7 @@ pub(super) fn page_error(panel: &str, request: RequestId, refusal: WebPageRefusa
         ),
         WebPageRefusal::NoVersion => (
             ErrorCode::InvalidRequest,
-            format!("the files of the page {panel} haven't been read whole yet"),
+            format!("whether the page {panel} may open, or what is in it, hasn't been read yet"),
         ),
         WebPageRefusal::VersionChanged => (
             ErrorCode::VersionChanged,
@@ -311,6 +335,14 @@ pub(super) fn page_error(panel: &str, request: RequestId, refusal: WebPageRefusa
         WebPageRefusal::NotApproved => (
             ErrorCode::NotApproved,
             format!("the page {panel} waits for the user to open it"),
+        ),
+        WebPageRefusal::PanelNotApproved => (
+            ErrorCode::NotApproved,
+            format!("the page {panel} may not run: its panel isn't approved as it is now, or its plugin can't be used"),
+        ),
+        WebPageRefusal::CopyChanged => (
+            ErrorCode::PageProblem,
+            format!("a file of the page {panel} isn't the approved one any more: install its plugin again"),
         ),
         WebPageRefusal::NoFile => (
             ErrorCode::InvalidRequest,
@@ -379,6 +411,7 @@ impl Server {
     pub(super) fn page_removed(&mut self, space: &SpaceId, panel: &str) {
         let file = self.trust_file();
         self.page_lane.pages.removed(space, panel, &file);
+        self.page_lane.pages.plugins.folder_removed(space, panel);
         let at = (space.clone(), panel.to_owned());
         self.page_lane.creates.remove(&at);
         self.page_lane.sites.remove(&at);
@@ -399,6 +432,7 @@ impl Server {
         folder: Option<String>,
         report: &SaveReport,
     ) {
+        self.page_lane.pages.plugins.folder_changed(space, panel);
         let at = (space.clone(), panel.to_owned());
         let now = self.panel_revision(space, panel);
         let written = report.written.iter().any(|(file, _)| *file == PANEL_FILE);
@@ -450,16 +484,8 @@ impl Server {
             };
             self.start_scan(space, panel, look);
         }
+        self.tell_page_changes();
         let file = self.trust_file();
-        for (space, panel) in self.page_lane.pages.take_changed(&file) {
-            self.mark_panel_watchers(&space);
-            self.page_drives_follow(&space, &panel);
-            for state in self.conns.values_mut() {
-                if state.watching && !state.closing {
-                    state.pages_changed.insert((space.clone(), panel.clone()));
-                }
-            }
-        }
         let writes = self.page_lane.pages.take_writes();
         self.page_lane
             .writes
@@ -497,6 +523,58 @@ impl Server {
             }
             None => self.page_lane.armed = false,
         }
+    }
+
+    /// Marks who is owed a change of a page, and ends what it no longer allows.
+    fn tell_page_changes(&mut self) {
+        let file = self.trust_file();
+        for (space, panel) in self.page_lane.pages.take_changed(&file) {
+            self.mark_panel_watchers(&space);
+            self.page_drives_follow(&space, &panel);
+            for state in self.conns.values_mut() {
+                if state.watching && !state.closing {
+                    state.pages_changed.insert((space.clone(), panel.clone()));
+                }
+            }
+        }
+    }
+
+    /// Takes in what the scheduler makes of the panels that plugins draw a page for. Called once it
+    /// is done for this turn, before anything is sent.
+    pub(super) fn follow_plugin_pages(&mut self) {
+        for (space, panel, now) in self.scheduler.take_page_panels() {
+            let plugins = &mut self.page_lane.pages.plugins;
+            if now.is_none() && self.panels.has_plugin_panel(&space, &panel) {
+                plugins.put_away(&space, &panel);
+            } else {
+                plugins.set(&space, &panel, now);
+            }
+        }
+        for (space, panel) in self.page_lane.pages.plugins.away() {
+            if !self.panels.has_plugin_panel(&space, &panel) {
+                self.page_lane.pages.plugins.set(&space, &panel, None);
+            }
+        }
+        for ((space, panel), look) in self.page_lane.pages.plugins.take_looks() {
+            let files = Arc::clone(&self.page_lane.files);
+            let data = Arc::clone(&self.page_lane.data);
+            let at = (space.clone(), panel.clone());
+            let found = tokio::task::spawn_blocking(move || {
+                let found = files.identity(&at.0, &at.1);
+                data.note(&at.0, &at.1);
+                found
+            });
+            self.page_lane.running.push(Box::pin(async move {
+                PageDone::Folder {
+                    space,
+                    panel,
+                    look,
+                    found: found.await.ok(),
+                }
+            }));
+        }
+        self.tell_page_changes();
+        self.follow_page_data();
     }
 
     fn start_scan(&mut self, space: SpaceId, panel: String, look: u64) {
@@ -538,6 +616,33 @@ impl Server {
         self.page_lane.writing = Some(Box::pin(write_page(trust, queued)));
     }
 
+    /// Refuses every read, first in its queue or not, of a page that may not load any more. What was
+    /// refused stays so when the page may again.
+    pub(super) fn end_page_reads(&mut self) {
+        let file = self.trust_file();
+        let lane = &self.page_lane;
+        let mut ended = Vec::new();
+        for (conn, state) in &mut self.conns {
+            state.page_reads.retain(|read| {
+                let Err(refusal) = lane.read_standing(read, &file) else {
+                    return true;
+                };
+                if lane.pages.may_go_on(&read.space, &read.panel, &refusal) {
+                    return true;
+                }
+                ended.push((*conn, page_error(&read.panel, read.request, refusal)));
+                false
+            });
+        }
+        if ended.is_empty() {
+            return;
+        }
+        for (conn, error) in ended {
+            self.queue_panel_out(conn, PanelOut::Error(error));
+        }
+        self.start_page_reads();
+    }
+
     /// Starts reading the first file each connection waits for.
     fn start_page_reads(&mut self) {
         for (conn, state) in &mut self.conns {
@@ -552,10 +657,17 @@ impl Server {
             let (conn, serial) = (*conn, read.serial);
             let (space, panel) = (read.space.clone(), read.panel.clone());
             let (folder, file) = (read.folder.clone(), read.file.clone());
+            let store = read.store.clone();
             let files = Arc::clone(&self.page_lane.files);
+            let trust = Arc::clone(&self.host_trust);
             self.page_lane.running.push(Box::pin(async move {
-                let read =
-                    tokio::task::spawn_blocking(move || files.read(&space, &panel, &folder, &file));
+                let read = tokio::task::spawn_blocking(move || match store {
+                    Some(store) => {
+                        let path = format!("{}/{}", store.folder, file.path);
+                        trust.read_page_file(&store.plugin, &path, &file)
+                    }
+                    None => files.read(&space, &panel, &folder, &file),
+                });
                 PageDone::Read {
                     conn,
                     serial,
@@ -593,6 +705,15 @@ impl Server {
                     .pages
                     .scanned(&space, &panel, look, scan, None, &file, now, 0);
             }
+            PageDone::Folder {
+                space,
+                panel,
+                look,
+                found,
+            } => {
+                let pages = &mut self.page_lane.pages.plugins;
+                pages.looked(&space, &panel, look, found);
+            }
             PageDone::Read {
                 conn,
                 serial,
@@ -615,19 +736,19 @@ impl Server {
                 let Some(read) = state.page_reads.pop_front() else {
                     return;
                 };
-                let (space, panel, version) = (read.space, read.panel, read.version);
                 let file = self.trust_file();
-                let pages = &mut self.page_lane.pages;
-                let refusal = match pages.version_files(&space, &panel, Some(&version), &file) {
+                let refusal = match self.page_lane.read_standing(&read, &file) {
                     Err(refusal) => refusal,
+                    Ok(_) if read.store.is_some() => WebPageRefusal::CopyChanged,
                     Ok(_) => {
                         // The file isn't the version's any more, and the page isn't known to have
                         // changed: it is looked at again, whether that was reported or not.
-                        pages.read_failed(&space, &panel, now);
+                        let pages = &mut self.page_lane.pages;
+                        pages.read_failed(&read.space, &read.panel, now);
                         WebPageRefusal::Problem(PageProblem::Changing)
                     }
                 };
-                let error = page_error(&panel, read.request, refusal);
+                let error = page_error(&read.panel, read.request, refusal);
                 self.queue_panel_out(conn, PanelOut::Error(error));
             }
         }
@@ -796,6 +917,7 @@ impl Server {
                 request,
                 version: found.version.to_owned(),
                 key: found.key.to_owned(),
+                edition: found.edition.map(str::to_owned),
                 hosts: pages
                     .hosts(&space, &panel)
                     .map(combine_protocol::PageHosts::to_list)
@@ -836,7 +958,8 @@ impl Server {
             .and_then(|found| {
                 let file = found.files.iter().find(|file| file.path == path);
                 let file = file.cloned().ok_or(WebPageRefusal::NoFile)?;
-                Ok((found.folder.to_owned(), file))
+                let edition = found.edition.map(str::to_owned);
+                Ok((found.folder.to_owned(), edition, found.store.cloned(), file))
             });
         let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
             return;
@@ -851,7 +974,7 @@ impl Server {
                 request: Some(request),
                 attachment: None,
             },
-            Ok((folder, file)) => {
+            Ok((folder, edition, store, file)) => {
                 self.page_lane.next_read += 1;
                 state.page_reads.push_back(PageRead {
                     serial: self.page_lane.next_read,
@@ -859,7 +982,9 @@ impl Server {
                     space,
                     panel,
                     version,
+                    edition,
                     folder,
+                    store,
                     file,
                     state: ReadState::Waiting,
                 });
@@ -921,6 +1046,19 @@ impl Server {
     fn decide_page(&mut self, asked: Decision) {
         let (conn, request) = (asked.conn, asked.request);
         if self.page_request_refused(conn, request, &asked.space) {
+            return;
+        }
+        if self.page_lane.pages.is_plugins(&asked.space, &asked.panel) {
+            let error = ErrorMessage {
+                code: ErrorCode::InvalidRequest,
+                message: format!(
+                    "the page {} is a plugin's: approving its panel approves it, and it has no approval of its own",
+                    asked.panel
+                ),
+                request: Some(request),
+                attachment: None,
+            };
+            self.queue_panel_out(conn, PanelOut::Error(error));
             return;
         }
         let Some(state) = self.conns.get(&conn) else {
@@ -1021,6 +1159,9 @@ impl Server {
                     version: status.and_then(|status| status.version.clone()),
                     allowed: status.is_some_and(|status| status.allowed()),
                     key: status.and_then(|status| status.key.clone()),
+                    edition: status
+                        .and_then(|status| status.plugin.as_ref())
+                        .map(|plugin| plugin.edition.clone()),
                     problem: status.is_some_and(|status| status.problem.is_some()),
                     space: space.0,
                     panel,

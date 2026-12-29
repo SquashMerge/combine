@@ -202,7 +202,7 @@ export interface PanelSummary {
   page?: PageSummary;
 }
 
-const PAGE_ASKS = ['found', 'elsewhere', 'changed', 'sites', 'revoked', 'no_identity'] as const;
+const PAGE_ASKS = ['found', 'elsewhere', 'changed', 'sites', 'revoked', 'no_identity', 'panel'] as const;
 export type PageAskReason = (typeof PAGE_ASKS)[number];
 
 /** What a host says of a web panel's page. */

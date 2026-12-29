@@ -144,7 +144,9 @@ fn backend(peer: &mut UnixStream, request: Option<RequestId>, id: &str, pin: Opt
             backend: BackendInfo {
                 id: id.into(),
                 instance: pin.map(str::to_owned),
+                version: None,
             },
+            daemon_version: None,
         }),
     );
 }

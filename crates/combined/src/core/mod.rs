@@ -32,6 +32,7 @@ mod panel_wire;
 mod panels;
 mod params;
 mod plugin_listing;
+mod plugin_pages;
 mod plugins;
 mod questions;
 mod records;
@@ -193,6 +194,10 @@ pub use params::{
 pub use plugin_listing::{
     list_kinds, list_plugins, ListedAvailability, ListedKind, ListedPlugin, ListedType,
     SettingsView, SpaceListing,
+};
+pub use plugin_pages::{
+    plugin_data_file, PageDenied, PagePanel, PageRun, PageStore, PluginPage, PluginPages,
+    RunningPage,
 };
 #[cfg(feature = "test-support")]
 pub use plugins::allow_page_types;

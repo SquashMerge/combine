@@ -36,6 +36,8 @@ pub enum PageAsk {
     Revoked,
     /// The disk doesn't tell this folder from another, so no approval can hold.
     NoIdentity,
+    /// It is a plugin's page, and its panel isn't approved.
+    Panel,
 }
 
 /// Whether a page may load.

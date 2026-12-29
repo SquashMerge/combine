@@ -1,19 +1,21 @@
 //! The web pages of the spaces' panels: which version each is at, when its files are read again,
 //! and whether it may load (SPEC.md, Agent interface: panels). Pure: the caller runs the scans
-//! and the writes asked for, and hands back what they found.
+//! and the writes asked for, and hands back what they found. Whoever asks about a panel's page asks
+//! here, also about one that a plugin's panel draws, which `plugin_pages.rs` decides.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use combine_protocol::PageHosts;
+use combine_protocol::{PageHosts, PagePlugin};
 use sha2::{Digest, Sha256};
 
 use super::page_trust::{
     page_clicked, page_made, page_narrowed, page_sites_set, page_standing, PageAsk,
     PageClickRefusal, PageNow, PageRecords, PageStanding,
 };
+use super::plugin_pages::{plugin_data_file, PageRun, PageStore, PluginPages};
 use crate::model::{ContentHash, Millis, PageGrant, PageRecord, SpaceId, TrustFile};
-use crate::ports::{PageFile, PageProblem, PageScan, PageWrite};
+use crate::ports::{DataPlace, PageFile, PageProblem, PageScan, PageWrite, PAGE_DATA_FILE};
 
 /// How long a page's files must rest before they are read.
 pub const PAGE_QUIET_MS: u64 = 300;
@@ -151,8 +153,11 @@ pub struct WebPageStatus {
     pub changed_more: usize,
     /// Why its files, as they are now, aren't the version.
     pub problem: Option<String>,
-    /// The record's random value, once this folder has a record.
+    /// The record's random value, once this folder has a record. A plugin's page has one made from
+    /// its folder and owner.
     pub key: Option<String>,
+    /// Set for a plugin's page.
+    pub plugin: Option<PagePlugin>,
 }
 
 impl WebPageStatus {
@@ -181,8 +186,12 @@ pub enum WebPageRefusal {
     Problem(PageProblem),
     /// No random value could be had for the record.
     NoKey,
+    /// It is a plugin's page, and its panel isn't approved, or its plugin can't be used.
+    PanelNotApproved,
     /// The page was revoked after the click.
     TakenBack,
+    /// A file in the plugin store isn't the approved one any more.
+    CopyChanged,
 }
 
 /// The files of a version that may load.
@@ -193,7 +202,11 @@ pub struct VersionFiles<'a> {
     pub folder: &'a str,
     /// The approval's own random value.
     pub key: &'a str,
+    /// Which approved install a plugin's page is of, `None` for an agent's.
+    pub edition: Option<&'a str>,
     pub files: &'a Arc<Vec<PageFile>>,
+    /// Where the files of a plugin's page are. An agent's are in the panel's folder.
+    pub store: Option<&'a PageStore>,
 }
 
 /// How often a click's look is made again when the page changed during it.
@@ -218,9 +231,17 @@ pub struct WebPages {
     asks: u64,
     /// The asks whose look is done.
     fresh: Vec<u64>,
+    /// The pages that panels of plugins draw.
+    pub plugins: PluginPages,
 }
 
 impl WebPages {
+    /// Whether a plugin's panel draws this page, or may: nobody knows before it was evaluated.
+    pub fn is_plugins(&self, space: &SpaceId, panel: &str) -> bool {
+        self.plugins.status(space, panel).is_some()
+            || self.plugins.page_run(space, panel) == Some(&PageRun::Unknown)
+    }
+
     /// Drops what is known of a page whose panel is gone.
     fn drop_page(&mut self, at: PageKey) {
         if let Some(page) = self.pages.remove(&at) {
@@ -656,12 +677,21 @@ impl WebPages {
                 changed.push(at);
             }
         }
+        changed.extend(self.plugins.take_changed());
         changed
     }
 
     /// The page's status as [`WebPages::take_changed`] last worked it out.
     pub fn status(&self, space: &SpaceId, panel: &str) -> Option<&WebPageStatus> {
-        self.told.get(&(space.clone(), panel.to_owned()))
+        let own = self.plugins.status(space, panel);
+        own.or_else(|| self.told.get(&(space.clone(), panel.to_owned())))
+    }
+
+    /// The status for the panel's entry in `panels`. That of a panel whose plugin is gone has none,
+    /// though [`WebPages::status`] still says that its page may not run.
+    pub fn listed(&self, space: &SpaceId, panel: &str) -> Option<&WebPageStatus> {
+        let own = self.plugins.listed(space, panel);
+        own.or_else(|| self.told.get(&(space.clone(), panel.to_owned())))
     }
 
     /// The files of `version`, when the page is at it and may load.
@@ -672,6 +702,9 @@ impl WebPages {
         version: Option<&str>,
         file: &'a TrustFile,
     ) -> Result<VersionFiles<'a>, WebPageRefusal> {
+        if let Some(run) = self.plugins.page_run(space, panel) {
+            return run.version_files(version);
+        }
         let page = self
             .pages
             .get(&(space.clone(), panel.to_owned()))
@@ -701,8 +734,75 @@ impl WebPages {
             version: &good.version,
             folder,
             key: &record.key,
+            edition: None,
             files: &good.files,
+            store: None,
         })
+    }
+
+    /// Where the page with this key, and of this edition when it is a plugin's, may keep its data
+    /// now.
+    pub fn data_place(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        key: &str,
+        edition: Option<&str>,
+        file: &TrustFile,
+    ) -> Result<DataPlace, WebPageRefusal> {
+        let Some(run) = self.plugins.page_run(space, panel) else {
+            let folder = self.data_folder(space, panel, key, file)?;
+            // Only a plugin's page has an edition: one was at this panel before.
+            if edition.is_some() {
+                return Err(WebPageRefusal::NotApproved);
+            }
+            return Ok(DataPlace {
+                folder: folder.to_owned(),
+                file: PAGE_DATA_FILE.to_owned(),
+            });
+        };
+        let run = run.running()?;
+        if run.key != key || edition != Some(run.edition.as_str()) {
+            return Err(WebPageRefusal::NotApproved);
+        }
+        Ok(DataPlace {
+            folder: run.folder.clone(),
+            file: plugin_data_file(&run.page.owner),
+        })
+    }
+
+    /// Whether the refusal says nothing of what is under way: an agent's page whose files are only
+    /// being read again. A plugin's page must run, also for what it began before.
+    pub fn may_go_on(&self, space: &SpaceId, panel: &str, refusal: &WebPageRefusal) -> bool {
+        let passing = matches!(
+            refusal,
+            WebPageRefusal::NoVersion | WebPageRefusal::Problem(_)
+        );
+        passing && self.plugins.page_run(space, panel).is_none()
+    }
+
+    /// Whether what an agent began in the page may not go on: the page has another key or edition
+    /// now, reaches fewer sites, or may not load. While nobody can say, it goes on.
+    pub fn run_ended(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        key: &str,
+        edition: Option<&str>,
+        hosts: &PageHosts,
+    ) -> bool {
+        if let Some(run) = self.plugins.page_run(space, panel) {
+            return match run {
+                PageRun::Runs(run) => run.key != key || edition != Some(run.edition.as_str()),
+                PageRun::Denied(_) => true,
+                PageRun::Unknown => false,
+            };
+        }
+        let status = self.status(space, panel);
+        let same = status.filter(|now| now.allowed()).is_some_and(|now| {
+            now.key.as_deref() == Some(key) && edition.is_none() && now.hosts.covers(hosts)
+        });
+        !same
     }
 
     /// The identity of the folder that the page with this key may keep its data in. The page must
@@ -793,6 +893,7 @@ fn status_of(page: &Page, record: Option<&PageRecord>) -> WebPageStatus {
         changed_more,
         problem: page.problem.as_ref().map(PageProblem::to_string),
         key: here.map(|record| record.key.clone()),
+        plugin: None,
     }
 }
 

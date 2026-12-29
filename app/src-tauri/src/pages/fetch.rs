@@ -492,6 +492,7 @@ mod tests {
             panel: "p".to_owned(),
             version: version(files),
             key: "key".to_owned(),
+            edition: None,
             hosts: Vec::new(),
             files: files
                 .iter()

@@ -496,6 +496,7 @@ impl Drives {
                     version: Some(version.clone()),
                     allowed: true,
                     key: Some(key),
+                    edition: None,
                     problem: false,
                 };
                 // The host's own word, before whatever it says next.

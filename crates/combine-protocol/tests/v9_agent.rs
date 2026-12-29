@@ -253,7 +253,9 @@ fn terminals_round_trips_agent_and_title() {
         backend: BackendInfo {
             id: "b".into(),
             instance: None,
+            version: None,
         },
+        daemon_version: None,
     });
     let frame = message.encode().unwrap();
     assert_eq!(DaemonMessage::decode(&frame).unwrap().0, message);

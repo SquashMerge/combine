@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
 
+use super::file_store::{content_hash, read_bounded, Bounded};
 use super::file_watch::{self, Armed};
 use super::safe_write;
 use crate::core::{
@@ -51,7 +52,8 @@ use crate::model::{
     PLUGIN_READ_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
-    HostTrust, HostTrustSnapshot, LoadedPlugin, PageWrite, TrustState, TrustWriteError, ViewCheck,
+    HostTrust, HostTrustSnapshot, LoadedPlugin, PageFile, PageWrite, TrustState, TrustWriteError,
+    ViewCheck,
 };
 
 /// How often the file and the store are read again even when the watch reported nothing, and a
@@ -365,6 +367,16 @@ impl HostTrust for FsHostTrust {
         let result = self.inner.write_with(|file| write.apply(file));
         self.reread();
         result
+    }
+
+    fn read_page_file(&self, hash: &str, path: &str, file: &PageFile) -> Option<Vec<u8>> {
+        let store = self.inner.dir.join(PLUGINS_DIR);
+        check_store_root(&store).ok()?;
+        let bound = usize::try_from(file.size).ok()?;
+        match read_bounded(&store.join(hash).join(path), bound).ok()? {
+            Bounded::Bytes(bytes) if content_hash(&bytes) == file.hash => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Its kinds' views aren't checked: the daemon does that once the copy is installed.

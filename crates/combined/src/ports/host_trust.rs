@@ -9,6 +9,7 @@ use crate::model::{
     ApprovedPlugin, ManifestApproval, PageRecord, PluginInstall, PopupApproval, TrustFile,
     TrustFileError, ValueApproval,
 };
+use crate::ports::PageFile;
 
 /// What the last read of trust.json found.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -156,6 +157,12 @@ pub trait HostTrust: Send + Sync {
     /// Blocking: the plugin in `folder` as `install` would run it, or `None` when the folder
     /// doesn't hold exactly those files. It installs and approves nothing.
     fn read_copy(&self, _folder: &Path, _install: &PluginInstall) -> Option<LoadedPlugin> {
+        None
+    }
+
+    /// Blocking: the bytes of a page's file at `path` in the copy of the plugin `hash`, or `None`
+    /// when they aren't those of `file` any more.
+    fn read_page_file(&self, _hash: &str, _path: &str, _file: &PageFile) -> Option<Vec<u8>> {
         None
     }
 

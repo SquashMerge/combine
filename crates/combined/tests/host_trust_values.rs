@@ -14,7 +14,8 @@ use combined::model::{
     PopupApproval, Release, Scope, TrustFile, ValueApproval, TRUST_MAX_BYTES,
 };
 use combined::ports::{
-    HostTrust, NoHostTrust, TrustState, TrustWriteError, ViewCheck, ViewCheckError, ViewDiagnostic,
+    HostTrust, NoHostTrust, PageFile, TrustState, TrustWriteError, ViewCheck, ViewCheckError,
+    ViewDiagnostic,
 };
 use combined::testing::{FixedHostTrust, ShortTempDir};
 use combined::wiring::loader::build_view_check;
@@ -343,6 +344,33 @@ fn a_plugin_with_a_page_keeps_the_size_and_hash_of_the_pages_files() {
         ContentHash(Sha256::digest(&large).into())
     );
     assert_eq!(approved.loaders.keys().collect::<Vec<_>>(), ["l.js"]);
+}
+
+#[test]
+fn a_page_file_is_read_only_while_it_is_the_approved_one() {
+    let path = "pages/board/index.html";
+    let dir = page_plugin(&[(path, b"<p>board</p>")]);
+    let trust = open(dir.path());
+    let approved = trust.current().plugins[0].approved.clone().unwrap();
+    let file = PageFile {
+        path: "index.html".to_owned(),
+        size: 12,
+        hash: approved.page_files[path].hash,
+    };
+    let read = || trust.read_page_file(&approved.hash, path, &file);
+    assert_eq!(read().as_deref(), Some(&b"<p>board</p>"[..]));
+    assert_eq!(trust.read_page_file("0", path, &file), None);
+    let at = dir.path().join("plugins").join(&approved.hash).join(path);
+    for other in ["<p>BOARD</p>", "<p>board</p> ", ""] {
+        fs::write(&at, other).unwrap();
+        assert_eq!(read(), None, "{other:?}");
+    }
+    fs::remove_file(&at).unwrap();
+    assert_eq!(read(), None);
+    let aside = dir.path().join("aside.html");
+    fs::write(&aside, "<p>board</p>").unwrap();
+    std::os::unix::fs::symlink(&aside, &at).unwrap();
+    assert_eq!(read(), None, "never through a link");
 }
 
 #[test]

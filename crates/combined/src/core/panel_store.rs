@@ -3475,6 +3475,16 @@ impl PanelStore {
             .collect()
     }
 
+    /// Whether the space has this panel and a plugin draws it, also while it is closed or its
+    /// deletion hasn't ended.
+    pub fn has_plugin_panel(&self, space: &SpaceId, id: &str) -> bool {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id));
+        rec.is_some_and(|rec| matches!(rec.file.body, PanelBody::Plugin(_)))
+    }
+
     /// Selection uses accepted workspace membership, not the ordinary list or its wire trim.
     /// `None` means no successful listing has landed yet.
     pub(crate) fn selection_inventory(

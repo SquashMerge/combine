@@ -65,6 +65,10 @@ impl Server {
             }
             Err(_) => return refused(&call, PageDriveError::NotAPage),
         };
+        if self.page_lane.pages().is_plugins(&call.space, &panel) {
+            // Its files are those of the approved copy, so there is nothing to look at first.
+            return self.start_page_drive(call);
+        }
         if !web {
             return refused(&call, PageDriveError::NotAPage);
         }
@@ -171,17 +175,20 @@ impl Server {
             }
         };
         let (version, key) = (found.version.to_owned(), found.key.to_owned());
+        let edition = found.edition.map(str::to_owned);
         let hosts = pages.hosts(&call.space, panel).cloned();
         let hosts = hosts.unwrap_or_default();
         let of = RunOf::Panel {
             panel: panel.clone(),
             key: key.clone(),
+            edition: edition.clone(),
             hosts: hosts.clone(),
         };
         let page = DrivenPage::Panel {
             panel: panel.clone(),
             version,
             key,
+            edition,
             hosts: hosts.to_list(),
         };
         self.ask_app(call, page, of);
@@ -274,6 +281,21 @@ impl Server {
         (now.version != shown).then(|| now.version.to_owned())
     }
 
+    /// Whether the page the run was at may not go on in it.
+    fn run_is_over(&self, page: &RunPage) -> bool {
+        let RunOf::Panel {
+            panel,
+            key,
+            edition,
+            hosts,
+        } = &page.of
+        else {
+            return false;
+        };
+        let pages = self.page_lane.pages();
+        pages.run_ended(&page.space, panel, key, edition.as_deref(), hosts)
+    }
+
     /// Ends what may not go on, at once. A copy nobody is at goes too: its scripts run on.
     fn withdraw(&mut self, ended: Withdrawn, why: &PageDriveError) {
         self.stop_drives(ended.runs, why);
@@ -298,11 +320,13 @@ impl Server {
 
     /// The page's version, or whether it may load, changed.
     pub(super) fn page_drives_follow(&mut self, space: &SpaceId, panel: &str) {
-        let status = self.page_lane.pages().status(space, panel);
-        let now = status
-            .filter(|status| status.allowed())
-            .and_then(|status| Some((status.key.as_deref()?, &status.hosts)));
-        let ended = self.drive_lane.drives.page_changed(space, panel, now);
+        let pages = self.page_lane.pages();
+        let ended = self
+            .drive_lane
+            .drives
+            .page_changed(space, panel, |key, edition, hosts| {
+                pages.run_ended(space, panel, key, edition, hosts)
+            });
         self.withdraw(ended, &PageDriveError::NotApproved);
     }
 
@@ -342,6 +366,9 @@ impl Server {
         let PageDriven { run, outcome } = driven;
         let page = self.drive_lane.drives.page_of(run).cloned();
         if let Some((ended, mut end)) = self.drive_lane.drives.answered(conn, run, outcome) {
+            if page.as_ref().is_some_and(|page| self.run_is_over(page)) {
+                end = Err(PageDriveError::NotApproved);
+            }
             if let (Ok(done), Some(page)) = (&mut end, page) {
                 done.newer = self.newer_than(&page, &done.report.version);
             }

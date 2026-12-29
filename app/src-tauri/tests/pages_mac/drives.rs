@@ -52,6 +52,7 @@ pub fn ask_for(rig: &Rig, run: u64, agent: u64, panel: &str, what: PageTask) {
             panel: panel.to_owned(),
             version: page.version,
             key: page.key,
+            edition: None,
             hosts: page.hosts,
         },
         what,

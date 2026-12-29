@@ -428,7 +428,9 @@ fn serve(stream: std::os::unix::net::UnixStream, panel: Option<Arc<StubPanel>>, 
                 backend: BackendInfo {
                     id: "stub".to_owned(),
                     instance: None,
+                    version: None,
                 },
+                daemon_version: None,
             }),
             ClientMessage::McpOpen(open) if refuse => DaemonMessage::Error(ErrorMessage {
                 code: ErrorCode::InvalidRequest,

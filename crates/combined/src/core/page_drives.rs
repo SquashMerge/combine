@@ -54,7 +54,8 @@ pub enum PageDriveError {
     /// The app URL waits for the user, or was removed or changed while it was used.
     AppNotApproved,
     /// Its newest version waits for the user, or was revoked. Also a run that a revoke, another
-    /// page in its place or fewer sites ended.
+    /// page in its place or fewer sites ended, and any at a plugin's page whose panel isn't
+    /// approved, or was updated meanwhile.
     NotApproved,
     /// The files aren't a page that can be shown, and why.
     Files(String),
@@ -175,6 +176,8 @@ pub enum RunOf {
     Panel {
         panel: String,
         key: String,
+        /// Which approved install a plugin's page was of.
+        edition: Option<String>,
         hosts: PageHosts,
     },
     App(AppUrl),
@@ -303,22 +306,21 @@ impl PageDrives {
         }
     }
 
-    /// The page may have changed: `now` is its record's key and its sites while it may load. Ends
-    /// what it no longer allows.
+    /// The page may have changed: ends what is at it, for the key, edition and sites that `ended`
+    /// holds of.
     pub fn page_changed(
         &mut self,
         space: &SpaceId,
         panel: &str,
-        now: Option<(&str, &PageHosts)>,
+        ended: impl Fn(&str, Option<&str>, &PageHosts) -> bool,
     ) -> Withdrawn {
         self.withdraw(|page| match &page.of {
             RunOf::Panel {
                 panel: of,
                 key,
+                edition,
                 hosts,
-            } if page.space == *space && of == panel => {
-                !now.is_some_and(|(now, sites)| now == key && sites.covers(hosts))
-            }
+            } if page.space == *space && of == panel => ended(key, edition.as_deref(), hosts),
             _ => false,
         })
     }

@@ -103,6 +103,10 @@ impl TerminalBackend for FakeBackend {
         Some("fake-core".to_string())
     }
 
+    fn core_version(&self) -> Option<String> {
+        Some(lock(&self.world).version())
+    }
+
     fn capabilities(&self) -> Capabilities {
         lock(&self.world).capabilities()
     }

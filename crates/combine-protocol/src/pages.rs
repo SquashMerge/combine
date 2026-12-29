@@ -22,10 +22,33 @@ pub enum PageAskReason {
     Revoked,
     /// The disk can't tell its folder from another, so no approval would hold.
     NoIdentity,
+    /// It is a plugin's page, and its panel isn't approved.
+    Panel,
 }
 
-/// What a web panel adds to its `panels` entry. The panel may load `version` while `ask` is left
-/// out; without a `version` its files haven't been read whole yet, and `problem` says why.
+/// What a panel of a plugin that draws its own page adds to [`PageSummary`] (protocol 32, #554).
+/// Its panel's approval is the page's too: `approve_page`, `allow_page_changes` and `revoke_page`
+/// refuse such a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePlugin {
+    /// Which approved install the page is of, and which page. The app only compares it: after an
+    /// update with the same page files the version and the key stay and this doesn't, and a view of
+    /// another edition must close.
+    pub edition: String,
+    /// The selection keys the page may set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selects: Vec<String>,
+    /// The selection keys the page is told of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follows: Vec<String>,
+    /// The plugin's panel type to offer where pages can't be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_pages: Option<String>,
+}
+
+/// What a web panel, or a plugin's panel that draws its own page, adds to its `panels` entry. The
+/// panel may load `version` while `ask` is left out; without a `version` its files haven't been
+/// read whole yet, and `problem` says why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSummary {
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -54,9 +77,13 @@ pub struct PageSummary {
     pub problem: Option<String>,
     /// A random value that lives as long as the page's folder; the name of its stored data comes
     /// from it. Sent also while the page asks or is revoked, since clearing that data needs it.
-    /// Left out while nothing was decided about the page.
+    /// Left out while nothing was decided about the page. That of a plugin's page is made from the
+    /// folder and the plugin's name, major and panel type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Set for a plugin's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<Box<PagePlugin>>,
 }
 
 fn is_zero(count: &u64) -> bool {
@@ -134,6 +161,9 @@ pub struct PageFiles {
     pub version: String,
     /// The record's, as in [`PageSummary`]: the page this is, whatever was at the panel before.
     pub key: String,
+    /// Of a plugin's page only: which approved install it is, as in [`PagePlugin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
     pub hosts: Vec<String>,
     pub files: Vec<PageFileInfo>,
 }
@@ -182,7 +212,9 @@ pub struct PageRevoked {
 
 /// Pushed to every app connection when a page's version, or whether it may load, changed, whatever
 /// space the app watches. An open view of any other version than `version` is out of date; without
-/// `allowed` it must close.
+/// `allowed` it must close. One of a plugin's page must also close when `edition` is another one,
+/// and it stays open, out of date, for a message with its `edition` and no `version`: nobody can say
+/// just now whether it may run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageChanged {
     pub space: String,
@@ -194,6 +226,9 @@ pub struct PageChanged {
     /// As in [`PageSummary`]. Another key than before is another page at the same panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Of a plugin's page only: which approved install it is, as in [`PagePlugin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
     /// The files as they are now aren't the version, so no other view of the page should start.
     /// [`PageSummary`] says why. Absent when they are.
     #[serde(default, skip_serializing_if = "crate::codec::is_false")]

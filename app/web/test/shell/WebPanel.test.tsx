@@ -130,6 +130,10 @@ describe('the approval card', () => {
     const view = render(page(panel({ ask: 'no_identity' })));
     say({ type: 'not_allowed' });
     expect(screen.queryByRole('button', { name: 'Open page' })).toBeNull();
+    // A plugin's page has no approval of its own.
+    view.rerender(page(panel({ ask: 'panel' })));
+    expect(screen.getByText("This page is a plugin's, and its panel isn't approved.")).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Open page' })).toBeNull();
     view.rerender(page(panel(found), { ...HOST, connected: false }));
     expect(screen.getByText("studio isn't connected. The page opens when it is back.")).toBeTruthy();
   });

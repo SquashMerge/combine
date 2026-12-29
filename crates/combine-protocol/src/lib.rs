@@ -116,8 +116,8 @@ pub use page_store::{
 };
 pub use pages::{
     AllowPageChanges, ApprovePage, PageApproved, PageAskReason, PageChanged, PageData,
-    PageFileInfo, PageFiles, PageProblem, PageRevoked, PageSummary, PageVersion, ReadPageFile,
-    RevokePage,
+    PageFileInfo, PageFiles, PagePlugin, PageProblem, PageRevoked, PageSummary, PageVersion,
+    ReadPageFile, RevokePage,
 };
 pub use panels::{
     detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX, REVIEWS_HANDLE,

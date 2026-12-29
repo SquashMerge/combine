@@ -123,6 +123,7 @@ mod tests {
         BackendInfo {
             id: "backend-a".to_string(),
             instance: Some("0123abcd".to_string()),
+            version: None,
         }
     }
 
@@ -143,6 +144,7 @@ mod tests {
             terminals: vec![terminal],
             spaces: vec![space("/work", &[&id])],
             backend: backend_a(),
+            daemon_version: None,
         };
         let mut views = space_views(&host_id(HOST_A), &list);
         views.remove(0).terminals.remove(0)
@@ -155,6 +157,7 @@ mod tests {
             terminals: Vec::new(),
             spaces: Vec::new(),
             backend: backend_a(),
+            daemon_version: None,
         };
         assert_eq!(
             backend_view(&list),
@@ -188,6 +191,7 @@ mod tests {
             ],
             spaces: vec![space("/work/a", &["t1", "t2"])],
             backend: backend_a(),
+            daemon_version: None,
         };
         let views = space_views(&host_id(HOST_A), &list);
         assert_eq!(
@@ -232,6 +236,7 @@ mod tests {
             terminals: Vec::new(),
             spaces: vec![space("/empty", &[])],
             backend: backend_a(),
+            daemon_version: None,
         };
         let views = space_views(&host_id(HOST_A), &list);
         assert_eq!(views.len(), 1);
@@ -266,6 +271,7 @@ mod tests {
                 ..space("/work/trellis", &[])
             }],
             backend: backend_a(),
+            daemon_version: None,
         };
         assert_eq!(space_views(&host_id(HOST_A), &list)[0].name, "combine");
     }

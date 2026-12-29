@@ -53,12 +53,16 @@ pub struct DrivePage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DrivenPage {
-    /// A web panel's page: its approved version, its record's key, and the sites it may reach. A
-    /// view of an earlier version may be used while its key is this one and it reaches no other site.
+    /// A web panel's page, or the page a plugin's panel draws: its approved version, its record's
+    /// key, and the sites it may reach. A view of an earlier version may be used while its key is
+    /// this one and it reaches no other site.
     Panel {
         panel: String,
         version: String,
         key: String,
+        /// Of a plugin's page only. A view of another edition isn't used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edition: Option<String>,
         hosts: Vec<String>,
     },
     /// One of the space's app URLs, by its approved address and ports. Only a test copy of it is
