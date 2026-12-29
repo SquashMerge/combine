@@ -957,6 +957,28 @@ fn record_all_adds_every_approval_in_one_write_or_none() {
     );
 }
 
+#[test]
+fn approvals_that_dont_all_fit_are_refused_with_nothing_written() {
+    let dir = ShortTempDir::new();
+    let (trust, _) = open(dir.path());
+    trust
+        .record(approval(&"a".repeat(64), Origin::User))
+        .unwrap();
+    let before = fs::read(dir.path().join("trust.json")).unwrap();
+    let held = trust.current();
+    let settings: BTreeMap<_, _> = (0..260)
+        .map(|i| (format!("a.k{i}"), json!("v".repeat(4_076))))
+        .collect();
+    let fat = |letter: char| ManifestApproval {
+        settings: settings.clone(),
+        ..approval(&letter.to_string().repeat(64), Origin::User)
+    };
+    let refused = trust.record_all("01234567".chars().map(fat).collect());
+    assert_eq!(refused, Err(TrustWriteError::Full));
+    assert_eq!(fs::read(dir.path().join("trust.json")).unwrap(), before);
+    assert_eq!(trust.current().file, held.file);
+}
+
 /// The folder an update is installed from isn't in the store, and can hold names an install skips.
 #[test]
 fn read_copy_loads_a_folder_only_with_the_files_named() {

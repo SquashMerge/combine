@@ -328,10 +328,9 @@ impl HostTrust for FsHostTrust {
     }
 
     fn record_all(&self, approvals: Vec<ManifestApproval>) -> Result<(), TrustWriteError> {
-        let result = self.inner.write_with(|file| {
-            let add = |file: TrustFile, approval| file.with_approval(approval);
-            Some(approvals.into_iter().fold(file.clone(), add))
-        });
+        let result = self
+            .inner
+            .write_else(TrustWriteError::Full, |file| file.with_approvals(approvals));
         self.reread();
         result
     }
@@ -628,6 +627,15 @@ impl Inner {
         &self,
         edit: impl FnOnce(&TrustFile) -> Option<TrustFile>,
     ) -> Result<(), TrustWriteError> {
+        self.write_else(TrustWriteError::Changed, edit)
+    }
+
+    /// As [`Inner::write_with`]; an edit that makes no file fails with `none`.
+    fn write_else(
+        &self,
+        none: TrustWriteError,
+        edit: impl FnOnce(&TrustFile) -> Option<TrustFile>,
+    ) -> Result<(), TrustWriteError> {
         let io_error = |error: io::Error| TrustWriteError::Io(format!("{:?}", error.kind()));
         fs::DirBuilder::new()
             .recursive(true)
@@ -650,7 +658,7 @@ impl Inner {
             Found::Unreadable(detail) => return Err(TrustWriteError::Io(detail.clone())),
             Found::Bytes(bytes) => parse_trust_file(bytes).map_err(TrustWriteError::Invalid)?,
         };
-        let next = edit(&current).ok_or(TrustWriteError::Changed)?;
+        let next = edit(&current).ok_or(none)?;
         let encoded = next.encode();
         if encoded == current.encode() {
             return Ok(());

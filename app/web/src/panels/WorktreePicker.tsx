@@ -352,10 +352,8 @@ function Menu({
   // One past the list's limit can still be shown by its whole path.
   const wholePath = typed.trim();
   const byPath = held !== null && matches.length === 0 && /^\/./.test(wholePath) ? wholePath : null;
-  // The very path when it is listed: on Linux `/tmp/x` and `/private/tmp/x` can be two worktrees.
-  const exact = shown !== null && [...rows, ...held?.fresh ?? []].some(({ path }) => path === shown);
-  const isShown = (row: { path: string; own: boolean }) =>
-    (shown === null ? row.own : exact ? row.path === shown : settled(row.path) === settled(shown));
+  // The very path only: on Linux `/tmp/x` and `/private/tmp/x` can be two worktrees.
+  const isShown = (row: { path: string; own: boolean }) => (shown === null ? row.own : row.path === shown);
   const current = matches.find(({ path }) => path === active)
     ?? (typed === '' ? matches.find(isShown) : undefined) ?? matches.find((row) => row.gone !== true);
 
@@ -453,10 +451,11 @@ function Menu({
 
   // Of the worktree, not its place: a row that moves is still the same one to a screen reader.
   const optionId = (path: string) => `${id}-${encodeURIComponent(path)}`;
-  const lost = held !== null && shown !== null && !held.fresh.some(isShown) && !rows.some((row) => isShown(row) && row.gone !== true);
+  // One that may be it by another name is no reason to call it gone.
+  const lost = held !== null && shown !== null
+    && ![...held.fresh, ...rows.filter((row) => row.gone !== true)].some(({ path }) => settled(path) === settled(shown));
   const nowMs = now();
-  // Some that the list left out are still here, tagged.
-  const leftOut = held === null ? 0 : held.leftOut - rows.filter((row) => row.unlisted === true).length;
+  const leftOut = held?.leftOut ?? 0;
   const present = rows.filter((row) => row.gone !== true);
   const known = present.filter(({ path }) => looks.has(path)).length;
   return (

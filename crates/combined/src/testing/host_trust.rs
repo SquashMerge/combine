@@ -263,12 +263,12 @@ impl HostTrust for FixedHostTrust {
         if self.state().fail_records {
             return Err(TrustWriteError::Io("a scripted failure".to_string()));
         }
+        let file = self.current().file.with_approvals(approvals.clone());
+        let file = file.ok_or(TrustWriteError::Full)?;
         self.update(|state| {
             state.writes += 1;
-            for approval in approvals {
-                state.recorded.push(approval.clone());
-                state.snapshot.file = Arc::new(state.snapshot.file.with_approval(approval));
-            }
+            state.recorded.extend(approvals);
+            state.snapshot.file = Arc::new(file);
             state.snapshot.state = TrustState::Loaded;
         });
         Ok(())

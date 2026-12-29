@@ -73,6 +73,8 @@ pub enum TrustWriteError {
     Invalid(TrustFileError),
     /// The file changed between the read and the write.
     Changed,
+    /// The approvals of one write don't all fit, whatever else goes.
+    Full,
     Io(String),
 }
 
@@ -84,6 +86,9 @@ impl fmt::Display for TrustWriteError {
                 write!(f, "trust.json is invalid and was left as it is: {error}")
             }
             TrustWriteError::Changed => f.write_str("trust.json changed while it was written"),
+            TrustWriteError::Full => {
+                f.write_str("trust.json has no room for all that was approved")
+            }
             TrustWriteError::Io(detail) => write!(f, "couldn't write trust.json ({detail})"),
         }
     }

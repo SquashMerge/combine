@@ -158,6 +158,53 @@ fn the_oldest_approval_goes_first_past_4096() {
     assert!(file.approval(&hash(5_001)).is_some());
 }
 
+/// With a clock set back, those just approved are the oldest.
+#[test]
+fn approvals_given_together_stay_together_or_none_is_added() {
+    let records: Vec<_> = (0..APPROVALS_PER_ORIGIN_MAX as u64)
+        .map(|i| approval(i, Origin::User, 1_000 + i))
+        .collect();
+    let file = file_of(&records);
+    // One of them is in the file already, and is the oldest there.
+    let batch = |count: u64| -> Vec<_> {
+        let new = (1..count).map(|i| approval(5_000 + i, Origin::User, 1));
+        [approval(0, Origin::User, 1)]
+            .into_iter()
+            .chain(new)
+            .collect()
+    };
+    let next = file.with_approvals(batch(3)).unwrap();
+    assert_eq!(next.manifests().len(), 4096);
+    for n in [0, 5_001, 5_002, 3] {
+        assert!(next.approval(&hash(n)).is_some(), "{n}");
+    }
+    for n in [1, 2] {
+        assert!(next.approval(&hash(n)).is_none(), "{n}");
+    }
+    assert_eq!(file.with_approvals(batch(1)), Some(file.clone()));
+
+    let most = file.with_approvals(batch(4096)).unwrap();
+    assert_eq!(most.manifests().len(), 4096);
+    assert_eq!(file.with_approvals(batch(4097)), None);
+
+    // By size too: each is more than 1 MiB, and the file takes 8.
+    let fat = |n: u64, origin| ManifestApproval {
+        settings: (0..260)
+            .map(|i| (format!("a.k{i}"), json!("v".repeat(4_076))))
+            .collect(),
+        ..approval(n, origin, 1)
+    };
+    let users = |n: std::ops::Range<u64>| n.map(|n| fat(n, Origin::User)).collect::<Vec<_>>();
+    let held = TrustFile::empty().with_approvals(users(0..7)).unwrap();
+    let next = held.with_approvals(users(10..14)).unwrap();
+    assert!((10..14).all(|n| next.approval(&hash(n)).is_some()));
+    assert_eq!(next.manifests().len(), 7);
+    assert_eq!(held.with_approvals(users(10..18)), None);
+    // An agent's still gives way to what the user approved.
+    let agents = vec![fat(20, Origin::Agent), fat(21, Origin::Agent)];
+    assert_eq!(held.with_approvals(agents), Some(held));
+}
+
 #[test]
 fn agent_approvals_never_evict_user_approvals() {
     let mut records: Vec<_> = (0..100u64)
