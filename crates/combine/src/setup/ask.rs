@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -42,11 +42,22 @@ pub fn ask(
     dir: &Path,
     limit: Duration,
 ) -> Result<Answer, String> {
+    answer(program, begin(program, arg0, args, env, dir)?, limit)
+}
+
+/// Starts `program` for [`answer`]. After an error nothing of it ran.
+pub fn begin(
+    program: &Path,
+    arg0: Option<&str>,
+    args: &[&str],
+    env: &[(OsString, OsString)],
+    dir: &Path,
+) -> Result<Child, String> {
     let mut command = Command::new(program);
     if let Some(arg0) = arg0 {
         command.arg0(arg0);
     }
-    let mut child = command
+    command
         .args(args)
         .env_clear()
         .envs(env.iter().cloned())
@@ -56,7 +67,11 @@ pub fn ask(
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("{} can't be run: {error}", name(program)))?;
+        .map_err(|error| format!("{} can't be run: {error}", name(program)))
+}
+
+/// The answer of a program that [`begin`] started.
+pub fn answer(program: &Path, mut child: Child, limit: Duration) -> Result<Answer, String> {
     let deadline = Instant::now() + limit;
     let stdout = child.stdout.take().expect("the output is a pipe");
     let (sender, receiver) = mpsc::channel();
@@ -153,6 +168,8 @@ enum Output {
 
 /// The most of one line that is kept, and how long programs get to end by themselves.
 const MAX_LINE: usize = 2000;
+/// The most lines that wait to be told. The script waits while there are as many.
+const MAX_WAITING: usize = 256;
 const GRACE: Duration = Duration::from_secs(5);
 
 /// Runs `/bin/sh <script> <args>` and gives `line` each line of its output and errors. It returns
@@ -196,14 +213,14 @@ fn spawn_lines(
         .process_group(0)
         .spawn()?;
     let stdout = child.stdout.take().expect("the output is a pipe");
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(MAX_WAITING);
     std::thread::spawn(move || read_lines(stdout, &sender));
     Ok(watch(child, &receiver, limit, line))
 }
 
 /// Waits for the end of `child`, of its process group and of the output that [`read_lines`] sends.
 fn watch(
-    mut child: std::process::Child,
+    mut child: Child,
     receiver: &mpsc::Receiver<Option<String>>,
     limit: Duration,
     line: &mut dyn FnMut(String),
@@ -262,7 +279,7 @@ fn watch(
 
 /// Sends each line of `from`, cut to [`MAX_LINE`] and without control characters, and `None` at its
 /// end. When it can't be read on, the channel ends without that.
-fn read_lines(mut from: impl Read, to: &mpsc::Sender<Option<String>>) {
+fn read_lines(mut from: impl Read, to: &mpsc::SyncSender<Option<String>>) {
     let mut line = Vec::new();
     let mut chunk = [0; 4096];
     let send = |line: &mut Vec<u8>| {
@@ -313,7 +330,7 @@ fn is_alive(group: u32) -> bool {
 }
 
 /// Ends the program's whole group. The program isn't reaped yet, so the number is still its own.
-fn end(child: &mut std::process::Child) {
+fn end(child: &mut Child) {
     let _ = kill("-KILL", child.id());
     let _ = child.kill();
     let _ = child.wait();
@@ -321,6 +338,9 @@ fn end(child: &mut std::process::Child) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use super::*;
 
     /// Runs a script of these lines; gives how it ended and what it said.
@@ -366,6 +386,42 @@ mod tests {
             assert_eq!(ended, Ended::AtLimit, "{text}");
             assert!(start.elapsed() < Duration::from_secs(40), "{text}");
         }
+    }
+
+    #[test]
+    fn lines_wait_only_up_to_a_number() {
+        let (sender, receiver) = mpsc::sync_channel(MAX_WAITING);
+        let written = Arc::new(AtomicUsize::new(0));
+        /// Lines without an end.
+        struct Lines(Arc<AtomicUsize>);
+        impl Read for Lines {
+            fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
+                chunk[..2].copy_from_slice(b"x\n");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(2)
+            }
+        }
+        let lines = Lines(written.clone());
+        let reader = std::thread::spawn(move || read_lines(lines, &sender));
+        std::thread::sleep(Duration::from_millis(300));
+        let count = written.load(Ordering::SeqCst);
+        assert!(count <= MAX_WAITING + 1, "{count}");
+        drop(receiver);
+        reader.join().unwrap();
+
+        // More than that arrives whole when the listener is slow at first.
+        let mut said = 0;
+        let args = ["-c".into(), "yes | head -n 20000".into()];
+        let sh = Path::new("/bin/sh");
+        let env = [("PATH".into(), "/usr/bin:/bin".into())];
+        let limit = Duration::from_secs(60);
+        let ended = spawn_lines(sh, &args, &env, Path::new("/"), limit, &mut |_| {
+            if said == 0 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            said += 1;
+        });
+        assert_eq!((ended.unwrap(), said), (Ended::With(Some(0)), 20000));
     }
 
     /// Starts the shell script that follows in a process group of its own.
@@ -414,9 +470,8 @@ mod tests {
     fn an_output_that_cannot_be_read_is_not_the_end() {
         let mut child = Command::new("/bin/sh");
         let child = child.args(["-c", "exit 0"]).process_group(0).spawn();
-        let (sender, receiver) = mpsc::channel();
-        read_lines(Breaks(false), &sender);
-        drop(sender);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        std::thread::spawn(move || read_lines(Breaks(false), &sender));
         let mut said = Vec::new();
         let limit = Duration::from_secs(60);
         let ended = watch(child.unwrap(), &receiver, limit, &mut |line| {
@@ -440,7 +495,8 @@ mod tests {
                 out: "one\n".into()
             })
         );
-        let error = ask(Path::new("/no/such"), None, &[], &[], Path::new("/"), long);
+        // Told apart from one that ran and gave no answer.
+        let error = begin(Path::new("/no/such"), None, &[], &[], Path::new("/"));
         assert!(error.unwrap_err().starts_with("such can't be run"));
         assert!(sh("yes", long).unwrap_err().contains("more than expected"));
     }
