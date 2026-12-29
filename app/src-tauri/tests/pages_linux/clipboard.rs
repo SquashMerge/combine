@@ -460,9 +460,10 @@ fn each_is_held(around: &Around, kinds: &[Kind]) {
 fn the_first_paste(around: &Around, kinds: &[Kind], pasted: &Heard) {
     copied(around.app, MARKER);
     let mut lost = Vec::new();
+    let turns = std::env::var("COMBINE_PAGES_PASTES").map_or(3, |many| many.parse().unwrap());
     for kind in kinds {
         around.press(kind);
-        for turn in 0..3 {
+        for turn in 0..turns {
             around.theirs.set(true);
             around.keys(kind, "ctrl+a");
             assert!(around.hold(), "{} {turn}", kind.name);
