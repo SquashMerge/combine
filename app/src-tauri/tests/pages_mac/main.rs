@@ -72,7 +72,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 45] = [
+    const CASES: [(&str, Case); 47] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -108,6 +108,8 @@ mod harness {
         // Before the next case, after which this program trusts every certificate.
         ("a_self_signed_app_says_so", apps::a_self_signed_app_says_so),
         ("only_named_sites", reach::only_named_sites),
+        ("a_socket_isnt_sent_on", reach::a_socket_isnt_sent_on),
+        ("nothing_is_sent_on", reach::nothing_is_sent_on),
         ("in_its_place", window::in_its_place),
         ("never_takes_the_keyboard", window::never_takes_the_keyboard),
         ("revoked_means_gone", window::revoked_means_gone),
