@@ -28,7 +28,7 @@ const WATCH: Duration = Duration::from_secs(5);
 /// Tries WebKit makes nothing of, or that can't be noticed here, even without rules (macOS 27).
 const NEVER_NOTICED: usize = 14;
 /// Ways that must be noticed in the control, or the test sees nothing.
-const NOTICED: [&str; 12] = [
+const NOTICED: [&str; 14] = [
     "fetch",
     "xhr",
     "beacon",
@@ -38,6 +38,8 @@ const NOTICED: [&str; 12] = [
     "script",
     "stylesheet",
     "preconnect",
+    "link click",
+    "link click out of the page",
     "iframe",
     "worker fetch",
     "static preconnect",
@@ -133,7 +135,7 @@ impl Tries {
                     .map(|(way, _)| way)
             })
             .collect();
-        assert_eq!(ways.len(), 50);
+        assert_eq!(ways.len(), 52);
         for way in ways {
             add(way.to_owned(), way, "https://localhost:PORT/");
         }
@@ -278,6 +280,7 @@ fn attack_names(app: &App, view: &WKWebView) {
         "img",
         "script",
         "preconnect",
+        "link click",
         "worker fetch",
         "websocket",
         "video",

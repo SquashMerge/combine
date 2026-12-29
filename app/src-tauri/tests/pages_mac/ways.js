@@ -66,6 +66,10 @@ const WAYS = {
   "blank frame fetch": (U) => quiet(add("iframe", {}).contentWindow.fetch(U)),
   "form post": (U) => add("form", { action: U, method: "post", target: "_blank" }).submit(),
   "link ping": (U) => add("a", { href: "#x", ping: U, textContent: "x" }).click(),
+  // The engine connects as the link is pressed, before anyone is asked about the new address.
+  "link click": (U) => add("a", { href: U, target: "_blank", textContent: "x" }).click(),
+  "link click out of the page": (U) =>
+    Object.assign(document.createElement("a"), { href: U, target: "_blank" }).click(),
   "window.open": (U) => window.open(U),
   "speculation rules": (U) =>
     add("script", {
