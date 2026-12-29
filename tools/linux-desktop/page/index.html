@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Checklist page</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 15px sans-serif; margin: 1.5em; background: var(--combine-background, Canvas); color: var(--combine-text, CanvasText) }
+  fieldset { margin: 1em 0; border: 1px solid var(--combine-border, gray) }
+  #box { width: 90px; padding: 1em; background: var(--combine-accent, steelblue); color: white; cursor: grab }
+  #hole, #files { display: inline-block; padding: 1em; margin: .5em; border: 2px dashed gray }
+  #long { height: 1500px; background: repeating-linear-gradient(transparent 0 48px, gray 48px 50px) }
+</style>
+<h1>Checklist page</h1>
+<p>Media query: <b id="media"></b>. combine.theme: <b id="theme"></b>.</p>
+<p>api.allowed.example: <b id="allowed">…</b>. api.other.example: <b id="other">…</b>.</p>
+<fieldset>
+  <legend>Keyboard</legend>
+  <label><input type="checkbox" id="grab"> call focus() every second</label>
+  <p><input id="field" placeholder="Type here"> <button id="save">Save</button> <output id="saved"></output></p>
+</fieldset>
+<fieldset>
+  <legend>System things</legend>
+  <select id="list"><option>One<option>Two<option>Three</select>
+  <input type="color" id="colour"> <input type="date" id="date">
+  <a href="index.html" download="page.html">download</a>
+  <p><span id="box" draggable="true">drag me</span> <span id="hole">into here</span> <span id="files">a file from Files</span></p>
+</fieldset>
+<p>Scroll: the lines keep an even distance and nothing stays black.</p>
+<div id="long"></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  const show = () => {
+    $("media").textContent = dark.matches ? "dark" : "light";
+    $("theme").textContent = window.combine ? combine.theme.mode : "no window.combine";
+  };
+  show();
+  dark.addEventListener("change", show);
+  window.combine?.theme.addEventListener("change", show);
+  for (const [id, host] of [["allowed", "api.allowed.example"], ["other", "api.other.example"]]) {
+    fetch(`https://${host}/`).then((r) => r.text()).then((t) => ($(id).textContent = t), () => ($(id).textContent = "refused"));
+  }
+  setInterval(() => $("grab").checked && $("field").focus(), 1000);
+  $("save").onclick = () => ($("saved").textContent = `Saved ${$("field").value}`);
+  $("box").ondragstart = (e) => e.dataTransfer.setData("text/plain", "box");
+  for (const id of ["hole", "files"]) {
+    $(id).ondragover = (e) => e.preventDefault();
+    $(id).ondrop = (e) => {
+      e.preventDefault();
+      $(id).textContent = e.dataTransfer.files.length ? `took ${e.dataTransfer.files[0].name}` : `took ${e.dataTransfer.getData("text/plain")}`;
+    };
+  }
+</script>
