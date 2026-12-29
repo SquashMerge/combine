@@ -139,7 +139,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,6 +151,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential file libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config xdg-utils
+          # For tools/linux-pages-test and the package check, as in verify.yml.
+          sudo apt-get install -y --no-install-recommends apparmor bubblewrap dbus dbus-user-session \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good iproute2 libegl1 libgl1-mesa-dri \
+            openbox openssl sway wl-clipboard xauth xclip xdg-dbus-proxy xdotool xvfb
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
@@ -162,8 +166,26 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
+      # Pull requests run these on x86_64 only (verify.yml).
+      - name: "web pages: tools/linux-pages-test"
+        if: ${{ runner.arch == 'ARM64' }}
+        timeout-minutes: 60
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: CARGO_TARGET_DIR="$RUNNER_TEMP/pages-target" tools/linux-pages-test
+
       - name: Build
         run: CARGO_TARGET_DIR="$RUNNER_TEMP/combine-target" sh tools/release/build "$RUNNER_TEMP/dist"
+
+      # The app that is given out has no web pages yet, so one that has them stands in for it.
+      - name: Check the package
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/pages-target" cargo build --locked -p combine-app \
+            --features linux-pages --bin combine-app
+          tools/release/check-linux-packages "$RUNNER_TEMP/dist" "$RUNNER_TEMP/pages-target/debug/combine-app"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

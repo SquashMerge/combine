@@ -12,6 +12,14 @@
     "icon": ["icons/icon.png", "icons/icon.icns"],
     "resources": { "../../LICENSE": "LICENSE", "../../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt" },
     "macOS": { "signingIdentity": "-" },
-    "linux": { "deb": { "depends": ["xdg-utils"] } }
+    "linux": {
+      "deb": {
+        "depends": ["xdg-utils", "libwebkit2gtk-4.1-0 (>= 2.50)"],
+        "recommends": ["bubblewrap", "xdg-dbus-proxy"],
+        "files": { "/usr/share/combine-app/apparmor": "linux/apparmor" },
+        "postInstallScript": "linux/postinst",
+        "preRemoveScript": "linux/prerm"
+      }
+    }
   }
 }

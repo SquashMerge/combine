@@ -1,0 +1,9 @@
+#!/bin/sh
+# Takes away what postinst put there. An update leaves it for the next postinst.
+set -e
+if [ "$1" = remove ] && [ -e /etc/apparmor.d/combine-app ]; then
+  if aa-enabled --quiet 2>/dev/null; then
+    apparmor_parser -R /etc/apparmor.d/combine-app || :
+  fi
+  rm -f /etc/apparmor.d/combine-app /var/cache/apparmor/*/combine-app
+fi
