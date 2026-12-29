@@ -12,12 +12,13 @@ use combine_protocol::{
     DrivePage, DrivenPage, HostId, PageEnd, PageOutcome, PageRefusal, PageReport, PageScheme,
     PageStep, PageTarget, PageTask,
 };
+use combined::testing::free_port;
 use serde_json::json;
 
 use super::app::{hidden_apps, host, App, Copies};
 use super::apps::{self, url, Dev, Here};
 use super::drives::{copy, read_all};
-use super::support::app_urls::{check_out, free};
+use super::support::app_urls::check_out;
 use super::through;
 
 const CHECK: PageTask = PageTask::Check {
@@ -103,7 +104,7 @@ pub fn a_hidden_page_of_an_app(app: &App, dir: &Path) {
     assert_eq!(app.js(&tab, me), json!("who=me"));
 
     // One that leads elsewhere isn't, and the page stays where it was.
-    let away = format!("/away?{}", free());
+    let away = format!("/away?{}", free_port());
     run(3, None, go(PageTarget::Test, &[&away]));
     let (report, _) = copies.report(app, 3);
     assert_eq!(report.steps_done, Some(0));

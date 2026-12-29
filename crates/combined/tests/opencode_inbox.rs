@@ -22,7 +22,7 @@ use combine_protocol::McpCaller;
 use combined::adapters::inbox::AgentInboxes;
 use combined::model::{AgentSession, InboxTarget};
 use combined::ports::{AgentInbox, InboxOutcome, NoInbox, SessionFacts};
-use combined::testing::{FakeConfig, ShortTempDir, WireClient, ANSWER_WAIT};
+use combined::testing::{free_port, FakeConfig, ShortTempDir, WireClient, ANSWER_WAIT};
 use daemon_support::{
     combined_command, wait_until, work_dir, write_daemon_config, DaemonPaths, DaemonProcess,
 };
@@ -557,10 +557,7 @@ async fn refusals_are_not_delivered() {
     }
 
     // A port nothing listens on refuses the connection.
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = closed.local_addr().unwrap();
-    drop(closed);
-    stand_in.write_url(&format!("http://{address}"));
+    stand_in.write_url(&format!("http://127.0.0.1:{}", free_port()));
     assert_refused(&inboxes, NoInbox::Unavailable("connect"), "refused").await;
 }
 

@@ -23,7 +23,7 @@ use combine_protocol::{
     StreamEnd, StreamRoom, StreamsArrived, UnwatchLayout, WatchLayout, WatchTerminals,
     STREAM_WINDOW,
 };
-use combined::testing::{attach, WireClient, ANSWER_WAIT};
+use combined::testing::{attach, free_port, WireClient, ANSWER_WAIT};
 use page_support::{PageRig, Project};
 use serde_json::json;
 
@@ -543,9 +543,7 @@ fn a_stream_leads_to_the_ports_of_its_url_and_nowhere_else() {
 
 #[test]
 fn a_port_nobody_answers_on_is_told_apart() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = free_port();
     let (_rig, mut me, forward) = forwarded(&app_url("Shop", port));
     me.stream(forward, 1, port);
     assert!(me.closed(1), "refused");
