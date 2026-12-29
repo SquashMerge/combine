@@ -6,10 +6,10 @@ mod setup_support;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use combine_cli::setup::service::read_job;
 use combine_cli::setup::{self, HerdrCore, Kind, Places, Step};
@@ -356,7 +356,7 @@ fn a_socket_that_isnt_missing_or_refused_is_no_missing_daemon() {
     // A crash's leftover refuses: nothing is there.
     fs::create_dir_all(socket.parent().unwrap()).unwrap();
     fs::set_permissions(socket.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-    drop(UnixListener::bind(&socket).unwrap());
+    leave_a_dead_socket(&socket);
     assert_eq!(mac.plan().plan, Kind::SetUp);
     // A file, and then a folder that the daemon would refuse.
     fs::remove_file(&socket).unwrap();
@@ -582,4 +582,17 @@ fn a_test_build_refuses_this_mac() {
         line.contains("a test build doesn't look at this Mac"),
         "{line}"
     );
+}
+
+/// Leaves a socket's file behind, as a daemon that died does. A process that another test forks
+/// holds a copy of the listener until its exec, so this waits until nothing answers there.
+/// Each try stays in the listener's queue, which refuses too once it holds 128: 10 seconds of
+/// tries 100 ms apart can't fill it.
+fn leave_a_dead_socket(socket: &Path) {
+    drop(UnixListener::bind(socket).unwrap());
+    let end = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(socket).is_ok() {
+        assert!(Instant::now() < end, "something still listens there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
