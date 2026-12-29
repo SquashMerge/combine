@@ -113,8 +113,10 @@ impl Engine for FakeEngine {
         let by_user = rested.is_none();
         let long = rested.as_ref().map(|rested| rested.long);
         *self.due.lock().unwrap() = rested;
+        // Before the test hears of it, which then says what comes of the next one.
+        let answer = *self.answers.lock().unwrap();
         let _ = self.leaves.send((view, long));
-        if let Some(gone) = *self.answers.lock().unwrap() {
+        if let Some(gone) = answer {
             let gone = ViewEvent::Gone(gone || by_user);
             self.reports.send(EngineEvent::View(view, gone));
         }
@@ -731,7 +733,8 @@ pub const LONG: Duration = Duration::from_secs(60);
 pub const LONG_TIMES: Times = Times {
     load: LONG,
     shown: Duration::from_secs(8),
-    settle: Duration::ZERO,
+    // A title and what the page logged come after the word that it loaded.
+    settle: Duration::from_millis(200),
     picture: LONG,
     idle: LONG,
     idle_with_ports: LONG,
