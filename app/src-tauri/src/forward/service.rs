@@ -3,7 +3,8 @@
 //! (`streams.rs`). Nothing listens before the host said that the URL may be opened, and nothing
 //! goes through any more once it took that back, went away, or the last tab closed. A port is freed
 //! only when nothing is left of the pages that used it: they would take whoever has it next for
-//! their own program.
+//! their own program. So a tab ends its way in two steps: it closes it at once, and says later that
+//! its page is gone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpStream;
@@ -210,13 +211,14 @@ impl ForwardService {
         way
     }
 
-    /// The way is wanted no more, and nothing of its page is left.
+    /// The way is wanted no more: the host is told, and nothing goes through it from now on. Its
+    /// ports stay with its host until [`ForwardService::left`].
     pub fn close(&self, way: WayId) {
         let _ = self.sender.send(Message::Close(way));
     }
 
-    /// Nothing is left of the page that used the way before it ended. Its ports stay taken until
-    /// then, and nothing goes through them.
+    /// Nothing is left of the page that used the way before it ended, closed or by itself. Its
+    /// ports stay taken until then.
     pub fn left(&self, way: WayId) {
         let _ = self.sender.send(Message::Left(way));
     }
@@ -246,13 +248,14 @@ struct Wish {
     open: bool,
 }
 
-/// An open port, and the ways that go through it. All are of one host.
+/// A port that is one host's, and the ways that go through it. For an app of this Mac the port is its
+/// program's: nothing listens, and it is only kept from the other hosts.
 struct Held {
     host: HostId,
     through: Arc<Mutex<Through>>,
     /// The ways whose pages may still be there, also when nothing goes through any more.
     pages: BTreeSet<WayId>,
-    _port: Port,
+    _port: Option<Port>,
 }
 
 /// Where a port's connections go: nowhere without a way. The port stays open when they go through
@@ -325,7 +328,6 @@ impl Worker {
                 Message::Close(way) => {
                     self.leave(way, true);
                     self.ways.remove(&way);
-                    self.no_page(way);
                 }
                 Message::Left(way) => {
                     // It may be open again meanwhile, for a page that is there.
@@ -525,16 +527,14 @@ impl Worker {
             return;
         };
         let (host, ports) = (wish.host.clone(), wish.app.all_ports());
-        if !self.hosts.is_this_mac(&host) {
-            for port in &ports {
-                if let Err(why) = self.hold(*port, &host, forward) {
-                    return self.block(way, true, why);
-                }
+        for port in &ports {
+            if let Err(why) = self.hold(*port, &host, forward) {
+                return self.block(way, true, why);
             }
-            for port in &ports {
-                if let Some(held) = self.ports.get_mut(port) {
-                    held.pages.insert(way);
-                }
+        }
+        for port in &ports {
+            if let Some(held) = self.ports.get_mut(port) {
+                held.pages.insert(way);
             }
         }
         if let Some(wish) = self.ways.get_mut(&way) {
@@ -568,11 +568,16 @@ impl Worker {
             streams: Arc::clone(&self.streams),
             port,
         };
-        let open = Port::open(port, Arc::new(accept)).map_err(|why| match why {
-            NoPort::Taken(by) => Blocked::Taken { port, by },
-            NoPort::NotAllowed => Blocked::NotAllowed { port },
-            NoPort::Failed(text) => Blocked::Failed(text),
-        })?;
+        let open = if self.hosts.is_this_mac(host) {
+            None
+        } else {
+            let open = Port::open(port, Arc::new(accept));
+            Some(open.map_err(|why| match why {
+                NoPort::Taken(by) => Blocked::Taken { port, by },
+                NoPort::NotAllowed => Blocked::NotAllowed { port },
+                NoPort::Failed(text) => Blocked::Failed(text),
+            })?)
+        };
         let held = Held {
             host: host.clone(),
             through,
@@ -635,6 +640,18 @@ mod tests {
     /// Ports nobody has. Another test may take one in between, which a test then sees fail.
     fn free<const N: usize>() -> [u16; N] {
         [(); N].map(|()| super::super::listen::free_port())
+    }
+
+    /// Waits for the end of a connection, whose port stays open. A timeout isn't one.
+    fn ends(tab: &mut TcpStream) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        tab.set_read_timeout(Some(WAIT)).unwrap();
+        match tab.read(&mut [0; 16]) {
+            Ok(0) => {}
+            Err(error)
+                if [ConnectionReset, ConnectionAborted, BrokenPipe].contains(&error.kind()) => {}
+            other => panic!("the connection didn't end: {other:?}"),
+        }
     }
 
     fn is_free(port: u16) -> bool {
@@ -708,6 +725,12 @@ mod tests {
             }
         }
 
+        /// Closes a way whose page is gone.
+        fn close(&self, way: WayId) {
+            self.service.close(way);
+            self.service.left(way);
+        }
+
         /// The port is still this app's, and nobody is reached through it.
         fn nothing_goes_through(&self, port: u16) {
             assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
@@ -747,12 +770,12 @@ mod tests {
         }
         // A second tab of the same URL shares the ports.
         let (second, _) = rig.opened("a", &app);
-        rig.service.close(first);
+        rig.close(first);
         rig.sent_until(
             |sent| matches!(sent, ClientMessage::StopForward(stop) if stop.forward == request),
         );
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
-        rig.service.close(second);
+        rig.close(second);
         rig.until_free(port);
         rig.until_free(api);
     }
@@ -817,7 +840,7 @@ mod tests {
         };
         assert_eq!(stop.forward, request);
         // Once the first is closed, the other can have it.
-        rig.service.close(first);
+        rig.close(first);
         rig.opened("b", &app);
     }
 
@@ -896,9 +919,9 @@ mod tests {
         // The first page is gone, and the second still has the port; then neither.
         rig.service.left(way);
         rig.service.left(again);
-        rig.service.close(way);
+        rig.close(way);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
-        rig.service.close(again);
+        rig.close(again);
         rig.until_free(port);
         rig.opened("b", &app);
     }
@@ -974,8 +997,103 @@ mod tests {
         }
         done.store(true, Ordering::SeqCst);
         assert!(other.join().unwrap(), "the port was free for a moment");
-        rig.service.close(way);
+        rig.close(way);
         rig.until_free(port);
+    }
+
+    #[test]
+    fn a_closed_way_ends_at_once_and_its_port_waits_for_the_page() {
+        let rig = Rig::new();
+        for name in ["a", "b", "here"] {
+            rig.reports.send(&host(name), 1, FromHost::Connected);
+        }
+        let [port] = free();
+        let app = app(port, &[]);
+        let (first, forward) = rig.opened("a", &app);
+        let (second, still) = rig.opened("a", &app);
+        let connect = || {
+            let tab = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            tab.set_read_timeout(Some(WAIT)).unwrap();
+            tab
+        };
+        let stopped = |forward: RequestId| {
+            rig.sent_until(
+                |sent| matches!(sent, ClientMessage::StopForward(stop) if stop.forward == forward),
+            );
+        };
+        // With another tab on the port that one goes on, and so do its connections.
+        rig.service.close(first);
+        stopped(forward);
+        let mut tab = connect();
+        let ClientMessage::OpenStream(open) = rig.sent() else {
+            panic!("no stream");
+        };
+        assert_eq!(open.forward, still);
+        let data = StreamData {
+            stream: open.stream,
+            bytes: b"on".to_vec(),
+        };
+        rig.reports.send(&host("a"), 1, FromHost::Data(data));
+        let mut read = [0; 2];
+        tab.read_exact(&mut read).unwrap();
+        assert_eq!(&read, b"on");
+        rig.service.left(first);
+
+        // The last one is closed, and its page may still ask: that ends here.
+        rig.service.close(second);
+        stopped(still);
+        ends(&mut tab);
+        let mut lost = connect();
+        ends(&mut lost);
+        rig.nothing_goes_through(port);
+        // Another host doesn't get the port, nor does this Mac, and the same one does.
+        for on in ["b", "here"] {
+            let other = rig.open(on, &app);
+            let request = rig.asked(on);
+            assert_eq!(rig.said(), (other, Way::Waiting));
+            rig.reports.send(&host(on), 1, FromHost::Started(request));
+            let held = Blocked::OtherHost {
+                port,
+                host: host("a"),
+            };
+            assert_eq!(rig.said(), (other, Way::Blocked(held)), "{on}");
+            stopped(request);
+            rig.close(other);
+        }
+        let (third, again) = rig.opened("a", &app);
+        let _tab = connect();
+        rig.sent_until(
+            |sent| matches!(sent, ClientMessage::OpenStream(open) if open.forward == again),
+        );
+        // The page before is gone, and this one still has the port.
+        rig.service.left(second);
+        rig.service.close(third);
+        stopped(again);
+        rig.nothing_goes_through(port);
+        rig.service.left(third);
+        rig.until_free(port);
+        rig.opened("here", &app);
+    }
+
+    /// The host gives only so many, whatever becomes of the pages.
+    #[test]
+    fn closed_pages_that_never_go_hold_no_forward_of_the_host() {
+        let rig = Rig::new();
+        rig.reports.send(&host("a"), 1, FromHost::Connected);
+        let [port] = free();
+        let app = app(port, &[]);
+        for _ in 0..40 {
+            let (way, forward) = rig.opened("a", &app);
+            rig.service.close(way);
+            let ClientMessage::StopForward(stop) = rig.sent() else {
+                panic!("the host still holds the forward");
+            };
+            assert_eq!(stop.forward, forward);
+        }
+        rig.nothing_goes_through(port);
+        rig.opened("a", &app);
+        let _tab = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(matches!(rig.sent(), ClientMessage::OpenStream(_)));
     }
 
     #[test]
@@ -987,6 +1105,43 @@ mod tests {
         let port = theirs.local_addr().unwrap().port();
         rig.opened("here", &app(port, &[]));
         assert!(TcpStream::connect(("::1", port)).is_err());
+    }
+
+    #[test]
+    fn a_page_of_this_mac_keeps_its_port_from_other_hosts_until_it_is_gone() {
+        let rig = Rig::new();
+        for name in ["here", "a"] {
+            rig.reports.send(&host(name), 1, FromHost::Connected);
+        }
+        let [port] = free();
+        let app = app(port, &[]);
+        let refused = || {
+            let way = rig.open("a", &app);
+            let request = rig.asked("a");
+            assert_eq!(rig.said(), (way, Way::Waiting));
+            rig.reports.send(&host("a"), 1, FromHost::Started(request));
+            let held = Blocked::OtherHost {
+                port,
+                host: host("here"),
+            };
+            assert_eq!(rig.said(), (way, Way::Blocked(held)));
+            rig.close(way);
+        };
+        // Two pages, and its program is down, so that anything could listen at the port.
+        let (first, _) = rig.opened("here", &app);
+        let (second, _) = rig.opened("here", &app);
+        assert!(is_free(port));
+        refused();
+        rig.close(first);
+        refused();
+        // The last is closed, and may still ask there.
+        rig.service.close(second);
+        refused();
+        assert!(is_free(port));
+        rig.service.left(second);
+        let (other, _) = rig.opened("a", &app);
+        assert!(!is_free(port));
+        rig.close(other);
     }
 
     #[test]
@@ -1047,7 +1202,7 @@ mod tests {
         assert_eq!(rig.said(), (third, Way::NobodyAnswers));
 
         let (mut tab, stream) = connect(port);
-        rig.service.close(first);
+        rig.close(first);
         rig.sent_until(
             |sent| matches!(sent, ClientMessage::StopForward(stop) if stop.forward == asked),
         );
@@ -1059,8 +1214,8 @@ mod tests {
         let mut read = [0; 5];
         tab.read_exact(&mut read).unwrap();
         assert_eq!(&read, b"still");
-        rig.service.close(second);
-        rig.service.close(third);
+        rig.close(second);
+        rig.close(third);
         assert_eq!(tab.read(&mut [0; 1]).unwrap_or(0), 0);
         rig.until_free(port);
         assert!(rig.said.try_recv().is_err());

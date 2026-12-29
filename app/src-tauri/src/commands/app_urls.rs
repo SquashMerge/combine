@@ -400,6 +400,92 @@ mod tests {
         serde_json::from_str(&text).expect("fixture is JSON")
     }
 
+    struct Yes;
+
+    impl Hosts for Yes {
+        fn is_this_mac(&self, host: &HostId) -> bool {
+            host.0 == "here"
+        }
+        fn start(&self, _: &HostId, _: u64, _: &str, app: &AppUrl) -> Option<RequestId> {
+            // Each way here has a further port of its own.
+            Some(RequestId(u64::from(app.ports[0])))
+        }
+        fn send(&self, _: &HostId, _: u64, _: ClientMessage) -> bool {
+            true
+        }
+    }
+
+    /// Of two hosts, one of them this Mac, the second doesn't get the port while the first one's
+    /// page may be there, whether they are the user's tabs or agents' hidden pages.
+    #[test]
+    fn a_closed_page_keeps_its_port_from_another_host_until_it_is_gone() {
+        for (first, second) in [("here", "a"), ("a", "here"), ("a", "b")] {
+            for tabs in [[true, true], [true, false], [false, true], [false, false]] {
+                kept(first, second, tabs);
+            }
+        }
+    }
+
+    fn kept(first: &str, second: &str, [first_tab, second_tab]: [bool; 2]) {
+        let host = |name: &str| HostId(name.to_owned());
+        let queue = ForwardQueue::default();
+        let reports = queue.hosts();
+        let (tell, told) = std::sync::mpsc::channel();
+        let tell = std::sync::Mutex::new(tell);
+        let sink = Box::new(move |way, what| tell.lock().unwrap().send((way, what)).unwrap());
+        let ways = Forwards(Arc::new(ForwardService::start(queue, Arc::new(Yes), sink)));
+        let of_tabs = TabWays {
+            ways: ways.clone(),
+            drives: Drives::default(),
+        };
+        let of = |tab: bool| -> &dyn Ways {
+            if tab {
+                &of_tabs
+            } else {
+                &ways
+            }
+        };
+        for name in [first, second] {
+            reports.send(&host(name), 1, FromHost::Connected);
+        }
+        let free = || {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            port.local_addr().unwrap().port()
+        };
+        let port = free();
+        // What comes of a way: the request's number is that of a further port of its own.
+        let open = |on: &str, tab: bool| {
+            let further = free();
+            let url = AppUrl::parse("app", &format!("http://localhost:{port}"), &[further]);
+            let url = url.unwrap();
+            let way = of(tab).open(&app_page(host(on), "/s".to_owned(), &url.url), &url);
+            let next = || {
+                told.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+            };
+            assert_eq!(next(), (WayId(way), Way::Waiting));
+            let yes = FromHost::Started(RequestId(u64::from(further)));
+            reports.send(&host(on), 1, yes);
+            let (of, what) = next();
+            assert_eq!(of, WayId(way));
+            (way, what)
+        };
+        let case = format!("{first} (tab: {first_tab}), then {second} (tab: {second_tab})");
+        let (way, what) = open(first, first_tab);
+        assert_eq!(what, Way::Open, "{case}");
+        of(first_tab).close(way);
+        let (refused, what) = open(second, second_tab);
+        let held = NoWay::OtherHost {
+            port,
+            host: host(first),
+        };
+        assert_eq!(what, Way::Blocked(held), "{case}");
+        of(second_tab).close(refused);
+        of(first_tab).left(way);
+        let (_, what) = open(second, second_tab);
+        assert_eq!(what, Way::Open, "{case}");
+    }
+
     #[test]
     fn the_events_and_arguments_are_the_ones_the_webview_has() {
         let contract = contract();
