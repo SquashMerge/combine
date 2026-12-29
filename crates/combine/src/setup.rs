@@ -260,7 +260,7 @@ impl Finding {
         Finding::new(
             "switched_off",
             "Combine's background service (combined) is switched off in System Settings, \
-             General, Login Items & Extensions",
+             General, Login Items & Extensions. Turn it on there, then look again",
         )
     }
 }
@@ -323,8 +323,9 @@ impl Plan {
     }
 
     fn locked(mac: &Places) -> Plan {
-        let text = "An installation of Combine is running, or one was interrupted. If neither \
-                    combine setup nor install-cli still runs, remove its lock";
+        let text = "A setup of Combine may still be running on this Mac. Wait a few minutes, \
+                    then look again. If this stays and nothing is installing Combine any more, \
+                    an earlier setup was interrupted: remove the lock it left";
         let command = format!("rmdir {}", core::quoted(&mac.bin().join(LOCK)));
         let found = Finding::new("locked", text).with(Some(command));
         Plan::new(mac, Kind::Locked, Vec::new(), vec![found])

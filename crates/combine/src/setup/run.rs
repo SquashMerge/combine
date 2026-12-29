@@ -6,6 +6,7 @@
 //! SPEC.md, "herdr-core on a host".) Each step that ended stays, and the marker says that a setup
 //! began, so a later plan can finish it. Nobody has to read the output: the app may be gone.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::ask::{ask, run_script, Ended};
+use super::ask::{answer, begin, run_script, Ended};
 use super::daemon::{self, Daemon};
 use super::files::{compare, is_there, last_lines, State as There};
 use super::{
@@ -59,7 +60,11 @@ struct Ready {
 /// The end of a run that didn't. What was done stays.
 #[derive(Debug, Serialize)]
 struct Failed {
-    step: Step,
+    /// None when it didn't get to the first step.
+    step: Option<Step>,
+    /// The step ran into its time limit, and what it started may still go on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    still_runs: bool,
     found: Vec<Finding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     log: Vec<String>,
@@ -72,8 +77,19 @@ impl Failed {
 
     fn with(step: Step, found: Vec<Finding>) -> Failed {
         Failed {
-            step,
+            step: Some(step),
+            still_runs: false,
             found,
+            log: Vec::new(),
+        }
+    }
+
+    /// Nothing of the plan was tried.
+    fn before_the_steps(text: String) -> Failed {
+        Failed {
+            step: None,
+            still_runs: false,
+            found: vec![Finding::new("failed", text)],
             log: Vec::new(),
         }
     }
@@ -217,10 +233,13 @@ impl Run<'_> {
         env.push(("PATH".into(), path));
         let script = self.mac.release.join("install-cli");
         let (home, limit) = (&self.mac.home, self.mac.install_limit);
-        let mut last = Vec::new();
+        let mut last = VecDeque::new();
         let ended = run_script(&script, &args, &env, home, limit, &mut |line| {
             let programs_are_in = line.starts_with(PROGRAMS_ARE_IN);
-            last.push(line.clone());
+            if last.len() == LOG_LINES {
+                last.pop_front();
+            }
+            last.push_back(line.clone());
             self.tell("output", Output { step, line });
             if programs_are_in && step == Step::Programs && core {
                 self.step(Step::Programs, State::Done);
@@ -247,9 +266,9 @@ impl Run<'_> {
             }
             Err(why) => why,
         };
-        let log = last.split_off(last.len().saturating_sub(LOG_LINES));
         Err(Failed {
-            log,
+            log: last.into(),
+            still_runs: self.lock.keep,
             ..Failed::new(step, problem)
         })
     }
@@ -345,8 +364,11 @@ impl Run<'_> {
             &file.to_string_lossy(),
         ];
         let sh = Path::new("/bin/sh");
-        let answer = ask(sh, None, &args, &mac.env, &mac.home, mac.start_limit)
-            .map_err(|_| failed("launchctl didn't finish the start in time".to_owned()))?;
+        let child = begin(sh, None, &args, &mac.env, &mac.home).map_err(failed)?;
+        let answer = answer(sh, child, mac.start_limit).map_err(|_| Failed {
+            still_runs: true,
+            ..failed("launchctl didn't finish the start in time".to_owned())
+        })?;
         if answer.code != Some(0) {
             let said = answer.out.lines().next().unwrap_or_default();
             return Err(failed(format!("launchd didn't take the service: {said}")));
@@ -362,6 +384,7 @@ impl Run<'_> {
             if Instant::now() >= deadline {
                 let seconds = mac.answer_limit.as_secs();
                 return Err(Failed {
+                    still_runs: true,
                     log: last_lines(&mac.home.join(LOG), LOG_LINES),
                     ..failed(format!(
                         "The daemon was started, but didn't answer within {seconds} s: {why}. \
@@ -393,9 +416,9 @@ impl Run<'_> {
     /// The steps of `plan`, in order.
     fn steps(&mut self, plan: &Plan, on_path: &[PathBuf]) -> Result<Ready, Failed> {
         let mac = self.mac;
-        let first = plan.steps[0];
-        write_marker(mac)
-            .map_err(|error| Failed::new(first, format!("The setup can't be noted: {error}")))?;
+        write_marker(mac).map_err(|error| {
+            Failed::before_the_steps(format!("The setup can't be noted: {error}"))
+        })?;
         self.install(plan, on_path)?;
         let step = Step::ServiceFile;
         if plan.steps.contains(&step) {
@@ -457,7 +480,7 @@ pub fn run(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Wr
         Ok(None) => return another(Plan::locked(&mac).identified(), out),
         Err(error) => {
             let text = format!("The installation can't be locked: {error}");
-            let _ = say(out, "failed", Failed::new(plan.steps[0], text));
+            let _ = say(out, "failed", Failed::before_the_steps(text));
             return 1;
         }
     };

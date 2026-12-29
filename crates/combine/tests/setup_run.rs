@@ -47,11 +47,11 @@ fn installed(mac: &Mac) {
 }
 
 #[track_caller]
-fn failed(said: &(u8, Vec<Value>), step: &str, code: &str) -> Value {
+fn failed<'a>(said: &(u8, Vec<Value>), step: impl Into<Option<&'a str>>, code: &str) -> Value {
     let last = said.1.last().unwrap().clone();
     assert_eq!(
         (said.0, &last["type"], &last["step"]),
-        (1, &json!("failed"), &json!(step)),
+        (1, &json!("failed"), &json!(step.into())),
         "{said:?}"
     );
     let found = last["found"].as_array().unwrap();
@@ -531,10 +531,50 @@ fn a_start_that_fails_says_why() {
     let said = mac.run_id(&plan.id, false);
     let last = failed(&said, "start", "failed");
     assert_eq!(last["log"], json!(["one", "cannot start"]));
+    assert_eq!(last["still_runs"], true);
     assert_eq!(mac.plan().plan, Kind::Silent);
 }
 
 /// The switch is off when macOS is asked again after the start: the user is told.
+/// Without its lock nothing of the plan is tried, so no step failed.
+#[test]
+fn a_run_that_cannot_lock_names_no_step() {
+    let mut mac = Mac::new().whole();
+    mac.places.target = "x86_64-apple-darwin".into();
+    mac.answer("arm64", "0\n");
+    let bin = mac.home(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let plan = mac.plan();
+    // The last thing the run's first look asks.
+    let close = format!("chmod 500 '{}'\n", bin.display());
+    mac.answer("when-asked", &close);
+    let said = mac.run_id(&plan.id, false);
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let last = failed(&said, None, "failed");
+    assert_eq!(said.1.len(), 1, "{said:?}");
+    let text = last["found"][0]["text"].as_str().unwrap();
+    assert!(text.contains("can't be locked"), "{last}");
+    assert!(fs::read_dir(&bin).unwrap().next().is_none());
+    assert_eq!(mac.bootstraps(), 0);
+}
+
+/// Nothing was asked of launchd, so nothing may go on.
+#[test]
+fn a_launchctl_that_cannot_be_run_leaves_nothing_running() {
+    let mac = Mac::new().whole();
+    // Gone with the last answer the run needs of it.
+    let launchctl = mac.places.launchctl.display().to_string();
+    mac.answer(
+        "last-print",
+        &format!("echo \"rm '{launchctl}'\" >last-switch\n"),
+    );
+    let last = failed(&mac.run(), "start", "failed");
+    assert_eq!(last["still_runs"], Value::Null, "{last}");
+    let text = last["found"][0]["text"].as_str().unwrap();
+    assert!(text.contains("launchctl"), "{last}");
+    assert_eq!(mac.bootstraps(), 0);
+}
+
 #[test]
 fn switched_off_after_the_start() {
     let mac = Mac::new().whole();
@@ -595,6 +635,7 @@ fn install_hangs() {
     let start = Instant::now();
     let said = mac.run_id(&plan.id, true);
     let last = failed(&said, "herdr_core", "failed");
+    assert_eq!(last["still_runs"], Value::Null, "it was ended");
     assert!(
         last["found"][0]["text"]
             .as_str()
@@ -637,6 +678,7 @@ fn an_install_whose_output_stays_open_is_not_finished() {
     let last = failed(&said, "herdr_core", "failed");
     let text = last["found"][0]["text"].as_str().unwrap();
     assert!(text.contains("may still run"), "{last}");
+    assert_eq!(last["still_runs"], true);
     assert!(start.elapsed() >= Duration::from_secs(8));
     assert!(start.elapsed() < Duration::from_secs(50));
     // Another run must not begin under it, and it may still read the archive.
@@ -652,13 +694,14 @@ fn no_half_files() {
     // The processor is asked last of all, and only by an Intel archive.
     let locked = "[ -d ../h/.local/bin/.combine-install.lock ] || return 0";
     for (below, step) in [
-        (APP_DATA, "programs"),
-        ("Library/LaunchAgents", "service_file"),
+        // Nothing of the plan was tried then, so no step failed.
+        (APP_DATA, None),
+        ("Library/LaunchAgents", Some("service_file")),
     ] {
         let mut mac = Mac::new().whole();
         fs::create_dir_all(mac.home(below)).unwrap();
         let close = format!("chmod 500 '{}'", mac.home(below).display());
-        if step == "programs" {
+        if step.is_none() {
             mac.places.target = "x86_64-apple-darwin".into();
             mac.answer("arm64", "0\n");
             mac.answer("when-asked", &format!("{locked}\n{close}\n"));
@@ -670,7 +713,7 @@ fn no_half_files() {
         failed(&said, step, "failed");
         assert_eq!(mac.bootstraps(), 0);
         assert!(!mac.home(AGENT).exists());
-        assert_eq!(mac.home(MARKER).exists(), step == "service_file");
+        assert_eq!(mac.home(MARKER).exists(), step.is_some());
         assert!(!mac.home(".local/bin/.combine-install.lock").exists());
         mac.tidy();
     }
@@ -681,7 +724,7 @@ fn no_half_files() {
     mac.write(&format!("{APP_DATA}/other"), "");
     let theirs = format!("echo theirs >'{}'", mac.home(MARKER).display());
     mac.answer("when-asked", &format!("{locked}\n{theirs}\n"));
-    failed(&mac.run(), "programs", "failed");
+    failed(&mac.run(), None, "failed");
     assert_eq!(fs::read_to_string(mac.home(MARKER)).unwrap(), "theirs\n");
     assert!(!mac.home(".local/bin/combine").exists());
     mac.tidy();

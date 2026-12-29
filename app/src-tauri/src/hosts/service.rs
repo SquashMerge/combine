@@ -473,6 +473,11 @@ impl HostsService {
         Ok(done)
     }
 
+    /// Why this Mac couldn't be added now, by what `hosts.json` is like. Writes nothing.
+    pub fn may_add_this_mac(&self) -> Result<(), StoreError> {
+        self.inner.store.may_write()
+    }
+
     /// Tells whether a host is this Mac, reached through its own socket and not over SSH.
     pub fn is_local(&self) -> impl Fn(&HostId) -> bool + Send + Sync + 'static {
         let inner = Arc::clone(&self.inner);
@@ -1472,7 +1477,9 @@ mod tests {
         assert_eq!(f.service.snapshot().hosts.len(), 1);
         assert_eq!(f.built.load(Ordering::SeqCst), 1);
 
+        assert_eq!(f.service.may_add_this_mac(), Ok(()));
         fs::write(f.hosts_json(), file(&[])).expect("changed meanwhile");
+        assert_eq!(f.service.may_add_this_mac(), Err(StoreError::ChangedOnDisk));
         assert_eq!(add(), Err(StoreError::ChangedOnDisk));
         assert_eq!(f.service.snapshot().hosts.len(), 1);
         stop(&f.service);

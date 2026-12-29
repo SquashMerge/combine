@@ -8,7 +8,7 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 use super::terminals::{self, TauriTerminalSink};
 use super::{
     about, app_urls, clipboard, hosts, layout, look, open_url, pages, panels, plugin_management,
-    quit, space_management, spawn, state, terminal_actions, threads,
+    quit, setup, space_management, spawn, state, terminal_actions, threads,
 };
 use crate::forward::service::ForwardQueue;
 use crate::hosts::service::{HostsService, ServiceDeps};
@@ -112,6 +112,9 @@ macro_rules! with_commands {
             about::about,
             about::third_party_notices,
             about::close_license_notice,
+            setup::setup_state,
+            setup::plan_setup,
+            setup::run_setup,
             quit::set_unsent_comments,
             quit::answer_quit
             $($extra)*
@@ -175,6 +178,7 @@ pub fn run() {
             let page_queue = PagesQueue::default();
             let drives = Drives::default();
             let forward_queue = ForwardQueue::default();
+            let (connected, connections) = std::sync::mpsc::channel();
             let service = HostsService::start_with_management(
                 &data_dir,
                 ServiceDeps::system(
@@ -189,7 +193,7 @@ pub fn run() {
                     spawn::spawn_sink(app.handle().clone()),
                     terminal_sink.clone(),
                 ),
-                hosts::sink(app.handle().clone()),
+                hosts::sink(app.handle().clone(), connected),
                 Some(space_management::sink(app.handle().clone())),
                 Some(plugin_management::sink(app.handle().clone())),
             );
@@ -224,6 +228,12 @@ pub fn run() {
                 &cache_dir,
             ));
             app.manage(service);
+            app.manage(setup::start(
+                app.handle(),
+                &data_dir,
+                &cache_dir,
+                connections,
+            ));
             app.manage(terminal_sink);
             #[cfg(not(feature = "csp-probe"))]
             let herdr_home = crate::look::herdr::home_from_process_env();
@@ -501,6 +511,43 @@ mod tests {
         .unwrap();
         live.recv_timeout(WAIT).unwrap();
         (service, peer, data)
+    }
+
+    #[test]
+    fn the_setup_knows_this_mac_by_its_host() {
+        use crate::setup::model::Host;
+        use crate::setup::service::ThisMac;
+
+        let id = "0f8c2a6e-4b1d-4c5e-9a7b-3d2e1f0a9b8c";
+        let other = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
+        let (service, peer, data) = connect_peer(&HostId(id.into()), "fake", None, None, None);
+        let app = mock_builder()
+            .manage(service)
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let mac = setup::HostsMac(app.handle().clone());
+        assert!(mac.is_connected(None), "a host with a local socket");
+        assert_eq!(mac.may_add(), Ok(()));
+        let host = |id: &str| Host {
+            socket: "/unused/combined.sock".into(),
+            id: id.into(),
+        };
+        let there = mac.add(&host(id)).unwrap();
+        assert_eq!((there.name.as_str(), there.already), ("mac", true));
+        let conflict = mac.add(&host(other)).unwrap_err();
+        assert!(
+            conflict.contains("\"mac\"") && conflict.contains(id),
+            "{conflict}"
+        );
+
+        drop(peer);
+        assert!(combined::testing::wait_until(
+            Duration::from_secs(10),
+            || !mac.is_connected(None) && !mac.is_connected(Some(id))
+        ));
+        std::fs::write(data.path().join("hosts.json"), "no").unwrap();
+        assert!(mac.may_add().unwrap_err().contains("changed on disk"));
+        app.state::<HostsService>().stop();
     }
 
     /// An IPC value as the wire has it: the offer is a number there.

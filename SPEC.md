@@ -1,10 +1,16 @@
-# Combine — Spec (rev 232)
+# Combine — Spec (rev 233)
 
 Updated 2026-12-29
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 232 (#562, step 4b: the app runs the setup):**
+
+- **The app unpacks its daemon archive and runs the archive's `combine setup`** (Setting up a Mac from the app, The app's part): a plan, and after the user's click a run of exactly that plan. Then it adds this Mac to its hosts.
+- **The marker of a setup goes once the app is connected to this Mac,** also at a later start of the app.
+- **A new layer, `app-setup`,** in the app's backend. No page calls it yet: that is the next step.
 
 **Changes from rev 231 (#562: the first space of a new machine):**
 
@@ -5586,6 +5592,7 @@ app/
     src/state/                      per-client state files
     src/pages/                      web pages: getting a version, the page's address, rules, data and console, and the engine that draws it: WebKit on macOS in mac/, which holds only what needs its views (layer app-pages)
     src/forward/                    app URLs of other hosts: the app's one listener (listen.rs) and the connections it carries to a daemon (layer app-forward)
+    src/setup/                      setting up this Mac: unpacking the daemon archive in the app and running its `combine setup` (layer app-setup)
     src/look/                       Combine's own look settings and the read-only herdr look (layer app-look)
     tests/                          integration tests: in-process daemons on the fake backend; pages_mac, real web views in a window nobody sees; support/pages/, what such tests share without a view (hidden layer app-tests)
   web/                              TypeScript frontend (package.json)
@@ -5640,6 +5647,7 @@ Each rule says what checks it today. `rules.toml` checks layer direction between
 | The daemon uses the shared View code only through the one compile-time `vendor/binder.js` embed in `adapters/loader/loader_isolate.rs`; production never reads the web tree | Review the embed and reads; the source-language guard alone does not prove this boundary. Of the web sources, the generator stages only `app/web/src/renderers/view/{binder,schema,validate}.ts`, plus its fixed scratch entry, using the pinned tooling and `app/web/package-lock.json`. Those sources, the lockfile and tool are read by the Cargo drift test, and the shared JSON fixtures by the loader's conformance tests, not production. The offline provenance test and byte-for-byte post-npm check in `tools/verify` pin the artifact. |
 | No production code depends on a first-party plugin's files, in any app | `rules.toml` within `combined`: `plugins/**` is the hidden layer `plugins`, above production; another app's reference is `unknown` (`cross_app`) there. Across apps, `tools/arch-guard`: its `path_ban` lists `plugins/**` (as a target only, not in `non_production`, so the other rules still read the loaders). A loader's only import, the daemon's built-in `@combine/loader`, has no package, so trellis reports it `unknown`, reviewed |
 | The look never reaches a daemon except the display facts the terminal protocol already carries, and only the look layer reads herdr's config | `rules.toml`: `app-look` is a peer of `app-hosts` (peers are forbidden); `app/src-tauri/tests/look_boundary.rs` (also pins protocol version 24) |
+| Only `app/src-tauri/src/setup/` unpacks the app's daemon archive and runs its `combine setup`; it knows no hosts, and `src/commands/` joins it with them | `rules.toml` (`app-setup` is a peer of `app-hosts`) and review |
 | Only `app/src-tauri/src/pages/` uses the web engine (wry, WebKit), and it uses nothing of Tauri; `src/hosts/` and `src/pages/` don't use each other, and `src/commands/` joins them | `tools/arch-guard` (crates, paths and WebKit class names; `tauri` in `src/pages/`), `rules.toml` (`app-pages` is a peer of `app-hosts`) |
 
 **`tools/arch-guard`** is a supplemental checker for what `rules.toml` can't express: member-crate dependencies, source-scoped package and API use, cross-app path imports and source-language boundaries. Its rules are in `tools/arch-guard/guard.toml`, and its tests cover every case the review found trellis letting through. It tokenizes Rust and TypeScript and reads every workspace manifest, but it is not a compiler: it removes test-gated items, expands `use` trees, decodes literals and maps dependency renames, but doesn't expand macros or follow re-exports (limits are listed in `check.py`). Text it can't tokenize, and a `skip` glob that would hide production source, are reported, never passed as clean. A non-literal frontend `import()` is a violation. It is a stopgap: each rule retires as trellis milestone 0.3 lands (SquashMerge/trellis #1263–#1272); `docs/trellis-feature-request.md` maps each guard rule to its issue, and lists the parts that stay in the guard.
@@ -5681,7 +5689,7 @@ The app names in `rules.toml` (`combined`, `combine`, `combine-app`, `combine-we
 
 ### Setting up a Mac from the app
 
-Being built (#562); so far there are the archive in the app, the plan, the run, and adding this Mac as a host, but no page. `Combine.app` carries `Contents/Resources/daemon/combined-<version>-<target>.tar.gz`, the release's archive of its version and architecture (Artifacts); it will unpack it and run the archive's own `combine setup`. A build without it, and Linux, offer no setup. It replaces, updates, repairs and removes nothing, with one gap: a herdr-core that somebody installs in the very moment its own installer installs the archive's (herdr-core on a host). **A check without a clear answer counts as "no":** the plan stops and says what was found.
+Being built (#562); so far there are the archive in the app, the plan, the run, the app's part, and adding this Mac as a host, but no page. `Combine.app` carries `Contents/Resources/daemon/combined-<version>-<target>.tar.gz`, the release's archive of its version and architecture (Artifacts); it unpacks it and runs the archive's own `combine setup`. A build without it, and Linux, offer no setup. It replaces, updates, repairs and removes nothing, with one gap: a herdr-core that somebody installs in the very moment its own installer installs the archive's (herdr-core on a host). **A check without a clear answer counts as "no":** the plan stops and says what was found.
 
 **`combine setup plan`** prints one line of JSON with `"type":"plan"`: which plan it is, its steps, what was found (a code for the page, a text for the user, and a command if one helps), and an ID, a SHA-256 of what decides the steps. It exits 0 for every plan, also one that stops. It asks each program at most 5 s. The plan runs the login shell once to read its `PATH`; it writes, starts and stops nothing itself. A program that fails, or that left something running which may still write to its answer, gave none. The first row that fits decides; before all of them the app itself knows whether it is connected to this Mac's daemon.
 
@@ -5740,10 +5748,22 @@ Being built (#562); so far there are the archive in the app, the plan, the run, 
 
 A service that was switched off is seen in step 4, after its file was written. When the user switches it on, macOS loads it by itself, so the next plan is `connect`, or `silent` for a moment (macOS 15.8 and 26.7).
 
-- **Its output** is one JSON object a line: `step` (`step`, `state`: `running` or `done`), `output` (a line of `install-cli`, without control characters), and last `ready` (the host's socket and ID, the installed `combine`, and `found`) with exit code 0, or `failed` (the step, `found`, and `log`) with 1.
+- **Its output** is one JSON object a line: `step` (`step`, `state`: `running` or `done`), `output` (a line of `install-cli`, without control characters; at most 256 wait to be read), and last `ready` (the host's socket and ID, the installed `combine`, and `found`) with exit code 0, or `failed` (the step, `null` when it didn't get to the first one because the lock or the marker couldn't be written, `found`, `log`, and `still_runs` when the step's time was up and what it started may still go on) with 1.
 - **What ended stays,** and nothing is undone. A run that was killed leaves the lock, which the user removes with the command the plan names; the next plan is then `finish`, or `silent` or `connect` once the service was loaded. A herdr-core that was only half installed stops the plan, since nobody but its own installer can tell.
 - **Nobody has to listen,** but whoever starts the helper keeps reading its output for as long as it holds it open: a full pipe holds up the run, its time limits included. When the app has quit, the run goes on to its end. With `--delete-archive` it deletes the unpacked archive last, and the folder around it if that is empty then. A run that did nothing leaves it to the app.
 - **The marker is the app's to remove,** once it is connected to the host.
+
+**The app's part.** The page asks for a plan, and runs it by its ID; that is all it can give. The app keeps one state, which it shows: looking, the plan, the run with its steps and the installation's last 20 lines, each cut at 500 characters, and how it ended. A run that failed keeps what every step of its plan came to: done, failed, not started (all of them when it stopped before the first), or perhaps still running, after a time limit or when the helper ended without saying how. A look that failed says that it was one, also the look a run begins with: nothing was done, and it has no steps.
+
+- **Unpacking:** a new folder, mode 0700, in the app's cache folder. `/usr/bin/tar` gets the bytes through a pipe: with the file's name, or the file as its input, it would copy the app's quarantine flag onto the programs. The archive's own folder and the `combine` in it must be a real folder and a regular file, not links, or nothing of it is run. The folder is the app's until a run starts, and then the helper's, which deletes it at the end. The next look deletes the folder of the plan before it, also after a run that failed; each look and each start of the app delete folders older than a day. While the setup's lock is there, those of runs and the old ones stay, since something may still read them. A run makes its folder count as new when it starts. If the archive of a plan is gone when it is to be run, the app looks again and shows the plan for another click.
+- **The helper's environment** is `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TMPDIR` and the system's `PATH`, and nothing else. It has its own process group and isn't ended when the app quits: a run then goes on to its end. While the app runs, it reads all the output, whatever the output says and whether or not the page is shown, since a full pipe would hold up the helper. Nothing that listens to the app can hold up that reading: the state is published apart from it, at most about ten times a second and the newest always, so some are left out. A line over 1 MiB or one it doesn't understand is dropped whole, and only their number is logged.
+- **The app decides before the helper** whether this Mac is set up: a host with a local socket is connected, or one with the host ID that a daemon here answered with.
+- **`hosts.json` is looked at** before the plan is shown and again before a run. If the app couldn't add this Mac, the plan is `stop`, with the reason, and nothing is run.
+- **`connect` runs no `combine setup run`:** the app asks for the plan again, and adds the host if its ID is still the same.
+- **A run whose plan is old** shows the new plan, for another click.
+- **If only the host couldn't be added,** the app says so: Combine is installed, and this Mac isn't in the hosts. Everything stays. The next plan is `connect` if `hosts.json` is as the app loaded it, and otherwise `stop` with the code `hosts_file`, until the app was started again.
+- **The marker** goes when a connection to this Mac's daemon is there and no run is going on, whichever start of the app that is. It goes only if it is one of this app's archive, with its version and target, and only while the setup's lock isn't there, so that no second app takes it from a run.
+- **#561's notice** counts as read once a run was started: its page shows the license.
 
 **The host.** The app adds this Mac to its `hosts.json` by the socket and the host ID its daemon answered with, and connects to it without a restart.
 
@@ -5759,7 +5779,7 @@ A service that was switched off is seen in step 4, after its file was written. W
 - **An SSH entry without a host ID** may be this Mac too. Only its first contact can tell; it then gets the message about two entries for one machine.
 - **Added isn't connected:** that a host is connected is said by its state alone. If its connection can't even be started, it is listed as failed, with **Retry**.
 
-**Tests** give every folder and program explicitly: a scratch home, and scripts in place of `launchctl`, `osascript`, the shell and herdr-core. A `test-support` build of `combine` refuses the real ones, the login shell and links to them included, and stops before it runs a herdr-core or `combine`, or connects to a socket, outside the scratch folder.
+**Tests** give every folder and program explicitly: a scratch home, a made-up archive for the app, and scripts in place of `launchctl`, `osascript`, the shell and herdr-core. A `test-support` build of `combine` refuses the real ones, the login shell and links to them included, and stops before it runs a herdr-core or `combine`, or connects to a socket, outside the scratch folder.
 
 **On real Macs** `.github/workflows/setup-mac.yml` builds the commit's daemon archive and runs `tools/setup-mac/run.sh` with it on macOS 15 and 26 (arm64), with the real herdr-core, launchd and Login Items: a fresh Mac and one with an installed herdr-core, each up to **New space…** and a shell in it that answers, the second with nobody reading the output, a service that is switched off and on again, and one disabled with `launchctl`. It runs the archive's helper, not the app. It is started by hand, has a read-only token and no secrets, and must have passed before a release; a merge doesn't need it. It sets up the Mac it runs on, so it has only GitHub-hosted labels, never the self-hosted runner's, and the workflow and the script both refuse any other runner.
 

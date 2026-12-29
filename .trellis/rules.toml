@@ -180,6 +180,13 @@ app = "combine-app"
 order = 2
 paths = ["app/src-tauri/src/forward.rs", "app/src-tauri/src/forward/**"]
 
+# Setting up this Mac (#562): unpacking the daemon archive the app carries, and running its `combine
+# setup`. A peer of the others: whether this Mac is connected, and adding it, goes through commands.
+[layers.app-setup]
+app = "combine-app"
+order = 2
+paths = ["app/src-tauri/src/setup.rs", "app/src-tauri/src/setup/**"]
+
 # --- Shared by every Rust app: the wire protocol between clients, the daemon and the shim.
 [layers.protocol]
 apps = ["combined", "combine", "combine-app"]
