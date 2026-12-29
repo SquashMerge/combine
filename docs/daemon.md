@@ -32,7 +32,7 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `backend` | `herdr-core`. `fake` exists only in builds with the `test-support` feature | `herdr-core` |
-| `herdr_core_socket` | herdr-core's socket | `HC_SOCKET`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, else `${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/<session>/<session>.sock`, with `<session>` from `HC_SESSION` or `default` |
+| `herdr_core_socket` | herdr-core's socket | `HC_SOCKET`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` (on Linux `/run/user/<uid>` stands in for an unset variable if that folder exists), else `${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/<session>/<session>.sock`, with `<session>` from `HC_SESSION` or `default` |
 | `data_dir` | the `<daemon data>` directory | see Paths |
 | `socket` | the daemon's socket | `<data_dir>/combined.sock` |
 
@@ -42,7 +42,7 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 
 - The release `combined` serves herdr-core, which is the default backend.
 - `"backend": "fake"` exists only in `test-support` builds, and the release build refuses it.
-- herdr-core must be running for your user; otherwise the daemon exits 3 and launchd retries every 10 s.
+- herdr-core 0.1.23 or newer must be installed for your user ([herdr-core](https://github.com/herdrdev/herdr-core)). The daemon starts it if it isn't running (Starting herdr-core, below).
 
 ## Install
 
@@ -73,9 +73,20 @@ launchctl bootout gui/$(id -u)/com.squashmerge.combined
 rm ~/Library/LaunchAgents/com.squashmerge.combined.plist
 ```
 
+## Starting herdr-core
+
+When `combined` starts and no core runs at the default core's socket, it starts one: for example after a reboot. The log then says `combined: started herdr-core with <program>`.
+
+- **Which one:** only your default core. `combined` starts nothing with another socket in `herdr_core_socket`, with `HC_SOCKET` or `HC_SESSION` set, with an `XDG_STATE_HOME` other than `~/.local/state`, or when herdr-core's `config.toml` sets `socket` or has a key in quotes, which `combined` doesn't read. The log names the setting, and `combined` exits 3 until you start that core.
+- **How:** it runs `herdr-core ls --json` once, for at most 60 s. herdr-core starts a stopped core for such a command by itself, with the environment of your login shell. So your terminals get your own `PATH`, and nothing from the service's plist or unit. A core that is just starting or being updated is waited for.
+- **Which program:** the first `herdr-core` that is 0.1.23 or newer. An older one would give your terminals the service's environment, so with only such a one `combined` starts nothing, exits 3 and names the command that updates it.
+- **Where it looks:** its own `PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `/home/linuxbrew/.linuxbrew/bin`. If yours is elsewhere, link it: `ln -s <path> ~/.local/bin/herdr-core`.
+- **It never stops, restarts, updates or removes a core.**
+- **To keep a core stopped,** stop the `combined` service first (`launchctl bootout gui/$(id -u)/com.squashmerge.combined`, or `systemctl --user stop combined.service`), then run `herdr-core server stop`. A `combined` that is running doesn't start the core again: it waits for it, and connects once you start it. But the next time `combined` itself starts, after a login, a reboot or an upgrade, it starts the core too: it can't tell a core you stopped from one that a reboot ended.
+
 ## Fail-fast and restarts
 
-The daemon doesn't wait for herdr-core. If its socket is missing, or herdr-core doesn't answer `hello` (2 s to connect, 5 s for the answer), at start, or the backend's watch ends while running, `combined` exits 3 and, because of `KeepAlive`, launchd starts it again every 10 s. Clients reconnect and get `gap` for attachments the new process doesn't know.
+The daemon doesn't wait for a core that it doesn't start or can't start. If the socket is missing, or herdr-core doesn't answer `hello` (2 s to connect, 5 s for the answer), at start, or the backend's watch ends while running, `combined` exits 3 and, because of `KeepAlive`, launchd starts it again every 10 s. Clients reconnect and get `gap` for attachments the new process doesn't know.
 
 A stop that isn't SIGTERM or SIGINT (SIGKILL, a crash, power loss) is handled like a crash: the OS releases both locks, the next start replaces the stale socket, and a layout change still inside its debounce is lost. SIGTERM and SIGINT are a clean shutdown (see Shutdown).
 
@@ -210,11 +221,12 @@ The first has no `LISTEN` rows. An idle daemon has no network socket; a daemon c
 | 0 | `combined connect` ended cleanly: the socket reached EOF or stdout closed (EPIPE). Stdin EOF alone only half-closes the socket. `combined serve` stopped on SIGTERM or SIGINT |
 | 1 | a runtime failure (for example a failed write to `ids.json`), or `combined connect` couldn't reach a daemon, couldn't read stdin, or hit another I/O error |
 | 2 | bad usage, a bad `daemon.json`, a bad data directory or file in it, or another daemon already serving the socket or data directory |
-| 3 | herdr-core is unavailable: its socket is missing or doesn't answer at start, or its watch ended while running |
+| 3 | herdr-core is unavailable: it isn't running and couldn't be started, its socket doesn't answer at start, or its watch ended while running |
 
 ## Troubleshooting
 
 - **`host.json`:** the daemon writes it once, on first start, and never rewrites it. If it is unreadable, not valid JSON, another version, or holds something that isn't a lowercase UUID, the daemon exits 2 and names the file. Fix or remove it by hand; removing it gives the host a new ID, and clients that stored the old one refuse the host.
 - **`ids.json`:** it reserves attachment IDs so they never repeat across restarts. An invalid one stops the start (exit 2) and is never reset. Deleting it by hand resets the ID counter, so an old client cursor is answered with `gap` unless an ID happens to collide.
+- **herdr-core doesn't start:** an exit 3 with `herdr-core didn't start` has herdr-core's own message on the line before it. Run `herdr-core server start` in a terminal, and see `core.log` in herdr-core's state folder (`~/.local/state/herdr-core/default/`). If herdr-core's own `config.toml` sets `socket`, start the core yourself and set `herdr_core_socket` to the same path.
 - **herdr-core socket:** an exit 3 for a socket path that fails the start check (not absolute, over 103 bytes, missing or not a socket) names the path, where it came from (`daemon.json`, `HC_SOCKET`, `HC_SESSION` with `XDG_RUNTIME_DIR` or `XDG_STATE_HOME`, or the default) and a hint. An exit 3 for a core that doesn't connect or answer `hello` gives only the socket and the reason: `cannot start the herdr-core backend on <socket>: <reason>`. launchd starts with a minimal environment, so set `herdr_core_socket` in `daemon.json` if herdr-core's session isn't the default. Check with `ls -l <path>`, and with `hc server status --json` against that session. Never point a test at your default herdr-core.
 - **Another daemon:** exit 2 with "another combined is serving ..." (the socket's lock) or "another combined is using data dir ..." (the data directory's lock) means another daemon holds that lock. Stop it first.

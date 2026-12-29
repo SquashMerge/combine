@@ -668,6 +668,7 @@ fn run_serve(
     let options = serve_options();
 
     let backend_choice = resolved.backend.clone();
+    let core_start = backend::core_start_from_process(&backend_choice, &env);
     let startup = Startup::open(
         resolved,
         config_flag,
@@ -698,7 +699,7 @@ fn run_serve(
         startup
             .serve(
                 StartupInputs {
-                    backend: backend::build(&backend_choice),
+                    backend: backend::build_starting(&backend_choice, core_start),
                     checker: loader::build_view_check(),
                     loader_limits: LoaderLimits::default(),
                     activate: PreparedTrust::activate,

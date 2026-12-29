@@ -122,6 +122,13 @@ python3 -I -B tools/notices/test_build_notices.py
 python3 -I -B tools/notices/test_check_dist.py
 python3 -I -B tools/notices/test_license_text.py
 
+# The herdr-core that releases carry: its pin, what is taken from its archive, and what install-cli
+# does about it. Stand-ins only: nothing is downloaded, and no real herdr-core is asked or run.
+step "tools: bundled herdr-core"
+python3 -I -B tools/release/herdr_core.py check
+python3 -I -B tools/release/test_herdr_core.py
+python3 -I -B tools/release/test_install_core.py
+
 if [ -f app/web/package-lock.json ]; then
   step "frontend: npm ci, typecheck, tests"
   npm ci --prefix app/web --ignore-scripts

@@ -112,6 +112,7 @@ fn shipped_binary_has_no_test_overrides() {
         "COMBINE_TEST_MCP_CA_FILE",
         "COMBINE_TEST_MCP_HTTPS_URL",
         "COMBINE_TEST_AGENT_HOME",
+        "COMBINE_TEST_HERDR_CORE",
     ] {
         assert!(
             !binary

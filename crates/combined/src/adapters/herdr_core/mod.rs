@@ -20,6 +20,7 @@ mod pair;
 mod put;
 mod send;
 mod space_management;
+pub mod start;
 mod status;
 mod watch;
 

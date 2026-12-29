@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SCRIPT = HERE / "check_dist.py"
 sys.path.insert(0, str(ROOT / "tools/release"))
+from herdr_core_fixture import archive_files, fixture_release
 from starter_inventory import RESOURCE_DIR, stage_head, verify_head
 
 PELE = b"Pele MIT text\nLucide ISC text\n"
@@ -27,7 +28,8 @@ LICENSE = b"Business Source License 1.1\n"
 NOTICES = b"Third-party notices\n\n" + PELE + b"\nmore\n"
 SCRIPT_BODY = b"#!/bin/sh\ntouch ran-marker\n"
 MARKER = "ran-marker"
-TOP = "combined-1.0.0-aarch64-apple-darwin"
+TARGET = "aarch64-apple-darwin"
+TOP = f"combined-1.0.0-{TARGET}"
 STARTER = f"{RESOURCE_DIR}/jira/sources.json"
 
 
@@ -35,7 +37,7 @@ def add_members(tar, prefix, files):
     for name, data in files.items():
         info = tarfile.TarInfo(f"{prefix}/{name}")
         info.size = len(data)
-        info.mode = 0o755 if name in ("combine", "combined", "install-cli") else 0o644
+        info.mode = 0o755 if name in ("combine", "combined", "install-cli") or name.endswith("/herdr-core") else 0o644
         tar.addfile(info, io.BytesIO(data))
 
 
@@ -69,6 +71,8 @@ class Fixture:
         (self.ref / "LICENSE").write_bytes(LICENSE)
         (self.ref / "THIRD-PARTY-NOTICES.txt").write_bytes(NOTICES)
         (self.ref / "pele-LICENSE").write_bytes(PELE)
+        fixture_release(self.ref, TARGET)
+        self.core = {f"herdr-core/{name}": data for name, (data, _) in archive_files(TARGET, "0.1.23").items()}
         self.art = self.base / "art"
         self.art.mkdir()
         self.deb_version = b"2.0\n"
@@ -97,7 +101,7 @@ class Fixture:
             path.write_bytes(data)
         return app
 
-    def tarball(self, top=TOP, license_bytes=LICENSE, notices=NOTICES, binary=True, extra=(), starters=None):
+    def tarball(self, top=TOP, license_bytes=LICENSE, notices=NOTICES, binary=True, extra=(), starters=None, core=None):
         path = self.art / f"{TOP}.tar.gz"
         with tarfile.open(str(path), "w:gz") as tar:
             members = {"combine": SCRIPT_BODY, "install-cli": SCRIPT_BODY, "com.squashmerge.combined.plist": b"<plist/>"}
@@ -107,6 +111,8 @@ class Fixture:
                 members["THIRD-PARTY-NOTICES.txt"] = notices
             if binary:
                 members["combined"] = SCRIPT_BODY
+            members["herdr-core.pin"] = (self.ref / "herdr-core.pin").read_bytes()
+            members.update(self.core if core is None else core)
             members.update(self.starters if starters is None else starters)
             add_members(tar, top, members)
             add_extra(tar, extra)
@@ -344,6 +350,23 @@ class CheckDistTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("check_dist: ok %s" % good, result.stdout)
         self.assertIn("check_dist: %s:" % bad, result.stderr)
+
+    def test_the_tarball_holds_the_pinned_herdr_core(self):
+        core = self.fx.core
+        name = "herdr-core/Herdr Core.app/Contents/_CodeSignature/CodeResources"
+        changed = core | {name: b"!" + core[name][1:]}
+        self.assert_fails(self.fx.tarball(core=changed), f"{name} differs from the reference")
+        missing = {key: data for key, data in core.items() if key != "herdr-core/THIRD-PARTY-NOTICES"}
+        self.assert_fails(self.fx.tarball(core=missing), "herdr-core/THIRD-PARTY-NOTICES is missing")
+        self.assert_fails(self.fx.tarball(core=core | {"herdr-core/extra": b"x"}), "unexpected archive member")
+        self.assert_fails(self.fx.tarball(core={}), "herdr-core/herdr-core is missing")
+
+    def test_the_reference_herdr_core_must_be_the_pinned_one(self):
+        archive = next(self.fx.ref.glob("herdr-core-*.tar.gz"))
+        archive.write_bytes(archive.read_bytes() + b"x")
+        result = self.fx.run(self.fx.tarball())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not the pinned", result.stderr)
 
     def test_starter_tar(self):
         self.assert_ok(self.fx.tarball())

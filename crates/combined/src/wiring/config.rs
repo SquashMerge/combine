@@ -31,7 +31,7 @@ impl DaemonEnv {
             home: var("HOME").map(PathBuf::from),
             hc_socket: var("HC_SOCKET").map(PathBuf::from),
             hc_session: var("HC_SESSION").and_then(|value| value.into_string().ok()),
-            xdg_runtime_dir: var("XDG_RUNTIME_DIR").map(PathBuf::from),
+            xdg_runtime_dir: runtime_dir(var("XDG_RUNTIME_DIR").map(PathBuf::from), user_run_dir()),
             xdg_state_home: var("XDG_STATE_HOME").map(PathBuf::from),
             claude_config_dir: var("CLAUDE_CONFIG_DIR").map(PathBuf::from),
         }
@@ -42,6 +42,23 @@ impl DaemonEnv {
             .as_deref()
             .ok_or(DaemonConfigError::NoHome { needed_for })
     }
+}
+
+/// The folder herdr-core puts its sockets under: `XDG_RUNTIME_DIR`, else the user's
+/// `/run/user/<uid>` when there is one, as after some ssh logins that don't set the variable.
+pub fn runtime_dir(variable: Option<PathBuf>, user: Option<PathBuf>) -> Option<PathBuf> {
+    variable.or_else(|| user.filter(|dir| dir.is_dir()))
+}
+
+/// `/run/user/<uid>` on Linux. A test build doesn't look there: the default core of the user who
+/// runs the tests may be in it.
+fn user_run_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if cfg!(feature = "test-support") || !cfg!(target_os = "linux") {
+        return None;
+    }
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    Some(PathBuf::from(format!("/run/user/{uid}")))
 }
 
 /// Where the herdr-core socket path came from.
@@ -259,6 +276,42 @@ pub fn herdr_core_socket(
         .join(&session)
         .join(format!("{session}.sock"));
     Ok((short_socket(WHAT, path)?, source))
+}
+
+/// Checks that the core at `socket` is the user's default one, with its state in the default
+/// folder: the only core the daemon starts. The error names the setting that selects another.
+pub fn default_core(socket: &Path, env: &DaemonEnv) -> Result<(), String> {
+    let state = env.home.as_ref().map(|home| home.join(".local/state"));
+    let default = DaemonEnv {
+        home: env.home.clone(),
+        xdg_runtime_dir: env.xdg_runtime_dir.clone(),
+        ..DaemonEnv::default()
+    };
+    if env.hc_socket.is_some() {
+        Err("HC_SOCKET is set".to_string())
+    } else if env.hc_session.is_some() {
+        Err("HC_SESSION is set".to_string())
+    } else if env.xdg_state_home.is_some() && env.xdg_state_home != state {
+        Err("XDG_STATE_HOME isn't ~/.local/state".to_string())
+    } else if !herdr_core_socket(None, &default).is_ok_and(|(path, _)| path == socket) {
+        Err("herdr_core_socket in daemon.json names another core".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks, right before a start, that the default core's socket is still `socket`. A login can
+/// make `/run/user/<uid>` after the daemon looked for it, and herdr-core would use it.
+pub fn still_default_core(socket: &Path, env: &DaemonEnv) -> Result<(), String> {
+    match herdr_core_socket(None, env) {
+        Ok((now, _)) if now == socket => Ok(()),
+        Ok((now, _)) => Err(format!(
+            "herdr-core isn't running, and its default socket is {} by now; combined looks there \
+             when it starts again",
+            now.display()
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The socket `combined connect` uses: `--socket`, else the config's `socket`, else the

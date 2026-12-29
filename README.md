@@ -14,14 +14,14 @@ A small daemon (`combined`) runs on each agent host, owns the terminals through 
 
 ## Quick start
 
-1. Follow [docs/install.md](docs/install.md) to install `herdr-core`, `combined`, `combine`, the daemon service and the Combine app, then add your hosts to `hosts.json`. Install the starter plugins you want from **Plugins…** in the app, or on the host with `combine plugin setup github`, `jira`, or `linear`.
+1. Follow [docs/install.md](docs/install.md) to install `combined`, `combine` (with `herdr-core`, if you don't have it), the daemon service and the Combine app, then add your hosts to `hosts.json`. Install the starter plugins you want from **Plugins…** in the app, or on the host with `combine plugin setup github`, `jira`, or `linear`.
 2. Open Combine and pick a space — or click **New space…** in the rail to create one (you can also start an agent directly with `~/.local/bin/herdr-core run --bg claude`).
 3. Register the MCP server on each agent host so your agents can create panels (`claude mcp add --scope user combine -- combine mcp`; [docs/install.md](docs/install.md#register-the-mcp-server) has Codex, OpenCode and Antigravity, and one project only).
 4. Read the [User guide](docs/guide.md) to learn spaces, panels, starter plugins, approvals, shortcuts and troubleshooting, or the [Plugin guide](docs/plugins.md) to write your own plugin.
 
 ## Install
 
-Combine runs on macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Releases are on the [releases page](https://github.com/SquashMerge/combine/releases); [docs/install.md](docs/install.md) covers herdr-core, the daemon and CLI, running the daemon as a service, the app and adding hosts. [docs/daemon.md](docs/daemon.md) covers running `combined` from source on macOS and checking the SSH bridge.
+Combine runs on macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Releases are on the [releases page](https://github.com/SquashMerge/combine/releases); [docs/install.md](docs/install.md) covers the daemon and CLI, herdr-core, running the daemon as a service, the app and adding hosts. [docs/daemon.md](docs/daemon.md) covers running `combined` from source on macOS and checking the SSH bridge.
 
 ## Status
 
