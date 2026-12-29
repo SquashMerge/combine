@@ -13,7 +13,8 @@ use super::address::sha256_hex;
 pub const CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 pub struct FileCache {
-    dir: PathBuf,
+    /// None keeps nothing.
+    dir: Option<PathBuf>,
     max: u64,
     /// The bytes kept, or more: known once it was trimmed.
     kept: Cell<u64>,
@@ -29,9 +30,18 @@ impl FileCache {
         FileCache::with_max(dir, CACHE_MAX_BYTES)
     }
 
+    /// One that keeps nothing and touches no file.
+    pub fn none() -> FileCache {
+        FileCache {
+            dir: None,
+            max: 0,
+            kept: Cell::new(0),
+        }
+    }
+
     pub fn with_max(dir: &Path, max: u64) -> FileCache {
         FileCache {
-            dir: dir.to_owned(),
+            dir: Some(dir.to_owned()),
             max,
             kept: Cell::new(0),
         }
@@ -42,7 +52,7 @@ impl FileCache {
         if !is_hash(hash) {
             return None;
         }
-        let path = self.dir.join(hash);
+        let path = self.dir.as_ref()?.join(hash);
         let bytes = fs::read(&path).ok()?;
         if sha256_hex(&bytes) != hash {
             let _ = fs::remove_file(&path);
@@ -60,11 +70,14 @@ impl FileCache {
         if !is_hash(hash) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        fs::create_dir_all(&self.dir)?;
-        let new = self.dir.join(format!("{hash}.new"));
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir)?;
+        let new = dir.join(format!("{hash}.new"));
         let written = File::create(&new)
             .and_then(|mut file| file.write_all(bytes))
-            .and_then(|()| fs::rename(&new, self.dir.join(hash)));
+            .and_then(|()| fs::rename(&new, dir.join(hash)));
         if written.is_err() {
             let _ = fs::remove_file(&new);
         }
@@ -80,7 +93,7 @@ impl FileCache {
     /// Removes the files used longest ago until the rest fits with room to spare, when they don't
     /// fit, and what a write left unfinished.
     pub fn trim(&self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let Some(Ok(entries)) = self.dir.as_ref().map(fs::read_dir) else {
             return;
         };
         let mut kept = Vec::new();
@@ -124,10 +137,14 @@ mod tests {
 
     use super::*;
 
+    fn folder(cache: &FileCache) -> &Path {
+        cache.dir.as_deref().expect("a folder")
+    }
+
     fn age(cache: &FileCache, hash: &str, secs: u64) {
         let file = File::options()
             .write(true)
-            .open(cache.dir.join(hash))
+            .open(folder(cache).join(hash))
             .unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(secs))
             .unwrap();
@@ -141,9 +158,9 @@ mod tests {
         assert_eq!(cache.get(&hash), None);
         cache.put(&hash, b"one").unwrap();
         assert_eq!(cache.get(&hash).as_deref(), Some(&b"one"[..]));
-        fs::write(cache.dir.join(&hash), b"two").unwrap();
+        fs::write(folder(&cache).join(&hash), b"two").unwrap();
         assert_eq!(cache.get(&hash), None);
-        assert!(!cache.dir.join(&hash).exists());
+        assert!(!folder(&cache).join(&hash).exists());
     }
 
     #[test]
@@ -175,10 +192,13 @@ mod tests {
         }
         let cache = FileCache::with_max(&dir, 9);
         assert!(cache.get(&hashes[0]).is_some(), "used now");
-        let unfinished = cache.dir.join(format!("{}.new", hashes[0]));
+        let unfinished = folder(&cache).join(format!("{}.new", hashes[0]));
         fs::write(&unfinished, b"x").unwrap();
         cache.trim();
-        let left: Vec<bool> = hashes.iter().map(|h| cache.dir.join(h).exists()).collect();
+        let left: Vec<bool> = hashes
+            .iter()
+            .map(|h| folder(&cache).join(h).exists())
+            .collect();
         assert_eq!(left, [true, false, true]);
         assert!(!unfinished.exists());
     }
@@ -192,7 +212,7 @@ mod tests {
             cache
                 .put(&sha256_hex(bytes.as_bytes()), bytes.as_bytes())
                 .unwrap();
-            let files = fs::read_dir(&cache.dir).unwrap();
+            let files = fs::read_dir(folder(&cache)).unwrap();
             let size: u64 = files.map(|f| f.unwrap().metadata().unwrap().len()).sum();
             assert!(size <= 1_000, "{size} bytes after {n}");
         }

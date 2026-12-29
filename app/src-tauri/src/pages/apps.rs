@@ -597,6 +597,9 @@ impl Worker {
     /// As with the other pages: a new store at once, and the old one is deleted when the engine
     /// lets go of it. After an error everything is as it was.
     fn clear(&mut self, page: &PageRef) -> Result<(), String> {
+        if let Some(why) = self.engine.refuses() {
+            return Err(why);
+        }
         if let Some(stores) = &mut self.stores {
             stores.renew(page)?;
         }
@@ -1099,6 +1102,7 @@ impl Worker {
             ViewEvent::Keyboard(_)
             | ViewEvent::Used
             | ViewEvent::Asked { .. }
+            | ViewEvent::Strayed
             | ViewEvent::Gone(_) => {}
             ViewEvent::LeftByKey => self.tell(page, PageState::Left),
             ViewEvent::Crashed | ViewEvent::Broke => {
@@ -1253,6 +1257,8 @@ mod tests {
         Sender<Call>,
         Result<(), NotSupported>,
         Option<EngineReports>,
+        /// Why another Combine has the pages, if so.
+        Option<String>,
     );
     impl FakeEngine {
         fn call(&self, call: Call) {
@@ -1262,6 +1268,9 @@ mod tests {
     impl Engine for FakeEngine {
         fn supported(&self) -> Result<(), NotSupported> {
             self.1
+        }
+        fn refuses(&self) -> Option<String> {
+            self.3.clone()
         }
         fn open(&self, _: ViewId, _: PageContent, _: Place, _: bool) {
             panic!("an app URL isn't a panel's page");
@@ -1368,12 +1377,18 @@ mod tests {
         }
 
         fn at(temp: Arc<ShortTempDir>, supported: Result<(), NotSupported>) -> Rig {
-            Rig::with(temp, supported, true, true)
+            Rig::with(temp, supported, true, true, None)
         }
 
         /// Of an agent's hidden pages, which have no stores.
         fn hidden() -> Rig {
-            Rig::with(Arc::new(ShortTempDir::new()), Ok(()), true, false)
+            Rig::with(Arc::new(ShortTempDir::new()), Ok(()), true, false, None)
+        }
+
+        /// Of a Combine that hasn't got the pages, and so no list of stores either.
+        fn refused(why: &str) -> Rig {
+            let temp = Arc::new(ShortTempDir::new());
+            Rig::with(temp, Ok(()), true, false, Some(why.to_owned()))
         }
 
         fn with(
@@ -1381,6 +1396,7 @@ mod tests {
             supported: Result<(), NotSupported>,
             closes_at_once: bool,
             has_stores: bool,
+            refuses: Option<String>,
         ) -> Rig {
             let (call_tx, calls) = mpsc::channel();
             let (event_tx, events) = mpsc::channel();
@@ -1393,7 +1409,7 @@ mod tests {
                 has_stores.then_some(&*stores),
                 Box::new(FakeWays(call_tx.clone(), Mutex::new(0))),
                 Box::new(FakeSink(event_tx)),
-                Box::new(FakeEngine(call_tx, supported, closed)),
+                Box::new(FakeEngine(call_tx, supported, closed, refuses)),
             );
             service.app_loaded();
             Rig {
@@ -1478,7 +1494,7 @@ mod tests {
     #[test]
     fn a_way_is_let_go_only_once_nothing_of_the_page_is_left() {
         let waits = || {
-            let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true);
+            let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true, None);
             let (view, _) = rig.shown();
             (rig, view)
         };
@@ -1543,7 +1559,7 @@ mod tests {
     #[test]
     fn a_way_with_two_closing_views_is_closed_once_and_left_after_both_in_any_order() {
         let two_closing = || {
-            let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true);
+            let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true, None);
             let (first, _) = rig.shown();
             let crashed = EngineEvent::View(first, ViewEvent::Crashed);
             rig.engine.send(crashed);
@@ -1582,7 +1598,7 @@ mod tests {
 
     #[test]
     fn a_way_asked_for_anew_ends_the_one_before_at_once() {
-        let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true);
+        let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true, None);
         let (view, _) = rig.shown();
         let blocked = Blocked::For(AppState::NotApproved);
         rig.ways.send(1, WayNews::Blocked(blocked));
@@ -2052,5 +2068,13 @@ mod tests {
         assert!(rig.service.clear(page()).is_err());
         rig.quiet();
         assert_eq!(std::fs::read(&file).unwrap(), b"from a later Combine");
+    }
+
+    #[test]
+    fn a_combine_without_the_pages_says_why_it_clears_nothing() {
+        let rig = Rig::refused("another has them");
+        let refused = Err("another has them".to_owned());
+        assert_eq!(rig.service.clear(page()), refused);
+        rig.quiet();
     }
 }

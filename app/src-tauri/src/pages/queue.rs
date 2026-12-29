@@ -322,6 +322,7 @@ impl<M: From<EngineEvent>> Queue<M> {
             ViewEvent::NotOpened(_)
             | ViewEvent::Crashed
             | ViewEvent::Broke
+            | ViewEvent::Strayed
             | ViewEvent::Hangs(_)
             | ViewEvent::Pressed
             | ViewEvent::UserIn

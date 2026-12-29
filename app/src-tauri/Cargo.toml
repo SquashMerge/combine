@@ -62,5 +62,12 @@ name = "pages_mac"
 path = "tests/pages_mac/main.rs"
 harness = false
 
+# The same on Linux, under a screen of its own (tools/linux-pages-test).
+[[test]]
+name = "pages_linux"
+path = "tests/pages_linux/main.rs"
+harness = false
+required-features = ["linux-pages"]
+
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }

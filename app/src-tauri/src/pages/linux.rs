@@ -1,4 +1,648 @@
-//! Web pages in WebKitGTK views (#555). So far only what tells that a page is gone.
+//! Draws pages in WebKitGTK views (#555). Each page gets a view of its own beside Combine's, made
+//! with WebKitGTK and not with Tauri: it has no Tauri object, no handler and no scheme of the app,
+//! but its own address scheme, its own folder for its data, and rules on what it may reach that are
+//! shown to be in force before anything of the page is served.
+//!
+//! GTK's objects live on the main thread. The [`Engine`] calls come from any thread and are carried
+//! out there, in order.
+//!
+//! What a page asks of Combine, its keyboard, agents and app URLs are still to come.
 
-pub mod border;
+mod border;
+pub mod check;
+mod delegates;
 pub mod ending;
+pub mod enforce;
+mod files;
+mod messages;
+mod overlay;
+pub mod owner;
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use combine_protocol::PageHosts;
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use webkit2gtk::{
+    CookieAcceptPolicy, CookieManagerExt, CookiePersistentStorage, LoadEvent, SecurityManagerExt,
+    UserContentManager, WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager,
+    WebsiteDataManagerExt,
+};
+
+use self::border::{answer, caught};
+use self::check::Check;
+use self::delegates::Voice;
+use self::ending::Followed;
+use self::enforce::Filter;
+use self::overlay::Stage;
+use super::address::{PageKey, StoreId, SCHEME};
+use super::engine::{
+    AppContent, AppEngine, Engine, EngineEvent, Go, NotSupported, OpenError, PageContent, Place,
+    Rested, ViewEvent, ViewId,
+};
+use super::links::Home;
+use super::rules::{policy, rule_list};
+use super::sdk::{Answer, Theme};
+use super::service::EngineReports;
+
+/// Runs a function on the main thread, after those given before it.
+pub type OnMain = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send>;
+
+/// How long the check that the rules are in force may take. A busy computer needs some seconds.
+const CHECK_TIME: Duration = Duration::from_secs(15);
+
+/// Found in a program that was built with this module, which none that is given out may be.
+/// `tools/verify` and `tools/release/build` look for it.
+pub const MARK: &str = "combine-linux-pages-probe";
+
+/// What a page can't do without. The defaults are the app's; a test asks for other ones.
+#[derive(Debug, Clone)]
+pub struct Needs {
+    /// The engine's features that have to be there to be switched off.
+    pub features_off: Vec<&'static str>,
+    /// The engine's list of what a page may reach. Without one it has no filter.
+    pub rule_list: fn(&PageKey, &PageHosts) -> Option<String>,
+    /// Where the engine compiles that list. Emptied when the engine is made.
+    pub rules: PathBuf,
+    /// Has a folder for each page's data, by its store, and one for each test copy.
+    pub pages: PathBuf,
+    /// Called as the engine says that a page loaded. The tests have it fail there.
+    pub loaded: fn(),
+}
+
+impl Needs {
+    pub fn new(pages: PathBuf, rules: PathBuf) -> Needs {
+        Needs {
+            // One connects to where a link leads as soon as it is clicked, also by a script. The
+            // other goes where a site sends it on to, and nothing is asked about that.
+            features_off: vec!["LinkPreconnect", "WebSocket"],
+            rule_list: |key, hosts| Some(rule_list(key, hosts)),
+            rules,
+            pages,
+            loaded: || {},
+        }
+    }
+}
+
+struct Shared {
+    needs: Needs,
+    reports: EngineReports,
+    stage: Rc<Stage>,
+    views: RefCell<BTreeMap<ViewId, Entry>>,
+    /// The views that are closed and not known to be gone, and whether [`Engine::close`] waits to
+    /// hear of it.
+    ending: RefCell<BTreeMap<ViewId, bool>>,
+}
+
+struct Entry {
+    place: Place,
+    visible: bool,
+    /// None while the engine still compiles the rules.
+    native: Option<Native>,
+}
+
+struct Native {
+    view: WebView,
+    check: Rc<Check>,
+    key: PageKey,
+    /// None when it can't be told which processes there are. Then it is never known to be gone.
+    followed: Option<Followed>,
+    used: Rc<Cell<Option<Instant>>>,
+    /// An agent's test copy, which nobody sees.
+    copy: Option<Copy>,
+}
+
+struct Copy {
+    window: gtk::OffscreenWindow,
+    folder: PathBuf,
+}
+
+thread_local! {
+    /// The engines, by their numbers. What they hold is GTK's, so it stays on the main thread.
+    static ENGINES: RefCell<BTreeMap<u64, Rc<Shared>>> = RefCell::default();
+}
+
+pub struct LinuxEngine {
+    on_main: OnMain,
+    number: u64,
+}
+
+impl LinuxEngine {
+    /// `app` is the view Combine's own page is drawn in. To be called on the main thread.
+    pub fn new(
+        app: &WebView,
+        needs: Needs,
+        reports: EngineReports,
+        on_main: OnMain,
+    ) -> Result<LinuxEngine, String> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        // Rules are compiled for each view. What an earlier run left is of no use.
+        let _ = std::fs::remove_dir_all(&needs.rules);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        let shared = Shared {
+            needs,
+            reports,
+            stage: Stage::of(app)?,
+            views: RefCell::default(),
+            ending: RefCell::default(),
+        };
+        ENGINES.with_borrow_mut(|all| all.insert(number, Rc::new(shared)));
+        eprintln!("web pages on Linux are being tried ({MARK})");
+        Ok(LinuxEngine { on_main, number })
+    }
+
+    /// Runs `call` on the main thread. When it fails, `failed` is reported, if anything.
+    fn run(&self, failed: Option<EngineEvent>, call: impl FnOnce(&Rc<Shared>) + Send + 'static) {
+        let number = self.number;
+        (self.on_main)(Box::new(move || {
+            let shared = ENGINES.with_borrow(|all| all.get(&number).cloned());
+            if let Some(shared) = shared {
+                if let (None, Some(failed)) = (caught(|| call(&shared)), failed) {
+                    shared.reports.send(failed);
+                }
+            }
+        }));
+    }
+
+    fn run_for(&self, view: ViewId, call: impl FnOnce(&Rc<Shared>) + Send + 'static) {
+        self.run(Some(EngineEvent::View(view, ViewEvent::Broke)), call);
+    }
+}
+
+impl Engine for LinuxEngine {
+    fn supported(&self) -> Result<(), NotSupported> {
+        Ok(())
+    }
+
+    fn open(&self, view: ViewId, content: PageContent, place: Place, visible: bool) {
+        self.run_for(view, move |shared| {
+            let entry = Entry {
+                place,
+                visible,
+                native: None,
+            };
+            shared.views.borrow_mut().insert(view, entry);
+            shared.open(view, content);
+        });
+    }
+
+    fn place(&self, view: ViewId, place: Place) {
+        self.run_for(view, move |shared| {
+            let native = {
+                let mut views = shared.views.borrow_mut();
+                let Some(entry) = views.get_mut(&view) else {
+                    return;
+                };
+                entry.place = place;
+                entry
+                    .native
+                    .as_ref()
+                    .map(|one| (one.view.clone(), one.copy.is_some()))
+            };
+            if let Some((native, false)) = native {
+                shared.stage.put(&native, place);
+            }
+        });
+    }
+
+    fn show(&self, view: ViewId, visible: bool) {
+        self.run_for(view, move |shared| {
+            if let Some(entry) = shared.views.borrow_mut().get_mut(&view) {
+                entry.visible = visible;
+            }
+            if let Some(native) = shared.native(view) {
+                native.set_visible(visible);
+            }
+        });
+    }
+
+    fn focus(&self, view: Option<ViewId>) {
+        let Some(view) = view else {
+            return self.run(None, |shared| shared.stage.focus_app());
+        };
+        self.run_for(view, move |shared| {
+            if let Some(native) = shared.native(view).filter(WidgetExt::is_visible) {
+                native.grab_focus();
+            }
+        });
+    }
+
+    fn close(&self, view: ViewId) {
+        // A failure says nothing: the page may still be there.
+        self.run(None, move |shared| {
+            shared.end(view);
+            match shared.ending.borrow_mut().get_mut(&view) {
+                Some(asked) => *asked = true,
+                None => shared.reports.send(EngineEvent::Closed(view)),
+            }
+        });
+    }
+
+    fn leave(&self, view: ViewId, rested: Option<Rested>) {
+        self.run_for(view, move |shared| {
+            if let Some(rested) = rested {
+                if !rested.is_due() || shared.is_used(view, rested.long) {
+                    return shared.say(view, ViewEvent::Gone(false));
+                }
+            }
+            shared.end(view);
+            shared.say(view, ViewEvent::Gone(true));
+        });
+    }
+
+    fn answer(&self, _: ViewId, _: u64, _: Answer) {}
+
+    fn theme(&self, _: Theme) {}
+
+    fn delete(&self, store: StoreId) {
+        // It is tried again, and is still in the list when Combine starts anew.
+        self.run(None, move |shared| {
+            shared.reports.send(EngineEvent::Deleted(store, false));
+        });
+    }
+}
+
+impl AppEngine for LinuxEngine {
+    fn open_app(&self, view: ViewId, _: AppContent, _: Place, _: bool) {
+        self.run_for(view, move |shared| {
+            let text = "App URLs don't open on Linux yet.".to_owned();
+            shared.say(view, ViewEvent::NotOpened(OpenError::Engine(text)));
+        });
+    }
+
+    fn go(&self, _: ViewId, _: Go) {}
+
+    fn lead(&self, _: ViewId, _: String, _: u64) {}
+}
+
+/// Makes a folder for a test copy, which no other has or had since they were last cleared away.
+fn copy_folder(copies: &Path) -> io::Result<PathBuf> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(copies)?;
+    loop {
+        let folder = copies.join(LAST.fetch_add(1, Ordering::Relaxed).to_string());
+        match std::fs::create_dir(&folder) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|()| folder),
+        }
+    }
+}
+
+/// The context of one page, which keeps everything in `folder`.
+fn context(folder: &Path) -> Result<(WebsiteDataManager, WebContext), String> {
+    let path = |name: &str| {
+        let path = folder.join(name).into_os_string().into_string();
+        path.map_err(|_| "the page's folder has a name that can't be used".to_owned())
+    };
+    let data = WebsiteDataManager::builder()
+        .base_data_directory(path("data")?)
+        .base_cache_directory(path("cache")?)
+        .build();
+    let cookies = data
+        .cookie_manager()
+        .ok_or("the page can have no cookies")?;
+    cookies.set_persistent_storage(&path("cookies")?, CookiePersistentStorage::Sqlite);
+    cookies.set_accept_policy(CookieAcceptPolicy::NoThirdParty);
+    let context = WebContext::with_website_data_manager(&data);
+    let security = context
+        .security_manager()
+        .ok_or("the page can have no address")?;
+    security.register_uri_scheme_as_secure(SCHEME);
+    // Else the engine itself refuses what the check asks for, and it says nothing of the filter.
+    security.register_uri_scheme_as_cors_enabled(SCHEME);
+    Ok((data, context))
+}
+
+impl Shared {
+    fn say(&self, view: ViewId, event: ViewEvent) {
+        self.reports.send(EngineEvent::View(view, event));
+    }
+
+    /// A page's view. Nothing stays borrowed while it is used, since WebKit may call back.
+    fn native(&self, view: ViewId) -> Option<WebView> {
+        let views = self.views.borrow();
+        Some(views.get(&view)?.native.as_ref()?.view.clone())
+    }
+
+    fn is_used(&self, view: ViewId, long: Duration) -> bool {
+        let views = self.views.borrow();
+        let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+        native.is_some_and(|native| {
+            let used = native.used.get();
+            native.view.has_focus() || used.is_some_and(|used| used.elapsed() < long)
+        })
+    }
+
+    fn open(self: &Rc<Self>, view: ViewId, content: PageContent) {
+        let Some(rules) = (self.needs.rule_list)(&content.key, &content.hosts) else {
+            return self.opened(view, &content, None);
+        };
+        // The view is made only once its rules are there.
+        let shared = Rc::clone(self);
+        let name = format!("page-{}", view.0);
+        let rules = check::with_control(&rules);
+        enforce::compile(&self.needs.rules, name, &rules, move |filter| {
+            answer(view, &shared.reports, (), || match filter {
+                Ok(filter) => shared.opened(view, &content, Some(&filter)),
+                Err(text) => shared.not_opened(view, OpenError::NotEnforced(text)),
+            });
+        });
+    }
+
+    /// Makes the view, and has it checked before it gets the page.
+    fn opened(self: &Rc<Self>, view: ViewId, content: &PageContent, filter: Option<&Filter>) {
+        // It may have been closed meanwhile.
+        let place = self
+            .views
+            .borrow()
+            .get(&view)
+            .map(|entry| (entry.place, entry.visible));
+        let Some((place, visible)) = place else {
+            return;
+        };
+        let native = match self.build(view, content, filter, place, visible) {
+            Ok(native) => native,
+            Err(error) => return self.not_opened(view, error),
+        };
+        let web = native.view.clone();
+        if let Some(entry) = self.views.borrow_mut().get_mut(&view) {
+            entry.native = Some(native);
+        }
+        web.load_uri(&check::address(&content.key));
+        let shared = Rc::downgrade(self);
+        glib::timeout_add_local_once(CHECK_TIME, move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.checked(view, Err("nothing answered".to_owned()));
+            }
+        });
+    }
+
+    /// The page wasn't shown, and nothing of it ran.
+    fn not_opened(self: &Rc<Self>, view: ViewId, error: OpenError) {
+        if self.end(view) {
+            self.say(view, ViewEvent::NotOpened(error));
+        }
+    }
+
+    fn build(
+        self: &Rc<Self>,
+        view: ViewId,
+        content: &PageContent,
+        filter: Option<&Filter>,
+        place: Place,
+        visible: bool,
+    ) -> Result<Native, OpenError> {
+        let settings =
+            enforce::settings(&self.needs.features_off).map_err(OpenError::NotEnforced)?;
+        let no_folder =
+            |error: io::Error| OpenError::Engine(format!("the page's data can't be kept: {error}"));
+        let folder = match content.store {
+            Some(store) => {
+                let folder = self.needs.pages.join("stores").join(store.to_string());
+                std::fs::create_dir_all(&folder).map(|()| folder)
+            }
+            None => copy_folder(&self.needs.pages.join("copies")),
+        };
+        let folder = folder.map_err(no_folder)?;
+        let followed = ending::follow(&folder)
+            .map_err(|error| eprintln!("a page's end won't be noticed: {error}"))
+            .ok();
+        let (data, context) = context(&folder).map_err(OpenError::Engine)?;
+        let check = Rc::new(Check::new(&content.key, Instant::now() + CHECK_TIME));
+        files::serve(
+            &context,
+            view,
+            content.files.clone(),
+            content.key.clone(),
+            policy(&content.key, &content.hosts),
+            Rc::clone(&check),
+            self.reports.clone(),
+        );
+        let own = UserContentManager::new();
+        if let Some(filter) = filter {
+            filter.add_to(&own);
+        }
+        messages::listen(&own, view, self.reports.clone());
+        let web = WebView::builder()
+            .web_context(&context)
+            .user_content_manager(&own)
+            .settings(&settings)
+            .build();
+        if let Some(followed) = &followed {
+            followed.holds(&web);
+            followed.holds(&context);
+            followed.holds(&data);
+        }
+        let voice = Voice {
+            view,
+            reports: self.reports.clone(),
+        };
+        let home = Home::Page(content.key.clone());
+        delegates::refuse(&web, &context, home, Rc::clone(&check), &voice);
+        delegates::no_files(&web, &voice);
+        self.follow_loads(&web, &content.key, &voice);
+        let used = delegates::watch_use(&web);
+        let copy = content.is_copy().then(|| {
+            let window = gtk::OffscreenWindow::new();
+            #[allow(clippy::cast_possible_truncation)]
+            window.set_default_size(place.width.round() as i32, place.height.round() as i32);
+            window.add(&web);
+            window.show_all();
+            web.set_is_muted(true);
+            Copy { window, folder }
+        });
+        if copy.is_none() {
+            self.stage.see_through();
+            self.stage.add(&web, place);
+            web.set_visible(visible);
+        }
+        Ok(Native {
+            view: web,
+            check,
+            key: content.key.clone(),
+            followed,
+            used,
+            copy,
+        })
+    }
+
+    /// Hears what becomes of the view's loads: first the check's, then the page's own.
+    fn follow_loads(self: &Rc<Self>, web: &WebView, key: &PageKey, voice: &Voice) {
+        let view = voice.view;
+        // A load that failed ends as any other.
+        let failed = Rc::new(Cell::new(false));
+        let (shared, own, home) = (Rc::downgrade(self), voice.clone(), key.clone());
+        let fails = Rc::clone(&failed);
+        web.connect_load_changed(move |web, event| {
+            own.answer((), || {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                match event {
+                    LoadEvent::Started => fails.set(false),
+                    LoadEvent::Committed => {
+                        let at = web.uri().map(String::from).unwrap_or_default();
+                        if !home.owns(&at) {
+                            own.say(ViewEvent::Strayed);
+                        }
+                    }
+                    LoadEvent::Finished if fails.get() => {}
+                    LoadEvent::Finished if shared.is_checking(view) => shared.ask(view, web),
+                    LoadEvent::Finished => {
+                        (shared.needs.loaded)();
+                        shared.look(view);
+                        own.say(ViewEvent::Loaded);
+                    }
+                    _ => {}
+                }
+            });
+        });
+        let (shared, own) = (Rc::downgrade(self), voice.clone());
+        web.connect_load_failed(move |_, _, _, error| {
+            own.answer((), || {
+                failed.set(true);
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                if shared.is_checking(view) {
+                    shared.checked_later(view, error.message().to_owned());
+                } else if !delegates::is_no_failure(error) {
+                    own.say(ViewEvent::Failed(error.message().to_owned()));
+                }
+            });
+            // Else the engine shows a page of its own about it.
+            true
+        });
+        let (shared, own) = (Rc::downgrade(self), voice.clone());
+        web.connect_web_process_terminated(move |_, _| {
+            own.answer((), || match shared.upgrade() {
+                Some(shared) if shared.is_checking(view) => {
+                    shared.checked_later(view, "its process ended".to_owned());
+                }
+                _ => own.say(ViewEvent::Crashed),
+            });
+        });
+    }
+
+    fn check_of(&self, view: ViewId) -> Option<Rc<Check>> {
+        let views = self.views.borrow();
+        Some(Rc::clone(&views.get(&view)?.native.as_ref()?.check))
+    }
+
+    fn is_checking(&self, view: ViewId) -> bool {
+        self.check_of(view).is_some_and(|check| !check.has_passed())
+    }
+
+    /// The document of the check is there: it asks for what the filter has to block.
+    fn ask(self: &Rc<Self>, view: ViewId, web: &WebView) {
+        let shared = Rc::downgrade(self);
+        web.call_async_javascript_function(
+            &check::script(),
+            None,
+            None,
+            None,
+            gio::Cancellable::NONE,
+            move |said| {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                answer(view, &shared.reports, (), || {
+                    let said = said.map(|value| value.to_string());
+                    shared.checked(view, said.map_err(|error| error.message().to_owned()));
+                });
+            },
+        );
+    }
+
+    /// The check failed, from now on. The view ends once it has done with what it says now.
+    fn checked_later(self: &Rc<Self>, view: ViewId, why: String) {
+        if let Some(check) = self.check_of(view) {
+            check.fail(why.clone());
+        }
+        let shared = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.checked(view, Err(why));
+            }
+        });
+    }
+
+    /// What came of the check, for a view that is there.
+    fn checked(self: &Rc<Self>, view: ViewId, said: Result<String, String>) {
+        answer(view, &self.reports, (), || {
+            let Some(check) = self.check_of(view).filter(|check| !check.has_passed()) else {
+                return;
+            };
+            if let Err(why) = check.end(said, Instant::now()) {
+                let text = format!("the page's rules couldn't be checked: {why}");
+                return self.not_opened(view, OpenError::NotEnforced(text));
+            }
+            let first = {
+                let views = self.views.borrow();
+                let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+                native.map(|native| (native.view.clone(), format!("{}/", native.key.origin())))
+            };
+            if let Some((web, first)) = first {
+                web.load_uri(&first);
+            }
+        });
+    }
+
+    /// Finds out which processes are the page's, while it lives.
+    fn look(&self, view: ViewId) {
+        let views = self.views.borrow();
+        let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+        if let Some(followed) = native.and_then(|native| native.followed.as_ref()) {
+            followed.look();
+        }
+    }
+
+    /// Ends a view at once, with its scripts, connections and sound. Says whether it was there.
+    fn end(self: &Rc<Self>, view: ViewId) -> bool {
+        let Some(entry) = self.views.borrow_mut().remove(&view) else {
+            return false;
+        };
+        let Some(native) = entry.native else {
+            return true;
+        };
+        self.ending.borrow_mut().insert(view, false);
+        let Native {
+            view: web,
+            followed,
+            copy,
+            ..
+        } = native;
+        if let Some(followed) = &followed {
+            followed.look();
+        }
+        self.stage.remove(&web);
+        // SAFETY: the views are this engine's, and nothing uses them after this.
+        unsafe {
+            web.destroy();
+            if let Some(copy) = &copy {
+                copy.window.destroy();
+            }
+        }
+        drop(web);
+        let folder = copy.map(|copy| copy.folder);
+        let Some(followed) = followed else {
+            return true;
+        };
+        let shared = Rc::clone(self);
+        followed.closed(move || {
+            if let Some(folder) = folder {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+            if shared.ending.borrow_mut().remove(&view) == Some(true) {
+                shared.reports.send(EngineEvent::Closed(view));
+            }
+        });
+        true
+    }
+}

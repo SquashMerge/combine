@@ -46,10 +46,10 @@ fn features_section(manifest: &str) -> Vec<&str> {
 }
 
 #[test]
-fn the_probe_feature_is_not_a_default() {
+fn no_feature_is_a_default() {
     let manifest = fs::read_to_string(manifest_dir().join("Cargo.toml")).expect("Cargo.toml");
     let features = features_section(&manifest);
-    assert_eq!(features, ["csp-probe = []"]);
+    assert_eq!(features, ["csp-probe = []", "linux-pages = []"]);
 }
 
 #[test]

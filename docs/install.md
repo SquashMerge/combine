@@ -34,7 +34,7 @@ On Linux, the app shows no [web pages](guide.md#web-pages) or [app URLs](guide.m
 - **[herdr-core](https://github.com/herdrdev/herdr-core) 0.1.23 or newer** (`herdr-core`, also called `hc`) on every agent host. Combine uses the one you have. If you have none, step 1 installs it.
 - **OpenSSH.** The app runs `/usr/bin/ssh`; each remote agent host runs an SSH server you can log in to with a key (macOS: System Settings, General, Sharing, Remote Login).
 - **git 2.38 or newer** (2.45 for a partial clone) on an agent host, for the Local changes panel, the changes in a project file, and lines of code below a permalink to one of the project's own commits. Combine looks for it in fixed places, not on your `PATH`: on macOS in the Command Line Tools, Xcode, `/opt/homebrew/bin` and `/usr/local/bin`, on Linux in `/usr/bin` and `/usr/local/bin`. Everything else works without it.
-- **Linux app:** WebKitGTK 4.1, and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
+- **Linux app:** WebKitGTK 4.1 in version 2.42 or newer, and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
 
 ## 1. Install `combined` and `combine`
 
@@ -402,7 +402,7 @@ Go straight to 0.2.1.
 
 ## Building from source
 
-`tools/release/build <output dir>` builds the same artifacts as a release on the machine it runs on: on a Mac, both macOS architectures (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`); on Linux, the machine's own. It needs the Rust and Node versions in `.github/workflows/verify.yml`, and on Linux Tauri's build packages:
+`tools/release/build <output dir>` builds the same artifacts as a release on the machine it runs on: on a Mac, both macOS architectures (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`); on Linux, the machine's own. It needs the Rust and Node versions in `.github/workflows/verify.yml`, and on Linux Tauri's build packages, with WebKitGTK 2.42 or newer:
 
 ```sh
 sudo apt-get install build-essential file libayatana-appindicator3-dev librsvg2-dev libssl-dev \
