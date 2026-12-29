@@ -2505,15 +2505,12 @@ fn s1_disconnect_isolation() {
     );
 }
 
-/// Pages, which a build without `test-support` can't use yet.
-#[cfg(feature = "test-support")]
 mod pages {
     use super::*;
 
     /// A plugin whose page selects and follows these keys, with these kinds of its own.
     fn page_plugin(name: &str, hash: char, kinds: &[(&str, Value)], keys: Value) -> LoadedPlugin {
         let mut page = json!({"title": "Map", "loader": "l.js", "page": "pages/map"});
-        combined::core::allow_page_types();
         page.as_object_mut()
             .unwrap()
             .extend(keys.as_object().unwrap().clone());

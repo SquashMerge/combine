@@ -1,5 +1,5 @@
 /** The tile of a page that a plugin draws (#554): whose it is, and what stands there while it can't be shown. */
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { PageSummary, PanelSummary, SpacePlugins } from '../../src/model/panels';
@@ -38,6 +38,7 @@ let port: MemoryWebPagePort;
 let pages: WebPages;
 const onReviewApprove = vi.fn();
 const onShowInstead = vi.fn();
+const onRetry = vi.fn<NonNullable<PluginPageActions['onRetry']>>();
 beforeEach(async () => {
   vi.clearAllMocks();
   port = new MemoryWebPagePort();
@@ -48,7 +49,7 @@ afterEach(() => pages.dispose());
 
 const tile = (summary: PanelSummary, host = HOST, change: Partial<PluginPageActions> = {}) => (
   <WebPage pages={pages} page={PAGE} summary={summary} host={host} onFocusTile={vi.fn()}
-    plugin={{ onReviewApprove, plugins: PLUGINS, onShowInstead, ...change }} />
+    plugin={{ onReviewApprove, plugins: PLUGINS, onShowInstead, onRetry, ...change }} />
 );
 const say = (event: PageEvent) => act(() => port.say('items', event));
 const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>('button', { name });
@@ -173,5 +174,61 @@ describe('its approval', () => {
     view.rerender(tile(panel({ version: null }, { state: 'validating', error })));
     say({ type: 'waiting' });
     expect(screen.getByText('the lockfile is being read')).toBeTruthy();
+  });
+});
+
+describe("its panel's last run", () => {
+  const error = { code: 'exec', message: 'gh is not logged in', line: null, column: null, snippet: null };
+  const plugin = panel().plugin!;
+  const failed = (change: Partial<typeof plugin> = {}, message = error.message) =>
+    panel({}, { state: 'failed', error: { ...error, message }, plugin: { ...plugin, failedGeneration: n(4), ...change } });
+  const alerts = () => screen.queryAllByRole('alert').map(({ textContent }) => textContent);
+
+  it('failed without any data: the tile says why and offers Retry', async () => {
+    onRetry.mockResolvedValue({ outcome: 'admitted' });
+    const view = render(tile(failed()));
+    say(LOADED);
+    expect(alerts()).toEqual(['gh is not logged inRetry']);
+    const retry = button('Retry');
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    // The run that is shown failing, and once.
+    expect(onRetry.mock.calls.map(([asked]) => asked)).toEqual([{ revision: '1', targetGeneration: '4' }]);
+    expect(texts()).toContain('retrying…');
+    // It failed again, for another reason.
+    view.rerender(tile(failed({ failedGeneration: n(5) }, 'gh is gone')));
+    expect(texts()).not.toContain('retrying…');
+    onRetry.mockRejectedValue(new Error('the host is busy'));
+    fireEvent.click(button('Retry'));
+    await waitFor(() => expect(alerts()).toContain("Couldn't retry: the host is busy"));
+    onRetry.mockResolvedValue({ outcome: 'ignored' });
+    fireEvent.click(button('Retry'));
+    await waitFor(() => expect(texts()).not.toContain('retrying…'));
+    view.rerender(tile(failed(), HOST, { onRetry: null }));
+    expect(button('Retry').getAttribute('aria-disabled')).toBe('true');
+    view.rerender(tile(panel()));
+    expect(alerts()).toEqual([]);
+    expect(port.of('drop')).toEqual([]);
+  });
+
+  it('failed after another: the page keeps its data, and there is nothing to retry', () => {
+    const announcement = {
+      resultId: n(7), generation: n(3), descriptorHash: 'd', recordType: 'combine/page@1', bytes: 9, records: 1, errors: 0,
+      recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'failed' as const, laterPages: [],
+    };
+    render(tile(failed({ announcement, failedGeneration: undefined })));
+    say(LOADED);
+    expect(alerts()).toEqual(["Couldn't refresh: gh is not logged in"]);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it("couldn't use a source that isn't approved: it is offered for review", () => {
+    const onReviewSources = vi.fn();
+    const sourceApproval = { name: 'acme', scope: { type: 'host' as const } };
+    render(tile(failed({ sourceApproval }), HOST, { onReviewSources }));
+    say(LOADED);
+    expect(screen.getByText("This plugin has a source you haven't approved on this host.")).toBeTruthy();
+    fireEvent.click(button('Review sources'));
+    expect(onReviewSources.mock.calls[0]?.[0]).toBe(sourceApproval);
   });
 });

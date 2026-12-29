@@ -23,6 +23,7 @@ use super::engine::{
 };
 use super::fetch::Ask;
 use super::needs::PagesHandle;
+use super::results::{News, Pull, Refresh};
 use super::sdk;
 use super::service::{
     Decision, EngineReports, FromHost, HostReports, Link, PageEvent, PageSink, PageState,
@@ -75,6 +76,7 @@ struct FakeEngine {
     calls: Sender<(Call, Option<PageContent>)>,
     /// Where a picture that is asked for is to go.
     pictures: Sender<(ViewId, PictureTaken)>,
+    news: Sender<(ViewId, News)>,
     reports: EngineReports,
     leaves: Sender<(ViewId, Option<Duration>)>,
     answers: Arc<Mutex<Option<bool>>>,
@@ -124,6 +126,9 @@ impl Engine for FakeEngine {
     fn answer(&self, view: ViewId, call: u64, answer: sdk::Answer) {
         self.call(Call::Answer(view, call, answer));
     }
+    fn news(&self, view: ViewId, news: News) {
+        let _ = self.news.send((view, news));
+    }
     fn theme(&self, theme: sdk::Theme) {
         self.call(Call::Theme(theme));
     }
@@ -141,6 +146,8 @@ struct FakeLink {
     decisions: Sender<(RequestId, Decision)>,
     data: Sender<(RequestId, String, sdk::Ask)>,
     parts: Sender<(RequestId, usize)>,
+    pulls: Sender<(RequestId, Pull)>,
+    refreshes: Sender<(RequestId, Refresh)>,
     /// Where what a page saves goes instead.
     saves: Option<Box<dyn Link>>,
 }
@@ -174,6 +181,16 @@ impl Link for FakeLink {
         self.data.send((request, of, ask.clone())).ok()?;
         Some(request)
     }
+    fn result(&self, _: &PageRef, pull: &Pull) -> Option<RequestId> {
+        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
+        self.pulls.send((request, pull.clone())).ok()?;
+        Some(request)
+    }
+    fn refresh(&self, _: &PageRef, refresh: &Refresh) -> Option<RequestId> {
+        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
+        self.refreshes.send((request, refresh.clone())).ok()?;
+        Some(request)
+    }
     fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool {
         if let Some(saves) = &self.saves {
             return saves.part(host, session, request, bytes);
@@ -196,6 +213,8 @@ pub struct Rig {
     pub store: StoreId,
     /// The connection the host speaks over.
     session: Cell<u64>,
+    /// The watch that the next list answers.
+    pub answers_watch: Cell<Option<RequestId>>,
     /// The key of the page's record, in changes and lists of files.
     pub key: String,
     /// Which install of its plugin the page is of, for a plugin's page.
@@ -208,6 +227,11 @@ pub struct Rig {
     data: Receiver<(RequestId, String, sdk::Ask)>,
     /// The parts of texts sent: of which save, and how long.
     pub parts: Receiver<(RequestId, usize)>,
+    /// The results asked for, and the runs.
+    pub pulls: Receiver<(RequestId, Pull)>,
+    pub refreshes: Receiver<(RequestId, Refresh)>,
+    /// What the views were told of their data, beside the other calls.
+    pub news: Receiver<(ViewId, News)>,
     /// The views the engine was asked to end for a new version, and for how long they must rest.
     pub leaves: Receiver<(ViewId, Option<Duration>)>,
     /// What the engine says to that: that the view is gone, that the user uses it, or nothing. One
@@ -255,6 +279,9 @@ impl Rig {
         let (decision_tx, decisions) = mpsc::channel();
         let (data_tx, data) = mpsc::channel();
         let (part_tx, parts) = mpsc::channel();
+        let (pull_tx, pulls) = mpsc::channel();
+        let (refresh_tx, refreshes) = mpsc::channel();
+        let (news_tx, news) = mpsc::channel();
         let (leave_tx, leaves) = mpsc::channel();
         let answers = Arc::new(Mutex::new(Some(true)));
         let due = Arc::default();
@@ -273,6 +300,8 @@ impl Rig {
                 decisions: decision_tx,
                 data: data_tx,
                 parts: part_tx,
+                pulls: pull_tx,
+                refreshes: refresh_tx,
                 saves,
             }),
             Box::new(FakeSink(event_tx)),
@@ -281,6 +310,7 @@ impl Rig {
                 refuses,
                 calls: call_tx,
                 pictures: mpsc::channel().0,
+                news: news_tx,
                 reports: engine.clone(),
                 leaves: leave_tx,
                 answers: Arc::clone(&answers),
@@ -291,6 +321,7 @@ impl Rig {
             service,
             store: StoreId([0; 16]),
             session: Cell::new(0),
+            answers_watch: Cell::new(None),
             key: "key".to_owned(),
             edition: None,
             hosts,
@@ -300,6 +331,9 @@ impl Rig {
             decisions,
             data,
             parts,
+            pulls,
+            refreshes,
+            news,
             leaves,
             answers,
             due,
@@ -401,7 +435,7 @@ impl Rig {
             })
             .collect();
         self.say(FromHost::Panels(Panels {
-            request: None,
+            request: self.answers_watch.get(),
             space: page("p").space,
             panels,
             closed: Vec::new(),
@@ -678,6 +712,8 @@ fn slot(
         decisions: mpsc::channel().0,
         data: mpsc::channel().0,
         parts: mpsc::channel().0,
+        pulls: mpsc::channel().0,
+        refreshes: mpsc::channel().0,
         saves: None,
     };
     let plays = FakeEngine {
@@ -685,6 +721,7 @@ fn slot(
         refuses: None,
         calls: call_tx,
         pictures: picture_tx,
+        news: mpsc::channel().0,
         reports: engine.clone(),
         leaves: mpsc::channel().0,
         answers: Arc::new(Mutex::new(Some(true))),

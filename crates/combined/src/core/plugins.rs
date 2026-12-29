@@ -520,19 +520,6 @@ pub fn resolve<'a>(
             ),
         )));
     };
-    // This Combine can install and approve such a type, but not draw it yet.
-    if panel_type.page.is_some() && !page_types_allowed() {
-        return Err(Box::new((
-            facts_of(reference, Availability::Installed, Some(install)),
-            Problem::new(
-                ProblemCode::PluginUnavailable,
-                format!(
-                    "{} of {name} {} ({word}) draws its own page, which isn't ready in this Combine",
-                    reference.panel_type, install.release
-                ),
-            ),
-        )));
-    }
     Ok(Resolved {
         install,
         plugin: Arc::clone(plugin),
@@ -540,26 +527,6 @@ pub fn resolve<'a>(
         panel_type_name: reference.panel_type.clone(),
         facts: facts_of(reference, Availability::Installed, Some(install)),
     })
-}
-
-#[cfg(feature = "test-support")]
-static PAGE_TYPES_ALLOWED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Lets this test process resolve page types, which [`resolve`] refuses until they are ready.
-#[cfg(feature = "test-support")]
-pub fn allow_page_types() {
-    PAGE_TYPES_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn page_types_allowed() -> bool {
-    PAGE_TYPES_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(not(feature = "test-support"))]
-pub(crate) fn page_types_allowed() -> bool {
-    false
 }
 
 /// What this host has of a plugin, as `<release> <scope word>` for the host's install and then

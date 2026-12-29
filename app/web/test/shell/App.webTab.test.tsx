@@ -17,6 +17,7 @@ import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, oneTab } from '../support/memoryLayoutPort';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { DEFAULT_LOOK } from '../../src/model/look';
@@ -40,6 +41,7 @@ const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', di
 async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page('b')], webPagePort: MemoryWebPagePort | null = new MemoryWebPagePort(), appUrlPort?: MemoryAppUrlPort) {
   const layoutPort = new MemoryLayoutPort();
   const panelPort = new MemoryPanelPort();
+  const plugins = new MemoryPluginManagementPort();
   const state: ClientState = {
     ...defaultClientState(),
     lastSpace: { spaceId: HERE, selectedAtMs: n(5) },
@@ -55,6 +57,7 @@ async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page
       terminalActionPort={new MemoryTerminalActionPort()}
       openUrlPort={new MemoryOpenUrlPort()}
       panelPort={panelPort}
+      pluginManagementPort={plugins}
       {...(webPagePort === null ? {} : { webPagePort })}
       {...(appUrlPort === undefined ? {} : { appUrlPort })}
       newTileId={() => 't-new'}
@@ -77,7 +80,7 @@ async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page
   await lay(root);
   await list(panels);
   const ops = () => layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? call.ops : []));
-  return { lay, list, ops, port: webPagePort, panelPort };
+  return { lay, list, ops, port: webPagePort, panelPort, plugins };
 }
 
 const tileOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"]`)!;
@@ -166,6 +169,20 @@ it('makes the panel that stands in for a page in the same tile, in the normal wa
   expect(panelPort.creates).toMatchObject([{ space: HERE, plugin: 'acme@1/layers', params: {}, title: 'Layers', tile: 't2' }]);
   await act(async () => panelPort.creates[0]!.resolve('layers'));
   expect(screen.queryByRole('dialog', { name: 'Add a panel' })).toBeNull();
+});
+
+it("asks the panel's host for the run that failed again, and opens the review of its sources", async () => {
+  const error = { code: 'exec', message: 'gh is not logged in', line: null, column: null, snippet: null };
+  const failed = pluginPage({ state: 'failed', error });
+  const plugin = { ...failed.plugin!, failedGeneration: n(4), sourceApproval: { name: 'acme', scope: { type: 'host' as const } } };
+  const { port, panelPort, plugins } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{ ...failed, plugin }]);
+  act(() => port!.say('items', { type: 'loaded', version: 'v1', hosts: [] }));
+  await click(within(tileOf('t2')).getByRole('button', { name: 'Retry' }));
+  expect(panelPort.refreshRequests).toMatchObject([{
+    hostId: HOST_A, nativeSession: '1', space: HERE, panel: 'items', provenance: 'gesture', revision: '1', targetGeneration: '4',
+  }]);
+  await click(within(tileOf('t2')).getByRole('button', { name: 'Review sources' }));
+  await waitFor(() => expect(plugins.ops()).toContain('preview'));
 });
 
 const SHOP_PANEL = 'app/http://localhost:3000/';

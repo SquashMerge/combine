@@ -1,6 +1,9 @@
 /** What a web page's tile says when a plugin draws the page (#554): whose it is, and what its panel still needs. */
-import { shownError, UNTRUSTED_COPY } from '../panels/dataPanelView';
-import type { PanelSummary, SpacePlugins } from '../model/panels';
+import { useEffect, useRef, useState } from 'react';
+import type { PluginTarget } from '../model/pluginManagement';
+import type { PanelRefreshOutcome, PanelRefreshRequest, PanelSummary, SpacePlugins } from '../model/panels';
+import { RETRY_SETTLE_MS } from '../panels/DataPanel';
+import { RETRYING_COPY, shownError, SOURCE_APPROVAL_COPY, UNTRUSTED_COPY } from '../panels/dataPanelView';
 import type { PageProblem } from '../model/webPage';
 import { typeToPlace } from '../model/pluginPicker';
 import { whyAsked } from '../model/webPanel';
@@ -13,7 +16,14 @@ export interface PluginPageActions {
   plugins: SpacePlugins | null;
   /** Makes another panel of the plugin in this tile, given by its reference. Null while no panel can be made. */
   onShowInstead: ((reference: string) => void) | null;
+  /** Asks the panel's host for a run again. Null while it can't be asked. */
+  onRetry: ((retry: PageRetry, signal: AbortSignal) => Promise<PanelRefreshOutcome>) | null;
+  /** Opens the review of the sources of the panel's plugin. */
+  onReviewSources?: ((target: PluginTarget, invoker: HTMLButtonElement) => void) | undefined;
 }
+
+/** The failed run to be made again, as any Retry of a panel without a result names it. */
+export type PageRetry = Required<Pick<PanelRefreshRequest, 'revision' | 'targetGeneration'>>;
 
 const reasonOf = ({ error }: PanelSummary): string | null => (error === null ? null : shownError(error.message));
 
@@ -64,6 +74,74 @@ export function PluginPageAside({ summary, host, unsettled }: {
           : `${host.name} isn't connected, so the page stays as it was.`}
       </span>
     </div>
+  );
+}
+
+interface Attempt {
+  /** The failure it was pressed on. Any other ends it. */
+  of: string;
+  going: boolean;
+  problem: string | null;
+}
+
+/**
+ * What came of the panel's last run, under the page's line as in any panel. The page keeps the data
+ * it has. Without any, Retry runs the loader again.
+ */
+export function PluginPageRun({ summary, actions }: { summary: PanelSummary; actions: PluginPageActions }) {
+  const { plugin, revision } = summary;
+  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const asked = useRef<AbortController | null>(null);
+  const has = plugin?.announcement != null;
+  const failed = has ? undefined : plugin?.failedGeneration;
+  const of = JSON.stringify([revision, summary.state, failed ?? null, reasonOf(summary)]);
+  // An answer to what isn't shown any more is nobody's.
+  useEffect(() => () => asked.current?.abort(), [of]);
+  const now = attempt?.of === of ? attempt : null;
+  const going = now?.going ?? false;
+  useEffect(() => {
+    if (!going) return;
+    const timer = setTimeout(() => setAttempt(null), RETRY_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [going]);
+  if (summary.state !== 'failed') return null;
+  const reason = reasonOf(summary) ?? 'the last run failed';
+  const target = plugin?.sourceApproval ?? null;
+  const { onRetry, onReviewSources } = actions;
+  const retry = (): void => {
+    if (failed === undefined || onRetry === null || going) return;
+    const mine = new AbortController();
+    asked.current = mine;
+    setAttempt({ of, going: true, problem: null });
+    onRetry({ revision, targetGeneration: failed }, mine.signal).then(({ outcome }) => {
+      // The host has moved on from this failure; what it says next is on its way.
+      if (outcome === 'ignored' && !mine.signal.aborted) setAttempt(null);
+    }, (cause: unknown) => {
+      if (mine.signal.aborted) return;
+      const text = shownError(cause instanceof Error ? cause.message : String(cause));
+      setAttempt({ of, going: false, problem: text || 'The host did not provide a reason.' });
+    });
+  };
+  return (
+    <>
+      <div className="web-row" role="alert">
+        <span>{has ? `Couldn't refresh: ${reason}` : reason}</span>
+        {/* It keeps the focus while it waits, and only refuses another press. */}
+        {failed !== undefined && (
+          <button type="button" aria-disabled={going || onRetry === null || undefined} onClick={retry}>Retry</button>
+        )}
+      </div>
+      {going && <div className="web-row" role="status"><span>{RETRYING_COPY}</span></div>}
+      {now?.problem != null && <div className="web-row" role="alert"><span>Couldn&apos;t retry: {now.problem}</span></div>}
+      {target !== null && (
+        <div className="web-row" role="status">
+          <span>{SOURCE_APPROVAL_COPY}</span>
+          {onReviewSources !== undefined && (
+            <button type="button" onClick={(event) => onReviewSources(target, event.currentTarget)}>Review sources</button>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 

@@ -26,6 +26,7 @@ use combine_app::pages::engine::{
     Engine, EngineEvent, NotSupported, PageContent, Place, Rested, ViewEvent, ViewId,
 };
 use combine_app::pages::fetch::Ask;
+use combine_app::pages::results::{News, Pull, Refresh};
 use combine_app::pages::sdk;
 use combine_app::pages::service::{
     Decision, EngineReports, FromHost, HostReports, Link, PageEvent, PageSink, PageState,
@@ -100,6 +101,7 @@ impl LayoutSink for ToPages {
                 PageTraffic::Files(files) => FromHost::Files(files),
                 PageTraffic::Problem(problem) => FromHost::Problem(problem),
                 PageTraffic::Data(data) => FromHost::Data(data),
+                PageTraffic::Result(result) => FromHost::Result(result),
                 PageTraffic::Decided(request) => FromHost::Decided(request),
                 PageTraffic::Arrived(request) => FromHost::Arrived(request),
                 PageTraffic::Error {
@@ -185,6 +187,14 @@ impl Link for ToHosts {
         asked.ok()
     }
 
+    fn result(&self, _: &PageRef, _: &Pull) -> Option<RequestId> {
+        None
+    }
+
+    fn refresh(&self, _: &PageRef, _: &Refresh) -> Option<RequestId> {
+        None
+    }
+
     fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool {
         let part = ClientMessage::PageDataPart(PageDataPart { request, bytes });
         let outbound = self.0.get();
@@ -227,6 +237,7 @@ impl Engine for Shown {
     fn answer(&self, _: ViewId, _: u64, answer: sdk::Answer) {
         let _ = self.answers.send(answer);
     }
+    fn news(&self, _: ViewId, _: News) {}
     fn theme(&self, _: sdk::Theme) {}
     fn delete(&self, _: StoreId) {}
 }

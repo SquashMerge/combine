@@ -3,7 +3,8 @@ import type { KeyboardEvent, MouseEvent } from 'react';
 import type { HostId } from '../model/ids';
 import type { PanelTypeListing, SettingsListing, SpacePlugins } from '../model/panels';
 import { builtInDescription, isBuiltInPanel } from '../model/builtInPanels';
-import { builtInGroups, neededParams, pickerGroups, typeToPlace } from '../model/pluginPicker';
+import { PAGE_LINE } from '../model/approval';
+import { builtInGroups, drawsOwnPage, neededParams, pickerGroups, typeToPlace } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { PanelParamsForm } from './PanelParamsForm';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -311,10 +312,17 @@ export function PanelPicker({
                     {group.reason}
                   </p>
                 )}
+                {group.types.some(drawsOwnPage) && (
+                  <p id={`${titleId}-${group.id}-page`} className="panel-picker-description">{PAGE_LINE}</p>
+                )}
                 {group.types.map((type) => {
                   const description = builtInDescription(type.reference);
                   const blocked = waiting !== null && listing !== null && neededParams(type, listing.settings).length === 0;
                   const disabled = !group.enabled || loading || busy || blocked;
+                  const describedBy = [
+                    ...(group.reason === null ? [] : [`${titleId}-${group.id}-reason`]),
+                    ...(drawsOwnPage(type) ? [`${titleId}-${group.id}-page`] : []),
+                  ].join(' ');
                   return (
                     <button
                       key={type.reference}
@@ -322,7 +330,7 @@ export function PanelPicker({
                       className="panel-picker-option"
                       data-picker-option={type.reference}
                       aria-disabled={disabled}
-                      aria-describedby={group.reason === null ? undefined : `${titleId}-${group.id}-reason`}
+                      aria-describedby={describedBy === '' ? undefined : describedBy}
                       onKeyDown={onButtonKeyDown}
                       onClick={(event) => {
                         if (disabled || heldKeyClick(event)) return;

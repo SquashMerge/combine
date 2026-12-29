@@ -47,6 +47,7 @@ use super::engine::{
     Rested, ViewEvent, ViewId,
 };
 use super::links::Home;
+use super::results::News;
 use super::rules::{policy, rule_list};
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
@@ -257,6 +258,8 @@ impl Engine for LinuxEngine {
     }
 
     fn answer(&self, _: ViewId, _: u64, _: Answer) {}
+
+    fn news(&self, _: ViewId, _: News) {}
 
     fn theme(&self, _: Theme) {}
 

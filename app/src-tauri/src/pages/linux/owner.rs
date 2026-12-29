@@ -12,6 +12,7 @@ use super::super::engine::{
     AppContent, AppEngine, Engine, EngineEvent, Go, NotSupported, OpenError, PageContent, Place,
     Rested, ViewEvent, ViewId,
 };
+use super::super::results::News;
 use super::super::sdk::{Answer, Theme};
 use super::super::service::EngineReports;
 
@@ -82,6 +83,7 @@ impl Engine for Refusing {
             .send(EngineEvent::View(view, ViewEvent::Gone(true)));
     }
     fn answer(&self, _: ViewId, _: u64, _: Answer) {}
+    fn news(&self, _: ViewId, _: News) {}
     fn theme(&self, _: Theme) {}
     fn delete(&self, store: StoreId) {
         self.reports.send(EngineEvent::Deleted(store, false));

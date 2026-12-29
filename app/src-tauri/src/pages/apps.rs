@@ -1103,6 +1103,7 @@ impl Worker {
             | ViewEvent::Used
             | ViewEvent::Asked { .. }
             | ViewEvent::Strayed
+            | ViewEvent::Refresh
             | ViewEvent::Gone(_) => {}
             ViewEvent::LeftByKey => self.tell(page, PageState::Left),
             ViewEvent::Crashed | ViewEvent::Broke => {
@@ -1290,6 +1291,7 @@ mod tests {
         }
         fn leave(&self, _: ViewId, _: Option<super::super::engine::Rested>) {}
         fn answer(&self, _: ViewId, _: u64, _: sdk::Answer) {}
+        fn news(&self, _: ViewId, _: super::super::results::News) {}
         fn theme(&self, _: sdk::Theme) {}
         fn delete(&self, store: StoreId) {
             self.call(Call::Delete(store));

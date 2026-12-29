@@ -67,6 +67,7 @@ use super::engine::{
 };
 use super::hold::Hold;
 use super::links::Home;
+use super::results::News;
 use super::rules::policy;
 use super::scroll::Spot;
 use super::sdk::{Answer, Theme};
@@ -149,6 +150,8 @@ struct Entry {
     visible: bool,
     /// None while the engine still compiles the rules.
     native: Option<Native>,
+    /// What came in that time of the panel's data. It is told once, so the view starts with it.
+    news: Option<News>,
 }
 
 struct Native {
@@ -261,6 +264,7 @@ impl Engine for MacEngine {
                 place,
                 visible,
                 native: None,
+                news: None,
             };
             shared.state.get(mtm).views.borrow_mut().insert(view, entry);
             shared.open(view, content, mtm);
@@ -357,6 +361,26 @@ impl Engine for MacEngine {
         });
     }
 
+    fn news(&self, view: ViewId, news: News) {
+        self.run_for(view, move |shared, mtm| {
+            let mut views = shared.state.get(mtm).views.borrow_mut();
+            let Some(entry) = views.get_mut(&view) else {
+                return;
+            };
+            match &entry.native {
+                Some(native) => {
+                    // An answer to the page may come back here.
+                    let sdk = native.own.as_ref().map(|own| own.sdk.clone());
+                    drop(views);
+                    if let Some(sdk) = sdk {
+                        sdk.news(news);
+                    }
+                }
+                None => entry.news = Some(news),
+            }
+        });
+    }
+
     fn picture(&self, view: ViewId, taken: PictureTaken) {
         self.run_for(view, move |shared, mtm| {
             let views = shared.state.get(mtm).views.borrow();
@@ -378,7 +402,7 @@ impl Engine for MacEngine {
                 if let Some((web, own)) = native.and_then(|one| Some((&one.web, one.own.as_ref()?)))
                 {
                     look(web, theme.light);
-                    own.sdk.theme((rev, told.clone()));
+                    own.sdk.theme((rev, told.as_str().into()));
                 }
             }
             state.theme.replace((rev, theme));
@@ -605,7 +629,7 @@ impl Shared {
         self.reports.send(EngineEvent::View(view, event));
     }
 
-    fn open(self: &Arc<Self>, view: ViewId, content: PageContent, mtm: MainThreadMarker) {
+    fn open(self: &Arc<Self>, view: ViewId, mut content: PageContent, mtm: MainThreadMarker) {
         let system = system_version();
         if system < self.needs.system {
             let text = format!("macOS {system} has no data store for a page of its own");
@@ -647,8 +671,16 @@ impl Shared {
         enforce::compile(&self.needs.rules, view, &rules, reports, mtm, move |list| {
             // It may have been closed meanwhile.
             let state = shared.state.get(mtm);
-            if !state.views.borrow().contains_key(&view) {
+            let Some(news) = state
+                .views
+                .borrow_mut()
+                .get_mut(&view)
+                .map(|entry| entry.news.take())
+            else {
                 return;
+            };
+            if let Some(news) = news {
+                content.news = news;
             }
             let built = match list {
                 Ok(list) => {
@@ -721,11 +753,19 @@ impl Shared {
             } else {
                 now.1.told(now.0)
             };
-            ((now.0, told), now.1.light)
+            ((now.0, told.into()), now.1.light)
         };
         let reports = self.reports.clone();
         let own = Own {
-            sdk: Sdk::give(view, content.saves, theme, &controller, reports, mtm),
+            sdk: Sdk::give(
+                view,
+                content.saves,
+                theme,
+                (content.feed, content.news.clone()),
+                &controller,
+                reports,
+                mtm,
+            ),
             scroll: Scroll::follow(view, before, &controller, self.reports.clone(), mtm),
         };
         let files = Files::new(

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use combine_protocol::{HostId, PageScheme};
+use combine_protocol::{HostId, PageScheme, RequestId};
 
 use super::address::PageRef;
 use super::console::{cut, ConsoleLine, Rate, LINES_MAX, PER_SECOND};
@@ -45,6 +45,8 @@ pub(super) enum Message {
     Agent(Need),
     /// Combine's own page loaded, anew too: no tile of an earlier one is left.
     AppLoaded,
+    /// The window watches no space of this host any more.
+    Unwatched(HostId, RequestId),
     /// From the connection to a host with this number.
     Host(HostId, u64, FromHost),
     Engine(EngineEvent),
@@ -308,7 +310,7 @@ impl<M: From<EngineEvent>> Queue<M> {
                 let text = "The address of the link is too long.";
                 self.line(view, || Some(ConsoleLine::refused(text)));
             }
-            ViewEvent::LinkPressed(_) => self.said(view, || event),
+            ViewEvent::LinkPressed(_) | ViewEvent::Refresh => self.said(view, || event),
             // A page can load itself again and again; only the first time is news.
             ViewEvent::Loaded | ViewEvent::Failed(_) => {
                 let mut waiting = self.lock();

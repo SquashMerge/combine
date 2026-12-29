@@ -23,6 +23,7 @@ pub mod linux;
 pub mod mac;
 pub mod needs;
 mod queue;
+pub mod results;
 pub mod rules;
 pub mod scroll;
 pub mod sdk;

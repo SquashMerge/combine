@@ -19,7 +19,8 @@ use combine_app::pages::address::StoreId;
 use combine_app::pages::engine::{Engine, EngineEvent, PageContent, Place, ViewId};
 use combine_app::pages::linux::ending::{follow, Followed};
 use combine_app::pages::linux::Needs;
-use combine_app::pages::sdk::Saves;
+use combine_app::pages::results::News;
+use combine_app::pages::sdk::{Feed, Saves};
 use combine_app::pages::serve::PageFolder;
 use combine_app::pages::service::PagesQueue;
 use combine_protocol::{PageHosts as Sites, PageScheme};
@@ -362,6 +363,8 @@ fn content(panel: &str, store: Option<StoreId>) -> PageContent {
         hosts: Sites::Any,
         files: PageFolder(files),
         saves: Saves::Host,
+        feed: Feed::None,
+        news: News::default(),
         resume: None,
         scheme: PageScheme::default(),
     }
