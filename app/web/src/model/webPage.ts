@@ -53,7 +53,9 @@ export type PageEvent =
   | { type: 'waiting' }
   | { type: 'not_allowed' }
   /** `hosts` are the sites this version may reach, once its host has named them. */
-  | { type: 'loading' | 'loaded'; version: string; hosts?: readonly string[] }
+  | { type: 'loading'; version: string; hosts?: readonly string[] }
+  /** `unsandboxed`: WebKit's own sandbox isn't there for it. */
+  | { type: 'loaded'; version: string; hosts?: readonly string[]; unsandboxed?: true }
   /** A newer version waits, since the page is in use. */
   | { type: 'newer'; version: string }
   /** The version shown is the newest again. */
@@ -138,10 +140,11 @@ function parseEvent(value: unknown): PageEvent {
     case 'loading':
     case 'loaded': {
       const version = text(event['version'], 'web page version');
-      const hosts = event['hosts'];
-      if (hosts === undefined) return { type, version };
-      if (!Array.isArray(hosts)) throw new ModelError('web page sites must be a list');
-      return { type, version, hosts: hosts.map((host) => text(host, 'web page site')) };
+      const { hosts, unsandboxed } = event;
+      if (hosts !== undefined && !Array.isArray(hosts)) throw new ModelError('web page sites must be a list');
+      if (unsandboxed !== undefined && typeof unsandboxed !== 'boolean') throw new ModelError('web page unsandboxed must be a boolean');
+      const sites = hosts === undefined ? {} : { hosts: hosts.map((host) => text(host, 'web page site')) };
+      return type === 'loaded' && unsandboxed === true ? { type, version, ...sites, unsandboxed } : { type, version, ...sites };
     }
     case 'driven': {
       const agent = event['agent'];

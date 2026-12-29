@@ -34,6 +34,7 @@
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"loading","version":"v2"}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"loading","version":"v2","hosts":[]}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"loaded","version":"v2","hosts":["a.example"]}},
+    {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"loaded","version":"v2","hosts":[],"unsandboxed":true}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"newer","version":"v2"}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"not_newer"}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"failed","problem":{"type":"not_supported","why":{"type":"platform"}}}},

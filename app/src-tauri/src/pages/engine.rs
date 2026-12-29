@@ -291,6 +291,11 @@ pub trait Engine: Send {
     fn refuses(&self) -> Option<String> {
         None
     }
+    /// Whether the pages it opened go without the system engine's own sandbox. They are held to their
+    /// sites all the same.
+    fn unsandboxed(&self) -> bool {
+        false
+    }
     /// Makes a view and loads `content`'s `index.html` in it, or says why not. It never takes the
     /// keyboard.
     fn open(&self, view: ViewId, content: PageContent, place: Place, visible: bool);

@@ -149,6 +149,9 @@ pub enum PageState {
         version: String,
         /// The sites the page shown may reach. The panel may name others by now.
         hosts: Vec<String>,
+        /// It runs without the system engine's own sandbox, which isn't there.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unsandboxed: bool,
     },
     /// Nothing is shown, for the reason given.
     Failed {
@@ -2075,7 +2078,13 @@ impl Worker {
         match event {
             ViewEvent::Loaded => {
                 let hosts = view.whole.hosts.to_list();
-                self.state(&page, PageState::Loaded { version, hosts });
+                let unsandboxed = self.engine.unsandboxed();
+                let loaded = PageState::Loaded {
+                    version,
+                    hosts,
+                    unsandboxed,
+                };
+                self.state(&page, loaded);
             }
             ViewEvent::NotOpened(OpenError::NotEnforced(text)) => {
                 self.fail(&page, version, Problem::NotEnforced { text });
@@ -2265,6 +2274,7 @@ mod tests {
         PageState::Loaded {
             version: version.to_owned(),
             hosts: hosts.iter().map(|&host| host.to_owned()).collect(),
+            unsandboxed: false,
         }
     }
 
@@ -2272,6 +2282,27 @@ mod tests {
         PageState::Newer {
             version: version.to_owned(),
         }
+    }
+
+    #[test]
+    fn a_page_is_told_to_go_without_the_sandbox() {
+        let mut rig = Rig::new();
+        rig.unsandboxed.store(true, Ordering::Relaxed);
+        let v1 = version("one", &[]);
+        rig.connect(1);
+        rig.list(&[("p", &v1, &[], "key")]);
+        rig.open("p", 1);
+        assert_eq!(rig.state(), loading(&v1, &[]));
+        rig.answer_list(&v1, &[], &[("index.html", "one")]);
+        rig.answer_file("one");
+        let (view, _) = rig.opened();
+        rig.view(view, ViewEvent::Loaded);
+        let without = PageState::Loaded {
+            version: v1,
+            hosts: Vec::new(),
+            unsandboxed: true,
+        };
+        assert_eq!(rig.state(), without);
     }
 
     #[test]

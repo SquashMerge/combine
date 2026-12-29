@@ -35,6 +35,8 @@ mod plugin;
 #[cfg(target_os = "linux")]
 mod reach;
 #[cfg(target_os = "linux")]
+mod sandbox;
+#[cfg(target_os = "linux")]
 mod steps;
 #[cfg(target_os = "linux")]
 #[path = "../support/mod.rs"]
@@ -54,19 +56,21 @@ mod harness {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use combine_app::pages::linux::sandbox;
+    use combine_app::pages::linux::sandbox::try_if_asked;
     use combined::testing::ShortTempDir;
 
     use super::app::App;
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
-    use super::{cases, clipboard, drives, ending, own, plugin, reach, steps, whole_way, window};
+    use super::{
+        cases, clipboard, drives, ending, own, plugin, reach, sandbox, steps, whole_way, window,
+    };
 
     const HOME: &str = "PAGES_LINUX_HOME";
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 58] = [
+    const CASES: [(&str, Case); 60] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
@@ -200,6 +204,11 @@ mod harness {
             steps::a_page_an_agent_uses_waits,
         ),
         ("a_run_of_steps_ends", steps::a_run_of_steps_ends),
+        ("sandbox_on", sandbox::sandbox_on),
+        (
+            "sandbox_that_cant_run_ends_nothing",
+            sandbox::sandbox_that_cant_run_ends_nothing,
+        ),
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),
         ("revoked_means_gone", cases::revoked_means_gone),
@@ -211,17 +220,8 @@ mod harness {
         ),
     ];
 
-    /// Says what the trial of the sandbox gives on this system, and nothing else.
-    const SANDBOX: &str = "PAGES_LINUX_SANDBOX";
-
     pub fn main() {
-        sandbox::try_if_asked();
-        if std::env::var_os(SANDBOX).is_some() {
-            let started = std::time::Instant::now();
-            let tried = sandbox::tried(Command::new("/proc/self/exe"), sandbox::TIME);
-            println!("{tried:?} after {:.1?}", started.elapsed());
-            return;
-        }
+        try_if_asked();
         if let Some(folder) = std::env::var_os(cases::OWNS) {
             return cases::owns(Path::new(&folder));
         }

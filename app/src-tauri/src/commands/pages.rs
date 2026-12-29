@@ -868,6 +868,12 @@ mod tests {
             PageState::Loaded {
                 version: version(),
                 hosts: vec!["a.example".to_owned()],
+                unsandboxed: false,
+            },
+            PageState::Loaded {
+                version: version(),
+                hosts: Vec::new(),
+                unsandboxed: true,
             },
             PageState::Newer { version: version() },
             PageState::NotNewer,

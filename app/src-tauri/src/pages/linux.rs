@@ -137,7 +137,7 @@ struct Shared {
 struct Entry {
     place: Place,
     visible: bool,
-    /// None while the engine still compiles the rules.
+    /// None while the sandbox is tried and the engine compiles the rules.
     native: Option<Native>,
     /// What came in that time of the panel's data. It is told once, so the view starts with it.
     news: Option<News>,
@@ -223,6 +223,10 @@ impl LinuxEngine {
 impl Engine for LinuxEngine {
     fn supported(&self) -> Result<(), NotSupported> {
         Ok(())
+    }
+
+    fn unsandboxed(&self) -> bool {
+        !sandbox::is_on()
     }
 
     fn open(&self, view: ViewId, content: PageContent, place: Place, visible: bool) {
@@ -478,6 +482,8 @@ fn context(folder: &Path) -> Result<(WebsiteDataManager, WebContext), String> {
     cookies.set_persistent_storage(&path("cookies")?, CookiePersistentStorage::Sqlite);
     cookies.set_accept_policy(CookieAcceptPolicy::NoThirdParty);
     let context = WebContext::with_website_data_manager(&data);
+    // Before it starts a process. Asked for where it doesn't work, it would end the app.
+    context.set_sandbox_enabled(sandbox::is_on());
     let security = context
         .security_manager()
         .ok_or("the page can have no address")?;
@@ -531,6 +537,13 @@ impl Shared {
     }
 
     fn open(self: &Rc<Self>, view: ViewId, content: PageContent) {
+        let shared = Rc::clone(self);
+        sandbox::when_known(move || {
+            answer(view, &shared.reports, (), || shared.compile(view, content));
+        });
+    }
+
+    fn compile(self: &Rc<Self>, view: ViewId, content: PageContent) {
         let Some(rules) = (self.needs.rule_list)(&content.key, &content.hosts) else {
             return self.opened(view, &content, None);
         };

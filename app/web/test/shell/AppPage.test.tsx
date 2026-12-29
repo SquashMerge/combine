@@ -161,6 +161,14 @@ describe('the page', () => {
     expect(web.of('reload', PANEL)).toHaveLength(1);
   });
 
+  it("says when WebKit's sandbox isn't there, and a press explains it", async () => {
+    loaded();
+    expect(screen.queryByRole('button', { name: 'without sandbox' })).toBeNull();
+    say({ type: 'loaded', version: '', unsandboxed: true });
+    await press('without sandbox');
+    expect(screen.getByText("WebKit's extra sandbox isn't available here.")).toBeTruthy();
+  });
+
   it('clears its data after a question, and says when it is still there', async () => {
     loaded();
     const clear = async (): Promise<void> => {

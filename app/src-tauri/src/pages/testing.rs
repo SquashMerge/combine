@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,6 +82,7 @@ struct FakeEngine {
     forgets: Sender<ViewId>,
     answers: Arc<Mutex<Option<bool>>>,
     due: Arc<Mutex<Option<Rested>>>,
+    unsandboxed: Arc<AtomicBool>,
 }
 
 impl FakeEngine {
@@ -96,6 +97,9 @@ impl Engine for FakeEngine {
     }
     fn refuses(&self) -> Option<String> {
         self.refuses.clone()
+    }
+    fn unsandboxed(&self) -> bool {
+        self.unsandboxed.load(Ordering::Relaxed)
     }
     fn open(&self, view: ViewId, content: PageContent, _: Place, _: bool) {
         let _ = self.calls.send((Call::Open(view), Some(content)));
@@ -245,6 +249,8 @@ pub struct Rig {
     pub answers: Arc<Mutex<Option<bool>>>,
     /// What it was asked with last.
     pub due: Arc<Mutex<Option<Rested>>>,
+    /// Whether its pages go without the engine's sandbox.
+    pub unsandboxed: Arc<AtomicBool>,
     events: Receiver<PageEvent>,
     /// The texts a list promised, by hash.
     texts: RefCell<BTreeMap<String, String>>,
@@ -292,6 +298,7 @@ impl Rig {
         let (forget_tx, forgets) = mpsc::channel();
         let answers = Arc::new(Mutex::new(Some(true)));
         let due = Arc::default();
+        let unsandboxed = Arc::<AtomicBool>::default();
         let (event_tx, events) = mpsc::channel();
         let queue = PagesQueue::default();
         let (hosts, engine) = (queue.hosts(), queue.engine());
@@ -323,6 +330,7 @@ impl Rig {
                 forgets: forget_tx,
                 answers: Arc::clone(&answers),
                 due: Arc::clone(&due),
+                unsandboxed: Arc::clone(&unsandboxed),
             }),
         );
         Rig {
@@ -346,6 +354,7 @@ impl Rig {
             forgets,
             answers,
             due,
+            unsandboxed,
             events,
             texts: RefCell::default(),
             temp,
@@ -736,6 +745,7 @@ fn slot(
         forgets: mpsc::channel().0,
         answers: Arc::new(Mutex::new(Some(true))),
         due: Arc::default(),
+        unsandboxed: Arc::default(),
     };
     let dirs = PagesDirs {
         cache,

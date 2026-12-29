@@ -147,6 +147,29 @@ describe('the approval card', () => {
   });
 });
 
+describe("a page without WebKit's sandbox", () => {
+  it('says so in its line, and a press explains it', () => {
+    render(page(panel()));
+    say({ type: 'loading', version: 'v2' });
+    expect(screen.queryByRole('button', { name: 'without sandbox' })).toBeNull();
+    say({ type: 'loaded', version: 'v2', unsandboxed: true });
+    const words = "WebKit's extra sandbox isn't available here. The page is held to its sites all the same.";
+    expect(screen.queryByText(words)).toBeNull();
+    fireEvent.click(button('without sandbox'));
+    expect(screen.getByText(words)).toBeTruthy();
+    fireEvent.click(button('without sandbox'));
+    expect(screen.queryByText(words)).toBeNull();
+    say({ type: 'crashed' });
+    expect(screen.queryByRole('button', { name: 'without sandbox' })).toBeNull();
+  });
+
+  it('is said of no page that has it', () => {
+    render(page(panel()));
+    say({ type: 'loaded', version: 'v2' });
+    expect(screen.queryByRole('button', { name: 'without sandbox' })).toBeNull();
+  });
+});
+
 describe('an agent that uses the page', () => {
   it('is named beside the page while it does, and for a moment after', () => {
     const view = render(page(panel()));
