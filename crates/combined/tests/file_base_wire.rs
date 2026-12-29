@@ -29,7 +29,7 @@ use git_support::Scratch;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, McpWire};
 use panel_support::{
-    markdown, named, rewatch_panels, watch_panels, PanelRig, StallingStore, ANSWER_WAIT,
+    markdown, named, rewatch_panels, watch_panels, PanelRig, StallingStore, StoreOp, ANSWER_WAIT,
 };
 use serde_json::json;
 
@@ -362,11 +362,18 @@ fn settings_that_cant_be_read_hold_a_look_for_a_while() {
     let git = scripted(text("1a", "old\n"));
     let (mut rig, stall) = stalling(&git, PanelServerConfig::default());
     let space = rig.server.space.clone();
+    // The settings are read when the space is there and again once it is watched, which can be
+    // after its panels were sent. A look asked for before that is over waits for it.
+    let read = StoreOp::Read(SETTINGS.to_owned());
+    assert!(wait_until(ANSWER_WAIT, || {
+        stall.log().iter().filter(|op| **op == read).count() == 2
+    }));
+    assert_eq!(rig.ask(None, None).unwrap().commit, Some("2".repeat(40)));
     let held = stall.stall(&space, SETTINGS);
     // The settings change under a look that has begun, which is stopped.
     git.hold();
     let request = rig.send("plan", None, None);
-    assert!(wait_until(ANSWER_WAIT, || git.asks().len() == 1));
+    assert!(wait_until(ANSWER_WAIT, || git.asks().len() == 2));
     rig.compare_with("v1");
     assert_eq!(
         rig.answer(request).unwrap().result,
@@ -376,7 +383,7 @@ fn settings_that_cant_be_read_hold_a_look_for_a_while() {
         }
     );
     assert!(stall.entered());
-    assert_eq!((git.asks().len(), git.cancelled()), (1, 1));
+    assert_eq!((git.asks().len(), git.cancelled()), (2, 1));
     git.release();
     held.release();
     assert_eq!(rig.ask(None, None).unwrap().base.as_deref(), Some("v1"));
