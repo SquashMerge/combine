@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::identity::{self, HostIdStore};
+use super::this_mac::{entry_name, ThisMac};
 
 pub const DEFAULT_COMBINED_PATH: &str = "/opt/homebrew/bin/combined";
 pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 
 const MAX_FILE_BYTES: usize = 1 << 20;
-const MAX_NAME_CHARS: usize = 64;
+pub(super) const MAX_NAME_CHARS: usize = 64;
 const MAX_DESTINATION_BYTES: usize = 255;
 const MAX_COMBINED_PATH_BYTES: usize = 1024;
 const TEMP_PREFIX: &str = ".hosts.json.";
@@ -252,7 +253,11 @@ pub enum StoreError {
     ChangedOnDisk,
     NoSuchEntry,
     AlreadyRecorded(HostId),
-    DuplicateHostId { other: String },
+    DuplicateHostId {
+        other: String,
+    },
+    /// With the change the file would be invalid, for this reason.
+    WouldBeInvalid(ConfigError),
     Io(String),
 }
 
@@ -282,6 +287,9 @@ impl fmt::Display for StoreError {
             StoreError::DuplicateHostId { other } => {
                 write!(f, "host \"{other}\" in hosts.json already has this host ID")
             }
+            StoreError::WouldBeInvalid(error) => {
+                write!(f, "Combine did not write hosts.json: {error}")
+            }
             StoreError::Io(_) => f.write_str("could not write hosts.json"),
         }
     }
@@ -294,7 +302,15 @@ enum StoreState {
     Loaded { bytes: Vec<u8> },
 }
 
-/// The file behind the rail. Writes only the host ID, never over an invalid or changed file.
+/// The locked `hosts.json`: the file itself, where it is once links are followed, and its bytes.
+struct Held {
+    file: fs::File,
+    target: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// The file behind the rail. Writes only a host's ID and this Mac's entry, never over an invalid or
+/// changed file.
 pub struct HostsStore {
     path: PathBuf,
     state: Mutex<StoreState>,
@@ -350,18 +366,19 @@ impl HostsStore {
         for _ in 0..MAX_LOCK_ATTEMPTS {
             let file = match fs::File::open(&self.path) {
                 Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(StoreError::Io(e.to_string())),
-            };
-            file.lock().map_err(|e| StoreError::Io(e.to_string()))?;
-            let held = file.metadata().map_err(|e| StoreError::Io(e.to_string()))?;
-            match fs::metadata(&self.path) {
-                Ok(at_path) if (at_path.dev(), at_path.ino()) == (held.dev(), held.ino()) => {
-                    return Ok(Some(file))
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return match fs::symlink_metadata(&self.path) {
+                        Ok(at_path) if at_path.is_symlink() => Err(StoreError::Io(
+                            "hosts.json is a link that leads nowhere".to_string(),
+                        )),
+                        _ => Ok(None),
+                    }
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StoreError::Io(e.to_string())),
+                Err(e) => return Err(io_error(e)),
+            };
+            file.lock().map_err(io_error)?;
+            if self.is_at_path(&file).map_err(io_error)? {
+                return Ok(Some(file));
             }
         }
         Err(StoreError::Io(
@@ -369,39 +386,155 @@ impl HostsStore {
         ))
     }
 
-    fn temp_path(&self, n: u64) -> PathBuf {
-        self.path
-            .with_file_name(format!("{TEMP_PREFIX}{}.{n}.tmp", std::process::id()))
+    /// Whether the path, links followed, still leads to this open file.
+    fn is_at_path(&self, file: &fs::File) -> io::Result<bool> {
+        let held = file.metadata()?;
+        match fs::metadata(&self.path) {
+            Ok(at_path) => Ok((at_path.dev(), at_path.ino()) == (held.dev(), held.ino())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Writes `bytes` to a new, uniquely named temp file next to `hosts.json`, then renames it
-    /// over `hosts.json`. The temp file is created exclusively (`O_EXCL`), so an existing entry
-    /// at a candidate name, symlinks included, is skipped and never followed or truncated.
-    fn write_safely(&self, bytes: &[u8]) -> Result<(), StoreError> {
+    /// The locked file, whose bytes must be the `loaded` ones. `None` if there is none, and was none.
+    fn unchanged(&self, loaded: &[u8]) -> Result<Option<Held>, StoreError> {
+        let Some(file) = self.lock_file()? else {
+            return if loaded.is_empty() {
+                Ok(None)
+            } else {
+                Err(StoreError::ChangedOnDisk)
+            };
+        };
+        let bytes = capped(&file).map_err(io_error)?;
+        if bytes != loaded || bytes.is_empty() {
+            return Err(StoreError::ChangedOnDisk);
+        }
+        let target = fs::canonicalize(&self.path).map_err(io_error)?;
+        Ok(Some(Held {
+            file,
+            target,
+            bytes,
+        }))
+    }
+
+    /// Adds this Mac at the end, by its daemon's socket and host ID, unless it is there already. A
+    /// missing file is made, and never in the place of one made meanwhile. `computer` is the
+    /// computer's name.
+    pub fn add_this_mac(
+        &self,
+        computer: &str,
+        socket: &str,
+        host_id: &HostId,
+    ) -> Result<ThisMac, StoreError> {
+        let mut state = self.lock();
+        let StoreState::Loaded { bytes: loaded } = &*state else {
+            return Err(StoreError::Invalid);
+        };
+        let held = self.unchanged(loaded)?;
+        let mut file: HostsFileV1 = match &held {
+            Some(held) => serde_json::from_slice(&held.bytes).map_err(|_| StoreError::Invalid)?,
+            None => HostsFileV1 {
+                version: 1,
+                hosts: Vec::new(),
+            },
+        };
+        if let Some(there) = this_mac_in(&file.hosts, socket, host_id) {
+            return Ok(there);
+        }
+        let names: Vec<&str> = file.hosts.iter().map(|e| e.name.as_str()).collect();
+        file.hosts.push(HostEntryV1 {
+            name: entry_name(computer, &names),
+            ssh: None,
+            combined_path: None,
+            socket: Some(socket.to_owned()),
+            host_id: Some(host_id.0.clone()),
+        });
+        let (out, mut config) = checked_bytes(&file)?;
+        let added = config.hosts.pop().expect("it was just added");
+        match &held {
+            Some(held) => self.replace(held, &out)?,
+            None => self.create_whole(&out)?,
+        }
+        drop(held);
+        *state = StoreState::Loaded { bytes: out };
+        Ok(ThisMac::Added(added))
+    }
+
+    /// Makes `hosts.json`, and its folder if that is missing too. The file appears whole, through a
+    /// link, which replaces nothing.
+    fn create_whole(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).map_err(|e| StoreError::Io(e.to_string()))?;
+        }
+        self.publish(&self.path, bytes, |temp| {
+            match fs::hard_link(temp, &self.path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(StoreError::ChangedOnDisk)
+                }
+                done => done.map_err(io_error)?,
+            }
+            let _ = fs::remove_file(temp);
+            Ok(())
+        })
+    }
+
+    /// Puts `bytes` in the place of the held file, and leaves a link that leads there as it is.
+    fn replace(&self, held: &Held, bytes: &[u8]) -> Result<(), StoreError> {
+        self.publish(&held.target, bytes, |temp| self.swap(held, temp))
+    }
+
+    /// Renames `temp` over the held file, unless that isn't what it was: an editor doesn't take the
+    /// lock. One that saves between this look and the rename can't be told.
+    fn swap(&self, held: &Held, temp: &Path) -> Result<(), StoreError> {
+        let same = self.is_at_path(&held.file).map_err(io_error)?
+            && fs::canonicalize(&self.path).is_ok_and(|target| target == held.target)
+            && read_capped(&held.target).is_ok_and(|bytes| bytes == held.bytes);
+        if !same {
+            return Err(StoreError::ChangedOnDisk);
+        }
+        fs::rename(temp, &held.target).map_err(io_error)
+    }
+
+    /// Writes `bytes` to a new, uniquely named temp file next to `target` and hands it to `place`.
+    /// The temp file is created exclusively (`O_EXCL`), so an existing entry at a candidate name,
+    /// symlinks included, is skipped and never followed or truncated.
+    fn publish(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        place: impl Fn(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let first = NEXT_TEMP.fetch_add(MAX_TEMP_ATTEMPTS, Ordering::Relaxed);
-        self.write_safely_from(bytes, first)
+        self.publish_from(first, target, bytes, place)
     }
 
-    fn write_safely_from(&self, bytes: &[u8], first: u64) -> Result<(), StoreError> {
+    fn publish_from(
+        &self,
+        first: u64,
+        target: &Path,
+        bytes: &[u8],
+        place: impl Fn(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         for n in first..first + MAX_TEMP_ATTEMPTS {
-            let temp = self.temp_path(n);
+            let temp = temp_beside(target, n);
             let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(StoreError::Io(e.to_string())),
+                Err(e) => return Err(io_error(e)),
             };
             let result = self
                 .match_private_mode(&file)
                 .and_then(|()| file.write_all(bytes))
                 .and_then(|()| file.sync_all())
+                .map_err(io_error)
                 .and_then(|()| {
                     drop(file);
-                    fs::rename(&temp, &self.path)
+                    place(&temp)
                 });
-            return result.map_err(|e| {
+            if result.is_err() {
                 let _ = fs::remove_file(&temp);
-                StoreError::Io(e.to_string())
-            });
+            }
+            return result;
         }
         Err(StoreError::Io(
             "no free temporary file name next to hosts.json".to_string(),
@@ -427,12 +560,65 @@ impl HostsStore {
     }
 }
 
+fn io_error(e: io::Error) -> StoreError {
+    StoreError::Io(e.to_string())
+}
+
+fn temp_beside(target: &Path, n: u64) -> PathBuf {
+    target.with_file_name(format!("{TEMP_PREFIX}{}.{n}.tmp", std::process::id()))
+}
+
+/// The file's bytes, once they are found to be a `hosts.json` that loads.
+fn checked_bytes(file: &HostsFileV1) -> Result<(Vec<u8>, HostsConfig), StoreError> {
+    let mut out = serde_json::to_vec_pretty(file).map_err(|e| StoreError::Io(e.to_string()))?;
+    out.push(b'\n');
+    let config = parse_hosts(&out).map_err(StoreError::WouldBeInvalid)?;
+    Ok((out, config))
+}
+
+/// What the entries say of this Mac: a host with its ID, else one with its socket. Of several with
+/// its socket, one that records another ID counts first, wherever it stands. An `ssh` entry without
+/// an ID may be this Mac too, which only its first contact can tell.
+fn this_mac_in(hosts: &[HostEntryV1], socket: &str, host_id: &HostId) -> Option<ThisMac> {
+    if let Some(entry) = hosts
+        .iter()
+        .find(|e| e.host_id.as_ref() == Some(&host_id.0))
+    {
+        return Some(ThisMac::Listed {
+            name: entry.name.clone(),
+        });
+    }
+    let at_socket: Vec<&HostEntryV1> = hosts
+        .iter()
+        .filter(|e| e.socket.as_deref().is_some_and(|s| same_file(s, socket)))
+        .collect();
+    let other = at_socket.iter().find_map(|e| {
+        Some(ThisMac::OtherId {
+            name: e.name.clone(),
+            recorded: HostId(e.host_id.clone()?),
+        })
+    });
+    other.or_else(|| {
+        at_socket.first().map(|e| ThisMac::Listed {
+            name: e.name.clone(),
+        })
+    })
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    let real = |path: &str| fs::canonicalize(path).ok();
+    a == b || real(a).is_some_and(|a| Some(a) == real(b))
+}
+
 /// Reads at most one byte past [`MAX_FILE_BYTES`], enough for [`parse_hosts`] to refuse a file
 /// that is too big without reading all of it.
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
+    capped(&fs::File::open(path)?)
+}
+
+fn capped(file: &fs::File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_FILE_BYTES as u64 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -443,21 +629,11 @@ impl HostIdStore for HostsStore {
         let StoreState::Loaded { bytes: loaded } = &*state else {
             return Err(StoreError::Invalid);
         };
-        let loaded = loaded.clone();
-        let lock = self.lock_file()?;
-        let mut current = Vec::new();
-        if let Some(mut file) = lock.as_ref() {
-            file.read_to_end(&mut current)
-                .map_err(|e| StoreError::Io(e.to_string()))?;
-        }
-        if current != loaded {
-            return Err(StoreError::ChangedOnDisk);
-        }
-        if current.is_empty() {
+        let Some(held) = self.unchanged(loaded)? else {
             return Err(StoreError::NoSuchEntry);
-        }
+        };
         let mut file: HostsFileV1 =
-            serde_json::from_slice(&current).map_err(|_| StoreError::Invalid)?;
+            serde_json::from_slice(&held.bytes).map_err(|_| StoreError::Invalid)?;
         let Some(index) = file.hosts.iter().position(|e| e.name == name) else {
             return Err(StoreError::NoSuchEntry);
         };
@@ -474,11 +650,9 @@ impl HostIdStore for HostsStore {
             });
         }
         file.hosts[index].host_id = Some(host_id.0.clone());
-        let mut out =
-            serde_json::to_vec_pretty(&file).map_err(|e| StoreError::Io(e.to_string()))?;
-        out.push(b'\n');
-        self.write_safely(&out)?;
-        drop(lock);
+        let (out, _) = checked_bytes(&file)?;
+        self.replace(&held, &out)?;
+        drop(held);
         *state = StoreState::Loaded { bytes: out };
         Ok(())
     }
@@ -487,6 +661,8 @@ impl HostIdStore for HostsStore {
 #[cfg(test)]
 mod tests {
     use super::super::testing::fresh_dir;
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     const ID_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
@@ -941,18 +1117,22 @@ mod tests {
     const TWO_HOSTS: &str = r#"{"version": 1, "hosts": [{"name": "mini", "ssh": "mini"}, {"name": "spare", "ssh": "spare"}]}"#;
 
     #[cfg(unix)]
+    fn replace_from(store: &HostsStore, first: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        store.publish_from(first, store.path(), bytes, |temp| {
+            fs::rename(temp, store.path()).map_err(io_error)
+        })
+    }
+
     #[test]
     fn refuses_to_follow_a_symlink_at_the_temp_path() {
-        use std::os::unix::fs::symlink;
         let dir = TestDir::new();
         let store = store_with(&dir, TWO_HOSTS);
         let sentinel = dir.0.join("unrelated.txt");
         fs::write(&sentinel, b"keep me").expect("sentinel");
         symlink(&sentinel, dir.0.join(".hosts.json.tmp")).expect("old name");
-        symlink(&sentinel, store.temp_path(5000)).expect("first candidate");
+        symlink(&sentinel, temp_beside(store.path(), 5000)).expect("first candidate");
 
-        store
-            .write_safely_from(b"{\"version\": 1, \"hosts\": []}\n", 5000)
+        replace_from(&store, 5000, b"{\"version\": 1, \"hosts\": []}\n")
             .expect("skips the symlink");
         assert_eq!(fs::read(&sentinel).expect("read"), b"keep me");
         let meta = fs::symlink_metadata(dir.file()).expect("meta");
@@ -972,20 +1152,18 @@ mod tests {
     fn a_pre_existing_temp_name_is_skipped_not_truncated() {
         let dir = TestDir::new();
         let store = store_with(&dir, TWO_HOSTS);
-        fs::write(store.temp_path(7000), b"someone else's file").expect("planted");
-        store
-            .write_safely_from(b"new bytes", 7000)
-            .expect("written");
+        fs::write(temp_beside(store.path(), 7000), b"someone else's file").expect("planted");
+        replace_from(&store, 7000, b"new bytes").expect("written");
         assert_eq!(
-            fs::read(store.temp_path(7000)).expect("read"),
+            fs::read(temp_beside(store.path(), 7000)).expect("read"),
             b"someone else's file"
         );
         assert_eq!(fs::read(dir.file()).expect("read"), b"new bytes");
 
         for n in 8000..8000 + MAX_TEMP_ATTEMPTS {
-            fs::write(store.temp_path(n), b"taken").expect("planted");
+            fs::write(temp_beside(store.path(), n), b"taken").expect("planted");
         }
-        let err = store.write_safely_from(b"x", 8000).expect_err("all taken");
+        let err = replace_from(&store, 8000, b"x").expect_err("all taken");
         assert!(matches!(err, StoreError::Io(_)));
         assert_eq!(fs::read(dir.file()).expect("read"), b"new bytes");
     }
@@ -996,9 +1174,7 @@ mod tests {
         let store = store_with(&dir, TWO_HOSTS);
         fs::remove_file(dir.file()).expect("remove hosts.json");
         fs::create_dir(dir.file()).expect("a directory the rename cannot replace");
-        let err = store
-            .write_safely_from(b"new bytes", 9000)
-            .expect_err("the rename fails");
+        let err = replace_from(&store, 9000, b"new bytes").expect_err("the rename fails");
         assert!(matches!(err, StoreError::Io(_)), "{err:?}");
         assert!(temp_leftovers(&dir).is_empty());
         assert!(dir.file().is_dir());
@@ -1074,6 +1250,330 @@ mod tests {
                 other => panic!("round {round}: unexpected outcomes {other:?}"),
             }
             assert!(temp_leftovers(&dir).is_empty(), "round {round}");
+        }
+    }
+
+    const SOCKET: &str = "/nowhere/data/combined.sock";
+
+    fn add(store: &HostsStore) -> Result<ThisMac, StoreError> {
+        store.add_this_mac("Studio", SOCKET, &id(ID_A))
+    }
+
+    fn this_mac(name: &str) -> HostConfig {
+        HostConfig {
+            name: name.to_string(),
+            host_id: Some(id(ID_A)),
+            transport: Transport::Local {
+                socket: PathBuf::from(SOCKET),
+            },
+        }
+    }
+
+    #[test]
+    fn add_this_mac_makes_a_missing_file_and_its_folder() {
+        let dir = TestDir::new();
+        let path = dir.0.join("app data").join("hosts.json");
+        let (store, loaded) = HostsStore::load(path.clone());
+        assert!(loaded.expect("no file is no hosts").hosts.is_empty());
+        assert_eq!(add(&store), Ok(ThisMac::Added(this_mac("Studio"))));
+        let bytes = fs::read(&path).expect("read");
+        assert_eq!(
+            parse_hosts(&bytes).expect("valid").hosts,
+            [this_mac("Studio")]
+        );
+        let files = fs::read_dir(path.parent().expect("folder")).expect("list");
+        assert_eq!(files.count(), 1, "no temporary file is left");
+        // The store goes on from what it wrote.
+        assert_eq!(
+            add(&store),
+            Ok(ThisMac::Listed {
+                name: "Studio".to_string()
+            })
+        );
+        assert_eq!(fs::read(&path).expect("read"), bytes);
+    }
+
+    #[test]
+    fn add_this_mac_appends_one_entry_and_keeps_the_others() {
+        let dir = TestDir::new();
+        let text = r#"{"version": 1, "hosts": [
+            {"name": "Studio", "ssh": "me@studio", "combined_path": "/opt/bin/combined"},
+            {"name": "mini", "ssh": "mini"}]}"#;
+        let store = store_with(&dir, text);
+        let mut expected = parse_hosts(text.as_bytes()).expect("valid").hosts;
+        expected.push(this_mac("Studio 2"));
+        assert_eq!(add(&store), Ok(ThisMac::Added(this_mac("Studio 2"))));
+        let bytes = fs::read(dir.file()).expect("read");
+        assert_eq!(parse_hosts(&bytes).expect("valid").hosts, expected);
+        // Another host's first contact is still recorded, and one with this Mac's ID is refused.
+        assert_eq!(
+            store.record_first_contact("Studio", &id(ID_A)),
+            Err(StoreError::DuplicateHostId {
+                other: "Studio 2".to_string()
+            })
+        );
+        store
+            .record_first_contact("mini", &id(ID_B))
+            .expect("recorded");
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn add_this_mac_writes_nothing_when_an_entry_has_its_socket_or_id() {
+        let listed = || ThisMac::Listed {
+            name: "there".to_string(),
+        };
+        let real = TestDir::new();
+        let socket = real.0.join("combined.sock");
+        fs::write(&socket, b"").expect("a file in the socket's place");
+        let other_way = real.0.join("link");
+        symlink(&real.0, &other_way).expect("link");
+        let socket = socket.to_str().expect("UTF-8").to_string();
+        let other_way = other_way.join("combined.sock");
+        for (entry, expected) in [
+            (serde_json::json!({ "socket": socket }), listed()),
+            (serde_json::json!({ "socket": other_way }), listed()),
+            (
+                serde_json::json!({ "socket": socket, "host_id": ID_A }),
+                listed(),
+            ),
+            (
+                serde_json::json!({ "socket": "/other.sock", "host_id": ID_A }),
+                listed(),
+            ),
+            (
+                serde_json::json!({ "ssh": "studio", "host_id": ID_A }),
+                listed(),
+            ),
+            (
+                serde_json::json!({ "socket": socket, "host_id": ID_B }),
+                ThisMac::OtherId {
+                    name: "there".to_string(),
+                    recorded: id(ID_B),
+                },
+            ),
+        ] {
+            let dir = TestDir::new();
+            let mut entry = entry;
+            entry["name"] = "there".into();
+            let text = serde_json::json!({ "version": 1, "hosts": [entry] }).to_string();
+            let store = store_with(&dir, &text);
+            assert_eq!(
+                store.add_this_mac("Studio", &socket, &id(ID_A)),
+                Ok(expected),
+                "{text}"
+            );
+            assert_eq!(fs::read(dir.file()).expect("read"), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn add_this_mac_leaves_a_file_made_changed_or_deleted_meanwhile() {
+        for made in ["", r#"{"version": 1, "hosts": []}"#, "not JSON"] {
+            let dir = TestDir::new();
+            let (store, _) = HostsStore::load(dir.file());
+            fs::write(dir.file(), made).expect("made meanwhile");
+            assert_eq!(add(&store), Err(StoreError::ChangedOnDisk), "{made:?}");
+            assert_eq!(fs::read(dir.file()).expect("read"), made.as_bytes());
+
+            // The same, made after the look and right before the file is put in its place.
+            assert_eq!(store.create_whole(b"new"), Err(StoreError::ChangedOnDisk));
+            assert_eq!(fs::read(dir.file()).expect("read"), made.as_bytes());
+
+            let store = store_with(&dir, TWO_HOSTS);
+            fs::write(dir.file(), made).expect("changed meanwhile");
+            assert_eq!(add(&store), Err(StoreError::ChangedOnDisk), "{made:?}");
+            assert_eq!(fs::read(dir.file()).expect("read"), made.as_bytes());
+            assert!(temp_leftovers(&dir).is_empty());
+        }
+        let dir = TestDir::new();
+        let store = store_with(&dir, TWO_HOSTS);
+        fs::remove_file(dir.file()).expect("deleted meanwhile");
+        assert_eq!(add(&store), Err(StoreError::ChangedOnDisk));
+        assert!(!dir.file().exists());
+    }
+
+    #[test]
+    fn add_this_mac_refuses_an_invalid_file_and_an_entry_that_would_make_it_so() {
+        let dir = TestDir::new();
+        fs::write(dir.file(), "{").expect("write");
+        let (store, loaded) = HostsStore::load(dir.file());
+        loaded.expect_err("invalid");
+        assert_eq!(add(&store), Err(StoreError::Invalid));
+        assert_eq!(fs::read(dir.file()).expect("read"), b"{");
+
+        let dir = TestDir::new();
+        let (store, _) = HostsStore::load(dir.file());
+        let long = format!("/{}", "x".repeat(MAX_SOCKET_PATH_BYTES));
+        let error = store
+            .add_this_mac("Studio", &long, &id(ID_A))
+            .expect_err("too long a socket");
+        assert_eq!(
+            error.to_string(),
+            "Combine did not write hosts.json: hosts.json host 1: \"socket\" is 104 bytes; macOS allows at most 103"
+        );
+        assert!(!dir.file().exists());
+    }
+
+    /// Each way of writing: this Mac's entry, and another host's ID.
+    type Write = fn(&HostsStore) -> Result<(), StoreError>;
+    const WRITES: [Write; 2] = [
+        |store| add(store).map(drop),
+        |store| store.record_first_contact("mini", &id(ID_B)),
+    ];
+    const MINI: &str = r#"{"version": 1, "hosts": [{"name": "mini", "ssh": "mini"}]}"#;
+
+    #[test]
+    fn a_save_after_the_new_file_was_begun_is_kept() {
+        let edited: &[u8] = br#"{"version": 1, "hosts": []}"#;
+        let by_rename = |dir: &TestDir| {
+            fs::write(dir.0.join("editor"), edited).expect("save");
+            fs::rename(dir.0.join("editor"), dir.file()).expect("rename");
+        };
+        let in_place = |dir: &TestDir| fs::write(dir.file(), edited).expect("save");
+        for save in [&by_rename as &dyn Fn(&TestDir), &in_place] {
+            let dir = TestDir::new();
+            let store = store_with(&dir, MINI);
+            let held = store.unchanged(MINI.as_bytes()).expect("as it was");
+            let held = held.expect("a file");
+            let done = store.publish(&held.target, b"new", |temp| {
+                save(&dir);
+                store.swap(&held, temp)
+            });
+            assert_eq!(done, Err(StoreError::ChangedOnDisk));
+            assert_eq!(fs::read(dir.file()).expect("read"), edited);
+            assert!(temp_leftovers(&dir).is_empty());
+            assert_eq!(store.replace(&held, b"new"), Err(StoreError::ChangedOnDisk));
+        }
+        // The same bytes in another file are a save too.
+        let dir = TestDir::new();
+        let store = store_with(&dir, MINI);
+        let held = store.unchanged(MINI.as_bytes()).expect("as it was");
+        fs::write(dir.0.join("editor"), MINI).expect("save");
+        fs::rename(dir.0.join("editor"), dir.file()).expect("rename");
+        assert_eq!(
+            store.replace(&held.expect("a file"), b"new"),
+            Err(StoreError::ChangedOnDisk)
+        );
+    }
+
+    #[test]
+    fn a_link_stays_and_the_file_it_leads_to_is_written() {
+        for write in WRITES {
+            let (dir, elsewhere) = (TestDir::new(), TestDir::new());
+            let real = elsewhere.0.join("my hosts.json");
+            fs::write(&real, MINI).expect("write");
+            symlink(&real, dir.file()).expect("link");
+            let (store, loaded) = HostsStore::load(dir.file());
+            loaded.expect("valid");
+            write(&store).expect("written");
+            assert_eq!(fs::read_link(dir.file()).expect("still a link"), real);
+            assert!(!fs::symlink_metadata(&real).expect("there").is_symlink());
+            assert_ne!(fs::read(&real).expect("read"), MINI.as_bytes());
+            assert!(temp_leftovers(&dir).is_empty() && temp_leftovers(&elsewhere).is_empty());
+            // It is what the next start reads, and what the store goes on from.
+            let hosts = HostsStore::load(dir.file()).1.expect("valid").hosts;
+            assert!(hosts.iter().any(|h| h.host_id.is_some()));
+            assert_eq!(add(&store).map(drop), Ok(()));
+
+            // Led elsewhere meanwhile.
+            let other = elsewhere.0.join("other.json");
+            fs::write(&other, MINI).expect("write");
+            fs::remove_file(dir.file()).expect("unlink");
+            symlink(&other, dir.file()).expect("link");
+            assert_eq!(write(&store), Err(StoreError::ChangedOnDisk));
+            assert_eq!(fs::read(&other).expect("read"), MINI.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_refused() {
+        let dir = TestDir::new();
+        let nowhere = dir.0.join("nowhere.json");
+        symlink(&nowhere, dir.file()).expect("link");
+        let (store, _) = HostsStore::load(dir.file());
+        let error = add(&store).expect_err("refused");
+        assert_eq!(
+            error.detail().as_deref(),
+            Some("hosts.json is a link that leads nowhere")
+        );
+        assert_eq!(fs::read_link(dir.file()).expect("still a link"), nowhere);
+        assert!(!nowhere.exists());
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn no_write_makes_the_file_too_large_to_load() {
+        // Just under the limit, in the layout the store writes itself, so that any entry or ID more
+        // is over it.
+        let mut file: HostsFileV1 = serde_json::from_str(MINI).expect("valid");
+        let filler = |n: usize, len: usize| HostEntryV1 {
+            name: format!("filler {n}"),
+            ssh: Some("x".repeat(len)),
+            combined_path: None,
+            socket: None,
+            host_id: None,
+        };
+        let size = |file: &HostsFileV1| serde_json::to_vec_pretty(file).expect("JSON").len() + 1;
+        let mut n = 0;
+        while size(&file) + 700 < MAX_FILE_BYTES {
+            // Many at a time: the size is measured anew for each round.
+            for _ in 0..((MAX_FILE_BYTES - size(&file)) / 700).max(1) {
+                file.hosts.push(filler(n, 255));
+                n += 1;
+            }
+        }
+        while size(&file) + 60 < MAX_FILE_BYTES {
+            file.hosts.push(filler(n, 1));
+            n += 1;
+        }
+        let (bytes, _) = checked_bytes(&file).expect("still valid");
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        for write in WRITES {
+            let dir = TestDir::new();
+            let store = store_with(&dir, &text);
+            assert_eq!(
+                write(&store),
+                Err(StoreError::WouldBeInvalid(invalid(
+                    "hosts.json is over 1 MiB"
+                )))
+            );
+            assert_eq!(fs::read(dir.file()).expect("read"), text.as_bytes());
+            // One that has grown past it meanwhile isn't read whole, and is a change.
+            fs::write(dir.file(), " ".repeat(MAX_FILE_BYTES + 5)).expect("grown");
+            assert_eq!(write(&store), Err(StoreError::ChangedOnDisk));
+        }
+    }
+
+    #[test]
+    fn of_several_entries_with_this_socket_the_order_says_nothing() {
+        let entry = |name: &str, socket: &str, host_id: Option<&str>| HostEntryV1 {
+            name: name.to_string(),
+            ssh: None,
+            combined_path: None,
+            socket: Some(socket.to_string()),
+            host_id: host_id.map(str::to_string),
+        };
+        let plain = entry("plain", SOCKET, None);
+        let pinned = entry("pinned", SOCKET, Some(ID_B));
+        let mine = entry("mine", "/other.sock", Some(ID_A));
+        let listed = |name: &str| ThisMac::Listed {
+            name: name.to_string(),
+        };
+        let conflict = ThisMac::OtherId {
+            name: "pinned".to_string(),
+            recorded: id(ID_B),
+        };
+        for (mut hosts, expected) in [
+            (vec![plain.clone()], listed("plain")),
+            (vec![plain.clone(), pinned.clone()], conflict),
+            (vec![plain, pinned, mine], listed("mine")),
+        ] {
+            for _ in 0..2 {
+                let found = this_mac_in(&hosts, SOCKET, &id(ID_A));
+                assert_eq!(found.as_ref(), Some(&expected));
+                hosts.reverse();
+            }
         }
     }
 

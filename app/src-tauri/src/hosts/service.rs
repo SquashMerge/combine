@@ -15,7 +15,7 @@ use combine_protocol::{
 
 use super::app_urls::AppUrlTraffic;
 use super::attachments::{Attachments, TerminalSink};
-use super::config::{HostConfig, HostsStore, Transport};
+use super::config::{HostConfig, HostsStore, StoreError, Transport};
 use super::link::Connector;
 use super::local::{LocalSocketConnector, SocketGuardEnv};
 use super::model::{
@@ -35,6 +35,7 @@ use super::supervisor::{
     SystemClock,
 };
 use super::terminal_actions::TerminalActionReply;
+use super::this_mac::ThisMac;
 use super::web_pages::PageTraffic;
 
 pub trait SnapshotSink: Send + Sync {
@@ -450,6 +451,26 @@ impl HostsService {
         self.inner.hosts().push(host.clone());
         self.inner.mutate(|r| r.add(new_view(host)));
         self.run(running, host, host.host_id.clone());
+    }
+
+    /// Adds this Mac, named after `computer`, to `hosts.json` and to the running list, by its daemon's
+    /// socket and host ID. It connects at once. That it is added, or there already, doesn't say that
+    /// it is connected: the snapshot does.
+    pub fn add_this_mac(
+        &self,
+        computer: &str,
+        socket: &str,
+        host_id: &HostId,
+    ) -> Result<ThisMac, StoreError> {
+        let mut running = self.running();
+        let Some(running) = running.as_mut() else {
+            return Err(StoreError::Io("Combine is quitting".to_string()));
+        };
+        let done = self.inner.store.add_this_mac(computer, socket, host_id)?;
+        if let ThisMac::Added(host) = &done {
+            self.admit(running, host);
+        }
+        Ok(done)
     }
 
     /// Tells whether a host is this Mac, reached through its own socket and not over SSH.
@@ -1425,6 +1446,45 @@ mod tests {
         retry(&f.service, "mini").expect("in the list");
         assert_eq!(f.service.snapshot(), before);
         assert_eq!(f.built.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn add_this_mac_writes_the_entry_and_starts_it_once() {
+        let double = Double::welcome(host_id(HOST_A));
+        let f = start(
+            &file(&[]),
+            vec![("Studio", vec![Step::Serve(double)])],
+            FakeClock::new(),
+        );
+        let add = || {
+            f.service
+                .add_this_mac("Studio", "/nowhere/combined.sock", &host_id(HOST_A))
+        };
+        let Ok(ThisMac::Added(added)) = add() else {
+            panic!("this Mac is new");
+        };
+        assert_eq!(parse_hosts(&f.bytes()).expect("valid").hosts, [added]);
+        wait_for_snapshot(&f.snapshots, |s| {
+            connection_of(s, "Studio") == Some(ConnectionState::Connected)
+        });
+        let name = "Studio".to_string();
+        assert_eq!(add(), Ok(ThisMac::Listed { name }));
+        assert_eq!(f.service.snapshot().hosts.len(), 1);
+        assert_eq!(f.built.load(Ordering::SeqCst), 1);
+
+        fs::write(f.hosts_json(), file(&[])).expect("changed meanwhile");
+        assert_eq!(add(), Err(StoreError::ChangedOnDisk));
+        assert_eq!(f.service.snapshot().hosts.len(), 1);
+        stop(&f.service);
+
+        // After the stop nothing is written either.
+        let f = start(&file(&[]), Vec::new(), FakeClock::new());
+        stop(&f.service);
+        let late = f
+            .service
+            .add_this_mac("Studio", "/nowhere/combined.sock", &host_id(HOST_A));
+        assert_eq!(late, Err(StoreError::Io("Combine is quitting".to_string())));
+        assert_eq!(f.bytes(), file(&[]).as_bytes());
     }
 
     #[test]
