@@ -31,6 +31,9 @@ mod net;
 #[cfg(target_os = "macos")]
 mod own;
 #[cfg(target_os = "macos")]
+#[path = "../support/pages/mod.rs"]
+mod pages;
+#[cfg(target_os = "macos")]
 mod reach;
 #[cfg(target_os = "macos")]
 mod steps;

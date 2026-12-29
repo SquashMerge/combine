@@ -175,17 +175,121 @@ impl Theme {
 /// The name of the message handler the script asks through.
 pub const HANDLER: &str = "combinePage";
 
+/// How the script's texts get to the message handler, and the answers back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// To the handler itself: the engine says which frame asks.
+    Handler,
+    /// By events that [`bridge`] passes on, for an engine that doesn't say who asks.
+    #[cfg(any(target_os = "linux", test))]
+    Bridge,
+}
+
+impl Way {
+    /// The function that sends a text and gives a promise of the answer.
+    fn post(self) -> String {
+        match self {
+            Way::Handler => HANDLER_POST.replace("__HANDLER__", HANDLER),
+            #[cfg(any(target_os = "linux", test))]
+            Way::Bridge => with_events(BRIDGE_POST),
+        }
+    }
+}
+
 /// The script that makes `window.combine`, before any of the page's own. `theme` is what
 /// [`Theme::told`] gives.
-pub fn script(theme: &str) -> String {
+pub fn script(theme: &str, way: Way) -> String {
     SCRIPT
+        .replace("__POST__", &way.post())
         .replace("__MAX__", &PAGE_STORE_MAX.to_string())
         .replace("__THEME__", theme)
 }
 
+const HANDLER_POST: &str =
+    "((bridge) => bridge.postMessage.bind(bridge))(window.webkit.messageHandlers.__HANDLER__)";
+
+/// The events between a page's side and the bridge, on the window of its main document. What they
+/// carry is a text: the call's number, always this many digits, and the ask or the answer.
+#[cfg(any(target_os = "linux", test))]
+const ASK_EVENT: &str = "combine-ask";
+#[cfg(any(target_os = "linux", test))]
+const TOLD_EVENT: &str = "combine-told";
+#[cfg(any(target_os = "linux", test))]
+const DIGITS: usize = 20;
+
+#[cfg(any(target_os = "linux", test))]
+fn with_events(script: &str) -> String {
+    script
+        .replace("__ASK__", ASK_EVENT)
+        .replace("__TOLD__", TOLD_EVENT)
+        .replace("__DIGITS__", &DIGITS.to_string())
+}
+
+/// The page's side. It is among the page's own scripts, so the page can spoil it, for itself alone.
+#[cfg(any(target_os = "linux", test))]
+const BRIDGE_POST: &str = r#"(() => {
+    const send = window.dispatchEvent.bind(window);
+    const calls = new Map();
+    let last = 0;
+    window.addEventListener("__TOLD__", ({ detail }) => {
+      if (typeof detail !== "string") return;
+      const number = detail.slice(0, __DIGITS__);
+      const call = calls.get(number);
+      if (call === undefined) return;
+      calls.delete(number);
+      if (detail.length > __DIGITS__) call.resolve(detail.slice(__DIGITS__));
+      else call.reject(new Error("no answer"));
+    });
+    return (text) => new Promise((resolve, reject) => {
+      last += 1;
+      const number = String(last).padStart(__DIGITS__, "0");
+      calls.set(number, { resolve, reject });
+      send(new CustomEvent("__ASK__", { detail: number + text }));
+    });
+  })()"#;
+
+/// The other side, for the main document alone and in a world of its own. Only there is the
+/// handler, so no frame, worker or script of the page's gets at it. The page can send the events by
+/// hand, and then asks what it may ask anyway. This has to run before [`script`], which asks at
+/// once.
+///
+/// A text that is too long goes no further. An ask the handler doesn't answer is told with the
+/// number alone.
+#[cfg(any(target_os = "linux", test))]
+pub fn bridge() -> String {
+    let too_large = reply(&Err(Refusal::too_large()));
+    with_events(BRIDGE)
+        .replace("__HANDLER__", HANDLER)
+        .replace("__ASK_MAX__", &ASK_MAX.to_string())
+        .replace(
+            "__TOO_LARGE__",
+            &serde_json::Value::from(too_large).to_string(),
+        )
+}
+
+#[cfg(any(target_os = "linux", test))]
+const BRIDGE: &str = r#"(() => {
+  const handler = window.webkit.messageHandlers.__HANDLER__;
+  window.addEventListener("__ASK__", async ({ detail }) => {
+    if (typeof detail !== "string") return;
+    const number = detail.slice(0, __DIGITS__);
+    if (!/^[0-9]{__DIGITS__}$/.test(number)) return;
+    let reply;
+    if (detail.length > __DIGITS__ + __ASK_MAX__) {
+      reply = __TOO_LARGE__;
+    } else {
+      try {
+        reply = await handler.postMessage(detail.slice(__DIGITS__));
+      } catch {
+        reply = "";
+      }
+    }
+    window.dispatchEvent(new CustomEvent("__TOLD__", { detail: number + reply }));
+  });
+})();"#;
+
 const SCRIPT: &str = r#"(() => {
-  const bridge = window.webkit.messageHandlers.combinePage;
-  const post = bridge.postMessage.bind(bridge);
+  const post = __POST__;
   const { stringify, parse } = JSON;
   const failure = (code, text) => Object.assign(new Error(text), { name: "CombineError", code });
   const ask = async (text) => {
@@ -339,7 +443,49 @@ mod tests {
             ..Theme::default()
         };
         assert_eq!(light.told(0), r#"{"rev":0,"mode":"light","colors":{}}"#);
-        let script = script(&light.told(0));
-        assert!(script.contains(r#"let now = {"rev":0,"#) && !script.contains("__"));
+        for way in [Way::Handler, Way::Bridge] {
+            let script = script(&light.told(0), way);
+            assert!(script.contains(r#"let now = {"rev":0,"#) && !script.contains("__"));
+        }
+    }
+
+    #[test]
+    fn the_two_ways_differ_in_one_line_of_the_script() {
+        let [handler, bridge] = [Way::Handler, Way::Bridge].map(|way| {
+            let script = script("{}", way);
+            let post = format!("  const post = {};\n", way.post());
+            assert_eq!(script.matches(&post).count(), 1);
+            script.replace(&post, "")
+        });
+        assert_eq!(handler, bridge);
+        assert!(Way::Handler.post().contains(HANDLER));
+    }
+
+    #[test]
+    fn a_page_and_its_bridge_agree_on_names_and_form() {
+        let (page, bridge) = (Way::Bridge.post(), bridge());
+        for script in [&page, &bridge] {
+            assert!(!script.contains("__"), "{script}");
+        }
+        let hears = |event: &str| format!(r#"window.addEventListener("{event}", "#);
+        let sends = |event: &str| format!(r#"new CustomEvent("{event}", {{ detail: number + "#);
+        for (from, to, event) in [(&page, &bridge, ASK_EVENT), (&bridge, &page, TOLD_EVENT)] {
+            assert_eq!(from.matches(&sends(event)).count(), 1, "{event}");
+            assert_eq!(to.matches(&hears(event)).count(), 1, "{event}");
+            assert!(!from.contains(&hears(event)) && !to.contains(&sends(event)));
+        }
+        // Both take the number from the same place, and the page makes it that long.
+        assert!(page.contains(r#"padStart(20, "0")"#));
+        for script in [&page, &bridge] {
+            assert!(script.contains("const number = detail.slice(0, 20);"));
+            assert!(script.contains("detail.slice(20)"));
+        }
+        // The handler is the bridge's alone, and hears of no text that is too long.
+        assert!(!page.contains(HANDLER) && !page.contains("webkit"));
+        let handler = format!("window.webkit.messageHandlers.{HANDLER};");
+        assert_eq!(bridge.matches(&handler).count(), 1);
+        let limit = bridge.find(&format!("detail.length > 20 + {ASK_MAX}"));
+        assert!(limit.unwrap() < bridge.find("postMessage").unwrap());
+        assert!(bridge.contains(r#"reply = "!too_large "#));
     }
 }

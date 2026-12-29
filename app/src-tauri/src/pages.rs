@@ -10,20 +10,24 @@ pub mod address;
 pub mod apps;
 mod asks;
 pub mod cache;
+pub mod calls;
 pub mod console;
 pub mod drive;
 pub mod engine;
 pub mod fetch;
 pub mod hold;
+pub mod links;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod needs;
 mod queue;
 pub mod rules;
+pub mod scroll;
 pub mod sdk;
 pub mod serve;
 pub mod service;
-mod steps;
+pub mod shrink;
+pub mod steps;
 pub mod stores;
 
 #[cfg(test)]

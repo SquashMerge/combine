@@ -24,15 +24,14 @@ use objc2_web_kit::{
 
 use combine_protocol::AppAddress;
 
-use super::super::address::PageKey;
 use super::super::console::{cut, ConsoleLine};
 use super::super::engine::{AppEvent, EngineEvent, Led, LoadError, ViewEvent, ViewId};
+use super::super::links::{
+    judge, judge_window, link_or_refusal, refused, Home, Load, Where, NO_WINDOW, SHOWN_MAX_BYTES,
+};
 use super::super::queue::LINK_MAX_BYTES;
 use super::super::service::EngineReports;
 use super::border::{answer, error_text, text};
-
-/// What a refusal shows of an address or a dialog's text.
-const SHOWN_MAX_BYTES: usize = 300;
 
 /// An argument these methods don't read. A page may bring WebKit to pass null for it.
 type Unread = *const AnyObject;
@@ -47,15 +46,21 @@ fn target(action: &WKNavigationAction) -> String {
         .map_or_else(String::new, |url| text(&url, LINK_MAX_BYTES + 1))
 }
 
-/// Hands on a pressed link to a site, or refuses what it was.
-fn link_or_refusal(action: &WKNavigationAction, what: &str) -> ViewEvent {
+/// What a page asks for with `action`.
+fn load(action: &WKNavigationAction) -> Load {
     let to = target(action);
-    // SAFETY: a getter of a live action.
-    let pressed = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
-    if pressed && to.starts_with("https://") {
-        ViewEvent::LinkPressed(to)
-    } else {
-        refused(format!("{what} {}", cut(to, SHOWN_MAX_BYTES)))
+    // SAFETY: getters of a live action and frame.
+    unsafe {
+        Load {
+            to,
+            into: match action.targetFrame() {
+                None => Where::Window,
+                Some(frame) if frame.isMainFrame() => Where::Page,
+                Some(_) => Where::Frame,
+            },
+            download: action.shouldPerformDownload(),
+            pressed: action.navigationType() == WKNavigationType::LinkActivated,
+        }
     }
 }
 
@@ -94,18 +99,6 @@ fn is_no_failure(error: *mut NSError) -> bool {
 /// `string`, as far as a refusal shows it.
 fn shown(string: &NSString) -> String {
     cut(text(string, SHOWN_MAX_BYTES + 1), SHOWN_MAX_BYTES)
-}
-
-fn refused(what: impl Into<String>) -> ViewEvent {
-    ViewEvent::Console(ConsoleLine::refused(what))
-}
-
-/// Whose page a view shows.
-pub enum Home {
-    /// A web panel's: its own files, and nothing else.
-    Page(PageKey),
-    /// A running app's: its origin, with any frame it likes in it.
-    App(AppAddress),
 }
 
 pub struct NavigationIvars {
@@ -151,7 +144,9 @@ define_class!(
             decide: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             let nowhere = || Some(refused("A page can't go to an address that isn't told."));
-            let event = self.answer(nowhere(), || action.map_or_else(nowhere, |a| self.judge(a)));
+            let event = self.answer(nowhere(), || {
+                action.map_or_else(nowhere, |action| judge(&self.ivars().home, &load(action)))
+            });
             let policy = if event.is_none() {
                 WKNavigationActionPolicy::Allow
             } else {
@@ -430,49 +425,9 @@ impl Navigation {
         });
     }
 
-    /// None when an app's page may go there. A frame of it may go anywhere, as in a browser.
-    fn judge_app(&self, app: &AppAddress, action: &WKNavigationAction) -> Option<ViewEvent> {
-        let to = target(action);
-        // SAFETY: getters of a live action and frame.
-        let main =
-            unsafe { action.targetFrame() }.is_none_or(|frame| unsafe { frame.isMainFrame() });
-        if !main || app.owns(&to) || to == "about:blank" {
-            return None;
-        }
-        if to.starts_with("https://") || to.starts_with("http://") {
-            return Some(ViewEvent::LinkPressed(to));
-        }
-        let to = cut(to, SHOWN_MAX_BYTES);
-        Some(refused(format!("A page can't go to {to}")))
-    }
-
     fn answer<T>(&self, otherwise: T, call: impl FnOnce() -> T) -> T {
         let NavigationIvars { view, reports, .. } = self.ivars();
         answer(*view, reports, otherwise, call)
-    }
-
-    /// None when the page may go there: to its own files, or a frame it writes itself.
-    fn judge(&self, action: &WKNavigationAction) -> Option<ViewEvent> {
-        // SAFETY: getters of a live action.
-        let (download, frame) = unsafe { (action.shouldPerformDownload(), action.targetFrame()) };
-        if download {
-            return Some(refused("A page can't download files."));
-        }
-        let key = match &self.ivars().home {
-            Home::Page(key) => key,
-            Home::App(app) => return self.judge_app(app, action),
-        };
-        let Some(frame) = frame else {
-            return Some(link_or_refusal(action, "A page can't open a window:"));
-        };
-        let to = target(action);
-        // SAFETY: a getter of a live frame.
-        let own = if unsafe { frame.isMainFrame() } {
-            key.owns(&to)
-        } else {
-            to.starts_with("about:")
-        };
-        (!own).then(|| link_or_refusal(action, "A page can't go to"))
     }
 
     fn stop(&self, download: Option<&WKDownload>) {
@@ -534,11 +489,10 @@ define_class!(
             _: Unread,
         ) -> Option<Retained<WKWebView>> {
             self.answer((), || {
-                let what = "A page can't open a window:";
                 match (&self.ivars().app, web, action) {
                     (Some(app), Some(web), Some(action)) => self.window_of_app(app, web, action),
-                    (_, _, Some(action)) => self.say(link_or_refusal(action, what)),
-                    (_, _, None) => self.say(refused(what)),
+                    (_, _, Some(action)) => self.say(link_or_refusal(&load(action), NO_WINDOW)),
+                    (_, _, None) => self.say(refused(NO_WINDOW)),
                 }
             });
             None
@@ -723,15 +677,10 @@ impl Permissions {
     /// A tab has one page, so a new window of the app's takes its place, and any other is offered
     /// to the browser.
     fn window_of_app(&self, app: &AppAddress, web: &WKWebView, action: &WKNavigationAction) {
-        let to = target(action);
-        if app.owns(&to) {
+        match judge_window(app, target(action)) {
             // SAFETY: calls on a live view and action, on the main thread.
-            unsafe { web.loadRequest(&action.request()) };
-        } else if to.starts_with("https://") || to.starts_with("http://") {
-            self.say(ViewEvent::LinkPressed(to));
-        } else {
-            let to = cut(to, SHOWN_MAX_BYTES);
-            self.say(refused(format!("A page can't open a window: {to}")));
+            None => drop(unsafe { web.loadRequest(&action.request()) }),
+            Some(event) => self.say(event),
         }
     }
 

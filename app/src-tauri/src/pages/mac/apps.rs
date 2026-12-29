@@ -10,10 +10,11 @@ use objc2_foundation::{NSString, NSURLRequest, NSURL, NSUUID};
 use objc2_web_kit::{WKNavigation, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use wry::{WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
 
+use super::super::console::CONSOLE_SCRIPT;
 use super::super::engine::{AppContent, AppEngine, Go, OpenError, Place, ViewEvent, ViewId};
+use super::super::links::Home;
 use super::copy::{self, Cover};
-use super::delegates::{Home, Navigation, Permissions};
-use super::messages::CONSOLE_SCRIPT;
+use super::delegates::{Navigation, Permissions};
 use super::title::Title;
 use super::{enforce, no_files, system_version, Entry, MacEngine, Native, Parent, Shared};
 

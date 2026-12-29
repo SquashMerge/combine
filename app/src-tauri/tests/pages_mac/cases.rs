@@ -17,9 +17,9 @@ use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
 
 use super::app::{key, page_ref, rules_dir, store, App, Rig};
+use super::pages::ways::WAYS;
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
-const WAYS: &str = include_str!("ways.js");
 
 fn js(app: &App, view: &WKWebView, body: &str) -> Value {
     app.js(view, &format!("{WAYS}\n{body}"))

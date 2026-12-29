@@ -1,9 +1,12 @@
 //! What a page said: its console, its errors and what was refused to it. A page can write
 //! anything here, and any amount, so both are bounded before anything else of Combine sees it.
+//!
+//! A script put in before the page's own passes on what the page logs. The page can call its handler
+//! too.
 
 use std::collections::VecDeque;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The lines kept of a page, and their bytes.
 pub const LINES_MAX: usize = 200;
@@ -130,6 +133,92 @@ impl Console {
     }
 }
 
+/// The name of the message handler the script speaks to.
+pub const HANDLER: &str = "combinePageConsole";
+/// The most UTF-16 units of a message. The script's own are far shorter.
+pub const MESSAGE_MAX: usize = 32 * 1024;
+
+pub const CONSOLE_SCRIPT: &str = r#"(() => {
+  const bridge = window.webkit.messageHandlers.combinePageConsole;
+  const post = bridge.postMessage.bind(bridge);
+  const { stringify } = JSON;
+  // JSON writes half a character in a way that isn't read back.
+  const whole = Function.prototype.call.bind(String.prototype.toWellFormed);
+  const say = (level, text, source, line) => {
+    try {
+      post(stringify({
+        level,
+        text: whole(String(text).slice(0, 4096)),
+        source: source ? whole(String(source).slice(0, 512)) : null,
+        line: line > 0 ? line : null,
+      }));
+    } catch {}
+  };
+  const shown = (value) => {
+    if (typeof value === "string") return value;
+    if (value instanceof Error) {
+      return value.stack ? `${value}\n${value.stack}` : String(value);
+    }
+    if (typeof value === "object" && value !== null) {
+      try {
+        const text = stringify(value);
+        if (text !== undefined) return text;
+      } catch {}
+    }
+    return String(value);
+  };
+  const levels = { debug: "debug", log: "log", info: "info", warn: "warn", error: "error" };
+  for (const [name, level] of Object.entries(levels)) {
+    const own = console[name].bind(console);
+    console[name] = (...values) => {
+      own(...values);
+      let text = "";
+      try {
+        text = values.slice(0, 50).map(shown).join(" ");
+      } catch {}
+      say(level, text);
+    };
+  }
+  addEventListener("error", (event) => {
+    if (event.message) say("error", event.message, event.filename, event.lineno);
+  });
+  addEventListener("unhandledrejection", (event) => {
+    let text = "";
+    try {
+      text = shown(event.reason);
+    } catch {}
+    say("error", `Unhandled rejection: ${text}`);
+  });
+  addEventListener("securitypolicyviolation", (event) => {
+    const what = event.blockedURI || "something";
+    say("refused", `The page may not reach ${what} (${event.effectiveDirective}).`,
+      event.sourceFile, event.lineNumber);
+  });
+})();"#;
+
+#[derive(Deserialize)]
+struct Line {
+    level: String,
+    text: String,
+    source: Option<String>,
+    line: Option<u32>,
+}
+
+/// The line a message holds, or none for one the script didn't make.
+pub fn line(message: &str) -> Option<ConsoleLine> {
+    let line: Line = serde_json::from_str(message).ok()?;
+    let level = match line.level.as_str() {
+        "debug" => Level::Debug,
+        "log" => Level::Log,
+        "info" => Level::Info,
+        "warn" => Level::Warn,
+        "error" => Level::Error,
+        "refused" => Level::Refused,
+        _ => return None,
+    };
+    Some(ConsoleLine::new(level, line.text, line.source, line.line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +250,29 @@ mod tests {
         assert_eq!(cut("abcd".to_owned(), 4), "abcd");
         assert_eq!(cut("üüü".to_owned(), 5), "ü…");
         assert_eq!(cut("üüü".to_owned(), 4), "…");
+    }
+    #[test]
+    fn only_the_scripts_own_messages_are_lines() {
+        let said = r#"{"level":"warn","text":"a","source":"x.js","line":3}"#;
+        let kept = ConsoleLine::new(
+            Level::Warn,
+            "a".to_owned(),
+            Some("x.js".to_owned()),
+            Some(3),
+        );
+        assert_eq!(super::line(said), Some(kept));
+        let bare = r#"{"level":"refused","text":"a","source":null,"line":null}"#;
+        assert_eq!(super::line(bare), Some(ConsoleLine::refused("a")));
+        for odd in [
+            "",
+            "[]",
+            r#"{"level":"shout","text":"a"}"#,
+            r#"{"level":"log"}"#,
+            r#"{"level":"log","text":7}"#,
+            r#"{"level":"log","text":"a","line":-1}"#,
+        ] {
+            assert_eq!(super::line(odd), None, "{odd}");
+        }
+        assert!(CONSOLE_SCRIPT.contains(HANDLER));
     }
 }

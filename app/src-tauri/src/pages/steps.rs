@@ -19,10 +19,15 @@ use super::needs::PagesHandle;
 
 /// The script that finds things in a page, and the one that keeps the page from the clipboard and
 /// the system's pickers meanwhile.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub const FIND: &str = include_str!("steps/page.js");
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub const GUARD: &str = include_str!("steps/guard.js");
+
+/// The name of the world [`FIND`] runs in.
+pub const AGENT_WORLD: &str = "combine.agent";
+/// The longest answer of a script that is taken, in UTF-16 units.
+pub const ANSWER_MAX: usize = 512 * 1024;
 
 /// How long a page may take to answer a question of ours.
 pub(super) const ANSWERS_WITHIN: Duration = Duration::from_secs(5);

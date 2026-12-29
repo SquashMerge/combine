@@ -474,7 +474,7 @@ pub fn an_app_stays_at_its_origin(app: &App, dir: &Path) {
 /// A certificate this Mac doesn't trust is said to be one.
 pub fn a_self_signed_app_says_so(app: &App, dir: &Path) {
     let rig = Rig::new(app, dir);
-    let port = super::net::self_signed(dir);
+    let port = super::pages::net::self_signed(dir);
     let app_url = AppUrl::parse("tls", &format!("https://localhost:{port}/"), &[]).unwrap();
     let page = app_page(host(), "/space".to_owned(), &app_url.url);
     let place = Place {
