@@ -560,7 +560,7 @@ fn a_page_type_goes_without_the_checks_of_record_types() {
 
 #[cfg(feature = "test-support")]
 #[test]
-fn a_page_type_is_not_ready() {
+fn a_page_type_can_be_made_and_waits_for_approval() {
     use combine_protocol::PanelState;
     use combined::core::{
         DependentCacheLimits, PluginPanelEntry, Scheduler, SchedulerEffect, SchedulerSettings,
@@ -569,8 +569,6 @@ fn a_page_type_is_not_ready() {
     use combined::ports::HostTrust;
     use combined::testing::FixedHostTrust;
 
-    const NOT_READY: &str =
-        "week of board 1.0.0 (for this host) draws its own page, which isn't ready in this Combine";
     let trust = FixedHostTrust::new();
     let hash = trust.install(
         Scope::Host,
@@ -581,18 +579,11 @@ fn a_page_type_is_not_ready() {
         ],
     );
     let plugins = trust.current().plugins;
-    let (facts, problem) = *resolve(
-        &reference("board@1/week"),
-        SPACE,
-        &plugins,
-        &LockInput::Missing,
-    )
-    .unwrap_err();
-    assert_eq!(problem.code, ProblemCode::PluginUnavailable);
-    assert_eq!(problem.message, NOT_READY);
-    // It is installed, so nothing says the plugin is missing.
-    assert_eq!(facts.availability, Some(Availability::Installed));
-    assert_eq!(facts.hash.as_deref(), Some(hash.as_str()));
+    let lock = LockInput::Missing;
+    let resolved = resolve(&reference("board@1/week"), SPACE, &plugins, &lock).unwrap();
+    assert!(resolved.panel_type.page.is_some());
+    assert_eq!(resolved.install.hash, hash);
+    assert_eq!(resolved.facts.availability, Some(Availability::Installed));
 
     let mut scheduler = Scheduler::new_selection_aware(
         SchedulerSettings::production(),
@@ -609,16 +600,8 @@ fn a_page_type_is_not_ready() {
         params: BTreeMap::new(),
     };
     // An agent makes one, and the user places one.
-    for refused in [
-        scheduler.check_create(&space, &file),
-        scheduler.check_place(&space, &file),
-    ] {
-        let refused = refused.unwrap_err();
-        assert_eq!(
-            (refused.field, refused.message.as_str()),
-            ("plugin", NOT_READY)
-        );
-    }
+    scheduler.check_create(&space, &file).unwrap();
+    scheduler.check_place(&space, &file).unwrap();
     // One found in a repository.
     scheduler.set_panels(
         &space,
@@ -632,12 +615,10 @@ fn a_page_type_is_not_ready() {
         0,
     );
     let status = scheduler.statuses(&space, Millis(0)).remove(0);
-    assert_eq!(status.state, PanelState::Failed);
-    assert_eq!(status.problem.unwrap().message, NOT_READY);
-    assert!(status.trust.is_none() && status.run.is_none());
+    assert_eq!(status.state, PanelState::Untrusted);
     let effects = scheduler.drain_effects();
     let runs = effects
         .iter()
         .any(|effect| matches!(effect, SchedulerEffect::Run(_)));
-    assert!(!runs, "nothing runs");
+    assert!(!runs, "nothing runs before it is approved");
 }

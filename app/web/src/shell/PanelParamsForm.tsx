@@ -4,7 +4,8 @@ import type { HostId } from '../model/ids';
 import type { ParamListing, PanelTypeListing, ScalarValue, SettingsListing } from '../model/panels';
 import { EVENTS_REFERENCE, builtInParamText } from '../model/builtInPanels';
 import { defaultEventChoices, eventTopics } from '../model/eventTopics';
-import { neededParams, otherParams, parseField, sameScalar } from '../model/pluginPicker';
+import { PAGE_LINE } from '../model/approval';
+import { drawsOwnPage, neededParams, otherParams, parseField, sameScalar } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { EventTopicsField } from './EventTopicsField';
 
@@ -417,6 +418,7 @@ export function PanelParamsForm({
   return (
     <div ref={root} className="panel-params" data-panel-params={type.reference}>
       <h3>{type.title}</h3>
+      {drawsOwnPage(type) && <p className="panel-params-hint">{PAGE_LINE}</p>}
       {unavailable !== null && (
         <p className="panel-params-error" role="alert">
           This panel type is no longer available: {unavailable}

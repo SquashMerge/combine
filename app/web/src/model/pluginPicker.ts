@@ -47,6 +47,11 @@ export function pickerGroups(listing: SpacePlugins): PickerGroup[] {
   return groups;
 }
 
+/** Whether a panel of this type is drawn by a page of its plugin, which adding the panel approves too. */
+export function drawsOwnPage({ produces }: PanelTypeListing): boolean {
+  return produces === 'combine/page@1';
+}
+
 /** The plugin's type `reference`, when a panel of it can be made as the host lists it now. */
 export function typeToPlace(listing: SpacePlugins | null, reference: string): PanelTypeListing | null {
   if (listing === null || listing.settings.state === 'loading') return null;

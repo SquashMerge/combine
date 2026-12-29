@@ -11,7 +11,7 @@ import {
 } from '../model/webPanel';
 import type { PageTile, WebPages } from '../panels/webPages';
 import { ConfirmDialog } from './ConfirmDialog';
-import { InsteadOfPage, PluginApproval, PluginName, PluginPageAside, type PluginPageActions } from './PluginPage';
+import { InsteadOfPage, PluginApproval, PluginName, PluginPageAside, PluginPageRun, type PluginPageActions } from './PluginPage';
 import { shownError } from '../panels/dataPanelView';
 import './webPage.css';
 
@@ -404,6 +404,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
         <div className="web-row" role="status"><span>The page&apos;s files can&apos;t be used, so it stays as it was: {info.problem}</span></div>
       )}
       {here && plugin !== undefined && view.phase.type === 'loaded' && <PluginPageAside summary={summary} host={host} unsettled={view.unsettled} />}
+      {here && plugin !== undefined && view.phase.type === 'loaded' && host.connected && <PluginPageRun summary={summary} actions={plugin} />}
       {here && <PageLink pages={pages} page={ref} link={view.link} openUrlPort={openUrlPort} />}
       {here && face.type !== 'card' && view.problem !== null && (
         <div className="web-row" role="alert"><span>{view.problem}</span></div>

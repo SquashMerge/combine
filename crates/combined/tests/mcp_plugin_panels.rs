@@ -1606,6 +1606,10 @@ fn each_state_reaches_both_tools(era: Era) {
     assert_eq!(body["problem"]["param"], "limit");
     world.write(SETTINGS, &settings_text(json!({"jira.project": "bad one"})));
     world.panel("setting-level", &panel_json("jira@1/proj"));
+    // Until the settings are read the parameter is missing, which has the same code.
+    world.wait_status("setting-level", |body| {
+        body["problem"]["level"] == "setting"
+    });
     let body = check(
         &mut world,
         "setting-level",
@@ -2838,7 +2842,6 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
 }
 
 fn a_page_can_be_run_and_read_with_nothing_selected(era: Era) {
-    combined::core::allow_page_types();
     let mut world = World::start(era);
     world.trust.install(
         Scope::Host,

@@ -22,7 +22,7 @@ use crate::hosts::session::LayoutSink;
 use crate::hosts::terminal_actions::TerminalActionReply;
 use crate::hosts::web_pages::PageTraffic;
 use crate::pages::drive::PageHosts;
-use crate::pages::service::FromHost;
+use crate::pages::service::{FromHost, PagesService};
 
 /// The event the webview listens on for every layout reply, push, error and disconnect.
 pub const LAYOUT_EVENT: &str = "layout-changed";
@@ -461,8 +461,17 @@ pub fn watch_layout(
 
 /// Stops the host's layout watch.
 #[tauri::command]
-pub fn unwatch_layout(service: State<'_, HostsService>, host_id: String) -> Result<(), String> {
-    unwatch(&service.outbound(), host_id)
+pub fn unwatch_layout(
+    service: State<'_, HostsService>,
+    pages: State<'_, PagesService>,
+    host_id: String,
+) -> Result<(), String> {
+    let outbound = service.outbound();
+    let sent = unwatch(&outbound, host_id.clone());
+    let host = HostId(host_id);
+    let next = outbound.next_request(&host);
+    pages.unwatched(host, next);
+    sent
 }
 
 /// Sends a batch of ops made against `base_layout_revision`; the result is the request ID of

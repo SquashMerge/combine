@@ -1171,7 +1171,6 @@ struct PageRig(Rig);
 
 impl PageRig {
     fn new() -> PageRig {
-        combined::core::allow_page_types();
         let mut rig = Rig::new(&base_list());
         rig.trust.install(
             Scope::Host,

@@ -66,7 +66,6 @@ impl PluginRig {
         page_data: Option<Arc<dyn PageDataStore>>,
         page_files: Option<Arc<dyn PageFiles>>,
     ) -> PluginRig {
-        combined::core::allow_page_types();
         let trust = Arc::new(FixedHostTrust::new());
         let server = PanelServer::start(PanelServerConfig {
             served: Some(Arc::new(FsFileStore::new())),

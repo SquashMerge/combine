@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use combine_protocol::{
-    AllowPageChanges, AppUsed, ApprovePage, ClientMessage, HostId, LoadPageData, PageDataPart,
-    PageDriven, PagePart, PageVersion, ReadPageFile, RequestId, RevokePage, SavePageData,
+    AllowPageChanges, AppUsed, ApprovePage, ClientMessage, GetPanelResult, HostId, LoadPageData,
+    PageDataPart, PageDriven, PagePart, PageVersion, PanelRefreshProvenance, ReadPageFile,
+    RequestId, RequestPanelRefresh, RevokePage, SavePageData,
 };
 use tauri::{AppHandle, Emitter, Runtime, State};
 
@@ -19,6 +20,7 @@ use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
 use crate::pages::engine::{AppEngine, Go, NoEngine, Place};
 use crate::pages::fetch::Ask;
 use crate::pages::needs::PagesHandle;
+use crate::pages::results::{Pull, Refresh};
 use crate::pages::sdk;
 use crate::pages::service::{
     Decision, EngineReports, FromHost, Link, PageEvent, PageSink, PagesDirs, PagesQueue,
@@ -81,6 +83,35 @@ impl Link for HostsLink {
         self.0
             .ask_in(&page.host, session, RequestKind::Page, |request| {
                 data(page, record, ask, request)
+            })
+            .ok()
+    }
+
+    fn result(&self, page: &PageRef, pull: &Pull) -> Option<RequestId> {
+        self.0
+            .ask_in(&page.host, pull.session, RequestKind::Page, |request| {
+                ClientMessage::GetPanelResult(GetPanelResult {
+                    request,
+                    space: page.space.clone(),
+                    panel: page.panel.clone(),
+                    result_id: pull.result,
+                })
+            })
+            .ok()
+    }
+
+    fn refresh(&self, page: &PageRef, refresh: &Refresh) -> Option<RequestId> {
+        self.0
+            .ask_in(&page.host, refresh.session, RequestKind::Page, |request| {
+                ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                    request,
+                    space: page.space.clone(),
+                    panel: page.panel.clone(),
+                    result_id: Some(refresh.result),
+                    revision: None,
+                    target_generation: refresh.target,
+                    provenance: PanelRefreshProvenance::Automatic,
+                })
             })
             .ok()
     }
@@ -230,6 +261,7 @@ pub fn report(pages: &PageHosts, host_id: &HostId, native_session: u64, traffic:
         PageTraffic::Files(files) => FromHost::Files(files),
         PageTraffic::Problem(problem) => FromHost::Problem(problem),
         PageTraffic::Data(data) => FromHost::Data(data),
+        PageTraffic::Result(result) => FromHost::Result(result),
         PageTraffic::Decided(request) => FromHost::Decided(request),
         PageTraffic::Arrived(request) => FromHost::Arrived(request),
         PageTraffic::Error {

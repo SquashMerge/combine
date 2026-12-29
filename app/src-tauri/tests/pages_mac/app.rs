@@ -19,6 +19,7 @@ use combine_app::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, C
 use combine_app::pages::engine::Place;
 use combine_app::pages::fetch::Ask;
 use combine_app::pages::mac::{MacEngine, Needs};
+use combine_app::pages::results::{Pull, Refresh};
 use combine_app::pages::sdk;
 use combine_app::pages::service::{
     Decision, FromHost, Link, PageEvent, PageSink, PageState, PagesDirs, PagesQueue, PagesService,
@@ -26,7 +27,7 @@ use combine_app::pages::service::{
 use combine_protocol::{
     HostId, PageChanged, PageDriven, PageHosts as Sites, PageOutcome, PagePart, PagePlugin,
     PageReport, PageSummary, PanelLifetime, PanelState, PanelSummary, Panels, PluginPanel,
-    Renderer, RequestId,
+    Renderer, RequestId, ResultAnnouncement, ResultMark,
 };
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
@@ -439,6 +440,12 @@ impl Link for NoHost {
     fn data(&self, _: &PageRef, _: u64, _: &Record, _: &sdk::Ask) -> Option<RequestId> {
         None
     }
+    fn result(&self, _: &PageRef, _: &Pull) -> Option<RequestId> {
+        None
+    }
+    fn refresh(&self, _: &PageRef, _: &Refresh) -> Option<RequestId> {
+        None
+    }
     fn part(&self, _: &HostId, _: u64, _: RequestId, _: Vec<u8>) -> bool {
         false
     }
@@ -658,8 +665,17 @@ impl<'a> Rig<'a> {
                 .iter()
                 .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
                 .collect(),
+            value: None,
         };
         self.pages.lock().unwrap().insert(panel.to_owned(), page);
+        self.list();
+    }
+
+    /// Gives a plugin's page the result `number` of its loader, with this value.
+    pub fn give(&self, panel: &str, number: u64, value: &str) {
+        let mut pages = self.pages.lock().unwrap();
+        pages.get_mut(panel).expect("a page").value = Some((number, value.to_owned()));
+        drop(pages);
         self.list();
     }
 
@@ -702,7 +718,7 @@ impl<'a> Rig<'a> {
                 kind: None,
                 refresh: None,
                 manifest_hash: None,
-                announcement: None,
+                announcement: page.value.as_ref().map(|(number, _)| offer(*number)),
                 selection_empty: false,
                 failed_generation: None,
                 source_approval: None,
@@ -832,4 +848,25 @@ impl<'a> Rig<'a> {
 
 pub fn rules_dir(dir: &Path) -> PathBuf {
     dir.join("rules")
+}
+
+fn offer(number: u64) -> ResultAnnouncement {
+    ResultAnnouncement {
+        result_id: number,
+        generation: number,
+        target_generation: None,
+        descriptor_hash: String::new(),
+        record_type: "combine/page@1".to_owned(),
+        bytes: 1,
+        records: 1,
+        errors: 0,
+        records_capped: false,
+        as_of_ms: number,
+        finished_ms: number,
+        mark: ResultMark::Current,
+        fresh_publication: true,
+        later_pages: Vec::new(),
+        subject: None,
+        changes: None,
+    }
 }

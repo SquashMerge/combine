@@ -32,6 +32,7 @@ impl AppEngine for MacEngine {
                 place,
                 visible,
                 native: None,
+                news: None,
             };
             let state = shared.state.get(mtm);
             state.views.borrow_mut().insert(view, entry);
