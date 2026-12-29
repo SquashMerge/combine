@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::kinds::{find_kind, Kind, KindIndex};
 use super::plugins::{chosen_install, usable_install, Availability, LockInput};
+use super::records::RecordType;
 use crate::model::{KindRef, ParamSchema, Release, Scope};
 use crate::ports::LoadedPlugin;
 
@@ -88,6 +89,7 @@ fn types_of(
             panel_type: panel_type.clone(),
             title: panel.title.clone(),
             produces: match (&panel.produces, &panel.kind) {
+                _ if panel.page.is_some() => RecordType::Page.name().to_owned(),
                 (Some(produces), _) => produces.clone(),
                 (None, Some(reference)) => find_kind(
                     reference,

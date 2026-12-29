@@ -69,17 +69,18 @@ pub use panel::{Lifetime, PanelBody, PluginPanelFile, ViewPanelFile};
 pub use panel_links::{PanelLinks, PANEL_LINKS_MAX};
 pub use permalink::Permalink;
 pub use plugin_manifest::{
-    check_loader_files, file_list_text, param_string_len, parse_plugin_manifest,
-    parse_plugin_manifest_with_events, plugin_hash, settings_key_reserved, settings_key_shape,
-    valid_cli_label, valid_panel_type, valid_param_name, valid_plugin_name, valid_plugin_path,
-    valid_plugin_segment, valid_settings_key, ApprovedPlugin, EventEmitter, ManifestError,
-    ManifestErrorKind, PanelType, ParamFormat, ParamKind, ParamPattern, ParamProperty, ParamSchema,
-    PluginEvent, PluginManifest, PluginRef, RefreshPolicy, Release, APP_URL_KEY, CAPABILITIES_MAX,
-    DESCRIPTION_MAX_BYTES, ENUM_MAX, INTERVAL_MAX_SECS, INTERVAL_MIN_SECS, KINDS_MAX,
+    check_file_budgets, check_loader_files, file_list_text, param_string_len,
+    parse_plugin_manifest, parse_plugin_manifest_with_events, plugin_hash, settings_key_reserved,
+    settings_key_shape, valid_cli_label, valid_panel_type, valid_param_name, valid_plugin_name,
+    valid_plugin_path, valid_plugin_segment, valid_settings_key, ApprovedPlugin, EventEmitter,
+    ManifestError, ManifestErrorKind, PageFileInfo, PageType, PanelType, ParamFormat, ParamKind,
+    ParamPattern, ParamProperty, ParamSchema, PluginEvent, PluginManifest, PluginRef,
+    RefreshPolicy, Release, APP_URL_KEY, CAPABILITIES_MAX, DESCRIPTION_MAX_BYTES, ENUM_MAX,
+    INTERVAL_MAX_SECS, INTERVAL_MIN_SECS, KINDS_MAX, PAGE_BYTES_MAX, PAGE_FILE_MAX_BYTES,
     PANEL_TYPES_MAX, PARAMS_MAX, PARAM_PATTERN_MAX_BYTES, PARAM_STRING_MAX_BYTES, PLUGIN_BYTES_MAX,
     PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_MANIFEST_MAX_BYTES,
-    PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, TIME_LIMIT_DEFAULT_SECS, TIME_LIMIT_MAX_SECS,
-    TITLE_MAX_BYTES,
+    PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, PLUGIN_READ_MAX_BYTES, TIME_LIMIT_DEFAULT_SECS,
+    TIME_LIMIT_MAX_SECS, TITLE_MAX_BYTES,
 };
 pub use selection::SelectionContext;
 pub use space::{RootKind, Space, SpaceId};

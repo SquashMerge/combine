@@ -5,6 +5,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type {
   InstalledPlugin, PluginOutcome, PluginReview, PluginTarget, SourceReview, UpdatedPanels,
 } from '../../src/model/pluginManagement';
+import { PAGE_LINE } from '../../src/model/approval';
 import { ManagementFailure } from '../../src/model/spaceManagement';
 import { LATE_CLICK_MS, Plugins, type PluginsOpening } from '../../src/shell/Plugins';
 import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
@@ -416,6 +417,16 @@ describe('the install review', () => {
     click('Show files (1)');
     expect(dialogText()).toContain('Changed kinds: github/pr');
     expect(button('Update and approve 1 source')).toBeTruthy();
+  });
+
+  it('says first that a plugin draws panels with its own code', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), action: { type: 'update', from: '2.2.1' },
+      notes: [{ type: 'draws_panels' }, { type: 'pins_may_break', from: '2.2.1' }],
+    }));
+    const line = screen.getByText(PAGE_LINE);
+    expect(line.compareDocumentPosition(screen.getByText(/^Projects that pin/)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('marks what an update newly uses and says what it stops using', async () => {
@@ -1307,7 +1318,7 @@ describe('the panels an update makes ask again', () => {
       { space: '/work/site', panel: 'prs', title: 'Pull requests', manifest_hash: hash('a'), approved_hash: hash('e') },
       { space: '/work/api', panel: 'runs', title: 'Runs', manifest_hash: hash('b'), approved_hash: hash('e') },
     ],
-    more: 0, commands: [], tools: [], kinds: [], ...change,
+    more: 0, commands: [], tools: [], kinds: [], pages: false, ...change,
   });
   const approve = {
     type: 'approve_panels',
@@ -1387,6 +1398,19 @@ describe('the panels an update makes ask again', () => {
     // Beside the choice, not below a long list.
     const more = screen.getByText("3 more aren't included and still ask for your approval.");
     expect(more.previousElementSibling).toBe(choice().closest('label'));
+  });
+
+  it.each<[string, Partial<UpdatedPanels>]>([
+    ['nothing else is new', {}], ['more is new', { commands: ['gh-save'] }],
+  ])('says above the choice that a page runs code, when %s', async (_name, change) => {
+    const screenUnder = mount();
+    await openUpdate(screenUnder, updated({ pages: true, ...change }));
+    const line = screen.getByText(PAGE_LINE);
+    expect(line.compareDocumentPosition(choice()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    cleanup();
+    const other = mount();
+    await openUpdate(other, updated(change));
+    expect(screen.queryByText(PAGE_LINE)).toBeNull();
   });
 
   it('a new review starts without the choice, and one that names no panel has none', async () => {

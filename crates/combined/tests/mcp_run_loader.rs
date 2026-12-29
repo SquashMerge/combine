@@ -554,6 +554,38 @@ fn run_loader_checks_objects(era: Era) {
 
 both_eras!(run_loader_checks_objects);
 
+fn run_loader_wraps_a_pages_value(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let mut run = |body: &str| {
+        let source = format!(
+            r#"import {{ ok }} from "@combine/loader";
+               export default (ctx) => {{ {body} }};"#
+        );
+        wire.tool(
+            "run_loader",
+            json!({"source": source, "type": "combine/page@1"}),
+        )
+    };
+    for value in ["[1, 2]", "[]", "null", r#"{ days: ["mon"] }"#] {
+        let result = format!(r#"ok("combine/page@1", {value})"#);
+        let fine = run(&format!("return {result};"));
+        assert_eq!(fine.body["outcome"], "ok", "{fine:?}");
+        assert_eq!(fine.body["counts"]["records"], 1);
+        let asked = run(&format!(
+            r#"return ok("combine/page@1", ctx.check({result}));"#
+        ));
+        assert_eq!(asked.body["records"], json!([null]), "{asked:?}");
+    }
+    let list = run(r#"return ok("combine/page@1", [1, 2]);"#);
+    assert_eq!(list.body["records"], json!([[1, 2]]));
+
+    let bare = run("return [1, 2];");
+    assert_eq!(bare.body["outcome"], "failed", "{bare:?}");
+    assert_eq!(bare.body["error"]["code"], "invalid_output");
+}
+
+both_eras!(run_loader_wraps_a_pages_value);
+
 fn lines_arguments(source: &str, lines: Value) -> Value {
     json!({"source": source, "type": "combine/log@1", "params": {"prefix": "> "}, "lines": lines})
 }

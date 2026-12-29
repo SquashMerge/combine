@@ -25,10 +25,16 @@ use super::strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPT
 pub const PLUGIN_MANIFEST_MAX_BYTES: usize = 65_536;
 /// The most files a plugin holds.
 pub const PLUGIN_FILES_MAX: usize = 64;
-/// The most bytes of one plugin file.
+/// The most bytes of one plugin file outside the page folders.
 pub const PLUGIN_FILE_MAX_BYTES: usize = 204_800;
-/// The most bytes of all a plugin's files.
+/// The most bytes of all a plugin's files outside the page folders.
 pub const PLUGIN_BYTES_MAX: usize = 1_048_576;
+/// The most bytes of one file in a page folder, and so of any file read before plugin.json is.
+pub const PAGE_FILE_MAX_BYTES: usize = 1_048_576;
+/// The most bytes of all the files in a plugin's page folders.
+pub const PAGE_BYTES_MAX: usize = 3_145_728;
+/// The most bytes read before plugin.json says which files are a page's.
+pub const PLUGIN_READ_MAX_BYTES: usize = PLUGIN_BYTES_MAX + PAGE_BYTES_MAX;
 /// The most bytes of a plugin path.
 pub const PLUGIN_PATH_MAX_BYTES: usize = 512;
 /// The most segments of a plugin path.
@@ -43,6 +49,8 @@ const EVENT_NAME_MAX_BYTES: usize = 64;
 const EVENT_TOPIC_MAX_BYTES: usize = 128;
 /// The most kinds a panel type follows with `reads`.
 const READS_MAX: usize = 4;
+/// The most keys a page type selects, and the most it follows.
+const PAGE_KEYS_MAX: usize = 4;
 /// The most parameters a panel type declares.
 pub const PARAMS_MAX: usize = 32;
 /// The most values an `enum` lists.
@@ -296,7 +304,7 @@ pub struct ParamSchema {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelType {
     pub title: String,
-    /// `None` exactly when the panel type fills a kind.
+    /// `None` when the panel type fills a kind or draws its own page.
     pub produces: Option<String>,
     pub min_minor: u32,
     pub loader: String,
@@ -311,6 +319,31 @@ pub struct PanelType {
     pub kind: Option<KindRef>,
     /// The kinds whose selection keys this panel type follows; `None` when it declares none.
     pub reads: Option<Vec<KindRef>>,
+    /// The page of the plugin's own that draws this panel type.
+    pub page: Option<PageType>,
+}
+
+/// How a panel type draws itself: with a folder of the plugin that is a web page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageType {
+    /// The folder, which has an `index.html`.
+    pub folder: String,
+    /// The selection keys the page may set.
+    pub selects: Vec<String>,
+    /// The selection keys the page is told of.
+    pub follows: Vec<String>,
+    /// Those of `follows` for which the loader runs again.
+    pub loads_for: Vec<String>,
+    /// The panel type offered where pages can't be shown.
+    pub without_pages: Option<String>,
+}
+
+impl PageType {
+    /// Whether the plugin file `path` is in the page's folder.
+    pub fn holds(&self, path: &str) -> bool {
+        path.strip_prefix(self.folder.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 /// Who the plugin permits to emit a declared event, in catalogue order.
@@ -366,8 +399,17 @@ pub struct PluginManifest {
     pub events: BTreeMap<String, PluginEvent>,
 }
 
+impl PluginManifest {
+    /// Whether the plugin file `path` is in the folder of one of the plugin's pages.
+    pub fn is_page_file(&self, path: &str) -> bool {
+        let mut pages = self.panels.values().filter_map(|panel| panel.page.as_ref());
+        pages.any(|page| page.holds(path))
+    }
+}
+
 /// An installed plugin the daemon verified against its plugin hash, and what it keeps in memory:
-/// the manifest, the loader sources and the kind files, built from the bytes it hashed.
+/// the manifest, the loader sources and the kind files, built from the bytes it hashed. Of a page's
+/// files it keeps the size and hash alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovedPlugin {
     pub manifest: PluginManifest,
@@ -376,6 +418,35 @@ pub struct ApprovedPlugin {
     pub loaders: BTreeMap<String, Arc<str>>,
     /// The raw bytes of each `kinds/<name>.json`, by kind name. Core parses them.
     pub kinds: BTreeMap<String, Arc<[u8]>>,
+    /// The files in the page folders, by path.
+    pub page_files: BTreeMap<String, PageFileInfo>,
+}
+
+/// What the daemon keeps of a file of a page: enough to check the bytes when they are read again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageFileInfo {
+    pub size: u32,
+    pub hash: ContentHash,
+}
+
+impl PageFileInfo {
+    /// The files of `manifest`'s pages among `files`.
+    pub fn of(
+        manifest: &PluginManifest,
+        files: &[(&str, &[u8])],
+    ) -> BTreeMap<String, PageFileInfo> {
+        files
+            .iter()
+            .filter(|(path, _)| manifest.is_page_file(path))
+            .map(|(path, bytes)| {
+                let info = PageFileInfo {
+                    size: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+                    hash: ContentHash(Sha256::digest(bytes).into()),
+                };
+                ((*path).to_owned(), info)
+            })
+            .collect()
+    }
 }
 
 /// `[a-z][a-z0-9-]{0,31}`.
@@ -670,6 +741,7 @@ pub fn parse_plugin_manifest_with_events(
             parse_panel_type(t, name, release.major, &kinds, value)?,
         );
     }
+    check_pages(&parsed, &kinds)?;
     let detail_panels = parse_detail_panels(field(top, "detail_panels"), &parsed)?;
     let events = match field(top, "events") {
         Some(value) => parse_events(name, value, check_event_schema)?,
@@ -686,6 +758,40 @@ pub fn parse_plugin_manifest_with_events(
         detail_panels,
         events,
     })
+}
+
+/// What a page type says about the plugin's other panel types and files.
+fn check_pages(
+    panels: &BTreeMap<String, PanelType>,
+    kinds: &[String],
+) -> Result<(), ManifestError> {
+    let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
+    for (t, page) in panels
+        .iter()
+        .filter_map(|(t, panel)| Some((t, panel.page.as_ref()?)))
+    {
+        if let Some((other, _)) = panels.iter().find(|(_, other)| page.holds(&other.loader)) {
+            return Err(panel(format!(
+                "panels.{t}.page holds the loader of panels.{other}; a page's folder has only the page's files"
+            )));
+        }
+        if let Some(kind) = kinds
+            .iter()
+            .find(|kind| page.holds(&format!("kinds/{kind}.json")))
+        {
+            return Err(panel(format!(
+                "panels.{t}.page holds kinds/{kind}.json; a page's folder has only the page's files"
+            )));
+        }
+        if let Some(name) = &page.without_pages {
+            if !panels.get(name).is_some_and(|other| other.page.is_none()) {
+                return Err(panel(format!(
+                    "panels.{t}.without_pages must name another panel type of this plugin that has no page"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_detail_panels(
@@ -943,7 +1049,7 @@ fn parse_mcp_capabilities(
     Ok(names)
 }
 
-const PANEL_FIELDS: [&str; 12] = [
+const PANEL_FIELDS: [&str; 17] = [
     "title",
     "produces",
     "min_minor",
@@ -956,10 +1062,29 @@ const PANEL_FIELDS: [&str; 12] = [
     "params",
     "kind",
     "reads",
+    "page",
+    "selects",
+    "follows",
+    "loads_for",
+    "without_pages",
 ];
 
 /// The fields a panel type that fills a kind can't have: it takes them from the kind.
 const KIND_EXCLUDED: [&str; 5] = ["produces", "min_minor", "paging", "columns", "x_axis"];
+
+/// The fields a panel type that draws its own page can't have.
+const PAGE_EXCLUDED: [&str; 7] = [
+    "kind",
+    "produces",
+    "min_minor",
+    "paging",
+    "columns",
+    "x_axis",
+    "reads",
+];
+
+/// The fields only a panel type that draws its own page has.
+const PAGE_ONLY: [&str; 4] = ["selects", "follows", "loads_for", "without_pages"];
 
 fn check_panel_fields(t: &str, value: &StrictValue) -> Result<(), ManifestError> {
     let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
@@ -974,13 +1099,29 @@ fn check_panel_fields(t: &str, value: &StrictValue) -> Result<(), ManifestError>
             "panels.{t} has a field that isn't part of a panel type"
         )));
     }
+    let draws_page = field(entries, "page").is_some();
     let fills_kind = field(entries, "kind").is_some();
     for name in ["title", "produces", "loader"] {
-        if name == "produces" && fills_kind {
+        if name == "produces" && (fills_kind || draws_page) {
             continue;
         }
         if field(entries, name).is_none() {
             return Err(panel(format!("panels.{t}.{name} is missing")));
+        }
+    }
+    if draws_page {
+        for name in PAGE_EXCLUDED {
+            if field(entries, name).is_some() {
+                return Err(panel(format!(
+                    "panels.{t}.{name} can't go with page: a panel type that draws its own page has no records"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    for name in PAGE_ONLY {
+        if field(entries, name).is_some() {
+            return Err(panel(format!("panels.{t}.{name} goes only with page")));
         }
     }
     if fills_kind {
@@ -1119,6 +1260,16 @@ fn parse_panel_type(
             "panels.{t}: a panel type can't both follow selection keys and refresh on events in M4"
         )));
     }
+    let page = match field(entries, "page") {
+        None => None,
+        Some(value) => Some(parse_page(t, value, entries)?),
+    };
+    let loads = page.as_ref().is_some_and(|page| !page.loads_for.is_empty());
+    if loads && matches!(refresh, RefreshPolicy::OnEvent { .. }) {
+        return Err(panel(format!(
+            "panels.{t}: a panel type can't both load for selection keys and refresh on events"
+        )));
+    }
     let plain = |name: &str| field(entries, name).map(StrictValue::to_value);
     Ok(PanelType {
         title: title.to_owned(),
@@ -1133,7 +1284,74 @@ fn parse_panel_type(
         params,
         kind,
         reads,
+        page,
     })
+}
+
+fn parse_page(
+    t: &str,
+    folder: &StrictValue,
+    entries: &[(String, StrictValue)],
+) -> Result<PageType, ManifestError> {
+    let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
+    let folder = folder
+        .as_str()
+        .filter(|text| valid_plugin_path(text))
+        .ok_or_else(|| {
+            panel(format!(
+                "panels.{t}.page must be the relative path of a folder, by the rules for a loader's path"
+            ))
+        })?;
+    let keys = |name: &str| match field(entries, name) {
+        None => Ok(Vec::new()),
+        Some(value) => parse_page_keys(t, name, value),
+    };
+    let (selects, follows, loads_for) = (keys("selects")?, keys("follows")?, keys("loads_for")?);
+    if let Some(i) = loads_for.iter().position(|key| !follows.contains(key)) {
+        return Err(panel(format!(
+            "panels.{t}.loads_for[{i}] must be one of follows"
+        )));
+    }
+    let without_pages = match field(entries, "without_pages") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| panel(format!("panels.{t}.without_pages must be a string")))?
+                .to_owned(),
+        ),
+    };
+    Ok(PageType {
+        folder: folder.to_owned(),
+        selects,
+        follows,
+        loads_for,
+        without_pages,
+    })
+}
+
+fn parse_page_keys(t: &str, name: &str, value: &StrictValue) -> Result<Vec<String>, ManifestError> {
+    let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
+    let items: Option<Vec<&str>> = value
+        .as_array()
+        .filter(|items| items.len() <= PAGE_KEYS_MAX)
+        .and_then(|items| items.iter().map(StrictValue::as_str).collect());
+    let Some(items) = items else {
+        return Err(panel(format!(
+            "panels.{t}.{name} must be a list of at most {PAGE_KEYS_MAX} selection keys"
+        )));
+    };
+    for (i, key) in items.iter().enumerate() {
+        if !valid_param_name(key) {
+            return Err(panel(format!(
+                "panels.{t}.{name}[{i}] must be 1 to 64 bytes of a-z, 0-9 and _, starting with a letter"
+            )));
+        }
+        if let Some(j) = items[..i].iter().position(|earlier| earlier == key) {
+            return Err(panel(format!("panels.{t}.{name}[{i}] repeats {name}[{j}]")));
+        }
+    }
+    Ok(items.into_iter().map(str::to_owned).collect())
 }
 
 fn parse_reads(
@@ -1495,8 +1713,46 @@ fn parse_property(prefix: &str, value: &StrictValue) -> Result<ParamProperty, Ma
     })
 }
 
-/// Phase 3: each loader names a file of the plugin, and the file is UTF-8 text; then each kind
-/// has its `kinds/<name>.json`.
+/// The size limits, once plugin.json says which files are a page's. `files` are the paths and
+/// sizes, in byte order.
+pub fn check_file_budgets<'a>(
+    manifest: &PluginManifest,
+    files: impl IntoIterator<Item = (&'a str, usize)>,
+) -> Result<(), ManifestError> {
+    let files_error = |detail: String| Err(fail(ManifestErrorKind::Files, detail));
+    let (mut page_total, mut other_total) = (0, 0);
+    for (path, size) in files {
+        if manifest.is_page_file(path) {
+            page_total += size;
+            if size > PAGE_FILE_MAX_BYTES {
+                return files_error(format!(
+                    "{path} is {size} bytes; a page's file is at most {PAGE_FILE_MAX_BYTES}"
+                ));
+            }
+        } else {
+            other_total += size;
+            if size > PLUGIN_FILE_MAX_BYTES {
+                return files_error(format!(
+                    "{path} is {size} bytes; a plugin file is at most {PLUGIN_FILE_MAX_BYTES}"
+                ));
+            }
+        }
+    }
+    if other_total > PLUGIN_BYTES_MAX {
+        return files_error(format!(
+            "the plugin's files are {other_total} bytes; the limit is {PLUGIN_BYTES_MAX}"
+        ));
+    }
+    if page_total > PAGE_BYTES_MAX {
+        return files_error(format!(
+            "the files of the plugin's pages are {page_total} bytes; the limit is {PAGE_BYTES_MAX}"
+        ));
+    }
+    Ok(())
+}
+
+/// Phase 3: each loader names a file of the plugin, and the file is UTF-8 text; each page has its
+/// `index.html`; then each kind has its `kinds/<name>.json`.
 pub fn check_loader_files(
     manifest: &PluginManifest,
     files: &[(&str, &[u8])],
@@ -1513,6 +1769,15 @@ pub fn check_loader_files(
                 ManifestErrorKind::Files,
                 format!("panels.{t}.loader isn't UTF-8 text"),
             ));
+        }
+        if let Some(page) = &panel.page {
+            let index = format!("{}/index.html", page.folder);
+            if !files.iter().any(|(file, _)| *file == index) {
+                return Err(fail(
+                    ManifestErrorKind::Files,
+                    format!("panels.{t}.page has no index.html ({index})"),
+                ));
+            }
         }
     }
     for (i, name) in manifest.kinds.iter().enumerate() {

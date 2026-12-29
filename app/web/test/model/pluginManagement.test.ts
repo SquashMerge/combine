@@ -55,7 +55,7 @@ describe('parsePluginOutcome', () => {
     has('state', ['approved', 'approve', 'approve_changed', 'add_tools', 'add', 'replace', 'missing']);
     has('code', ['changed', 'expired', 'busy', 'too_large', 'unavailable', 'update_combine', 'refused']);
     const notes = all.flatMap((result) => ((result['review'] as Row | undefined)?.['notes'] ?? []) as Row[]);
-    expect(new Set(notes.map((note) => note['type']))).toEqual(new Set(['new_major', 'pins_may_break', 'kinds_changed']));
+    expect(new Set(notes.map((note) => note['type']))).toEqual(new Set(['draws_panels', 'new_major', 'pins_may_break', 'kinds_changed']));
   });
 
   it('refuses a result that does not answer the operation', () => {
@@ -100,6 +100,7 @@ describe('parsePluginOutcome', () => {
     ['an updated panel without its approval', altered('review', (r) => { delete r.updated_panels.panels[0].approved_hash; })],
     ['a repeated updated panel', altered('review', (r) => { r.updated_panels.panels.push(r.updated_panels.panels[0]); })],
     ['updated panels without their count', altered('review', (r) => { delete r.updated_panels.more; })],
+    ['updated panels that say nothing of pages', altered('review', (r) => { delete r.updated_panels.pages; })],
     ['a panel left that was not asked for', altered('panels_approved', (_r, op) => { op.panels.pop(); op.panels.pop(); })],
     ['an unknown reason', altered('panels_approved', (r) => { r.not_approved[0].reason = 'busy'; })],
     ['a panel approval for a confirm', altered('panels_approved', (_r, op) => { op.type = 'confirm'; })],
@@ -125,7 +126,7 @@ describe('parsePluginOutcome', () => {
     ['absent refreshes', altered('review', (r) => { delete r.review.refreshes; }, 'uninstall')],
     ['a refreshing plugin that is no name', altered('review', (r) => { r.review.refreshes = [1]; }, 'uninstall')],
     ['a repeated file', altered('review', (r) => { r.review.files.push(r.review.files[0]); })],
-    ['a note without its version', altered('review', (r) => { delete r.review.notes[0].to; })],
+    ['a note without its version', altered('review', (r) => { delete r.review.notes[1].to; })],
     ['an absent release', altered('done', (r) => { delete r.release; })],
     ['an unknown code', altered('refused', (r) => { r.code = 'nope'; })],
     ['a message with another code', altered('refused', (r) => { r.code = 'busy'; })],

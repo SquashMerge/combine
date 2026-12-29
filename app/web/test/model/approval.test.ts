@@ -97,6 +97,7 @@ describe('parseManifest', () => {
   it.each([
     ['not json', 'nope'],
     ['an unknown field', ok({ extra: 1 })],
+    ['a page that is not true', ok({ page: false })],
     ['version 1', ok({ version: 1 })],
     ['a version 1 selection', ok({ selection: null })],
     ['a kind that is not whole', ok({ kind: { id: 'a/b' } })],

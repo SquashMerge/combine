@@ -16,7 +16,8 @@ use crate::ports::LoadedPlugin;
 /// The kinds the panel type of `resolved` fills and follows, in `space`: the kind it fills first,
 /// then each `reads` entry in order, which must resolve, set a key, and set a key no earlier
 /// entry sets. Without `reads`, the filled kind's own `selection.reads` is the one read, unless
-/// the panel refreshes on events. The error is the `kind_missing` problem to show.
+/// the panel refreshes on events. A page type fills no kind and reads the keys its `loads_for`
+/// names. The error is the `kind_missing` problem to show.
 pub fn resolve_panel_kinds(
     resolved: &Resolved<'_>,
     space: &str,
@@ -82,7 +83,9 @@ impl Resolved<'_> {
     ) -> (Option<Arc<Kind>>, Result<Vec<ManifestRead>, Problem>) {
         let panel = self.panel_type;
         let Some(reference) = &panel.kind else {
-            return (None, Ok(Vec::new()));
+            let loads_for = panel.page.iter().flat_map(|page| page.loads_for.clone());
+            let reads = loads_for.map(|key| ManifestRead::Default { key }).collect();
+            return (None, Ok(reads));
         };
         let kind_of = |reference: &KindRef| {
             find_kind(

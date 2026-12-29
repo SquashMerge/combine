@@ -475,6 +475,8 @@ fn the_cli_record_types_are_the_daemons() {
     let daemon_names: Vec<&str> = daemon::RecordType::ALL
         .iter()
         .map(|record_type| record_type.name())
+        // Only a panel type that draws its own page returns it, and no plugin names it.
+        .filter(|name| *name != "combine/page@1")
         .collect();
     assert_eq!(cli::RECORD_TYPES.to_vec(), daemon_names);
     for name in [

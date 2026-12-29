@@ -411,6 +411,11 @@ fn record_names_a_registry_type_or_is_an_object_rooted_schema() {
         assert_eq!(kind.record_type_name(), name);
         assert!(matches!(kind.record(), KindRecord::Registry(_)));
     }
+    // A page's value isn't a record a View could show.
+    assert_eq!(
+        refusal(&with("record", json!("combine/page@1"))),
+        refusal(&with("record", json!("combine/nope@1")))
+    );
     let own = json!({"type": "object", "properties": {"a": {"type": "string"}}});
     let kind = parse(&with("record", own.clone())).expect("parses");
     assert!(matches!(kind.record(), KindRecord::Own(_)));

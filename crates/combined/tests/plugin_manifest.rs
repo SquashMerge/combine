@@ -2,9 +2,9 @@
 
 use combined::core::check_plugin;
 use combined::model::{
-    check_loader_files, file_list_text, parse_plugin_manifest, parse_strict, plugin_hash,
-    valid_param_name, valid_plugin_path, valid_settings_key, KindRef, ManifestErrorKind, ParamKind,
-    PluginRef, RefreshPolicy, Release, StrictJsonError,
+    check_file_budgets, check_loader_files, file_list_text, parse_plugin_manifest, parse_strict,
+    plugin_hash, valid_param_name, valid_plugin_path, valid_settings_key, KindRef,
+    ManifestErrorKind, ParamKind, PluginRef, RefreshPolicy, Release, StrictJsonError,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -805,4 +805,119 @@ fn a_kinds_file_is_checked_in_the_third_phase() {
 fn a_panel_type_that_fills_a_kind_skips_the_produces_checks() {
     let manifest = parse(&kinds_plugin()).unwrap();
     assert_eq!(check_plugin(&manifest), Ok(()));
+}
+
+/// A plugin with the panel type `board`, which draws the page in `pages/board`, and `list`.
+fn page_plugin(edit: impl FnOnce(&mut Value)) -> Value {
+    let mut value = json!({
+        "version": 1, "name": "acme", "release": "1.0.0",
+        "panels": {
+            "board": {
+                "title": "Board", "page": "pages/board", "loader": "l.js",
+                "refresh": { "interval_secs": 60 },
+                "selects": ["day"], "follows": ["selected_issue", "selected_pr"],
+                "loads_for": ["selected_pr"], "without_pages": "list" },
+            "list": { "title": "List", "produces": "combine/log@1", "loader": "l.js" } }
+    });
+    edit(&mut value);
+    value
+}
+
+#[test]
+fn a_panel_type_draws_its_own_page() {
+    let manifest = parse(&page_plugin(|_| {})).unwrap();
+    let board = &manifest.panels["board"];
+    assert!(board.produces.is_none() && board.kind.is_none() && board.reads.is_none());
+    let page = board.page.as_ref().unwrap();
+    assert_eq!(page.folder, "pages/board");
+    assert_eq!(page.selects, ["day"]);
+    assert_eq!(page.follows, ["selected_issue", "selected_pr"]);
+    assert_eq!(page.loads_for, ["selected_pr"]);
+    assert_eq!(page.without_pages.as_deref(), Some("list"));
+    assert!(manifest.panels["list"].page.is_none());
+    assert_eq!(check_plugin(&manifest), Ok(()));
+
+    for (path, held) in [
+        ("pages/board/index.html", true),
+        ("pages/board/js/app.js", true),
+        ("pages/board", false),
+        ("pages/boards/index.html", false),
+        ("l.js", false),
+    ] {
+        assert_eq!(manifest.is_page_file(path), held, "{path}");
+    }
+
+    // All but the folder may be left out, and two types may share it.
+    let shared = page_plugin(|v| {
+        v["panels"]["board"] = json!({ "title": "Board", "page": "pages/board", "loader": "l.js" });
+        v["panels"]["other"] = v["panels"]["board"].clone();
+    });
+    let manifest = parse(&shared).unwrap();
+    let page = manifest.panels["other"].page.as_ref().unwrap();
+    assert!(page.selects.is_empty() && page.follows.is_empty() && page.loads_for.is_empty());
+}
+
+#[test]
+fn a_page_needs_its_index_html() {
+    let manifest = parse(&page_plugin(|_| {})).unwrap();
+    let files = |page: &'static str| -> Vec<(&'static str, &'static [u8])> {
+        vec![("l.js", &b"export default 1;"[..]), (page, &[0xff][..])]
+    };
+    assert_eq!(
+        check_loader_files(&manifest, &files("pages/board/index.html")),
+        Ok(())
+    );
+    let refused = check_loader_files(&manifest, &files("pages/board/board.html")).unwrap_err();
+    assert_eq!(refused.kind, ManifestErrorKind::Files);
+    assert_eq!(
+        refused.detail,
+        "panels.board.page has no index.html (pages/board/index.html)"
+    );
+}
+
+#[test]
+fn a_pages_files_have_limits_of_their_own() {
+    let manifest = parse(&page_plugin(|_| {})).unwrap();
+    let check = |files: &[(&str, usize)]| {
+        check_file_budgets(&manifest, files.iter().copied()).map_err(|error| error.detail)
+    };
+    let (page, other) = (1_048_576, 204_800);
+    let full = [
+        ("a.js", other),
+        ("b.js", other),
+        ("c.js", other),
+        ("d.js", other),
+        ("e.js", other),
+        ("f.js", 24_576),
+        ("pages/board/1.png", page),
+        ("pages/board/2.png", page),
+        ("pages/board/3.png", page),
+    ];
+    assert_eq!(check(&full), Ok(()));
+    for (path, size, refusal) in [
+        (
+            "pages/board/4.png",
+            1,
+            "the files of the plugin's pages are 3145729 bytes; the limit is 3145728",
+        ),
+        (
+            "g.js",
+            1,
+            "the plugin's files are 1048577 bytes; the limit is 1048576",
+        ),
+        (
+            "g.js",
+            other + 1,
+            "g.js is 204801 bytes; a plugin file is at most 204800",
+        ),
+        (
+            "pages/board/4.png",
+            page + 1,
+            "pages/board/4.png is 1048577 bytes; a page's file is at most 1048576",
+        ),
+    ] {
+        let mut files = full.to_vec();
+        files.push((path, size));
+        assert_eq!(check(&files), Err(refusal.to_owned()));
+    }
 }

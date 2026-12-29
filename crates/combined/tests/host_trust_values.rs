@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, fs};
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::{
-    parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, PopupApproval, Release,
-    Scope, TrustFile, ValueApproval, TRUST_MAX_BYTES,
+    parse_trust_file, plugin_hash, ContentHash, ManifestApproval, Origin, PluginInstall,
+    PopupApproval, Release, Scope, TrustFile, ValueApproval, TRUST_MAX_BYTES,
 };
 use combined::ports::{
     HostTrust, NoHostTrust, TrustState, TrustWriteError, ViewCheck, ViewCheckError, ViewDiagnostic,
@@ -19,6 +19,7 @@ use combined::ports::{
 use combined::testing::{FixedHostTrust, ShortTempDir};
 use combined::wiring::loader::build_view_check;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn approval(key: &str, value: serde_json::Value, at_ms: u64) -> ValueApproval {
     ValueApproval {
@@ -297,6 +298,50 @@ fn a_plugin_with_kinds_loads_its_kind_files() {
     let approved = trust.current().plugins[0].approved.clone().unwrap();
     assert_eq!(approved.kinds.keys().collect::<Vec<_>>(), ["list"]);
     assert_eq!(&*approved.kinds["list"], KIND.as_bytes());
+    assert_eq!(approved.loaders.keys().collect::<Vec<_>>(), ["l.js"]);
+}
+
+const PAGE_MANIFEST: &str = r#"{"version":1,"name":"acme","release":"1.0.0","panels":{"board":{"title":"Board","page":"pages/board","loader":"l.js"}}}"#;
+
+fn page_plugin(more: &[(&str, &[u8])]) -> ShortTempDir {
+    let dir = ShortTempDir::new();
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("l.js", LOADER.as_bytes()),
+        ("plugin.json", PAGE_MANIFEST.as_bytes()),
+    ];
+    files.extend(more);
+    let install = store(&dir, &files);
+    write(&dir, &TrustFile::empty().with_install(install).unwrap());
+    dir
+}
+
+#[test]
+fn a_plugin_with_a_page_keeps_the_size_and_hash_of_the_pages_files() {
+    let large = vec![0xff; 1_048_576];
+    let dir = page_plugin(&[
+        ("pages/board/index.html", b"<p>board</p>"),
+        ("pages/board/img/map.png", &large),
+        // Beside the folder, not in it.
+        ("pages/board.txt", b"x"),
+    ]);
+    let trust = open(dir.path());
+    let approved = trust.current().plugins[0].approved.clone().unwrap();
+    let kept: Vec<(&str, u32)> = approved
+        .page_files
+        .iter()
+        .map(|(path, info)| (path.as_str(), info.size))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("pages/board/img/map.png", 1_048_576),
+            ("pages/board/index.html", 12)
+        ]
+    );
+    assert_eq!(
+        approved.page_files["pages/board/img/map.png"].hash,
+        ContentHash(Sha256::digest(&large).into())
+    );
     assert_eq!(approved.loaders.keys().collect::<Vec<_>>(), ["l.js"]);
 }
 

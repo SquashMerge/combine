@@ -34,7 +34,7 @@ fn approve_panels() -> String {
 
 /// The panels an update leaves waiting.
 fn updated_panels() -> String {
-    r#"{"panels":[{"space":"/work","panel":"runs","title":"Runs","manifest_hash":"dd","approved_hash":"ee"}],"more":2,"commands":["gh"],"tools":["linear/save_issue"],"kinds":["github/run"]}"#.to_owned()
+    r#"{"panels":[{"space":"/work","panel":"runs","title":"Runs","manifest_hash":"dd","approved_hash":"ee"}],"more":2,"commands":["gh"],"tools":["linear/save_issue"],"kinds":["github/run"],"pages":true}"#.to_owned()
 }
 
 fn not_approved(reason: &str) -> String {
@@ -113,7 +113,7 @@ fn outcomes() -> Vec<String> {
     let mut outcomes = vec![format!(
         r#"{{"type":"listed","installed":[{rows}],"starters":[],"starters_missing":true,"settings_unusable":true}}"#
     )];
-    let notes = r#"[{"type":"new_major","from":1,"to":2},{"type":"pins_may_break","from":"1.0.1"},{"type":"kinds_changed","kinds":["issue"]}]"#;
+    let notes = r#"[{"type":"draws_panels"},{"type":"new_major","from":1,"to":2},{"type":"pins_may_break","from":"1.0.1"},{"type":"kinds_changed","kinds":["issue"]}]"#;
     for action in [
         r#"{"type":"install"}"#,
         r#"{"type":"update","from":"2.2.1"}"#,
@@ -361,6 +361,7 @@ fn malformed_results_are_refused() {
         review_with("1", &sources_review(), "[]"),
         review_with("1", &sources_review(), &updated_panels().replace(r#""more":2,"#, "")),
         review_with("1", &sources_review(), &updated_panels().replace(r#""title":"Runs","#, "")),
+        review_with("1", &sources_review(), &updated_panels().replace(r#","pages":true"#, "")),
         r#"{"type":"panels_approved"}"#.to_owned(),
         not_approved("busy"),
         listed(&row.replace(r#","updated_panels":null"#, "")),

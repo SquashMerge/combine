@@ -16,6 +16,7 @@ use super::{Checked, Installed, Tree};
 use crate::approvals::{
     command_line, detail_lines, mcp_command_line, mcp_detail_lines, quote_word,
 };
+use crate::execution_manifest::PAGE_LINE;
 use crate::host_files;
 use crate::kinds::Kind;
 use crate::plugin_manifest::PluginManifest;
@@ -295,6 +296,15 @@ pub(super) fn install_review(
         compare_sources(&mut sources, &before.manifest, &checked.manifest)
     });
     let mut notes = Vec::new();
+    // First, and in every review of such a plugin: what its pages may do is what is confirmed.
+    if checked
+        .manifest
+        .panels
+        .values()
+        .any(|panel| panel.page.is_some())
+    {
+        notes.push(ReviewNote::DrawsPanels {});
+    }
     if let Some((old, _)) = previous.filter(|_| !same) {
         if old.release.major != record.release.major {
             notes.push(ReviewNote::NewMajor {
@@ -462,6 +472,7 @@ fn source_changes(sources: &[SourceReview], removed: &[RemovedSource]) -> Option
 
 fn note_line(note: &ReviewNote, name: &str) -> String {
     match note {
+        ReviewNote::DrawsPanels {} => PAGE_LINE.to_owned(),
         ReviewNote::NewMajor { from, to } => {
             let age = if to > from { "new" } else { "older" };
             format!(

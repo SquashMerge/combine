@@ -451,6 +451,7 @@ pub fn result_problem(schema: &Schema, record_type: &str, text: &str) -> Option<
     let refused = result_value(text)
         .and_then(|value| {
             validate_records(schema, record_type, &value)?;
+            check_page_value(record_type, &value)?;
             check_objects(record_type, &value)
         })
         .err()?;
@@ -458,6 +459,45 @@ pub fn result_problem(schema: &Schema, record_type: &str, text: &str) -> Option<
         Some(index) => format!("/records/{index}{}: {}", refused.pointer, refused.summary),
         None => refused.summary,
     })
+}
+
+/// That a page's result holds one value, for `ctx.check`: a run finds it after the schema's checks.
+fn check_page_value(record_type: &str, value: &Value) -> Result<(), InvalidOutput> {
+    if record_type != RecordType::Page.name() {
+        return Ok(());
+    }
+    match value {
+        Value::Array(_) => Err(page_array()),
+        Value::Object(envelope) => match envelope.get("records") {
+            Some(Value::Array(records)) => {
+                let errors = envelope.get("errors").and_then(Value::as_array);
+                check_page_count(
+                    records.len(),
+                    errors.is_some_and(|errors| !errors.is_empty()),
+                )
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn page_array() -> InvalidOutput {
+    root(
+        "an array alone isn't a page's result, since it could be the value itself: return ok(\"combine/page@1\", value)"
+            .to_owned(),
+    )
+}
+
+/// A page has one value. None at all is left to `empty_with_errors`, when the loader says why.
+fn check_page_count(count: usize, errors: bool) -> Result<(), InvalidOutput> {
+    if count == 1 || count == 0 && errors {
+        return Ok(());
+    }
+    Err(envelope_violation(at(
+        "/records",
+        &format!("holds {count} records; a page's result holds exactly one, of any JSON"),
+    )))
 }
 
 /// The limits of an object result that its schema can't say, for `ctx.check`: a run finds them
@@ -867,13 +907,19 @@ fn lone_surrogate(text: &str) -> Option<InvalidOutput> {
     })
 }
 
-/// Checks a static result against its declaration and the static error policy.
+/// Checks a static result against its declaration and the static error policy. A page's value is
+/// never static: only the page's own loader gives it.
 pub fn check_result(
     registry: &RecordTypeRegistry,
     descriptor: &Descriptor,
     text: &str,
     finished_ms: u64,
 ) -> Result<ValidResult, InvalidOutput> {
+    if descriptor.record_type == RecordType::Page {
+        return Err(root(
+            "combine/page@1 is only for a plugin panel type that draws its own page".to_owned(),
+        ));
+    }
     let valid = check_result_as_of(
         registry,
         Declaration::Registry(descriptor),
@@ -961,8 +1007,10 @@ fn check_result_as_of<'a>(
         }
     };
 
+    let is_page = registry_descriptor.is_some_and(|d| d.record_type == RecordType::Page);
     let default_as_of = format_rfc3339_ms(default_ms);
     let (shape, records, page, as_of, errors, retry_secs) = match value {
+        Value::Array(_) if is_page => return Err(page_array()),
         Value::Array(records) => {
             if paged {
                 return Err(root(
@@ -1095,10 +1143,13 @@ fn check_result_as_of<'a>(
             )));
         }
         Some(RecordType::Object) => check_object_count(records.len())?,
+        Some(RecordType::Page) => check_page_count(records.len(), !errors.is_empty())?,
         _ => {}
     }
 
     match registry_descriptor {
+        // The value is any JSON, within the result's own limits.
+        Some(_) if is_page => {}
         Some(descriptor) => {
             let mut seen = Seen::default();
             for (index, record) in records.iter().enumerate() {

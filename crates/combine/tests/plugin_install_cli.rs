@@ -1782,3 +1782,72 @@ fn an_update_summary_notes_changed_kind_contracts() {
         "{shown}"
     );
 }
+
+const PAGE_LINE: &str = "This plugin draws panels with its own code. That code sees the data its panels load and what you select under the keys it follows, and can't use the internet.";
+
+fn page_scene(release: &str) -> Scene {
+    let scene = Scene::new();
+    scene.write(
+        "plugin.json",
+        &json!({"version": 1, "name": "jira", "release": release, "panels": {
+            "list": {"title": "List", "produces": "combine/log@1",
+                "loader": "panels/issue-list/loader.js"},
+            "week": {"title": "Week", "page": "pages/week", "without_pages": "list",
+                "loader": "panels/issue-list/loader.js",
+                "selects": ["day"], "follows": ["day", "team"], "loads_for": ["team"]}}})
+        .to_string(),
+    );
+    scene.write("pages/week/index.html", "<p>week</p>");
+    scene
+}
+
+#[test]
+fn a_plugin_with_a_page_says_it_runs_code_first() {
+    let note = format!("  note: {PAGE_LINE}\n");
+    let scene = page_scene("1.0.0");
+    let mut confirm = Scripted::answering(true);
+    assert_eq!(scene.run(None, false, &mut confirm).code, 0);
+    assert!(confirm.shown[0].contains(&note), "{}", confirm.shown[0]);
+
+    // Again at an update, before what else there is to know.
+    let next = fs::read_to_string(scene.plugin().join("plugin.json")).unwrap();
+    scene.write("plugin.json", &next.replace("1.0.0", "2.0.0"));
+    let mut confirm = Scripted::answering(false);
+    scene.run(None, false, &mut confirm);
+    let shown = &confirm.shown[0];
+    let first = shown.lines().find(|line| line.starts_with("  note: "));
+    assert_eq!(first, note.lines().next(), "{shown}");
+
+    let mut confirm = Scripted::answering(false);
+    page_scene("1.0.0").install(None, &mut confirm);
+    let line = "    week: draws its own page from pages/week, selects day, follows day and team, loads for team, list where pages can't be shown, loader panels/issue-list/loader.js, ";
+    assert!(confirm.shown[0].contains(line), "{}", confirm.shown[0]);
+
+    let mut confirm = Scripted::answering(false);
+    Scene::new().run(None, false, &mut confirm);
+    assert!(!confirm.shown[0].contains(PAGE_LINE));
+}
+
+#[test]
+fn a_pages_files_may_be_larger() {
+    let scene = page_scene("1.0.0");
+    let refusal = |scene: &Scene| scene.install(None, &mut Scripted::answering(true));
+    let large = "x".repeat(1_048_576);
+    scene.write("pages/week/map.txt", &large);
+    let outcome = refusal(&scene);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert_eq!(daemon_verdict(&scene), Ok(()));
+
+    scene.write("map.txt", &large);
+    let outcome = refusal(&scene);
+    assert_eq!(outcome.code, 1);
+    let says = "map.txt is 1048576 bytes; a plugin file is at most 204800";
+    assert!(outcome.err.contains(says), "{}", outcome.err);
+    fs::remove_file(scene.plugin().join("map.txt")).unwrap();
+
+    scene.write("pages/week/2.txt", &large);
+    scene.write("pages/week/3.txt", &large);
+    let outcome = refusal(&scene);
+    let says = "the files of the plugin's pages are 3145739 bytes; the limit is 3145728";
+    assert!(outcome.err.contains(says), "{}", outcome.err);
+}

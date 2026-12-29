@@ -792,6 +792,7 @@ fn manifest(settings: &[(&str, Value)]) -> ExecutionManifest {
             .map(|(key, value)| ((*key).to_owned(), value.clone()))
             .collect(),
         kind: None,
+        page: false,
         reads: Vec::new(),
     }
 }
@@ -902,6 +903,7 @@ mod plugin_listing {
                 manifest,
                 hash: hash.to_owned(),
                 loaders: BTreeMap::new(),
+                page_files: BTreeMap::new(),
                 kinds: BTreeMap::new(),
             })),
         }

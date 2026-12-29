@@ -101,6 +101,8 @@ export interface UpdatedPanels {
   commands: string[];
   tools: string[];
   kinds: string[];
+  /** Whether the plugin's own code draws one of `panels`. */
+  pages: boolean;
 }
 
 export interface PanelNotApproved {
@@ -157,6 +159,8 @@ export interface ReviewFile {
 }
 
 export type ReviewNote =
+  /** The plugin has a panel type that its own page draws. */
+  | { type: 'draws_panels' }
   | { type: 'new_major'; from: number; to: number }
   | { type: 'pins_may_break'; from: string }
   | { type: 'kinds_changed'; kinds: string[] };
@@ -334,7 +338,7 @@ function updatedPanels(value: unknown): UpdatedPanels | null {
     more: count(row['more']),
     commands: texts(row['commands']),
     tools: texts(row['tools']),
-    kinds: texts(row['kinds']),
+    kinds: texts(row['kinds']), pages: bool(row['pages']),
   };
 }
 
@@ -385,6 +389,8 @@ function reviewNote(value: unknown): ReviewNote {
     }
     case 'pins_may_break':
       return { type: 'pins_may_break', from: text(row['from']) };
+    case 'draws_panels':
+      return { type: 'draws_panels' };
     case 'kinds_changed':
       return { type: 'kinds_changed', kinds: texts(row['kinds']) };
     default:

@@ -145,6 +145,8 @@ object_record! {
         /// The kinds whose contract isn't the approved one.
         #[serde(deserialize_with = "names::<_, KINDS>")]
         pub kinds: Vec<String>,
+        /// Whether the plugin's own code draws one of `panels`.
+        pub pages: bool,
     }
 }
 
@@ -495,6 +497,8 @@ pub enum FileChange {
 
 tagged_object! {
     pub enum ReviewNote {
+        // The plugin has a panel type that its own web page draws. First in a review's notes.
+        "draws_panels" => DrawsPanels {},
         "new_major" => NewMajor { from: u32, to: u32 },
         "pins_may_break" => PinsMayBreak {
             #[serde(deserialize_with = "text::<_, NAME_BYTES>")]

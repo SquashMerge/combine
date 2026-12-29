@@ -134,7 +134,8 @@ impl ManifestKind {
 /// One selection key a panel reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ManifestRead {
-    /// The filled kind's own default read: `selection.reads` of the kind file.
+    /// A key without a kind's contract: the filled kind's own default read, `selection.reads` of
+    /// the kind file, or a key a page type's `loads_for` names.
     Default { key: String },
     /// A kind the panel type names in `reads`: the key it sets, the pointer of the value it
     /// sets there and that value's schema.
@@ -218,6 +219,9 @@ pub struct ExecutionManifest {
     pub settings: BTreeMap<String, Value>,
     /// The kind the panel type fills, when it fills one.
     pub kind: Option<ManifestKind>,
+    /// Whether the plugin's own page draws the panel. The text says so only when it does, so every
+    /// other panel keeps the text and hash it was approved with.
+    pub page: bool,
     /// The selection keys the panel reads, in order.
     pub reads: Vec<ManifestRead>,
 }
@@ -253,6 +257,7 @@ impl ExecutionManifest {
                 .collect(),
             settings: resolution.settings_read.clone(),
             kind: kinds.filled.as_deref().map(ManifestKind::of),
+            page: resolved.panel_type.page.is_some(),
             reads: kinds.reads.clone(),
         }
     }
@@ -315,10 +320,11 @@ impl ExecutionManifest {
             })
             .collect();
         format!(
-            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[{}]}},\"kind\":{},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
+            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[{}]}},\"kind\":{},{}\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
             labels(&self.capabilities),
             labels(&self.mcp_capabilities),
             kind,
+            if self.page { "\"page\":true," } else { "" },
             paging(&self.paging),
             text(&self.panel_type),
             compact_json(&self.params),

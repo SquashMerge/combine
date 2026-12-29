@@ -36,6 +36,11 @@ fn files(manifest: &[u8], kinds: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)>
             b"export default async () => [];".to_vec(),
         ),
         ("bad.js".to_owned(), vec![0xff, 0xfe]),
+        (
+            "pages/board/index.html".to_owned(),
+            b"<p>board</p>".to_vec(),
+        ),
+        ("pages/bare/app.js".to_owned(), b"1".to_vec()),
     ];
     for (name, bytes) in kinds {
         files.push((format!("kinds/{name}.json"), bytes.clone()));
@@ -373,6 +378,178 @@ fn raw(text: &str) -> Vec<u8> {
 
 fn long(n: usize) -> String {
     "x".repeat(n)
+}
+
+/// The panel type `issue-list` as one that draws a page, changed by `edit`, beside the type `list`.
+fn paged(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    with(|v| {
+        *panel(v) = json!({ "title": "Issues", "page": "pages/board", "loader": "l.js" });
+        v["panels"]["list"] =
+            json!({ "title": "List", "produces": "combine/log@1", "loader": "l.js" });
+        edit(v);
+    })
+}
+
+/// A page type with one field set.
+fn page_with(name: &str, value: Value) -> Vec<u8> {
+    paged(|v| panel(v)[name] = value)
+}
+
+fn page_rows() -> Vec<Row> {
+    let issue = "panels.issue-list";
+    let mut rows = vec![
+        ok("a page", paged(|_| {})),
+        ok(
+            "a page with everything it may have",
+            paged(|v| {
+                let p = panel(v);
+                p["selects"] = json!(["a", "b", "c", "d"]);
+                p["follows"] = json!(["a", "selected_issue"]);
+                p["loads_for"] = json!(["selected_issue"]);
+                p["without_pages"] = json!("list");
+                p["refresh"] = json!({ "interval_secs": 60 });
+                p["time_limit_secs"] = json!(20);
+            }),
+        ),
+        ok(
+            "a page that follows keys and refreshes on events",
+            paged(|v| {
+                let p = panel(v);
+                p["follows"] = json!(["a"]);
+                p["loads_for"] = json!([]);
+                p["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }] });
+            }),
+        ),
+        no(
+            "a page that loads for keys and refreshes on events",
+            paged(|v| {
+                let p = panel(v);
+                p["follows"] = json!(["a"]);
+                p["loads_for"] = json!(["a"]);
+                p["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }] });
+            }),
+            "panel",
+            format!("{issue}: a panel type can't both load for selection keys and refresh on events"),
+        ),
+        no(
+            "a loader in a page's folder",
+            paged(|v| v["panels"]["list"]["loader"] = json!("pages/board/l.js")),
+            "panel",
+            format!("{issue}.page holds the loader of panels.list; a page's folder has only the page's files"),
+        ),
+        no_k(
+            "a kind file in a page's folder",
+            paged(|v| {
+                v["kinds"] = json!(["list"]);
+                panel(v)["page"] = json!("kinds");
+            }),
+            &["list"],
+            "panel",
+            format!("{issue}.page holds kinds/list.json; a page's folder has only the page's files"),
+        ),
+        no(
+            "a page without index.html",
+            page_with("page", json!("pages/bare")),
+            "files",
+            format!("{issue}.page has no index.html (pages/bare/index.html)"),
+        ),
+        no(
+            "a page named as a record type",
+            descriptor("combine/page@1", json!({})),
+            "panel",
+            format!("{issue}.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1"),
+        ),
+        no(
+            "a key loaded for that isn't followed",
+            paged(|v| {
+                panel(v)["follows"] = json!(["a"]);
+                panel(v)["loads_for"] = json!(["a", "b"]);
+            }),
+            "panel",
+            format!("{issue}.loads_for[1] must be one of follows"),
+        ),
+        no(
+            "a panel type without pages that is no string",
+            page_with("without_pages", json!(1)),
+            "panel",
+            format!("{issue}.without_pages must be a string"),
+        ),
+    ];
+    for (what, folder) in [
+        ("a page as a list", json!(["pages/board"])),
+        ("an empty page", json!("")),
+        ("a page above the plugin", json!("../board")),
+        ("a page with a slash at its end", json!("pages/board/")),
+        ("a page in a dot folder", json!(".pages")),
+    ] {
+        rows.push(no(
+            what,
+            page_with("page", folder),
+            "panel",
+            format!("{issue}.page must be the relative path of a folder, by the rules for a loader's path"),
+        ));
+    }
+    for (name, value) in [
+        ("kind", json!("combine@1/issue-list")),
+        ("produces", json!("combine/log@1")),
+        ("min_minor", json!(0)),
+        ("paging", json!({ "mode": "append", "key": "/key" })),
+        ("columns", columns(1)),
+        ("x_axis", json!("time")),
+        ("reads", json!(["combine@1/issue-list"])),
+    ] {
+        rows.push(no(
+            "a field that can't go with page",
+            page_with(name, value),
+            "panel",
+            format!("{issue}.{name} can't go with page: a panel type that draws its own page has no records"),
+        ));
+    }
+    for name in ["selects", "follows", "loads_for", "without_pages"] {
+        rows.push(no(
+            "a page's field without page",
+            with(|v| panel(v)[name] = json!([])),
+            "panel",
+            format!("{issue}.{name} goes only with page"),
+        ));
+    }
+    for name in ["selects", "follows"] {
+        for (what, keys) in [
+            ("keys as a string", json!("a")),
+            ("a key that is no string", json!(["a", 1])),
+            ("five keys", json!(["a", "b", "c", "d", "e"])),
+        ] {
+            rows.push(no(
+                what,
+                page_with(name, keys),
+                "panel",
+                format!("{issue}.{name} must be a list of at most 4 selection keys"),
+            ));
+        }
+        rows.push(no(
+            "a key of the wrong form",
+            page_with(name, json!(["a", "B-c"])),
+            "panel",
+            format!(
+                "{issue}.{name}[1] must be 1 to 64 bytes of a-z, 0-9 and _, starting with a letter"
+            ),
+        ));
+        rows.push(no(
+            "a repeated key",
+            page_with(name, json!(["a", "b", "a"])),
+            "panel",
+            format!("{issue}.{name}[2] repeats {name}[0]"),
+        ));
+    }
+    for name in ["issue-list", "gone"] {
+        rows.push(no(
+            "a panel type without pages that isn't another one",
+            page_with("without_pages", json!(name)),
+            "panel",
+            format!("{issue}.without_pages must name another panel type of this plugin that has no page"),
+        ));
+    }
+    rows
 }
 
 fn mcp_capability_rows() -> Vec<Row> {
@@ -814,6 +991,7 @@ fn rows() -> Vec<Row> {
     ));
     rows.extend(kind_file_rows());
     rows.extend(mcp_capability_rows());
+    rows.extend(page_rows());
     rows.push(no_k(
         "phase 1 kinds beat phase 4",
         declaring(&["list", "clash", "A"]),
@@ -1155,6 +1333,9 @@ fn both_grammars_agree() {
         (cli::PLUGIN_FILES_MAX, daemon::PLUGIN_FILES_MAX),
         (cli::PLUGIN_FILE_MAX_BYTES, daemon::PLUGIN_FILE_MAX_BYTES),
         (cli::PLUGIN_BYTES_MAX, daemon::PLUGIN_BYTES_MAX),
+        (cli::PAGE_FILE_MAX_BYTES, daemon::PAGE_FILE_MAX_BYTES),
+        (cli::PAGE_BYTES_MAX, daemon::PAGE_BYTES_MAX),
+        (cli::PLUGIN_READ_MAX_BYTES, daemon::PLUGIN_READ_MAX_BYTES),
         (cli::PLUGIN_PATH_MAX_BYTES, daemon::PLUGIN_PATH_MAX_BYTES),
         (cli::PLUGIN_DEPTH_MAX, daemon::PLUGIN_DEPTH_MAX),
         (cli::PANEL_TYPES_MAX, daemon::PANEL_TYPES_MAX),
@@ -1919,6 +2100,28 @@ fn with_file(path: &str, bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     files
 }
 
+/// A plugin whose one panel type draws a page, which has the file `big.bin` of `bytes`.
+fn page_file(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let manifest = json!({ "version": 1, "name": "jira", "release": "1.2.0", "panels": {
+        "board": { "title": "Board", "page": "pages/board", "loader": "l.js" } } });
+    let mut files = with_file("plugin.json", manifest.to_string().as_bytes());
+    files.push(("pages/board/index.html".to_owned(), b"<p></p>".to_vec()));
+    files.push(("pages/board/big.bin".to_owned(), bytes.to_vec()));
+    files
+}
+
+/// The same with files of 1,048,576 bytes, `index.html` too, that make `n` of them in all.
+fn page_files(n: usize) -> Vec<(String, Vec<u8>)> {
+    let large = vec![b'x'; 1_048_576];
+    let mut files = page_file(b"");
+    files.retain(|(path, _)| !path.starts_with("pages/"));
+    let names = ["index.html", "1.bin", "2.bin", "3.bin"];
+    for name in &names[..n] {
+        files.push((format!("pages/board/{name}"), large.clone()));
+    }
+    files
+}
+
 fn mkfifo(path: &std::path::Path) {
     let made = std::process::Command::new("mkfifo")
         .arg(path)
@@ -1969,6 +2172,10 @@ fn store_cases() -> Vec<StoreCase> {
         store_case("a name the installer wouldn't write", with_file("bad name.js", b"x"), none, Some(FOREIGN)),
         store_case("nesting past the limit", with_file(&deep, b"x"), none, Some(FOREIGN)),
         store_case("a file over the size limit", with_file("big.js", &vec![b'x'; 204_801]), none, Some(FOREIGN)),
+        store_case("a page with a file as large as one may be", page_files(3), none, None),
+        store_case("more page files than fit", page_files(4), none, Some(FOREIGN)),
+        store_case("a file over a page file's limit", page_file(&vec![b'x'; 1_048_577]), none, Some(FOREIGN)),
+        store_case("a page's file changed", page_files(1), |_, folder| fs::write(folder.join("pages/board/index.html"), "changed").unwrap(), Some(MISMATCH)),
         store_case("a changed loader", store_files(), |_, folder| fs::write(folder.join("l.js"), "changed").unwrap(), Some(MISMATCH)),
         store_case("an added file", store_files(), |_, folder| fs::write(folder.join("extra.js"), "x").unwrap(), Some(MISMATCH)),
         store_case("a removed loader", store_files(), |_, folder| fs::remove_file(folder.join("l.js")).unwrap(), Some(MISMATCH)),
@@ -2871,6 +3078,9 @@ fn both_manifest(
             None => reads.extend(combined::core::ManifestRead::default_of(filled)),
         }
     }
+    for key in panel.page.iter().flat_map(|page| &page.loads_for) {
+        reads.push(combined::core::ManifestRead::Default { key: key.clone() });
+    }
     let paging = panel.paging.as_ref().and_then(|paging| {
         let text = |name: &str| paging.get(name)?.as_str().map(str::to_owned);
         Some((text("mode")?, text("key")?))
@@ -2888,6 +3098,7 @@ fn both_manifest(
         params,
         settings,
         kind: filled.as_ref().map(combined::core::ManifestKind::of),
+        page: panel.page.is_some(),
         reads,
     };
 
@@ -2995,6 +3206,18 @@ fn both_build_the_same_v2_manifest() {
         known(&[]),
     );
     assert!(text.contains(r#""capabilities":{"cli":["gh","jira-search"],"mcp":[]}"#));
+    assert!(!text.contains(r#""page""#));
+
+    // A page is named, with the keys its loader runs again for.
+    let text = run(
+        json!({ "version": 1, "name": "acme", "release": "1.0.0",
+            "panels": { "board": { "title": "Board", "page": "pages/board", "loader": "l.js",
+                "follows": ["b", "a", "c"], "loads_for": ["b", "a"] } } }),
+        "board",
+        known(&[]),
+    );
+    assert!(text.contains(r#""kind":null,"page":true,"paging":null"#));
+    assert!(text.contains(r#""reads":[{"key":"b","kind":null,"schema":null,"value":null},{"key":"a","kind":null,"schema":null,"value":null}]"#));
 }
 
 /// A plugin as the daemon loads it: its `plugin.json`, its kind files and a hash letter.
@@ -3027,6 +3250,7 @@ fn resolved_both(plugins: &[Installed], owner: &str, panel_type: &str) -> String
                     manifest,
                     hash,
                     loaders: BTreeMap::new(),
+                    page_files: BTreeMap::new(),
                     kinds: plugin
                         .kinds
                         .iter()

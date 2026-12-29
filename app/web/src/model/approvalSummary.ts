@@ -255,6 +255,7 @@ export function differences(before: ParsedManifest, now: ParsedManifest): Differ
   const kind = ({ kind: of }: ParsedManifest) => (of === null ? null
     : [of.id, of.major, of.contract, jsonText(of.record), jsonText(of.selection), of.paging]);
   if (!same(kind(before), kind(now))) out.push({ words: 'the kind of panel it is' });
+  if (before.page !== now.page) out.push({ words: 'what draws it' });
   if (!same(before.paging, now.paging)) out.push({ words: 'how it loads more' });
   return out;
 }

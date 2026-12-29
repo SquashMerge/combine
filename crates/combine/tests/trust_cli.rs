@@ -35,6 +35,8 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
     "project":{"type":"string","pattern":"^[A-Z0-9]+$","x-combine-setting":"jira.project"},
     "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}}}}}}"#;
 const LOADER: &str = "export default function load(ctx) { return []; }";
+/// Written out: the app says the same, and what is approved shouldn't change by accident.
+const PAGE_LINE: &str = "This plugin draws panels with its own code. That code sees the data its panels load and what you select under the keys it follows, and can't use the internet.";
 const SETTINGS: &str = r#"{"version":1,"settings":{"jira.project":"PROJ"}}"#;
 const PANEL: &str = r#"{"version":1,"plugin":"jira@1/proj"}"#;
 
@@ -606,6 +608,57 @@ fn approve_shows_and_verifies_a_v2_manifest_with_kind_and_reads() {
     );
     let file = parse_trust_file(&fs::read(cfg.path().join("trust.json")).unwrap()).unwrap();
     assert_eq!(file.approval(&hash).unwrap().origin, Origin::User);
+}
+
+#[test]
+fn a_page_says_it_runs_code() {
+    let manifest = stub_manifest()
+        .replace(r#""kind":null"#, r#""kind":null,"page":true"#)
+        .replace(
+            r#""reads":[]"#,
+            r#""reads":[{"key":"day","kind":null,"schema":null,"value":null}]"#,
+        );
+    let hash = sha256_hex(&manifest);
+    let start = |manifest: &str, hash: &str| {
+        Stub::start(
+            Some(stub_panel(manifest.to_owned(), hash.to_owned(), 100)),
+            false,
+        )
+    };
+    let stub = start(&manifest, &hash);
+    let cfg = ShortTempDir::new();
+    let shown = format!(
+        "p1: untrusted, jira@1/proj\n  \
+         space: /stub/space\n  \
+         plugin: jira 1.2.0 for this host, plugin hash aaaa\n  \
+         page: {PAGE_LINE}\n  \
+         capabilities: none\n  \
+         paging: none\n  \
+         kind: none\n  \
+         reads:\n    \
+         day (the loader runs again for it)\n  \
+         params:\n    \
+         limit = 100 (default)\n  \
+         space settings read: none\n  \
+         manifest hash: {hash}\n"
+    );
+    let mut confirm = Scripted::answering(false);
+    let action = approve(&hash);
+    trust(&action, None, &stub.socket, cfg.path(), &mut confirm);
+    assert_eq!(confirm.shown, [shown]);
+    let action = TrustAction::List;
+    let listed = trust(&action, None, &stub.socket, cfg.path(), &mut confirm);
+    assert!(listed.out.contains(PAGE_LINE), "{}", listed.out);
+
+    // Anything but `true` is no text the daemon writes, and nothing it can approve.
+    let odd = manifest.replace(r#""page":true"#, r#""page":false"#);
+    let hash = sha256_hex(&odd);
+    let stub = start(&odd, &hash);
+    let mut confirm = Scripted::answering(true);
+    let action = approve(&hash);
+    let outcome = trust(&action, None, &stub.socket, cfg.path(), &mut confirm);
+    assert_ne!(outcome.code, 0);
+    assert!(confirm.shown.is_empty());
 }
 
 #[test]

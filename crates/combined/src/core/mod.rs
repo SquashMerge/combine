@@ -194,6 +194,8 @@ pub use plugin_listing::{
     list_kinds, list_plugins, ListedAvailability, ListedKind, ListedPlugin, ListedType,
     SettingsView, SpaceListing,
 };
+#[cfg(feature = "test-support")]
+pub use plugins::allow_page_types;
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
     events_params_digest, is_changes_reference, is_events_reference, kind_descriptor,

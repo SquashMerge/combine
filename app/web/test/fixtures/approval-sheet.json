@@ -93,6 +93,47 @@
     ]
   },
   {
+    "name": "page",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "c428abd37b08d1b2ed89d1d8f7216e0e28565545ed7ad8e019d08d65788a43ce",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":null,\"page\":true,\"paging\":null,\"panel_type\":\"week\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"board\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"reads\":[{\"key\":\"team\",\"kind\":null,\"schema\":null,\"value\":null}],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, board@1/week",
+      "  space: /work/p",
+      "  plugin: board 1.0.0 for this host, plugin hash dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "  page: This plugin draws panels with its own code. That code sees the data its panels load and what you select under the keys it follows, and can't use the internet.",
+      "  capabilities: none",
+      "  paging: none",
+      "  kind: none",
+      "  reads:",
+      "    team (the loader runs again for it)",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: c428abd37b08d1b2ed89d1d8f7216e0e28565545ed7ad8e019d08d65788a43ce"
+    ]
+  },
+  {
+    "name": "page_false",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "1e40d97d6071c48d810bb0266bc0fc1edf395652068ea66945148a407562e8ce",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":null,\"page\":false,\"paging\":null,\"panel_type\":\"week\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"board\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"reads\":[{\"key\":\"team\",\"kind\":null,\"schema\":null,\"value\":null}],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": null
+  },
+  {
     "name": "level_unknown",
     "input": {
       "space": "/work/p",

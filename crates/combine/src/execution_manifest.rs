@@ -15,6 +15,11 @@ use crate::trust::quote_value;
 /// The one manifest version the CLI reads.
 pub const EXECUTION_MANIFEST_VERSION: u64 = 2;
 
+/// What every place where a panel that draws its own page can be approved says, as the app does.
+pub const PAGE_LINE: &str = "This plugin draws panels with its own code. That code sees the \
+    data its panels load and what you select under the keys it follows, and can't use the \
+    internet.";
+
 /// The kind a panel type fills, as the manifest holds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilledKind {
@@ -33,7 +38,7 @@ pub struct FilledKind {
 /// One selection key a panel reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Read {
-    /// The filled kind's own default read.
+    /// The filled kind's own default read, or a key a page's loader runs again for.
     Default { key: String },
     /// A kind the panel type names in `reads`.
     Reference {
@@ -62,6 +67,8 @@ pub struct Manifest {
     pub params: BTreeMap<String, Value>,
     pub settings: BTreeMap<String, Value>,
     pub kind: Option<FilledKind>,
+    /// Whether the plugin's own page draws the panel.
+    pub page: bool,
     pub reads: Vec<Read>,
 }
 
@@ -143,21 +150,28 @@ fn read(value: &Value) -> Option<Read> {
 /// know, a version other than 2, a kind or a read that isn't whole.
 pub fn parse(text: &str) -> Option<Manifest> {
     let value: Value = serde_json::from_str(text).ok()?;
-    let top = exactly(
-        &value,
-        &[
-            "capabilities",
-            "kind",
-            "paging",
-            "panel_type",
-            "params",
-            "plugin",
-            "reads",
-            "settings",
-            "space",
-            "version",
-        ],
-    )?;
+    let mut names = vec![
+        "capabilities",
+        "kind",
+        "paging",
+        "panel_type",
+        "params",
+        "plugin",
+        "reads",
+        "settings",
+        "space",
+        "version",
+    ];
+    // Only a panel that draws its own page has the member, and it is always true.
+    let page = match value.get("page") {
+        None => false,
+        Some(Value::Bool(true)) => {
+            names.push("page");
+            true
+        }
+        Some(_) => return None,
+    };
+    let top = exactly(&value, &names)?;
     if top["version"] != EXECUTION_MANIFEST_VERSION {
         return None;
     }
@@ -189,6 +203,7 @@ pub fn parse(text: &str) -> Option<Manifest> {
         params: object(&top["params"])?,
         settings: object(&top["settings"])?,
         kind: filled_kind(&top["kind"])?,
+        page,
         reads: top["reads"]
             .as_array()?
             .iter()
@@ -309,6 +324,10 @@ pub fn panel_manifest(
         }
         kind = Some(FilledKind::of(&found));
     }
+    if let Some(page) = &panel.page {
+        let keys = page.loads_for.iter().cloned();
+        reads.extend(keys.map(|key| Read::Default { key }));
+    }
     Ok(Manifest {
         space: space.to_owned(),
         plugin_name: plugin.name.clone(),
@@ -322,6 +341,7 @@ pub fn panel_manifest(
         params: params.clone(),
         settings: settings.clone(),
         kind,
+        page: panel.page.is_some(),
         reads,
     })
 }
@@ -371,10 +391,11 @@ impl Manifest {
             })
             .collect();
         format!(
-            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[{}]}},\"kind\":{},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
+            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[{}]}},\"kind\":{},{}\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
             labels(&self.cli),
             labels(&self.mcp),
             kind,
+            if self.page { "\"page\":true," } else { "" },
             paging_json(&self.paging),
             text(&self.panel_type),
             compact_json(&self.params),
@@ -454,6 +475,11 @@ fn paging_text(paging: &Option<(String, String)>) -> String {
     }
 }
 
+/// What a panel that draws its own page may do; no line for any other.
+pub fn page_line(manifest: &Manifest) -> Option<String> {
+    manifest.page.then(|| format!("  page: {PAGE_LINE}"))
+}
+
 /// The panel's paging line.
 pub fn paging_line(manifest: &Manifest) -> String {
     format!("  paging: {}", paging_text(&manifest.paging))
@@ -487,10 +513,15 @@ pub fn read_lines(manifest: &Manifest) -> Vec<String> {
     if manifest.reads.is_empty() {
         return vec!["  reads: none".to_owned()];
     }
+    let default = if manifest.page {
+        "the loader runs again for it"
+    } else {
+        "the kind's default"
+    };
     let mut lines = vec!["  reads:".to_owned()];
     for read in &manifest.reads {
         lines.push(match read {
-            Read::Default { key } => format!("    {} (the kind's default)", quote_word(key)),
+            Read::Default { key } => format!("    {} ({default})", quote_word(key)),
             Read::Reference {
                 key,
                 kind,

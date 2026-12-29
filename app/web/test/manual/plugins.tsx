@@ -26,11 +26,11 @@ const some: UpdatedPanels = {
     panel('/srv/projects/bakery', 'prs', 'Pull requests'), panel('/srv/projects/bakery', 'issues', 'Issues'),
     panel('/srv/projects/shop-with-a-long-name/services/checkout', 'detail', 'Pull request detail'),
   ],
-  more: 0, commands: ['github-file'], tools: ['tracker/save_issue'], kinds: ['github/pr-list'],
+  more: 0, commands: ['github-file'], tools: ['tracker/save_issue'], kinds: ['github/pr-list'], pages: false,
 };
 const many: UpdatedPanels = {
   panels: Array.from({ length: 64 }, (_, i) => panel(`/srv/projects/app-${Math.floor(i / 4)}`, `p${i}`, `Panel ${i + 1}`)),
-  more: 9, commands: [], tools: [], kinds: [],
+  more: 9, commands: [], tools: [], kinds: [], pages: true,
 };
 const updated = SHOW === 'many' ? many : some;
 

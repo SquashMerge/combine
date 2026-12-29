@@ -8,6 +8,10 @@ import { isReviewsPanel } from './builtInPanels';
  * `approvals.rs`; `approval-sheet.json` holds the cases both sides are checked against.
  */
 
+/** What every place where a panel that draws its own page can be approved says, as the CLI does. */
+export const PAGE_LINE = 'This plugin draws panels with its own code. That code sees the data its panels load and '
+  + "what you select under the keys it follows, and can't use the internet.";
+
 /** A number of the hashed text, kept as the token it is there: never rounded through a double. */
 export class ExactNumber {
   constructor(readonly text: string) {}
@@ -268,6 +272,8 @@ export interface ParsedManifest {
   paging: { mode: string; key: string } | null;
   /** The kind the panel type fills, or null. */
   kind: ParsedKind | null;
+  /** Whether the plugin's own page draws the panel. */
+  page: boolean;
   /** The selection keys the panel reads. */
   reads: ParsedRead[];
   /** Each value exactly as the hashed text holds it. */
@@ -288,7 +294,7 @@ export interface ParsedKind {
   paging: { mode: string; key: string } | null;
 }
 
-/** One selection key a panel reads: the kind's own default, or a kind it names. */
+/** One selection key a panel reads: the kind's own default or a page's key, or a kind it names. */
 export type ParsedRead =
   | { key: string; reference: null }
   | {
@@ -362,9 +368,14 @@ function readOf(value: ExactValue | undefined): ParsedRead | null {
  * a version other than 2, or a kind or a read that isn't whole.
  */
 export function parseManifest(text: string): ParsedManifest | null {
-  const top = exactly(parseExact(text), [
+  const whole = parseExact(text);
+  // Only a panel that draws its own page has the member, and it is always true.
+  const page = isMap(whole) && whole.has('page');
+  if (page && whole.get('page') !== true) return null;
+  const top = exactly(whole, [
     'capabilities',
     'kind',
+    ...(page ? ['page'] : []),
     'paging',
     'panel_type',
     'params',
@@ -426,6 +437,7 @@ export function parseManifest(text: string): ParsedManifest | null {
     mcp: tools as string[],
     paging,
     kind,
+    page,
     reads: reads as ParsedRead[],
     params,
     settings,
@@ -475,13 +487,13 @@ function kindLines(kind: ParsedKind | null): string[] {
   ];
 }
 
-function readLines(reads: readonly ParsedRead[]): string[] {
+function readLines(reads: readonly ParsedRead[], page: boolean): string[] {
   if (reads.length === 0) return ['  reads: none'];
   return [
     '  reads:',
     ...reads.map(({ key, reference }) =>
       reference === null
-        ? `    ${quoteWord(key)} (the kind's default)`
+        ? `    ${quoteWord(key)} (${page ? 'the loader runs again for it' : "the kind's default"})`
         : `    ${quoteWord(key)} from ${quoteWord(reference.kind)}, value ${quoteValue(reference.value)}, schema ${quoteValue(reference.schema)}`,
     ),
   ];
@@ -499,6 +511,7 @@ export function sheetLines(execution: ExecutionManifest): string[] | null {
     `${quoteWord(execution.panel)}: untrusted, ${manifest.reference}`,
     `  space: ${quoteWord(manifest.space)}`,
     `  plugin: ${manifest.pluginLine}`,
+    ...(manifest.page ? [`  page: ${PAGE_LINE}`] : []),
   ];
   const capabilities = [
     ...(manifest.capabilities.length > 0
@@ -512,7 +525,7 @@ export function sheetLines(execution: ExecutionManifest): string[] | null {
       : `  capabilities: ${capabilities.join('; ')}`,
   );
   lines.push(`  paging: ${pagingText(manifest.paging)}`);
-  lines.push(...kindLines(manifest.kind), ...readLines(manifest.reads));
+  lines.push(...kindLines(manifest.kind), ...readLines(manifest.reads, manifest.page));
   if (manifest.params.length === 0) {
     lines.push('  params: none');
   } else {

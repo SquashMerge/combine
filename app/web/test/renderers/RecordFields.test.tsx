@@ -33,8 +33,9 @@ const RECORDS: Record<string, JsonObject> = {
 
 describe('1: a record of any type', () => {
   it('has the types the daemon ships', () => {
+    // The envelope and a page's result aren't records.
     const shipped = readFileSync(resolve(import.meta.dirname, '../../../../crates/combined/src/core/records/registry.rs'), 'utf8')
-      .match(/schemas\/(\w+)\.json/g)!.map((file) => file.slice(8, -5)).filter((name) => name !== 'envelope');
+      .match(/schemas\/(\w+)\.json/g)!.map((file) => file.slice(8, -5)).filter((name) => name !== 'envelope' && name !== 'page');
     expect(new Set(shipped)).toEqual(new Set(Object.keys(RECORDS).filter((name) => name !== 'own')));
   });
 

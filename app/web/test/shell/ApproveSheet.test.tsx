@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { type ExecutionManifest, PanelRequestError } from '../../src/model/panels';
-import { sheetLines } from '../../src/model/approval';
+import { PAGE_LINE, sheetLines } from '../../src/model/approval';
 import { ApproveSheet } from '../../src/shell/ApproveSheet';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { SHIPPED, shippedManifest } from '../support/shippedManifest';
@@ -149,6 +149,18 @@ const summary = () => [...body().children].slice(0, -1).map((part) => part.textC
 const rule = () => document.querySelector('.approve-sheet-lines')!.previousElementSibling!.textContent;
 
 describe('the summary', () => {
+  it('says that a page runs code, and Details says so too', async () => {
+    const page = MANIFEST.replace('"kind":null', '"kind":null,"page":true');
+    await shown(manifest({ manifest: page }));
+    // Written out: the CLI says the same.
+    expect(PAGE_LINE).toBe("This plugin draws panels with its own code. That code sees the data its panels load and what you select under the keys it follows, and can't use the internet.");
+    expect(summary()).toContain(PAGE_LINE);
+    expect(document.querySelector('.approve-sheet-lines')!.textContent).toContain(`page: ${PAGE_LINE}`);
+    cleanup();
+    await shown(manifest());
+    expect(body().textContent).not.toContain(PAGE_LINE);
+  });
+
   it('describes a GitHub issues panel', async () => {
     const { rows, heading, attention } = await shown(shippedManifest('github', 'issues', { settings: { 'github.repo': 'acme/app' } }));
     expect(heading).toBe('Approve “Issues” from the github plugin?');

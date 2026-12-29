@@ -21,8 +21,9 @@ use std::path::Path;
 
 use crate::kinds::{check_kinds, Kind};
 use crate::plugin_manifest::{
-    check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, valid_plugin_path,
-    PluginManifest, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    check_file_budgets, check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash,
+    valid_plugin_path, PluginManifest, PAGE_FILE_MAX_BYTES, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX,
+    PLUGIN_READ_MAX_BYTES,
 };
 use crate::trust_file::PluginInstall;
 
@@ -176,11 +177,12 @@ pub fn load_folder(folder: &Path, install: &PluginInstall) -> Result<Stored, Sto
             return Err(StoreRefusal::Foreign);
         }
         let mut bytes = Vec::new();
-        file.take(PLUGIN_FILE_MAX_BYTES as u64 + 1)
+        // plugin.json, which says which files are a page's, isn't read yet.
+        file.take(PAGE_FILE_MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| StoreRefusal::Io(e.kind()))?;
         total += bytes.len();
-        if bytes.len() > PLUGIN_FILE_MAX_BYTES || total > PLUGIN_BYTES_MAX {
+        if bytes.len() > PAGE_FILE_MAX_BYTES || total > PLUGIN_READ_MAX_BYTES {
             return Err(StoreRefusal::Foreign);
         }
         files.push((path, bytes));
@@ -203,6 +205,8 @@ pub fn load_folder(folder: &Path, install: &PluginInstall) -> Result<Stored, Sto
         detail: error.detail,
     };
     let manifest = parse_plugin_manifest(manifest_bytes).map_err(manifest_error)?;
+    let sizes = refs.iter().map(|(path, bytes)| (*path, bytes.len()));
+    check_file_budgets(&manifest, sizes).map_err(|_| StoreRefusal::Foreign)?;
     check_plugin(&manifest).map_err(manifest_error)?;
     check_loader_files(&manifest, &refs).map_err(manifest_error)?;
     let kinds = check_kinds(&manifest, &refs).map_err(manifest_error)?;
