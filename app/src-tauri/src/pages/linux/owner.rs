@@ -124,6 +124,7 @@ impl Engine for Refusing {
     fn place(&self, _: ViewId, _: Place) {}
     fn show(&self, _: ViewId, _: bool) {}
     fn focus(&self, _: Option<ViewId>) {}
+    fn unfocus(&self, _: ViewId) {}
     fn close(&self, view: ViewId) {
         self.reports.send(EngineEvent::Closed(view));
     }

@@ -144,7 +144,7 @@ pub enum ViewEvent {
     /// They are counted up.
     Document(u64),
     /// The page's script wants what depends on the user's input: the engine adds the gesture this
-    /// came just after, if there is one. A selection is answered with [`Engine::answer`].
+    /// came just after, if there is one. All but a refresh is answered with [`Engine::answer`].
     ///
     /// `document` is the one in the view that asks, as [`ViewEvent::Document`] numbers them, and
     /// `watch` the window's watch of a space at that moment. All of it is read where the page's
@@ -324,6 +324,8 @@ pub trait Engine: Send {
     fn show(&self, view: ViewId, visible: bool);
     /// Gives the keyboard to a page, or with None to Combine's own. Only for what the user did.
     fn focus(&self, view: Option<ViewId>);
+    /// Gives the keyboard to Combine's own page if the page of `view` has it.
+    fn unfocus(&self, view: ViewId);
     /// Drops a view with everything that runs in it. An [`EngineEvent::Closed`] says when it is done.
     fn close(&self, view: ViewId);
     /// No view follows this one, which is closed. So nobody needs to know how far it was scrolled.
@@ -389,6 +391,7 @@ impl Engine for NoEngine {
     fn place(&self, _: ViewId, _: Place) {}
     fn show(&self, _: ViewId, _: bool) {}
     fn focus(&self, _: Option<ViewId>) {}
+    fn unfocus(&self, _: ViewId) {}
     fn close(&self, _: ViewId) {}
     fn leave(&self, _: ViewId, _: Option<Rested>) {}
     fn answer(&self, _: ViewId, _: u64, _: Answer) {}

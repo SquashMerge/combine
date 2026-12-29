@@ -33,7 +33,7 @@ import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
 import { ChangesButton } from '../panels/ChangesButton';
-import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
+import { AskButton, fillBox, RemovedText, RequestThread } from '../panels/RequestThread';
 import { type ShellThreads, sendHint } from './usePanelThreads';
 import { panelOfName } from '../model/panelThreads';
 import { NO_WEB_PAGES } from '../model/render';
@@ -702,6 +702,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                           { ...page, nativeSession: panels.nativeSession!, provenance: 'gesture', ...retry }, signal, () => !signal.aborted && current?.() !== false,
                         ),
                       onReviewSources,
+                      onAsk: threads === undefined ? undefined : (about) => fillBox(threads, space, active, about),
                     },
                   })}
                 />

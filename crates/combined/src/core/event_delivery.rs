@@ -6,11 +6,13 @@ mod link;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use combine_protocol::{SubscriptionDelivery, TermId};
+use combine_protocol::{
+    in_skill_name, mention, Dollar, SubscriptionDelivery, TermId, DOLLAR_ESCAPE,
+};
 use serde::Deserialize;
 
 use super::agent_programs::{
-    agent_program, describe_refusal, dollar, events_refusal, AgentProgram, Dollar,
+    agent_program, describe_refusal, dollar, events_refusal, AgentProgram,
 };
 use super::caller::CallSource;
 use super::effects::ConnectionId;
@@ -469,32 +471,6 @@ pub fn escape_text(text: &str, max_bytes: usize, dollar: Dollar) -> String {
     out.truncate(keep);
     out.push_str(CUT_MARK);
     out
-}
-
-/// How `c`, between `before` and `rest`, is written where it could read to an agent program as a
-/// mention: of a file, any `@` but one that goes on a word, as in an address; of a skill, a `$`
-/// before a name with a letter in it, where the program calls skills so. Codex takes one in the
-/// middle of a word too. `before` is a space at the start of a text.
-pub(super) fn mention(before: char, c: char, rest: &str, dollar: Dollar) -> Option<&'static str> {
-    match c {
-        '@' if !before.is_ascii_alphanumeric() => Some(AT_ESCAPE),
-        '$' if dollar == Dollar::CallsSkill
-            && rest
-                .trim_start_matches(in_skill_name)
-                .starts_with(|c: char| c.is_ascii_alphabetic()) =>
-        {
-            Some(DOLLAR_ESCAPE)
-        }
-        _ => None,
-    }
-}
-
-const AT_ESCAPE: &str = "\\u0040";
-const DOLLAR_ESCAPE: &str = "\\u0024";
-
-/// What the name of a skill can hold besides letters.
-fn in_skill_name(c: char) -> bool {
-    c.is_ascii_digit() || matches!(c, '_' | '-' | ':')
 }
 
 /// What an event line shows for a payload that isn't JSON text. The bus holds only payloads

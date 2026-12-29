@@ -25,7 +25,7 @@ use crate::pages::results::{Pull, Refresh};
 use crate::pages::sdk;
 use crate::pages::service::{
     Decision, EngineReports, FromHost, Link, PageEvent, PageSink, PagesDirs, PagesQueue,
-    PagesService, Unselected,
+    PagesService, Undone,
 };
 
 /// The event the webview listens on for everything about its open pages.
@@ -549,10 +549,10 @@ pub fn page_watch(pages: State<'_, PagesService>, number: u64) {
     pages.watch(number);
 }
 
-/// Answers a `select` event of a page: nothing, or why nothing was selected.
+/// Answers a `select` or `ask` event of a page: nothing, or why it came to nothing.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn page_selected(
+pub fn page_acted(
     pages: State<'_, PagesService>,
     host_id: String,
     space: String,
@@ -560,10 +560,10 @@ pub fn page_selected(
     opened: u32,
     view: u64,
     call: u64,
-    problem: Option<Unselected>,
+    problem: Option<Undone>,
 ) {
     let done = problem.map_or(Ok(()), Err);
-    pages.selected(
+    pages.acted(
         page(host_id, space, panel),
         opened,
         ViewId(view),
@@ -630,6 +630,19 @@ pub fn focus_page(
 #[tauri::command]
 pub fn focus_app(pages: State<'_, PagesService>) {
     pages.focus_app();
+}
+
+/// The same, but only from this view of a page, which asked for something the user goes on with there.
+#[tauri::command]
+pub fn unfocus_page(
+    pages: State<'_, PagesService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    opened: u32,
+    view: u64,
+) {
+    pages.unfocus(page(host_id, space, panel), opened, ViewId(view));
 }
 
 /// The user clicked or typed in Combine. An agent that tries a page asks the app used last.
@@ -988,6 +1001,12 @@ mod tests {
             PageState::Document {
                 view: 4,
                 document: 2,
+            },
+            PageState::Ask {
+                by,
+                call: 7,
+                label: "LayoutStore.save".to_owned(),
+                text: "calls\nwrite".to_owned(),
             },
         ];
         let events: Vec<Value> = states

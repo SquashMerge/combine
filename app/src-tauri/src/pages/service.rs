@@ -30,7 +30,7 @@ use super::hold::{Hold, HoldEnd};
 use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
 use super::queue::{Message, Queue, Turn};
 use super::results::{News, Pull, Refresh, Results};
-use super::sdk::{self, Act, Feed, Pick, Refusal, Saves, SELECTION_MAX};
+use super::sdk::{self, About, Act, Feed, Pick, Refusal, Saves, SELECTION_MAX};
 use super::selections::Selections;
 use super::serve::PageFolder;
 use super::stores::Stores;
@@ -102,32 +102,35 @@ pub struct Asker {
     pub watch: u64,
 }
 
-/// Why a selection that a page asked for came to nothing in the window or on the host.
+/// Why what a page wanted came to nothing in the window or on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Unselected {
-    why: WhyUnselected,
+pub struct Undone {
+    why: WhyUndone,
     text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum WhyUnselected {
+enum WhyUndone {
     /// The host didn't take the value.
     Refused,
-    /// The page was replaced, or its space left, before it was sent.
+    /// The page was replaced, or its space left, before that.
     Dropped,
+    /// The user's request box is in use, or the user went on to something else.
+    Busy,
     Offline,
     /// The host didn't answer.
     Unknown,
 }
 
-impl From<Unselected> for Refusal {
-    fn from(Unselected { why, text }: Unselected) -> Refusal {
+impl From<Undone> for Refusal {
+    fn from(Undone { why, text }: Undone) -> Refusal {
         let code = match why {
-            WhyUnselected::Refused => "refused",
-            WhyUnselected::Dropped => "dropped",
-            WhyUnselected::Offline => "offline",
-            WhyUnselected::Unknown => "unknown",
+            WhyUndone::Refused => "refused",
+            WhyUndone::Dropped => "dropped",
+            WhyUndone::Busy => "busy",
+            WhyUndone::Offline => "offline",
+            WhyUndone::Unknown => "unknown",
         };
         Refusal::new(code, text)
     }
@@ -239,7 +242,7 @@ pub enum PageState {
         unsettled: bool,
     },
     /// The page wants to select something, just after the user's input in it. The window answers
-    /// with [`PagesService::selected`], by the view and the call.
+    /// with [`PagesService::acted`], by the view and the call.
     Select {
         by: Asker,
         call: u64,
@@ -251,6 +254,14 @@ pub enum PageState {
     /// The page wants its panel's loader run, just after the user's input in it.
     Refresh {
         by: Asker,
+    },
+    /// The page wants to fill the user's request box about its panel, just after the user's input in
+    /// it. Answered as a selection is.
+    Ask {
+        by: Asker,
+        call: u64,
+        label: String,
+        text: String,
     },
     /// Another document is in the page's view, which the page may have loaded itself. What the one
     /// before still wants counts for nothing.
@@ -498,6 +509,11 @@ impl PagesService {
         self.send(Message::FocusApp);
     }
 
+    /// The same, but only if the page has it, still in this view.
+    pub fn unfocus(&self, page: PageRef, opened: u32, view: ViewId) {
+        self.send(Message::Unfocus(page, opened, view));
+    }
+
     /// The appearance of the test copies opened from now on.
     pub fn set_scheme(&self, scheme: PageScheme) {
         self.send(Message::Scheme(scheme));
@@ -547,16 +563,16 @@ impl PagesService {
         self.queue.set_watch(number);
     }
 
-    /// Answers a [`PageState::Select`].
-    pub fn selected(
+    /// Answers a [`PageState::Select`] or a [`PageState::Ask`].
+    pub fn acted(
         &self,
         page: PageRef,
         opened: u32,
         view: ViewId,
         call: u64,
-        done: Result<(), Unselected>,
+        done: Result<(), Undone>,
     ) {
-        self.send(Message::Selected {
+        self.send(Message::Acted {
             page,
             opened,
             view,
@@ -704,6 +720,8 @@ struct View {
     document: u64,
     /// The number of the gesture that ran the loader last.
     refreshed: u64,
+    /// And of the one that a request used up, for everything.
+    spent: u64,
 }
 
 /// One version of a page, ready to be shown.
@@ -845,7 +863,7 @@ impl Worker {
                     }
                 }
             }
-            Message::Selected {
+            Message::Acted {
                 page,
                 opened,
                 view,
@@ -884,6 +902,12 @@ impl Worker {
                 }
             }
             Message::FocusApp => self.engine.focus(None),
+            Message::Unfocus(page, opened, id) => {
+                let view = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
+                if view.is_some_and(|view| view.id == id) {
+                    self.engine.unfocus(id);
+                }
+            }
             Message::Scheme(scheme) => self.scheme = scheme,
             Message::Picture(page, opened, taken) => {
                 let view = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
@@ -1286,7 +1310,7 @@ impl Worker {
         // Another one may be there whose word still waits behind this.
         if self.queue.document_in(view) != Some(document) || !self.is_in(page, document) {
             // Nobody hears it, but the call takes a place until it ends.
-            if let Act::Select { call, .. } = act {
+            if let Act::Select { call, .. } | Act::Ask { call, .. } = act {
                 let gone = Refusal::new("dropped", "The page loaded another document.");
                 self.engine.answer(view, call, Err(gone));
             }
@@ -1297,7 +1321,29 @@ impl Worker {
             document,
             watch,
         };
+        let shown = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
+        let spent = shown.map_or(0, |view| view.spent);
+        let gesture = gesture.filter(|gesture| gesture.number > spent);
         match act {
+            Act::Ask { call, about } => match self.may_ask(page, &about, gesture) {
+                Ok(Gesture { number, .. }) => {
+                    let tile = self.tiles.get_mut(page);
+                    if let Some(shown) = tile.and_then(|tile| tile.view.as_mut()) {
+                        shown.spent = number;
+                    }
+                    let About { label, text } = about.escaped();
+                    self.tell(
+                        page,
+                        PageState::Ask {
+                            by,
+                            call,
+                            label,
+                            text,
+                        },
+                    );
+                }
+                Err(why) => self.engine.answer(view, call, Err(why)),
+            },
             Act::Refresh => {
                 let shown = self.tiles.get_mut(page).and_then(|tile| tile.view.as_mut());
                 // One for each gesture. After that it is as one the page makes by itself.
@@ -1389,6 +1435,34 @@ impl Worker {
             return Err(Refusal::new("too_large", text));
         }
         Ok(())
+    }
+
+    /// Whether a page may fill the user's request box, and by which gesture, which that uses up.
+    fn may_ask(
+        &self,
+        page: &PageRef,
+        about: &About,
+        gesture: Option<Gesture>,
+    ) -> Result<Gesture, Refusal> {
+        let gesture = gesture.ok_or_else(|| {
+            let text = "A page fills the request box only just after the user's click or key in it, once for each.";
+            Refusal::new("no_gesture", text)
+        })?;
+        if let Some(why) = about.escaped().problem() {
+            return Err(why);
+        }
+        if self.stores.is_none() {
+            let label = &about.label;
+            let text = format!("No box opens in an agent's copy. It would ask about {label:?}.");
+            return Err(Refusal::new("copy", text));
+        }
+        self.may_act(page)?;
+        // The user went on to something else, which keeps the keyboard.
+        if !self.tiles.get(page).is_some_and(|tile| tile.keyboard) {
+            let text = "The keyboard is somewhere else by now.";
+            return Err(Refusal::new("busy", text));
+        }
+        Ok(gesture)
     }
 
     /// The script of a plugin's page wants newer data, by itself.
@@ -2269,6 +2343,7 @@ impl Worker {
             whole,
             document: 0,
             refreshed: 0,
+            spent: 0,
         });
         self.queue.admit(id);
         self.engine.open(id, content, tile.place, tile.visible);
@@ -2776,6 +2851,11 @@ mod tests {
         assert_eq!(rig.call(), Call::Focus(Some(view)));
         rig.service.focus_app();
         assert_eq!(rig.call(), Call::Focus(None));
+        // Not from another view than the one that asked for something.
+        rig.service.unfocus(page("p"), 1, ViewId(view.0 + 7));
+        rig.service.unfocus(page("p"), 9, view);
+        rig.service.unfocus(page("p"), 1, view);
+        assert_eq!(rig.call(), Call::Unfocus(view));
         for (event, state) in [
             (ViewEvent::Pressed, PageState::Pressed),
             (ViewEvent::Hangs(true), PageState::Hangs { hangs: true }),
@@ -4085,6 +4165,71 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_uses_the_users_input_up() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        let act = |rig: &Rig, act, number: Option<u64>| {
+            let gesture = number.map(|number| Gesture { number, view });
+            let document = 0;
+            let acts = ViewEvent::Acts {
+                act,
+                document,
+                watch: 0,
+                gesture,
+            };
+            rig.view(view, acts);
+        };
+        let ask = |rig: &Rig, call, label: &str, number| {
+            let (label, text) = (label.to_owned(), "calls\nwrite".to_owned());
+            let about = About { label, text };
+            act(rig, Act::Ask { call, about }, number);
+        };
+        let refused = |rig: &Rig, call: u64, code: &str| match rig.call() {
+            Call::Answer(to, of, Err(why)) => assert_eq!((to, of, why.code), (view, call, code)),
+            other => panic!("{code}: {other:?}"),
+        };
+        ask(&rig, 1, "save", None);
+        refused(&rig, 1, "no_gesture");
+        // One that can't go in the box leaves the input for the next.
+        ask(&rig, 2, "", Some(1));
+        refused(&rig, 2, "empty");
+        // The user has gone on to a terminal.
+        ask(&rig, 2, "save", Some(1));
+        refused(&rig, 2, "busy");
+        rig.view(view, ViewEvent::Keyboard(true));
+        ask(&rig, 3, "@save", Some(1));
+        let asked = PageState::Ask {
+            by: Asker {
+                view: view.0,
+                document: 0,
+                watch: 0,
+            },
+            call: 3,
+            label: "\\u0040save".to_owned(),
+            text: "calls\nwrite".to_owned(),
+        };
+        assert_eq!(rig.state(), asked);
+        assert!(rig.calls_nothing());
+        ask(&rig, 4, "save", Some(1));
+        refused(&rig, 4, "no_gesture");
+        let (why, text) = (WhyUndone::Busy, "a draft".to_owned());
+        rig.service
+            .acted(page("p"), 1, view, 3, Err(Undone { why, text }));
+        refused(&rig, 3, "busy");
+        // A refresh needs another one too, to be more than what a page does by itself.
+        act(&rig, Act::Refresh, Some(1));
+        ask(&rig, 5, "again", Some(2));
+        assert!(matches!(rig.state(), PageState::Ask { call: 5, .. }));
+        rig.unsettled("e1");
+        assert_eq!(rig.state(), PageState::Unsettled { unsettled: true });
+        ask(&rig, 6, "save", Some(3));
+        refused(&rig, 6, "unsettled");
+        rig.disconnect();
+        ask(&rig, 7, "save", Some(3));
+        refused(&rig, 7, "offline");
+    }
+
+    #[test]
     fn a_page_sets_only_its_keys() {
         let mut rig = Rig::new();
         let view = rig.shown_plugins("one", "e1");
@@ -4134,12 +4279,12 @@ mod tests {
         ask(&rig, 2, "issue", None, gesture);
         assert_eq!(rig.state(), select(2, None));
         // What came of it, for that very view alone.
-        let tell = |view, call, done| rig.service.selected(page("p"), 1, view, call, done);
+        let tell = |view, call, done| rig.service.acted(page("p"), 1, view, call, done);
         tell(ViewId(view.0 + 1), 1, Ok(()));
         tell(view, 1, Ok(()));
         assert_eq!(rig.call(), Call::Answer(view, 1, Ok(None)));
-        let (why, text) = (WhyUnselected::Refused, "not an issue".to_owned());
-        tell(view, 2, Err(Unselected { why, text }));
+        let (why, text) = (WhyUndone::Refused, "not an issue".to_owned());
+        tell(view, 2, Err(Undone { why, text }));
         refused(&rig, 2, "refused");
 
         // Another key, no input of the user's, and too much.

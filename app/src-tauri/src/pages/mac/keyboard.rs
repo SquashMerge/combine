@@ -417,6 +417,13 @@ pub fn give_app() {
     }
 }
 
+/// The same, but only from this view, and so not from what the user went on to.
+pub fn give_app_from(view: &NSView) {
+    if HOLDER.get() == std::ptr::from_ref(view) {
+        give_app();
+    }
+}
+
 /// Leaves the focus of Combine's page where a key types nothing: at a tab, or nowhere.
 const REST: &str = "{
   const at = document.activeElement;

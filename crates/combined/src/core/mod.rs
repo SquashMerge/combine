@@ -63,12 +63,13 @@ pub use change_checks::{
     BaseTicket, ChangeJob, ChangeJobs, ChangesKey, CountFate, CountTicket, Ended, JobTicket,
     ReadFate,
 };
+pub use combine_protocol::Dollar;
 
 pub use worktree_list::WorktreeTimes;
 
 pub use agent_programs::{
     agent_program, describe_refusal, dollar, events_refusal, message_box_refusal, typed_text,
-    unknown_session_refusal, unseen_refusal, AgentProgram, Dollar, MessageBox, AGENT_PROGRAMS,
+    unknown_session_refusal, unseen_refusal, AgentProgram, MessageBox, AGENT_PROGRAMS,
 };
 pub use app_urls::{
     app_url_allowed, app_url_approval, app_url_list, app_url_standing, app_urls_typed,

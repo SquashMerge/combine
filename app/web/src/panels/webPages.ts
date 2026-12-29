@@ -6,7 +6,7 @@
 import type { WebPagePort } from '../ipc/port';
 import { type AppPlace, isAppPanel } from '../model/appUrls';
 import type { HostId } from '../model/ids';
-import type { OpenedPage, PageConsoleLine, PageAsker, PageDecision, PageEvent, PageRef, PagePlace, Unselected, WebPageEvent } from '../model/webPage';
+import type { OpenedPage, PageConsoleLine, PageAsker, PageDecision, PageEvent, PageRef, PagePlace, Undone, WebPageEvent } from '../model/webPage';
 import { PAGES_LOADED_MAX, type PagePhase } from '../model/webPanel';
 import { cutHoles, isCovered, type Rect, watchCover } from './webCover';
 
@@ -36,6 +36,18 @@ export interface PageTile {
   onLeave(): void;
   /** The user pressed something in the page that refreshes its data. */
   onRefresh?(current: () => boolean): void;
+  /** The page fills the user's request box about its panel. Says why it can't. */
+  onAsk?(about: PageAbout): Undone | null;
+  /** The user went on to a terminal or a field outside the tile, which has the focus now. */
+  isLeft?(): boolean;
+}
+
+export const NO_BOX: Undone = { why: 'refused', text: 'Nothing can be asked here.' };
+
+/** What a request the user may write is about, in the page's words. */
+export interface PageAbout {
+  label: string;
+  text: string;
 }
 
 /** What a page wants to select, by the user's input in it. */
@@ -46,7 +58,7 @@ export interface PageSelection {
   /** Whether that very view of the page is still open and may run. */
   current(): boolean;
   /** Told once: null when the host took it. */
-  done(problem: Unselected | null): void;
+  done(problem: Undone | null): void;
 }
 
 export interface PageView {
@@ -546,6 +558,9 @@ export class WebPages {
       case 'refresh':
         this.refreshes(page, event.by);
         return;
+      case 'ask':
+        this.send(this.port.acted(this.named(page), event.by.view, event.call, this.asks(page, event)));
+        return;
       case 'document':
         page.loadsIn = Math.max(page.loadsIn, event.view);
         if (event.view > page.left) page.document = { view: event.view, document: event.document };
@@ -590,13 +605,25 @@ export class WebPages {
     else tile.onRefresh(this.asker(page, by));
   }
 
+  private asks(page: Page, { by, label, text }: Extract<PageEvent, { type: 'ask' }>): Undone | null {
+    const { tile } = page.view;
+    if (tile === null || !this.asker(page, by)()) return { why: 'dropped', text: 'The page was replaced, or its space left, before that.' };
+    if (tile.onAsk === undefined) return NO_BOX;
+    // The user went on to something of Combine's, which keeps the keyboard.
+    if (this.placeOf(page)?.place.under === true) return { why: 'busy', text: 'Something of Combine is open over the page.' };
+    if (tile.isLeft?.() === true) return { why: 'busy', text: 'The keyboard is somewhere else by now.' };
+    const problem = tile.onAsk({ label, text });
+    if (problem === null) this.send(this.port.unfocus(this.named(page), by.view));
+    return problem;
+  }
+
   private selects(page: Page, { by, call, key, valueJson }: Extract<PageEvent, { type: 'select' }>): void {
     const named = this.named(page);
     let told = false;
-    const done = (problem: Unselected | null): void => {
+    const done = (problem: Undone | null): void => {
       if (told) return;
       told = true;
-      this.send(this.port.selected(named, by.view, call, problem));
+      this.send(this.port.acted(named, by.view, call, problem));
     };
     const current = this.asker(page, by);
     if (this.select === null) done({ why: 'refused', text: 'Nothing can be selected here.' });

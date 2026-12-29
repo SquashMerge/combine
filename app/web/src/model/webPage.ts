@@ -81,6 +81,8 @@ export type PageEvent =
   | { type: 'select'; by: PageAsker; call: number; key: string; valueJson: string | null }
   /** The page wants its panel's loader run, just after the user's input in it. */
   | { type: 'refresh'; by: PageAsker }
+  /** The page wants to fill the user's request box about its panel, just after the user's input in it. */
+  | { type: 'ask'; by: PageAsker; call: number; label: string; text: string }
   /** Another document is in the page's view, which the page may have loaded itself. */
   | { type: 'document'; view: number; document: number }
   /** Of an app URL's page only. */
@@ -93,9 +95,9 @@ export interface PageAsker {
   watch: number;
 }
 
-/** Why what a page wanted to select isn't selected, for its script. */
-export interface Unselected {
-  why: 'refused' | 'dropped' | 'offline' | 'unknown';
+/** Why what a page wanted came to nothing, for its script. */
+export interface Undone {
+  why: 'refused' | 'dropped' | 'busy' | 'offline' | 'unknown';
   text: string;
 }
 
@@ -175,6 +177,11 @@ function parseEvent(value: unknown): PageEvent {
         key: text(event['key'], 'web page selection key'), valueJson: value === null ? null : text(value, 'web page selection'),
       };
     }
+    case 'ask':
+      return {
+        type, by: parseAsker(event['by']), call: count(event['call'], 'web page call'),
+        label: text(event['label'], 'web page label'), text: text(event['text'], 'web page text'),
+      };
     case 'loading':
     case 'loaded': {
       const version = text(event['version'], 'web page version');

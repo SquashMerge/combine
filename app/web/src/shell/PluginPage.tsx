@@ -4,8 +4,8 @@ import type { PluginTarget } from '../model/pluginManagement';
 import type { PanelRefreshOutcome, PanelRefreshRequest, PanelSummary, SpacePlugins } from '../model/panels';
 import { RETRY_SETTLE_MS } from '../panels/DataPanel';
 import { RETRYING_COPY, shownError, SOURCE_APPROVAL_COPY, UNTRUSTED_COPY } from '../panels/dataPanelView';
-import type { PageProblem, PageRef } from '../model/webPage';
-import type { WebPages } from '../panels/webPages';
+import type { PageProblem, PageRef, Undone } from '../model/webPage';
+import type { PageAbout, WebPages } from '../panels/webPages';
 import { typeToPlace } from '../model/pluginPicker';
 import { whyAsked } from '../model/webPanel';
 
@@ -19,6 +19,8 @@ export interface PluginPageActions {
   onShowInstead: ((reference: string) => void) | null;
   /** Asks the panel's host for a run again, if `current` still holds as it is sent. Null while it can't be asked. */
   onRetry: ((run: PageRun, signal: AbortSignal, current?: () => boolean) => Promise<PanelRefreshOutcome>) | null;
+  /** Fills the user's request box about the panel, or says why it can't. */
+  onAsk?: ((about: PageAbout) => Undone | null) | undefined;
   /** Opens the review of the sources of the panel's plugin. */
   onReviewSources?: ((target: PluginTarget, invoker: HTMLButtonElement) => void) | undefined;
 }

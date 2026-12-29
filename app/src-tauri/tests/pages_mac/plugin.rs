@@ -159,25 +159,36 @@ fn says_selected(rig: &Rig, value: &str) {
 fn selects(app: &App, rig: &Rig, page: &WKWebView) -> String {
     static VALUES: AtomicU64 = AtomicU64::new(10);
     let number = VALUES.fetch_add(1, Ordering::Relaxed);
+    let set = format!("combine.selection.set('picked', {number})");
+    let has = format!("combine.selection.get('picked') === {number}");
+    comes_of(app, rig, page, &set, &has)
+}
+
+/// The same of any call, which the window does as soon as it hears of it. `has` is what is true then.
+fn comes_of(app: &App, rig: &Rig, page: &WKWebView, call: &str, has: &str) -> String {
     app.js(
         page,
         &format!(
             "window.did = null;
-             combine.selection.set('picked', {number}).then(
-               () => {{ did = combine.selection.get('picked') === {number} ? 'yes' : 'old'; }},
+             {call}.then(
+               () => {{ did = {has} ? 'yes' : 'old'; }},
                (error) => {{ did = error.code ?? error.name; }});"
         ),
     );
     let mut did = json!(null);
     assert!(app.until(|| {
         for told in rig.told("items") {
+            if let PageState::Ask { by, call, .. } = &told {
+                rig.service
+                    .acted(page_ref("items"), 1, ViewId(by.view), *call, Ok(()));
+            }
             if let PageState::Select {
                 by, call, value, ..
             } = told
             {
                 says_selected(rig, &value.expect("a value"));
                 rig.service
-                    .selected(page_ref("items"), 1, ViewId(by.view), call, Ok(()));
+                    .acted(page_ref("items"), 1, ViewId(by.view), call, Ok(()));
             }
         }
         did = app.js(page, "return window.did");
@@ -225,6 +236,17 @@ pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
         app.wait(SOON);
         assert_eq!(says(&page), yes, "a press");
         assert_eq!(says(&page), yes, "a selection doesn't use it up");
+        let asks = || {
+            let ask = "combine.ask({ label: 'save', text: 'calls' })";
+            comes_of(app, &rig, &page, ask, "true")
+        };
+        assert_eq!((&*asks(), &*asks()), (yes, no), "a request does");
+        assert_eq!(says(&page), no, "also for a selection");
+        mouse(app, NSEventType::LeftMouseUp, here.0, here.1);
+        old();
+        mouse(app, NSEventType::LeftMouseDown, here.0, here.1);
+        app.wait(SOON);
+        assert_eq!(says(&page), yes, "another press");
         old();
         assert_eq!(says(&page), no, "a press a while ago");
         // The release starts the second again, also outside the page.

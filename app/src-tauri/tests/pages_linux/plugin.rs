@@ -89,7 +89,7 @@ pub fn a_plugin_page_draws_its_data(app: &App, _: &Net, dir: &Path) {
     assert_eq!(told, json!([2, ["a", "b"], true]));
     assert!(app.until(|| rig.saved.refreshed.load(Ordering::Relaxed) == 1));
 
-    // It hears what is selected, and sets nothing: nobody notes the user's input here yet.
+    // It hears what is selected, and neither sets nor asks for anything: nobody notes the user's input here yet.
     let picked = |value: &str| {
         format!(
             r#"while (combine.selection.get("picked") !== {value})
@@ -99,6 +99,8 @@ pub fn a_plugin_page_draws_its_data(app: &App, _: &Net, dir: &Path) {
     };
     select(&rig, "items", 1, "5");
     assert_eq!(js(app, &page, &picked("5")), json!("no_gesture"));
+    let ask = r#"return await combine.ask({ label: "save", text: "" }).then(() => "yes", (error) => error.code);"#;
+    assert_eq!(js(app, &page, ask), json!("no_gesture"));
 
     // A result that comes while the engine still makes the view, which can't happen before this
     // thread works on.

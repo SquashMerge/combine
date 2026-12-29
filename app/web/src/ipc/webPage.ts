@@ -9,7 +9,7 @@ import {
   FOCUS_APP_COMMAND,
   FOCUS_PAGE_COMMAND,
   OPEN_PAGE_COMMAND,
-  PAGE_SELECTED_COMMAND,
+  PAGE_ACTED_COMMAND,
   PAGE_SELECTION_COMMAND,
   PAGE_THEME_COMMAND,
   PAGE_WATCH_COMMAND,
@@ -17,6 +17,7 @@ import {
   RELOAD_PAGE_COMMAND,
   SHOW_PAGE_COMMAND,
   STOP_PAGE_DRIVE_COMMAND,
+  UNFOCUS_PAGE_COMMAND,
   WEB_PAGE_EVENT,
 } from './names';
 import type { WebPagePort } from './port';
@@ -47,8 +48,8 @@ export function createTauriWebPagePort(): WebPagePort {
     async watch(number) {
       await invoke(PAGE_WATCH_COMMAND, { number });
     },
-    async selected(page, view, call, problem) {
-      await invoke(PAGE_SELECTED_COMMAND, { ...named(page), view, call, problem });
+    async acted(page, view, call, problem) {
+      await invoke(PAGE_ACTED_COMMAND, { ...named(page), view, call, problem });
     },
     async drop(page) {
       await invoke(DROP_PAGE_COMMAND, named(page));
@@ -61,6 +62,9 @@ export function createTauriWebPagePort(): WebPagePort {
     },
     async focusApp() {
       await invoke(FOCUS_APP_COMMAND);
+    },
+    async unfocus(page, view) {
+      await invoke(UNFOCUS_PAGE_COMMAND, { ...named(page), view });
     },
     async appUsed() {
       await invoke(APP_USED_COMMAND);

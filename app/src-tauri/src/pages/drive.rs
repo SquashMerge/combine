@@ -896,8 +896,9 @@ impl Drives {
             | PageState::Decided { .. }
             | PageState::Driven { .. }
             | PageState::Unsettled { .. }
-            // Neither comes from a copy, whose page changes nothing outside.
+            // None comes from a copy, whose page changes nothing outside.
             | PageState::Select { .. }
+            | PageState::Ask { .. }
             | PageState::Document { .. }
             | PageState::Refresh { .. } => None,
         }
@@ -1127,9 +1128,10 @@ mod tests {
     use combine_protocol::PageScheme;
 
     use super::super::console::ConsoleLine;
-    use super::super::engine::{NotSupported, ViewEvent};
+    use super::super::engine::{Gesture, NotSupported, ViewEvent};
     use super::super::needs::{Lines, Need, NoUse, Used};
-    use super::super::testing::{page, version, version_of, DriveRig, Rig, LONG_TIMES};
+    use super::super::sdk::{About, Act};
+    use super::super::testing::{page, version, version_of, Call, DriveRig, Rig, LONG_TIMES};
     use super::*;
 
     const TEXT: &str = "<h1>one</h1>";
@@ -1191,6 +1193,31 @@ mod tests {
         assert_eq!(levels, ["error", "refused"]);
         assert_eq!(report.console[0].source.as_deref(), Some("app.js"));
         assert!(report.console[1].text.contains("https://example.com/"));
+    }
+
+    #[test]
+    fn what_a_copy_would_ask_about_is_told() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        let (label, text) = ("save".to_owned(), "calls".to_owned());
+        let about = About { label, text };
+        let act = Act::Ask { call: 1, about };
+        let gesture = Some(Gesture { number: 1, view });
+        let document = 1;
+        let acts = ViewEvent::Acts {
+            act,
+            document,
+            watch: 0,
+            gesture,
+        };
+        rig.view(0, view, ViewEvent::Document(1));
+        rig.view(0, view, acts);
+        let Call::Answer(to, 1, Err(why)) = rig.call(0) else {
+            panic!("no refusal");
+        };
+        assert_eq!((to, why.code), (view, "copy"));
+        assert!(why.text.contains(r#""save""#), "{}", why.text);
     }
 
     #[test]

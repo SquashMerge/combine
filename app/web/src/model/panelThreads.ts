@@ -754,6 +754,8 @@ export interface ThreadEntry {
   focusAnswer: DecimalU64 | null;
   /** The key of the request being asked, kept until the host has it. */
   askKey: string | null;
+  /** When a plugin's page filled the box. */
+  filledAt?: number | undefined;
 }
 
 /** How lines were picked, which says where the focus goes back to once the box is done. */
@@ -802,6 +804,17 @@ export const draftTarget = (entry: ThreadEntry): string =>
 
 export const draftOf = (entry: ThreadEntry): string => entry.drafts[draftTarget(entry)] ?? '';
 
+/** What the user couldn't see in the box: all but line ends and tabs. */
+const UNSEEN = /(?![\t\n])[\p{Cc}\p{Cf}\u2028\u2029\p{Default_Ignorable_Code_Point}]/gu;
+
+/** A request about something in a plugin's page, for the user to go on with: its label, and its text quoted. Null without a label. */
+export function requestAbout({ label, text }: { label: string; text: string }): string | null {
+  const [name, words] = [label, text].map((part) => part.replace(UNSEEN, '').trimEnd()) as [string, string];
+  if (name.trim() === '') return null;
+  const quote = words === '' ? [] : ['', ...words.split('\n').map((line) => `> ${line}`.trimEnd())];
+  return [name.trim(), ...quote, '', ''].join('\n');
+}
+
 /** A terminal of the space that a request can be sent to. */
 export interface ThreadAgentOption {
   id: TermId;
@@ -844,6 +857,8 @@ export interface ThreadControls {
   scrolled: (space: SpaceKey, panel: string) => void;
   answerFocused: (space: SpaceKey, panel: string) => void;
   open: (space: SpaceKey, panel: string, choice: ThreadChoice, replyTo?: DecimalU64 | null) => void;
+  /** Opens the box for a new request with `text` in it. Says why not where that would touch anything of the user's. */
+  prefill: (space: SpaceKey, panel: string, choice: ThreadChoice, text: string) => string | null;
   close: (space: SpaceKey, panel: string) => void;
   focused: (space: SpaceKey, panel: string) => void;
   toggle: (space: SpaceKey, panel: string, order: readonly DecimalU64[]) => void;
