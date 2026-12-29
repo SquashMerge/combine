@@ -80,10 +80,14 @@ jobs:
       # tools/verify keeps the CARGO_TARGET_DIR it is given. A persistent directory in the runner
       # user's home, outside the checkout (so trellis never indexes build output) and outside
       # RUNNER_TEMP (wiped after every job), keeps incremental builds warm between runs. Only this
-      # job uses it, one job at a time; the host's cleanup hook prunes it under disk pressure.
+      # job uses it, one job at a time. The next step keeps it from filling the disk: the host's
+      # cleanup hook spares what was modified in its last 20 minutes, as this always is after a build.
       # ghrunner also runs mimir's first-party runners: one trust domain by owner decision (SPEC.md).
       - name: Set the build directory
         run: echo "CARGO_TARGET_DIR=$HOME/ci-targets/combine" >>"$GITHUB_ENV"
+
+      - name: Delete the build directory if it is too big or the disk too full
+        run: sh tools/ci_target.sh
 
       # The runner has no rustup of its own: the first job installs it into the runner user's home
       # (CARGO_HOME and RUSTUP_HOME default to ~/.cargo and ~/.rustup), where later jobs find it.
