@@ -1,10 +1,14 @@
-# Combine — Spec (rev 228)
+# Combine — Spec (rev 231)
 
 Updated 2026-12-29
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 230 (#561: the hosts' versions in About Combine):**
+
+- **About Combine shows each connected host's versions,** of its daemon and of herdr-core, as `terminals` tells them since protocol 32 (Navigation, About Combine and the license). They are only shown: a version other than the app's is no warning.
 
 **Changes from rev 227 (#554, step 6: the tile of a plugin's page):**
 
@@ -3201,7 +3205,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 - **Opening it.** **About Combine** in the macOS app menu, in place of the standard panel, which knows neither the license nor the hosts; the palette's "About Combine"; a button at the end of Settings; and the notice below. The menu's brings the window forward. It takes the place of Settings, and while another dialog or the palette is open it does nothing, as Cmd+, does; chosen in the palette, it takes the palette's place. Only it and the notice need the app's About port, so a page without one has neither.
 - **The window** is modal: the focus goes to its title and back to where it was, Tab stays in it, and Escape, **Close** and a press on the backdrop close it. A records panel that wants its modal waits until then.
 - **The build.** The version, the first 12 characters of the commit and the protocol version. The commit is the one `tools/release/build` hands the compiler in `COMBINE_COMMIT`, with `(modified)` when a tracked file differed; any other build says that it has none. **Copy for a bug report** copies these, with the whole commit, and the system the app was built for, and nothing about the hosts, whose names are the user's.
-- **The hosts.** Each host with its connection. A connected one speaks the app's protocol, since a connection is only made between equal ones, and names its terminal backend once it has said so; a refused one shows the two versions that differ. The daemon's and herdr-core's own versions aren't on the wire: the window says so and names `combined --version` and `herdr-core --version`. The backend's instance is never shown.
+- **The hosts.** Each host with its connection. A connected one speaks the app's protocol, since a connection is only made between equal ones and, once it has sent its list of terminals on this connection, shows the version of its daemon and the terminal backend with its version, or `version unknown` for one it doesn't tell. They follow the host while the window is open, and are compared with nothing. One that isn't connected shows no versions, since the last ones may be old; a refused one shows the two protocol versions that differ. The backend's instance is never shown.
 - **The license.** The licensor, the copyright line and the contact are read from the `LICENSE` in the app when the window is drawn, and one that isn't found there is left out. The sentences on who may use Combine for free are the app's own (`app/web/src/model/license.ts`), beside the line that the text of the `LICENSE` governs; a test holds the grant they were written from against `LICENSE`, so a changed grant fails there until they are read again. Both whole texts are compiled into the app.
 - **The notice.** Once for each text of the license, the rail has a short notice of who may use Combine for free, what no one may, and that the `LICENSE` governs, with **About Combine** and **OK**. It informs and asks for nothing. It is no dialog: it lies over nothing, takes no focus, and a press on its buttons leaves the focus where it was, so a terminal keeps the keyboard. Pressed by the keyboard, **OK** hands the focus to the next button of the rail, since its own is gone. A screen reader reads it out as a status. Only **OK** closes it. The csp-probe build never shows it.
 - **Remembering it.** **OK** takes the notice away at once, and off the UI thread stores the SHA-256 of `LICENSE` in `license-notice.json` (Persistence). When that can't be written, the notice still stays away until the app ends, also after a reload of the page, the app logs why, and the next start shows it again; no error is drawn over the user's work for it.

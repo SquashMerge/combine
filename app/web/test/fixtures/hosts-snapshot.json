@@ -25,7 +25,7 @@
                    { "id": "9", "space": "/Users/example/src/trellis", "title": "Renew the certificate", "status": "waiting_on_operator", "detail": null, "links": [],
                      "owner": { "terminal": "hc:t8", "app": "claude-code", "presence": "here" },
                      "writtenMs": 1700000000000, "checkedMs": 1700000000000, "statusMs": 1700000000000, "wait": "9007199254740995", "doneBy": null, "postponedUntilMs": 1700086400000, "start": null, "answer": null, "answerTo": null } ],
-      "backend": { "id": "herdr-core", "instance": "4bcff4a58f4d97d505396e5a43a807e6" } },
+      "backend": { "id": "herdr-core", "instance": "4bcff4a58f4d97d505396e5a43a807e6", "version": "0.9.4", "daemonVersion": "0.3.0" } },
     { "name": "mini", "hostId": "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c",
       "connection": { "kind": "dropped", "reason": "connection closed", "detail": null, "retryInMs": 4000 },
       "spacesLive": false, "connectionNumber": "0",

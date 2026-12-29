@@ -41,11 +41,13 @@ pub fn space_views(host_id: &HostId, terminals: &Terminals) -> Vec<SpaceView> {
         .collect()
 }
 
-/// The backend the daemon named.
+/// The backend the daemon named, and both versions.
 pub fn backend_view(terminals: &Terminals) -> BackendView {
     BackendView {
         id: terminals.backend.id.clone(),
         instance: terminals.backend.instance.clone(),
+        version: terminals.backend.version.clone(),
+        daemon_version: terminals.daemon_version.clone(),
     }
 }
 
@@ -164,14 +166,20 @@ mod tests {
             BackendView {
                 id: "backend-a".to_string(),
                 instance: Some("0123abcd".to_string()),
+                version: None,
+                daemon_version: None,
             }
         );
         list.backend.instance = None;
+        list.backend.version = Some("0.9.4".to_string());
+        list.daemon_version = Some("0.3.0".to_string());
         assert_eq!(
             backend_view(&list),
             BackendView {
                 id: "backend-a".to_string(),
                 instance: None,
+                version: Some("0.9.4".to_string()),
+                daemon_version: Some("0.3.0".to_string()),
             }
         );
     }

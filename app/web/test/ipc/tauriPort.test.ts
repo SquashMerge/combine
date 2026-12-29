@@ -52,6 +52,8 @@ describe('createTauriHostsPort', () => {
     expect(hosts[0]?.backend).toEqual({
       id: 'herdr-core',
       instance: '4bcff4a58f4d97d505396e5a43a807e6',
+      version: '0.9.4',
+      daemonVersion: '0.3.0',
     });
     expect(hosts[1]?.backend).toBeNull();
   });

@@ -182,6 +182,12 @@ impl HostRegistry {
         let mut hosts = self.hosts.clone();
         for backend in hosts.iter_mut().filter_map(|host| host.backend.as_mut()) {
             backend.id = display_text(&backend.id);
+            for version in [&mut backend.version, &mut backend.daemon_version] {
+                *version = version
+                    .take()
+                    .filter(|v| !is_blank(v))
+                    .map(|v| display_text(&v));
+            }
         }
         HostsSnapshot {
             revision: DecimalU64(self.revision),
@@ -233,6 +239,8 @@ mod tests {
         BackendView {
             id: "backend-a".to_string(),
             instance: Some("core-a".to_string()),
+            version: None,
+            daemon_version: None,
         }
     }
 
@@ -477,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_spaces_records_the_backend_and_trims_its_id() {
+    fn replace_spaces_records_the_backend_and_trims_its_id_and_the_versions() {
         let mut registry = HostRegistry::new(config(None), vec![host("mini", Some(HOST_A))]);
         assert_eq!(registry.snapshot().hosts[0].backend, None);
         registry.replace_spaces(
@@ -486,6 +494,8 @@ mod tests {
             BackendView {
                 id: " core\u{1b}[0m\nx ".to_string(),
                 instance: Some("  4bcf\n/ ".to_string()),
+                version: Some(" 0.9.4\n".to_string()),
+                daemon_version: Some(" \n".to_string()),
             },
         );
         assert_eq!(
@@ -493,6 +503,8 @@ mod tests {
             Some(BackendView {
                 id: "core [0m x".to_string(),
                 instance: Some("  4bcf\n/ ".to_string()),
+                version: Some("0.9.4".to_string()),
+                daemon_version: None,
             })
         );
     }

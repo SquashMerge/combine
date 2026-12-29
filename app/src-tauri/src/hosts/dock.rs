@@ -281,6 +281,8 @@ mod tests {
             backend: Some(BackendView {
                 id: "herdr-core".to_string(),
                 instance: None,
+                version: None,
+                daemon_version: None,
             }),
             tracker: Vec::new(),
             tracker_unsent: false,
