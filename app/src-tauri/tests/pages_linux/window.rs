@@ -21,14 +21,14 @@ use super::ending::kill;
 use super::net::Net;
 use super::pages::host::page_ref;
 
-const MOMENT: Duration = Duration::from_millis(400);
+pub const MOMENT: Duration = Duration::from_millis(400);
 
 /// Whether `view` gets the keys.
 fn has_keyboard(view: &WebView) -> bool {
     view.has_focus()
 }
 
-fn key(app: &App, name: &str) {
+pub fn key(app: &App, name: &str) {
     app.user(&["key", name]);
     app.wait(MOMENT);
 }
@@ -69,7 +69,7 @@ pub fn stand_in(app: &App) {
 }
 
 /// What the terminal's stand-in in Combine's own page got.
-fn terminal(app: &App) -> Value {
+pub fn terminal(app: &App) -> Value {
     app.js(&app.main, "return window.got")
 }
 

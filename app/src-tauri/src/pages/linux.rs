@@ -6,7 +6,7 @@
 //! GTK's objects live on the main thread. The [`Engine`] calls come from any thread and are carried
 //! out there, in order.
 //!
-//! Agents and app URLs are still to come.
+//! App URLs are still to come.
 
 mod border;
 mod calls;
@@ -16,11 +16,14 @@ mod delegates;
 pub mod ending;
 pub mod enforce;
 mod files;
+pub mod input;
 mod keyboard;
 mod messages;
 mod overlay;
 pub mod owner;
+mod picture;
 mod ping;
+pub mod scheme;
 mod scripts;
 mod scroll;
 mod title;
@@ -59,8 +62,8 @@ use self::scroll::Scroll;
 use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
 use super::engine::{
-    AppContent, AppEngine, Engine, EngineEvent, Go, NotSupported, OpenError, PageContent, Place,
-    Rested, Script, ScriptAnswer, ViewEvent, ViewId,
+    AppContent, AppEngine, Engine, EngineEvent, Go, Input, NotSupported, OpenError, PageContent,
+    PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
 use super::hold::Hold;
 use super::links::Home;
@@ -92,6 +95,8 @@ pub struct Needs {
     pub rules: PathBuf,
     /// Has a folder for each page's data, by its store, and one for each test copy.
     pub pages: PathBuf,
+    /// The same for an agent's test copy alone: no guard of ours replaces what it does.
+    pub copy_off: Vec<&'static str>,
     /// Called as the engine says that a page loaded. The tests have it fail there.
     pub loaded: fn(),
 }
@@ -102,6 +107,8 @@ impl Needs {
             // One connects to where a link leads as soon as it is clicked, also by a script. The
             // other goes where a site sends it on to, and nothing is asked about that.
             features_off: vec!["LinkPreconnect", "WebSocket"],
+            // The page may write there at a click without asking anybody.
+            copy_off: vec!["AsyncClipboardAPI"],
             rule_list: |key, hosts| Some(rule_list(key, hosts)),
             rules,
             pages,
@@ -229,6 +236,9 @@ impl Engine for LinuxEngine {
                 selection: None,
             };
             shared.views.borrow_mut().insert(view, entry);
+            if content.is_copy() {
+                scheme::look(shared.stage.app());
+            }
             if let Some(old) = content.resume {
                 shared.left.borrow_mut().pass(old, view);
             }
@@ -395,6 +405,30 @@ impl Engine for LinuxEngine {
                         answer(None);
                     }
                 }),
+            }
+        });
+    }
+
+    fn picture(&self, view: ViewId, taken: PictureTaken) {
+        self.run_for(view, move |shared| match shared.native(view) {
+            Some(native) => picture::take(&native, taken),
+            None => taken(None),
+        });
+    }
+
+    fn input(
+        &self,
+        view: ViewId,
+        input: Input,
+        hold: Arc<Hold>,
+        made: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        self.run_for(view, move |shared| {
+            // The user's own events come on this thread too, so none can be between these two.
+            let native = shared.native(view).filter(|_| hold.ended().is_none());
+            match native {
+                Some(native) => input::make(&native, &shared.stage.keyboard, &input, made),
+                None => made(false),
             }
         });
     }
@@ -582,8 +616,11 @@ impl Shared {
         place: Place,
         visible: bool,
     ) -> Result<Native, OpenError> {
-        let settings =
-            enforce::settings(&self.needs.features_off).map_err(OpenError::NotEnforced)?;
+        let mut off = self.needs.features_off.clone();
+        if content.is_copy() {
+            off.extend(&self.needs.copy_off);
+        }
+        let settings = enforce::settings(&off).map_err(OpenError::NotEnforced)?;
         let no_folder =
             |error: io::Error| OpenError::Engine(format!("the page's data can't be kept: {error}"));
         let folder = match content.store {
@@ -652,6 +689,13 @@ impl Shared {
         let home = Home::Page(content.key.clone());
         delegates::refuse(&web, &context, home, Rc::clone(&check), &voice);
         delegates::no_files(&web, &voice);
+        let (stage, is_copy) = (Rc::downgrade(&self.stage), content.is_copy());
+        delegates::no_lists(&web, &voice, move |web| {
+            is_copy
+                || stage
+                    .upgrade()
+                    .is_some_and(|stage| stage.keyboard.is_held(web))
+        });
         self.follow_loads(&web, &content.key, &voice);
         title::follow(&web, &voice);
         shield.follow(&web);

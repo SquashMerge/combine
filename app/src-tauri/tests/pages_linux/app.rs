@@ -7,6 +7,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use combine_app::pages::drive::Times;
 use combine_app::pages::linux::{LinuxEngine, Needs};
 use combine_app::pages::service::{PageState, PagesQueue};
 use gtk::glib::MainContext;
@@ -19,6 +20,7 @@ use webkit2gtk::{
 
 use super::pages::host::key;
 use super::pages::rig::Turns;
+use super::pages::runs::Copies;
 
 /// The longest any one thing may take. Nothing waits this long unless it is broken.
 pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -107,10 +109,16 @@ impl App {
         }
     }
 
-    /// The windows of this program that can be seen.
-    pub fn windows(&self) -> usize {
+    /// The windows of this program that can be seen. GTK says it of a copy's too, which is on no
+    /// screen. After a drag there are also small ones of GTK's own beside the screen, for the next.
+    pub fn windows(&self) -> Vec<String> {
         let all = gtk::Window::list_toplevels().into_iter();
-        all.filter(|window| window.is_mapped()).count()
+        all.filter(|one| one.is_mapped() && !one.is::<gtk::OffscreenWindow>())
+            .map(|one| {
+                let child = one.downcast_ref::<gtk::Bin>().and_then(|bin| bin.child());
+                format!("{} with {child:?}", one.type_())
+            })
+            .collect()
     }
 
     /// Where a point of a view is on the screen.
@@ -214,6 +222,13 @@ impl<'a> Rig<'a> {
         let queue = PagesQueue::default();
         let engine = engine(app, needs, &queue);
         Rig::start(app, dir, queue, Box::new(engine))
+    }
+
+    /// Lets agents have test copies of the host's pages. Gives what the app tells the host.
+    pub fn copies(&self, dir: &Path, times: Times) -> Copies {
+        self.copies_drawn(dir, times, |dir, queue| {
+            Box::new(engine(self.app, needs(dir), queue))
+        })
     }
 
     /// Opens a page and gives its view once it loaded.

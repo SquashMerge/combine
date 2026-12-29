@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_app::pages::address::StoreId;
+use combine_app::pages::drive::Times;
 use combine_app::pages::engine::{Engine, EngineEvent, PageContent, Place, ViewEvent, ViewId};
 use combine_app::pages::linux::owner;
 use combine_app::pages::sdk::{bridge, script, Feed, Saves, Theme, Way};
@@ -30,6 +31,7 @@ use super::cases::{js, MOMENT};
 use super::ending::holders;
 use super::net::Net;
 use super::pages::host::{key, page_ref};
+use super::pages::runs::{ask, Size};
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
 /// Longer than a page's asks are counted together.
@@ -327,12 +329,14 @@ pub fn a_new_version_starts_where_the_old_one_was(app: &App, _: &Net, dir: &Path
         app.wait(Duration::from_millis(50));
     }
     let page = loop {
+        // An earlier one may be replaced at any moment, so nothing is asked of it.
         let page = rig.loaded("p");
-        at(app, &page, &places);
-        if app.js(&page, "return document.title") == json!("four") {
+        let title = || page.title().filter(|title| !title.is_empty());
+        if app.until(|| title().is_some()) && title().is_some_and(|title| title == "four") {
             break page;
         }
     };
+    at(app, &page, &places);
     app.wait(Duration::from_secs(4));
     assert_eq!(app.js(&page, "return document.title"), json!("four"));
     at(app, &page, &places);
@@ -582,9 +586,70 @@ pub fn a_page_follows_the_theme(app: &App, _: &Net, dir: &Path) {
     assert_eq!(app.js(&page, own), json!(5));
 }
 
+/// Combine's words and colours are the ones that were asked for. The desktop's are not in its hands,
+/// so an agent that asked for the other ones is told.
+pub fn a_copy_has_the_colours_of_its_scheme(app: &App, _: &Net, dir: &Path) {
+    let desktop = gtk::Settings::default().expect("the desktop's settings");
+    let before = desktop.is_gtk_application_prefer_dark_theme();
+    let times = Times {
+        load: Duration::from_secs(10),
+        ..Times::default()
+    };
+    let rig = Rig::new(app, dir);
+    let copies = rig.copies(dir, times);
+    rig.hosts.drives.theme(&theme(true, "#fafafa"));
+    let text = "<!doctype html><style>body { background: var(--combine-background) }</style><body>
+        <script>window.changes = 0;
+        combine.theme.addEventListener('change', () => { window.changes += 1; });</script>";
+    rig.put("p", &[], &[("index.html", text)]);
+    let light = json!(["light", "#fafafa", "rgb(250, 250, 250)", 0]);
+    let dark = json!(["dark", "#0a141e", "rgb(10, 20, 30)", 0]);
+    let told =
+        "On Linux the media query follows the desktop, which is light here. combine.theme is \
+        dark, as you asked.";
+    let asked = [
+        (1, PageScheme::Light, false),
+        (2, PageScheme::Dark, false),
+        (3, PageScheme::Light, true),
+        (4, PageScheme::Dark, true),
+    ];
+    for (run, scheme, desktops) in asked {
+        desktop.set_gtk_application_prefer_dark_theme(desktops);
+        let main = || app.js(&app.main, DARK);
+        assert!(
+            app.until(|| main() == json!(desktops)),
+            "Combine's own page"
+        );
+        ask(&rig, run, 9, "p", Size(500, 400, scheme));
+        let report = copies.report(app, run).0;
+        assert!(report.loaded, "{run}: {report:?}");
+        let copy = app.hidden().expect("a copy");
+        let wanted = if scheme == PageScheme::Dark {
+            &dark
+        } else {
+            &light
+        };
+        assert_eq!(app.js(&copy, SEEN), *wanted, "{run}");
+        assert_eq!(app.js(&copy, DARK), json!(desktops), "{run}");
+        let problem = (run == 2).then_some(told);
+        assert_eq!(report.problem.as_deref(), problem, "{run}");
+    }
+    // After what went wrong, not in its place.
+    desktop.set_gtk_application_prefer_dark_theme(false);
+    app.wait(MOMENT);
+    let slow = "<script>onload = () => { for (;;) {} }</script>";
+    rig.put("slow", &[], &[("index.html", slow)]);
+    ask(&rig, 5, 9, "slow", Size(500, 400, PageScheme::Dark));
+    let problem = copies.report(app, 5).0.problem.expect("why");
+    let (first, last) = problem.split_at(problem.len() - told.len());
+    assert!(!first.is_empty() && last == told, "{problem}");
+    desktop.set_gtk_application_prefer_dark_theme(before);
+}
+
+const DARK: &str = "return matchMedia('(prefers-color-scheme: dark)').matches";
+
 /// The engine has one answer for every view of the program, and it is the desktop's.
 pub fn the_media_query_is_the_apps(app: &App, _: &Net, dir: &Path) {
-    const DARK: &str = "return matchMedia('(prefers-color-scheme: dark)').matches";
     let desktop = gtk::Settings::default().expect("the desktop's settings");
     let before = desktop.is_gtk_application_prefer_dark_theme();
     let rig = Rig::new(app, dir);
