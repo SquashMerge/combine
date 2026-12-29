@@ -28,6 +28,7 @@ mod handshake;
 mod ids;
 mod layout;
 mod mcp;
+mod mention;
 mod object;
 mod page_drives;
 mod page_hosts;
@@ -101,6 +102,7 @@ pub use layout::{
     DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, LayoutTab, Ratio, SplitDirection,
 };
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
+pub use mention::{in_skill_name, mention, Dollar, DOLLAR_ESCAPE};
 pub use page_drives::{
     AppUsed, DrivePage, DrivenPage, PageAgentGone, PageAt, PageControl, PageDriven, PageEnd,
     PageLine, PageOutcome, PagePart, PagePartArrived, PagePicture, PageRefusal, PageReport,

@@ -9,7 +9,8 @@ import type { PageConsoleLine, PageRef } from '../model/webPage';
 import {
   anySite, canAllow, changesText, claimOf, filesText, madeBy, pageFace, sitesInShort, whyAsked, type PageOffer,
 } from '../model/webPanel';
-import type { PageTile, WebPages } from '../panels/webPages';
+import { isElsewhere } from '../panels/filledBox';
+import { NO_BOX, type PageTile, type WebPages } from '../panels/webPages';
 import { ConfirmDialog } from './ConfirmDialog';
 import { InsteadOfPage, PluginApproval, PluginName, PluginPageAside, PluginPageRun, usePageRefresh, type PluginPageActions } from './PluginPage';
 import { shownError } from '../panels/dataPanelView';
@@ -226,13 +227,15 @@ function ApprovalCard({ summary, deciding, problem, connected, onAllow }: {
 }
 
 /** Has the page drawn in the element `hole` is given to, for as long as that is there. */
-export function usePageHole(pages: WebPages, { hostId, space, panel }: PageRef, onFocusTile: () => void, onRefresh?: (current: () => boolean) => void) {
+export function usePageHole(pages: WebPages, { hostId, space, panel }: PageRef, onFocusTile: () => void, onRefresh?: (current: () => boolean) => void, onAsk?: PluginPageActions['onAsk']) {
   const hole = useRef<HTMLDivElement>(null);
   const tile = useRef<PageTile | null>(null);
   const focusTile = useRef(onFocusTile);
   focusTile.current = onFocusTile;
   const refresh = useRef(onRefresh);
   refresh.current = onRefresh;
+  const ask = useRef(onAsk);
+  ask.current = onAsk;
   useLayoutEffect(() => {
     if (hole.current === null) return;
     const place = hole.current;
@@ -244,6 +247,8 @@ export function usePageHole(pages: WebPages, { hostId, space, panel }: PageRef, 
       },
       onLeave: () => restFocus(place),
       onRefresh: (current) => refresh.current?.(current),
+      isLeft: () => isElsewhere(place),
+      onAsk: (about) => (ask.current === undefined ? NO_BOX : ask.current(about)),
     };
     tile.current = mine;
     return pages.attach({ hostId, space, panel }, mine);
@@ -321,7 +326,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
   const { hostId, space, panel } = page;
   const view = useSyncExternalStore(pages.subscribe, () => pages.view(page));
   const onRefresh = usePageRefresh(pages, page, summary, plugin?.onRetry ?? null);
-  const { hole, tile } = usePageHole(pages, page, onFocusTile, onRefresh);
+  const { hole, tile } = usePageHole(pages, page, onFocusTile, onRefresh, plugin?.onAsk);
   const [sites, setSites] = useState(false);
   const [clearing, setClearing] = useState(false);
   useModal(clearing, onModal);

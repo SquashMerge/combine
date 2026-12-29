@@ -1,12 +1,13 @@
 //! What a page may ask of Combine: `combine.save`, `combine.load` and `combine.theme`, and for a
 //! plugin's page its data, `combine.data` and `combine.refresh`, and what is selected,
-//! `combine.selection`, in words of neither the engine nor the platform. A page's script asks in short texts and gets a text back. It can ask by hand too,
-//! so nothing but a text of the right shape and size is taken, and none names a page: whose data it
-//! is follows from the view that asked.
+//! `combine.selection`, and the user's request box, `combine.ask`, in words of neither the engine nor
+//! the platform. A page's script asks in short texts and gets a text back. It can ask by hand too, so
+//! nothing but a text of the right shape and size is taken, and none names a page: whose data it is
+//! follows from the view that asked.
 
 use std::collections::BTreeMap;
 
-use combine_protocol::PAGE_STORE_MAX;
+use combine_protocol::{mention, Dollar, PAGE_STORE_MAX};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -19,6 +20,11 @@ pub const ASK_MAX: usize = 1 + PAGE_STORE_MAX;
 
 /// The most bytes of JSON a selection holds, as the daemon has it.
 pub const SELECTION_MAX: usize = 4_096;
+
+/// The most bytes and lines of what a page puts in the user's request box.
+pub const LABEL_MAX: usize = 128;
+pub const TEXT_MAX: usize = 4_096;
+pub const TEXT_LINES_MAX: usize = 20;
 
 /// Something about the page's own data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +41,59 @@ pub enum Act {
     Select { call: u64, pick: Pick },
     /// To have its panel's loader run again.
     Refresh,
+    /// To fill the user's request box. The call with this number waits for its answer.
+    Ask { call: u64, about: About },
+}
+
+/// What a request the user may write is about, in the page's words.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct About {
+    pub label: String,
+    pub text: String,
+}
+
+impl About {
+    /// The same with what could attach a file or call a skill written as in any text the user didn't
+    /// write, by the daemon's rules. Which agent gets it isn't known yet.
+    pub fn escaped(&self) -> About {
+        let [label, text] = [&self.label, &self.text].map(|text| {
+            let mut out = String::new();
+            let mut before = ' ';
+            let mut rest = text.chars();
+            while let Some(c) = rest.next() {
+                // The box leaves out what can't be seen, so a letter behind that comes after the `$`.
+                let next = |c: &char| matches!(c, ' '..='~' | '\t' | '\n');
+                let seen: String = match c {
+                    '$' => rest.clone().filter(next).collect(),
+                    _ => String::new(),
+                };
+                match mention(before, c, &seen, Dollar::CallsSkill) {
+                    Some(escape) => out.push_str(escape),
+                    None => out.push(c),
+                }
+                before = c;
+            }
+            out
+        });
+        About { label, text }
+    }
+
+    /// Why it can't go in the box. It is never cut.
+    pub fn problem(&self) -> Option<Refusal> {
+        let About { label, text } = self;
+        if label.trim().is_empty() {
+            return Some(Refusal::new("empty", "A request needs a label."));
+        }
+        let text = if label.len() > LABEL_MAX || label.contains('\n') {
+            format!("A label is one line of at most {LABEL_MAX} bytes.")
+        } else if text.len() > TEXT_MAX || text.lines().count() > TEXT_LINES_MAX {
+            format!("A text has at most {TEXT_LINES_MAX} lines and {TEXT_MAX} bytes.")
+        } else {
+            return None;
+        };
+        Some(Refusal::new("too_large", text))
+    }
 }
 
 /// A value for a key of the space's selection, as JSON; None clears it.
@@ -69,6 +128,7 @@ pub enum Said {
     /// What is selected, once it isn't the one with this number.
     Selection(u64),
     Select(Pick),
+    Ask(About),
     /// Its panel's loader is to run again.
     Refresh,
 }
@@ -141,6 +201,7 @@ pub fn said(mut text: String) -> Option<Said> {
         'd' => text[1..].parse().ok().map(Said::News),
         'k' => text[1..].parse().ok().map(Said::Selection),
         'p' => Pick::read(&text[1..]).map(Said::Select),
+        'a' => serde_json::from_str(&text[1..]).ok().map(Said::Ask),
         'r' if text.len() == 1 => Some(Said::Refresh),
         _ => None,
     }
@@ -477,6 +538,18 @@ const SCRIPT: &str = r#"(() => {
       if (feed === "copy") log("combine.refresh() does nothing in an agent's copy of the page.");
       else post("r").catch(() => {});
     };
+    // What came of it is the script's to know, and its author's to read.
+    const told = (name, done) => {
+      done.catch(({ message }) => warn(`${name}: ${message}`));
+      return done;
+    };
+    const about = async (what) => {
+      const { label, text } = Object(what);
+      if (typeof label !== "string" || typeof text !== "string") {
+        throw new TypeError("combine.ask takes a label and a text.");
+      }
+      await ask(`a${stringify({ label, text })}`);
+    };
     let selected = {};
     let selectedNumber = 0;
     const select = async (key, value) => {
@@ -499,18 +572,12 @@ const SCRIPT: &str = r#"(() => {
     Object.defineProperties(selection, {
       // Null while nothing is selected, and undefined for a key it isn't told of.
       get: { value: (key) => (has(selected, key) ? selected[key] : undefined), enumerable: true },
-      set: {
-        value: (key, value) => {
-          const done = select(key, value);
-          done.catch(({ message }) => warn(`combine.selection.set: ${message}`));
-          return done;
-        },
-        enumerable: true,
-      },
+      set: { value: (key, value) => told("combine.selection.set", select(key, value)), enumerable: true },
     });
     follow(() => `k${selectedNumber}`, hear);
     combine = new EventTarget();
-    for (const [name, value] of Object.entries({ ...own, refresh, selection })) {
+    const more = { refresh, selection, ask: (what) => told("combine.ask", about(what)) };
+    for (const [name, value] of Object.entries({ ...own, ...more })) {
       Object.defineProperty(combine, name, { value, enumerable: true });
     }
     Object.defineProperty(combine, "data", { get: () => data, enumerable: true });
@@ -565,6 +632,67 @@ mod tests {
             "p[]",
         ] {
             assert_eq!(of(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn what_goes_in_the_box_is_never_cut() {
+        let about = |label: &str, text: &str| About {
+            label: label.to_owned(),
+            text: text.to_owned(),
+        };
+        let asks = |text: &str| said(text.to_owned());
+        assert_eq!(
+            asks(r#"a{"label":"save","text":"a\nb"}"#),
+            Some(Said::Ask(about("save", "a\nb")))
+        );
+        for odd in [
+            "a",
+            r#"a{"label":"save"}"#,
+            r#"a{"label":"s","text":"","panel":"q"}"#,
+        ] {
+            assert_eq!(asks(odd), None, "{odd}");
+        }
+        let code = |label: &str, text: &str| about(label, text).problem().map(|why| why.code);
+        let lines = |count| vec!["a"; count].join("\n");
+        assert_eq!(code(&"l".repeat(LABEL_MAX), ""), None);
+        assert_eq!(code("l", &"t".repeat(TEXT_MAX)), None);
+        assert_eq!(code("l", &lines(TEXT_LINES_MAX)), None);
+        assert_eq!(code(" ", "t"), Some("empty"));
+        for (label, text) in [
+            (&*"l".repeat(LABEL_MAX + 1), ""),
+            (&*"\u{fc}".repeat(LABEL_MAX / 2 + 1), ""),
+            ("two\nlines", ""),
+            ("l", &*"t".repeat(TEXT_MAX + 1)),
+            ("l", &*lines(TEXT_LINES_MAX + 1)),
+        ] {
+            assert_eq!(code(label, text), Some("too_large"));
+        }
+    }
+
+    #[test]
+    fn what_goes_in_the_box_mentions_nothing() {
+        let escaped = |text: &str| {
+            let about = About {
+                label: text.to_owned(),
+                text: text.to_owned(),
+            };
+            let About { label, text } = about.escaped();
+            assert_eq!(label, text);
+            text
+        };
+        for (text, by) in [
+            ("@Component\n@src/x.ts", "\\u0040Component\n\\u0040src/x.ts"),
+            ("me@example.org", "me@example.org"),
+            ("$deploy $1 ${x} a$9_b", "\\u0024deploy $1 ${x} a\\u00249_b"),
+            // What the box leaves out.
+            (
+                "$\u{34f}deploy a\u{200b}@b",
+                "\\u0024\u{34f}deploy a\u{200b}\\u0040b",
+            ),
+            ("$\ndeploy", "$\ndeploy"),
+        ] {
+            assert_eq!(escaped(text), by);
         }
     }
 

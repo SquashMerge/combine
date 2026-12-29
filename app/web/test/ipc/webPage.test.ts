@@ -38,12 +38,13 @@ it('calls the commands of the shared ipc contract, each with the page and the ti
   await port.clearData(wider);
   await port.focus(wider);
   await port.focusApp();
+  await port.unfocus(wider, 4);
   await port.theme(contract.pageThemeInvoke.args.theme);
   await port.selection(hostId, space, { issue: '{"id":1}' }, 9);
   await port.watch(3);
   const problem = { why: 'refused', text: 'no' } as const;
-  await port.selected(wider, 4, 5, problem);
-  await port.selected(wider, 4, 6, null);
+  await port.acted(wider, 4, 5, problem);
+  await port.acted(wider, 4, 6, null);
   await port.appUsed();
   await port.stopDrive(wider);
   for (const decision of contract.decidePageInvokes) await port.decide(wider, decision);
@@ -57,11 +58,12 @@ it('calls the commands of the shared ipc contract, each with the page and the ti
     [commands['clearPageData'], { hostId, space, panel }],
     [commands['focusPage'], page],
     [commands['focusApp']],
+    [commands['unfocusPage'], { ...page, view: 4 }],
     [commands['pageTheme'], contract.pageThemeInvoke.args],
     [commands['pageSelection'], { hostId, space, values: { issue: '{"id":1}' }, number: 9 }],
     [commands['pageWatch'], { number: 3 }],
-    [commands['pageSelected'], { ...page, view: 4, call: 5, problem }],
-    [commands['pageSelected'], { ...page, view: 4, call: 6, problem: null }],
+    [commands['pageActed'], { ...page, view: 4, call: 5, problem }],
+    [commands['pageActed'], { ...page, view: 4, call: 6, problem: null }],
     [commands['appUsed']],
     [commands['stopPageDrive'], { hostId, space, panel }],
     ...contract.decidePageInvokes.map((decision) => [commands['decidePage'], { ...page, decision }]),

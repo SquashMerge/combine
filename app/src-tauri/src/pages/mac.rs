@@ -316,6 +316,15 @@ impl Engine for MacEngine {
         });
     }
 
+    fn unfocus(&self, view: ViewId) {
+        self.run_for(view, move |shared, mtm| {
+            let views = shared.state.get(mtm).views.borrow();
+            if let Some(native) = views.get(&view).and_then(|entry| entry.native.as_ref()) {
+                keyboard::give_app_from(&native.web);
+            }
+        });
+    }
+
     fn close(&self, view: ViewId) {
         let closed = EngineEvent::Closed(view);
         self.run(Some(closed.clone()), move |shared, mtm| {

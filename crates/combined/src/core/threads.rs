@@ -7,8 +7,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::event_delivery::mention;
-use crate::core::{check_prompt_text, dollar, escape_text, Dollar};
+use combine_protocol::{mention, Dollar};
+
+use crate::core::{check_prompt_text, dollar, escape_text};
 use crate::model::{
     AboutThread, AgentState, AgentStatus, Anchor, Delivery, DiffAnchor, DiffSide, Draft,
     DraftPlace, FollowedPath, ItemText, NoteBlock, PanelPresence, PanelRequest, PartAnchor,

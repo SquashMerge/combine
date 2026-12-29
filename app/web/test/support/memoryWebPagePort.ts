@@ -1,5 +1,5 @@
 import type { WebPagePort } from '../../src/ipc/port';
-import type { OpenedPage, PageAsker, PageDecision, PageEvent, PagePlace, PageRef, PageTheme, Unselected, WebPageEvent } from '../../src/model/webPage';
+import type { OpenedPage, PageAsker, PageDecision, PageEvent, PagePlace, PageRef, PageTheme, Undone, WebPageEvent } from '../../src/model/webPage';
 
 export type WebPageCall =
   | { call: 'open' | 'place'; panel: string; opened: number; place: PagePlace }
@@ -7,6 +7,7 @@ export type WebPageCall =
   | { call: 'reload' | 'drop' | 'focus'; panel: string; opened: number }
   | { call: 'clear' | 'stopDrive'; panel: string }
   | { call: 'focusApp' }
+  | { call: 'unfocus'; panel: string; view: number }
   | { call: 'decide'; panel: string; opened: number; decision: PageDecision };
 
 /** Notes what the app is told, and says what a test has it say. */
@@ -40,9 +41,9 @@ export class MemoryWebPagePort implements WebPagePort {
   async watch(number: number): Promise<void> { this.watching = number; }
   /** Who asks: document 1 of view 4 in this watch, unless told otherwise. */
   by(other: Partial<PageAsker> = {}): PageAsker { return { view: 4, document: 1, watch: this.watching, ...other }; }
-  /** The answers to `select` events, by view and call. */
-  readonly answers: { view: number; call: number; problem: Unselected | null }[] = [];
-  async selected(_page: OpenedPage, view: number, call: number, problem: Unselected | null): Promise<void> { this.answers.push({ view, call, problem }); }
+  /** The answers to `select` and `ask` events, by view and call. */
+  readonly answers: { view: number; call: number; problem: Undone | null }[] = [];
+  async acted(_page: OpenedPage, view: number, call: number, problem: Undone | null): Promise<void> { this.answers.push({ view, call, problem }); }
   async drop({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'drop', panel, opened }); }
   /** Why the next clear fails, as Tauri rejects: with a string. */
   clearFails: string | null = null;
@@ -52,6 +53,7 @@ export class MemoryWebPagePort implements WebPagePort {
   }
   async focus({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'focus', panel, opened }); }
   async focusApp(): Promise<void> { this.calls.push({ call: 'focusApp' }); }
+  async unfocus({ panel }: OpenedPage, view: number): Promise<void> { this.calls.push({ call: 'unfocus', panel, view }); }
   /** How often it was told that the user is here. */
   used = 0;
   async appUsed(): Promise<void> { this.used += 1; }

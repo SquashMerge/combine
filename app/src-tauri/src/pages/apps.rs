@@ -1285,6 +1285,7 @@ mod tests {
         fn focus(&self, view: Option<ViewId>) {
             self.call(Call::Focus(view.unwrap()));
         }
+        fn unfocus(&self, _: ViewId) {}
         fn close(&self, view: ViewId) {
             self.call(Call::Close(view));
             if let Some(reports) = &self.2 {

@@ -64,6 +64,7 @@ pub enum Call {
     Place(ViewId),
     Show(ViewId, bool),
     Focus(Option<ViewId>),
+    Unfocus(ViewId),
     Close(ViewId),
     Delete(StoreId),
     Answer(ViewId, u64, sdk::Answer),
@@ -110,6 +111,9 @@ impl Engine for FakeEngine {
     }
     fn focus(&self, view: Option<ViewId>) {
         self.call(Call::Focus(view));
+    }
+    fn unfocus(&self, view: ViewId) {
+        self.call(Call::Unfocus(view));
     }
     fn close(&self, view: ViewId) {
         self.call(Call::Close(view));
@@ -1054,6 +1058,10 @@ impl DriveRig {
     pub fn wants_picture(&self, slot: usize) -> PictureTaken {
         let picture = self.slots[slot].pictures.recv_timeout(WAIT);
         picture.expect("a picture is asked for").1
+    }
+
+    pub fn call(&self, slot: usize) -> Call {
+        self.slots[slot].calls.recv_timeout(WAIT).expect("a call").0
     }
 
     /// Whether the slot's view is closed next.

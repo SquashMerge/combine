@@ -263,6 +263,14 @@ impl Engine for LinuxEngine {
         });
     }
 
+    fn unfocus(&self, view: ViewId) {
+        self.run_for(view, move |shared| {
+            if shared.native(view).is_some_and(|native| native.has_focus()) {
+                shared.stage.focus_app();
+            }
+        });
+    }
+
     fn close(&self, view: ViewId) {
         // A failure says nothing: the page may still be there.
         self.run(None, move |shared| {

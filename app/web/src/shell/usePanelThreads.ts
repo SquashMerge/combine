@@ -770,8 +770,20 @@ export class ThreadStore implements ThreadControls {
     }));
   }
 
+  prefill(space: SpaceKey, panel: string, choice: ThreadChoice, text: string): string | null {
+    const entry = this.entry(space, panel);
+    if (entry.gone || this.dismissed.has(keyOf(space, panel))) return 'The panel is being closed.';
+    if (entry.out) return 'A request is being sent.';
+    if (entry.open || entry.comment !== null) return 'The request box is open.';
+    if (Object.values(entry.drafts).some((draft) => draft !== '')) return 'The request box holds text that was not sent.';
+    this.open(space, panel, choice);
+    this.change(space, panel, () => ({ drafts: { '': text }, error: null, askKey: null, filledAt: Date.now() }));
+    return null;
+  }
+
   close(space: SpaceKey, panel: string): void {
-    this.change(space, panel, () => ({ open: false, wantsFocus: false }));
+    // Until then the user can still undo that they emptied it, which brings the page's text back.
+    this.change(space, panel, (entry) => ({ open: false, wantsFocus: false, ...(entry.drafts[''] ? {} : { filledAt: undefined }) }));
   }
 
   focused(space: SpaceKey, panel: string): void {
@@ -835,7 +847,7 @@ export class ThreadStore implements ThreadControls {
         // Asked already with other words: these stay in the box, as a request of their own.
         if (differs) return { askKey: null, error: ASKED_ALREADY };
         // An answer has no key, and leaves the one Ask may be holding.
-        const asked = replyTo === null ? { askKey: null } : {};
+        const asked = replyTo === null ? { askKey: null, filledAt: undefined } : {};
         const { [target]: _sent, ...drafts } = now.drafts;
         const scrollTo = now.expanded ? id : null;
         return replyTo !== null && now.replyTo === replyTo

@@ -2,16 +2,9 @@
 //! paste typed into it is submitted exactly once, and whether it has an inbox Combine delivers to.
 //! The refusals here never quote the program's own `app` text.
 
-use crate::ports::CursorRow;
+use combine_protocol::Dollar;
 
-/// How an agent program reads `$name` in the text of a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dollar {
-    /// As a call of the skill of that name, or it isn't known that it doesn't.
-    CallsSkill,
-    /// As any other text.
-    Plain,
-}
+use crate::ports::CursorRow;
 
 /// How the program whose status reports `app` reads `$name`.
 pub fn dollar(app: Option<&str>) -> Dollar {

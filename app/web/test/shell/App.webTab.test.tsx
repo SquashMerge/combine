@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutNode } from '../../src/model/layout';
@@ -337,4 +337,303 @@ it("sends what a plugin's page selects and its pressed refresh to the host, and 
   act(() => port!.say('items', { type: 'refresh', by: port!.by() }));
   expect(panelPort.refreshRequests).toHaveLength(1);
   expect(panelPort.refreshRequests[0]).toMatchObject({ panel: 'items', revision: '1', targetGeneration: '4', provenance: 'gesture' });
+});
+
+it("puts what a plugin's page asks about in the box under it, unless the user went on to something else", async () => {
+  const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+    ...page('items'), renderer: 'records',
+    page: { ...page('items').page!, plugin: { withoutPages: null } },
+    plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+  }]);
+  act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+  act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+  act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'LayoutStore.save', text: 'calls' }));
+  expect(port!.answers).toEqual([{ view: 4, call: 1, problem: null }]);
+  const box = within(tileOf('t2')).getByRole<HTMLTextAreaElement>('textbox', { name: 'Request about Page items' });
+  expect(box.value).toBe('LayoutStore.save\n\n> calls\n\n');
+  expect(document.activeElement).toBe(box);
+});
+
+/** The field's sizes, of which the test's document has none. */
+function sizes(rows: number, width: number, tile: number, thread?: { top: number; height: number; field: () => number }, rest?: () => number): () => void {
+  const line = 18;
+  const lines = (field: HTMLTextAreaElement) =>
+    field.value.split('\n').reduce((sum, text) => sum + Math.max(1, Math.ceil(text.length / width)), 0);
+  const height = (field: HTMLElement) => Math.max(52, parseFloat(field.style.height) || rows);
+  // How the text is laid out beside the field, to find where its lines begin.
+  const ruled = (it: Element) => it.closest('[data-ruler]') !== null;
+  Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: function (this: Range) {
+    return [new DOMRect(0, Math.floor(this.startOffset / width) * line, 8, line)];
+  } });
+  const field = (of: (field: HTMLTextAreaElement) => number, other: number) =>
+    function (this: HTMLElement) { return ruled(this) ? Math.max(1, Math.ceil(this.textContent!.length / width)) * line : this instanceof HTMLTextAreaElement ? of(this) : this.classList.contains('tile') ? tile : other; };
+  const threads = (it: Element) => thread !== undefined && it.classList.contains('request-thread');
+  const spies = [
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return threads(this) ? thread!.height : field((it) => height(it) - 2, 100).call(this);
+    }),
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const top = threads(this) ? thread!.top : this instanceof HTMLTextAreaElement ? thread?.field() ?? 0 : 0;
+      return new DOMRect(0, top, 0, 0);
+    }),
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(field(height, 100)),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      const inside = rest !== undefined && this.classList.contains('request-thread') ? this.querySelector('textarea') : null;
+      // The line under the field is as high as any other element here, with the gap before it.
+      const note = this.querySelector('[data-testid="thread-hidden"]') === null ? 0 : 108;
+      return inside !== null ? height(inside) + note + rest!() : field((it) => Math.max(height(it) - 2, lines(it) * line + 12), 100).call(this);
+    }),
+  ];
+  return () => {
+    spies.forEach((spy) => spy.mockRestore());
+    Reflect.deleteProperty(Range.prototype, 'getClientRects');
+  };
+}
+
+it("shows what a page put in the box as far as the tile allows, and sends it only once all of it was in sight", async () => {
+  const restore = sizes(52, 60, 500);
+  try {
+    const { port, panelPort } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+      ...page('items'), renderer: 'records',
+      page: { ...page('items').page!, plugin: { withoutPages: null } },
+      plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+    }]);
+    act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+    act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+    // The longest text the app lets through.
+    const text = Array.from({ length: 20 }, () => 'x'.repeat(203)).join('\n');
+    act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'l'.repeat(128), text }));
+    const box = within(tileOf('t2')).getByTestId<HTMLTextAreaElement>('thread-text');
+    const send = within(tileOf('t2')).getByTestId('thread-send');
+    // Three quarters of the tile, less what the rest of the thread takes, and the line under the field, on top
+    // of the least height.
+    expect(box.style.height).toBe('299px');
+    expect(box.scrollTop).toBe(0);
+    const note = () => within(tileOf('t2')).queryByTestId('thread-hidden')?.textContent;
+    expect(note()).toMatch(/^[0-9]+ more lines below. Scroll through all of it to send.$/);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_050)); });
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.keyDown(box, { key: 'Enter', metaKey: true });
+    fireEvent.click(send);
+    expect(panelPort.threadRequests).toEqual([]);
+    const to = (top: number) => {
+      box.scrollTop = Math.min(top, box.scrollHeight - box.clientHeight);
+      fireEvent.scroll(box);
+    };
+    // What the user types at the end jumps there, over what they haven't seen.
+    fireEvent.change(box, { target: { value: `${box.value}why?` } });
+    to(Infinity);
+    expect(note()).toMatch(/^[0-9]+ more lines above. Scroll through all of it to send.$/);
+    fireEvent.keyDown(box, { key: 'Enter', metaKey: true });
+    fireEvent.click(send);
+    expect(panelPort.threadRequests).toEqual([]);
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    // Up again, and through it, as the user reads. A gap stays one.
+    const step = box.clientHeight - 20;
+    for (const top of [0, step, step * 3, step * 4, Infinity]) to(top);
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    // Lines deleted above bring what wasn't seen to where something was.
+    const whole = box.value;
+    box.scrollTop = Infinity;
+    fireEvent.change(box, { target: { value: whole.split('\n').slice(9).join('\n') } });
+    to(Infinity);
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    // There it is seen.
+    to(0);
+    expect(send.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.change(box, { target: { value: whole } });
+    for (let top = 0; top < box.scrollHeight; top += step) to(top);
+    to(Infinity);
+    expect(note()).toMatch(/^[0-9]+ more lines above$/);
+    expect(send.getAttribute('aria-disabled')).toBeNull();
+    // Once is enough.
+    to(0);
+    expect(send.getAttribute('aria-disabled')).toBeNull();
+    // What the user writes in the midst of it is in sight, and the rest was.
+    fireEvent.change(box, { target: { value: whole.replace('\n', ' why?\n') } });
+    expect(send.getAttribute('aria-disabled')).toBeNull();
+  } finally {
+    restore();
+  }
+});
+
+it.each([['why?'], ['']])("the page's text that comes back after the user wrote %j in its place has to be seen", async (instead) => {
+  const restore = sizes(52, 60, 260);
+  try {
+    const { port, panelPort } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+      ...page('items'), renderer: 'records',
+      page: { ...page('items').page!, plugin: { withoutPages: null } },
+      plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+    }]);
+    act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+    act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+    const text = Array.from({ length: 20 }, (_, at) => `line ${at}`).join('\n');
+    act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'save', text }));
+    const box = within(tileOf('t2')).getByTestId<HTMLTextAreaElement>('thread-text');
+    const send = () => within(tileOf('t2')).getByTestId('thread-send');
+    const whole = box.value;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_050)); });
+    for (let again = 0; again < 2; again += 1) {
+      fireEvent.change(box, { target: { value: instead } });
+      expect(send().getAttribute('aria-disabled')).toBe(instead === '' ? 'true' : null);
+      fireEvent.change(box, { target: { value: whole } });
+      expect(send().getAttribute('aria-disabled')).toBe('true');
+      expect(within(tileOf('t2')).getByTestId('thread-hidden').textContent).toMatch(/Scroll through all of it to send.$/);
+      fireEvent.keyDown(box, { key: 'Enter', metaKey: true });
+      expect(panelPort.threadRequests).toEqual([]);
+      for (let top = 0; top < box.scrollHeight; top += 18) {
+        box.scrollTop = Math.min(top, box.scrollHeight - box.clientHeight);
+        fireEvent.scroll(box);
+      }
+      expect(send().getAttribute('aria-disabled')).toBeNull();
+      box.scrollTop = 0;
+    }
+    // Closed empty, the box is the user's own again.
+    fireEvent.change(box, { target: { value: '' } });
+    fireEvent.keyDown(box, { key: 'Escape' });
+    await click(within(tileOf('t2')).getByTestId('panel-ask'));
+    const own = within(tileOf('t2')).getByTestId<HTMLTextAreaElement>('thread-text');
+    expect(document.activeElement).toBe(own);
+    fireEvent.change(own, { target: { value: whole } });
+    expect(send().getAttribute('aria-disabled')).toBeNull();
+  } finally {
+    restore();
+  }
+});
+
+it('a wheel with large steps turns a filled box no further than it shows', async () => {
+  const restore = sizes(52, 60, 260);
+  try {
+    const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+      ...page('items'), renderer: 'records',
+      page: { ...page('items').page!, plugin: { withoutPages: null } },
+      plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+    }]);
+    act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+    act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+    act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'save', text: Array.from({ length: 20 }, () => 'line').join('\n') }));
+    const box = within(tileOf('t2')).getByTestId<HTMLTextAreaElement>('thread-text');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_050)); });
+    const most = () => box.scrollHeight - box.clientHeight;
+    // Several steps before it is drawn again go no further than one.
+    const wheel = (deltaY: number) => {
+      const goes = [fireEvent.wheel(box, { deltaY }), fireEvent.wheel(box, { deltaY })][0];
+      box.scrollTop = Math.max(0, Math.min(box.scrollTop, most()));
+      fireEvent.scroll(box);
+      return goes;
+    };
+    expect(wheel(10)).toBe(false);
+    expect(box.scrollTop).toBe(20);
+    for (let turns = 0; turns < 40 && box.scrollTop < most(); turns += 1) expect(wheel(2_000)).toBe(false);
+    expect(within(tileOf('t2')).getByTestId('thread-send').getAttribute('aria-disabled')).toBeNull();
+    // At its end the wheel is the thread's.
+    expect(wheel(2_000)).toBe(true);
+  } finally {
+    restore();
+  }
+});
+
+it('fits the field again when only the rest of its thread needs more room', async () => {
+  let rest = 48;
+  const restore = sizes(52, 60, 500, undefined, () => rest);
+  const fits: (() => void)[] = [];
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly told: () => void) {}
+    observe(it: Element) { if (it instanceof HTMLTextAreaElement) fits.push(this.told); }
+    unobserve() {}
+    disconnect() {}
+  });
+  try {
+    const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+      ...page('items'), renderer: 'records',
+      page: { ...page('items').page!, plugin: { withoutPages: null } },
+      plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+    }]);
+    act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+    act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+    act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'save', text: 'x\n'.repeat(19) }));
+    const box = within(tileOf('t2')).getByTestId<HTMLTextAreaElement>('thread-text');
+    // Once more with the line under the field there.
+    act(() => fits.forEach((told) => told()));
+    const before = parseFloat(box.style.height);
+    // The buttons take a second row, in a tile as high as before.
+    rest += 34;
+    act(() => fits.forEach((told) => told()));
+    expect(parseFloat(box.style.height)).toBe(before - 34);
+  } finally {
+    vi.unstubAllGlobals();
+    restore();
+  }
+});
+
+it('a field below the part of its thread that is in sight counts as not seen', async () => {
+  let field = 700;
+  const restore = sizes(52, 60, 500, { top: 300, height: 200, field: () => field });
+  try {
+    const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+      ...page('items'), renderer: 'records',
+      page: { ...page('items').page!, plugin: { withoutPages: null } },
+      plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+    }]);
+    act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+    act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+    const style = document.createElement('style');
+    style.textContent = '.request-thread { overflow-y: auto; }';
+    document.head.append(style);
+    act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'save', text: 'calls' }));
+    const send = within(tileOf('t2')).getByTestId('thread-send');
+    const thread = within(tileOf('t2')).getByTestId('thread-text').closest('.request-thread')!;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_050)); });
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    // Its first lines, and then all of it.
+    field = 470;
+    fireEvent.scroll(thread);
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    field = 390;
+    fireEvent.scroll(thread);
+    expect(send.getAttribute('aria-disabled')).toBeNull();
+    style.remove();
+  } finally {
+    restore();
+  }
+});
+
+it.each(['t1', 't2'])('a filled box takes the focus from nothing in tile %s that the user went on to before it is drawn', async (where) => {
+  const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+    ...page('items'), renderer: 'records',
+    page: { ...page('items').page!, plugin: { withoutPages: null } },
+    plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+  }]);
+  act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+  act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+  const other = document.createElement('textarea');
+  tileOf(where).append(other);
+  act(() => {
+    port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'save', text: '' });
+    other.focus();
+  });
+  expect(port!.answers).toMatchObject([{ call: 1, problem: null }]);
+  expect(within(tileOf('t2')).getByTestId<HTMLTextAreaElement>('thread-text').value).toBe('save\n\n');
+  expect(document.activeElement).toBe(other);
+});
+
+it("a page's ask takes the keyboard from no terminal the user went on to", async () => {
+  const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+    ...page('items'), renderer: 'records',
+    page: { ...page('items').page!, plugin: { withoutPages: null } },
+    plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+  }]);
+  act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+  act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+  act(() => port!.say('items', { type: 'pressed' }));
+  // The terminal's own field stands for the terminal here.
+  const terminal = document.createElement('textarea');
+  tileOf('t1').append(terminal);
+  terminal.focus();
+  act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 1, label: 'save', text: '' }));
+  expect(port!.answers).toMatchObject([{ call: 1, problem: { why: 'busy' } }]);
+  expect(document.activeElement).toBe(terminal);
+  act(() => port!.say('items', { type: 'pressed' }));
+  act(() => port!.say('items', { type: 'ask', by: port!.by(), call: 2, label: 'save', text: '' }));
+  expect(port!.answers.at(-1)).toMatchObject({ call: 2, problem: null });
 });

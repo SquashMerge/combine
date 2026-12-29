@@ -1,12 +1,15 @@
 /** The tile of a page that a plugin draws (#554): whose it is, and what stands there while it can't be shown. */
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DecimalU64 } from '../../src/model/ids';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { PageSummary, PanelSummary, SpacePlugins } from '../../src/model/panels';
 import type { PageEvent, PageProblem } from '../../src/model/webPage';
 import { WebPages } from '../../src/panels/webPages';
+import { fillBox, RequestThread } from '../../src/panels/RequestThread';
 import type { PluginPageActions } from '../../src/shell/PluginPage';
+import { type ShellThreads, ThreadStore } from '../../src/shell/usePanelThreads';
 import { WebPage } from '../../src/shell/WebPage';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { HOST_A } from '../support/snapshots';
 
@@ -331,4 +334,76 @@ it.each<[string, PageEvent, boolean]>([
   say({ type: 'document', view: 4, document: 1 });
   say({ type: 'refresh', by });
   expect(onRetry).toHaveBeenCalledTimes(1);
+});
+
+it('an ask fills the box once', async () => {
+  // All of the text is in sight in it.
+  const size = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(200);
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: 1_000_000 });
+  try {
+    const panelPort = new MemoryPanelPort();
+    const send = vi.spyOn(panelPort, 'sendPanelRequest');
+    const store = new ThreadStore(panelPort);
+    const claude = 'term-1' as TermId;
+    const threads: ShellThreads = { store, space: () => ({
+      terminals: [], agents: [{ id: claude, name: 'claude' }], session: { connectionNumber: n(1), instance: 'core-a' }, instance: 'core-a', lastAgent: claude,
+    }) };
+    const space = { hostId: HOST_A as HostId, path: '/work' };
+    const onAsk: PluginPageActions['onAsk'] = (about) => fillBox(threads, space, 'items', about);
+    const drawn = (actions: Partial<PluginPageActions>) => (
+      <>
+        <input aria-label="Elsewhere" />
+        <div className="tile">
+          {tile(panel(), HOST, actions)}
+          <RequestThread threads={threads} space={space} panel="items" title="Work items" sendHint="" offline={null} />
+        </div>
+      </>
+    );
+    const view = render(drawn({}));
+    say(LOADED);
+    say({ type: 'document', view: 4, document: 1 });
+    const ask = (call: number, label = 'save') => say({ type: 'ask', by: port.by(), call, label, text: 'calls\nwrite' });
+    const box = () => screen.queryByTestId<HTMLTextAreaElement>('thread-text');
+    ask(1);
+    expect(port.answers.at(-1)).toMatchObject({ view: 4, call: 1, problem: { why: 'refused' } });
+    view.rerender(drawn({ onAsk }));
+    say({ type: 'unsettled', unsettled: true });
+    ask(2);
+    expect(port.answers.at(-1)).toMatchObject({ call: 2, problem: { why: 'dropped' } });
+    say({ type: 'unsettled', unsettled: false });
+    ask(3, '\u200b');
+    expect(port.answers.at(-1)).toMatchObject({ call: 3, problem: { why: 'refused' } });
+    expect(box()).toBeNull();
+    expect(port.of('unfocus')).toHaveLength(0);
+    // The user went on to a terminal, or to any field outside the tile.
+    screen.getByRole('textbox', { name: 'Elsewhere' }).focus();
+    ask(4);
+    expect(port.answers.at(-1)).toMatchObject({ call: 4, problem: { why: 'busy' } });
+    expect(box()).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Elsewhere' }));
+    screen.getByRole('textbox', { name: 'Elsewhere' }).blur();
+    ask(4);
+    expect(port.answers.at(-1)).toEqual({ view: 4, call: 4, problem: null });
+    expect(box()!.value).toBe('save\n\n> calls\n> write\n\n');
+    expect(document.activeElement).toBe(box());
+    // The app too takes it from that view alone.
+    expect(port.of('unfocus')).toEqual([{ call: 'unfocus', panel: 'items', view: 4 }]);
+    ask(5, 'other');
+    expect(port.answers.at(-1)).toMatchObject({ call: 5, problem: { why: 'busy' } });
+    expect(box()!.value).toContain('save');
+    // A press or key that was meant for the page sends nothing.
+    fireEvent.keyDown(box()!, { key: 'Enter', metaKey: true });
+    fireEvent.click(screen.getByTestId('thread-send'));
+    expect(send).not.toHaveBeenCalled();
+    const off = () => screen.getByTestId('thread-send').getAttribute('aria-disabled');
+    expect(off()).toBe('true');
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(off()).toBeNull();
+    fireEvent.change(box()!, { target: { value: 'save: why?' } });
+    await act(async () => { fireEvent.click(screen.getByTestId('thread-send')); });
+    expect(send.mock.calls.map(([, request]) => request)).toMatchObject([{ panel: 'items', text: 'save: why?', terminal: claude }]);
+  } finally {
+    size.mockRestore();
+    vi.useRealTimers();
+  }
 });
