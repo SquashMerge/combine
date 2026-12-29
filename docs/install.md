@@ -491,7 +491,7 @@ If Combine on another computer connects to this Mac, delete the entry in that co
 
 ### Delete your data too
 
-This is a separate choice, and **it can't be undone**. If you may use Combine on this Mac again, keep these folders: it goes on with them. If you aren't sure, copy them somewhere else first.
+This is a separate choice, and **it can't be undone**. If you may use Combine on this Mac again, keep these folders: it goes on with them. (With a `daemon.json` in `~/.config/combine`, install by hand again: **Set up this Mac** leaves such a Mac alone.) If you aren't sure, copy them somewhere else first.
 
 | Path | Holds |
 | --- | --- |
