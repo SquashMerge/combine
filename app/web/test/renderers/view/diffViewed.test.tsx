@@ -168,7 +168,7 @@ it('19: keeps the marks of a popup in the next one, and 500 at most', () => {
   expect(isViewed(1)).toBe(true);
 });
 
-it('#529: keeps the folds of the files shown, and only the newest of files that are gone', () => {
+it('#529: keeps only the newest folds of files that are gone', () => {
   layout.dimensions.height = 4_000;
   const tab = popupTab(new PopupSites());
   const folds = () => (tab.site('')!.read()!.diff!.folds ?? []).map(([key]) => key);
@@ -194,13 +194,19 @@ it('#529: keeps the folds of the files shown, and only the newest of files that 
   const gone = open(result(0));
   expect([0, 19].map(isOpen)).toEqual([true, true]);
   gone.unmount();
-  // However many files are shown, none of their folds goes.
+});
+
+it('#529: keeps every fold of the files shown, however many they are', () => {
+  layout.dimensions.height = 4_000;
+  const tab = popupTab(new PopupSites());
   const many = FOLDS_MAX_ENTRIES + 10;
+  const names = Array.from({ length: many }, (_, i) => `src/file-${i}.ts`);
   const site = tab.site('')!;
-  site.write({ ...emptySite(), diff: { folds: names(0, many).map((name): [string, number] => [name, 0]) } }, null);
-  open(Array.from({ length: many }, (_, i) => file(i, 5)));
+  site.write({ ...emptySite(), diff: { folds: names.map((name): [string, number] => [name, 0]) } }, null);
+  render(show(Array.from({ length: many }, (_, i) => file(i, 5)), undefined, undefined, tab));
+  settle(layout);
   press('Wrap long lines');
-  expect(folds()).toEqual(names(0, many));
+  expect((site.read()!.diff!.folds ?? []).map(([key]) => key)).toEqual(names);
 });
 
 it('20: opens a viewed file folded again by hand once its diff changes', () => {
