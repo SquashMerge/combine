@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use combine_app::pages::address::StoreId;
 use combine_app::pages::console::Level;
+use combine_app::pages::engine::Place;
 use combine_app::pages::linux::owner::{own, Refusing};
 use combine_app::pages::linux::Needs;
 use combine_app::pages::service::{PageState, PagesQueue, Problem};
@@ -20,6 +21,7 @@ use super::ending::hold;
 use super::net::{Net, UNTRUSTED};
 use super::pages::host::{key, page_ref};
 use super::pages::ways::WAYS;
+use super::window::{stand_in, types_nowhere};
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
 /// Time in which something that shouldn't happen would.
@@ -373,6 +375,12 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
     run("window.print();");
     refused(&rig, "p", "print");
 
+    // In a call of its own: WebKit asks us only right after a press, or what it takes for one, and
+    // else refuses by itself.
+    let notified = run("return await Notification.requestPermission();");
+    assert_eq!(notified, json!("denied"));
+    refused(&rig, "p", "notifications");
+
     // Devices. A page may not even have the call for some.
     let devices = run(r#"return {
              camera: await tried(() => navigator.mediaDevices.getUserMedia({ video: true }).then(() => "yes")),
@@ -381,7 +389,6 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
              location: await Promise.race([tried(() => new Promise((yes, no) =>
                navigator.geolocation.getCurrentPosition(() => yes("yes"), (e) => no(e.message)))),
                wait(1000).then(() => "no answer")]),
-             notifications: await tried(() => Notification.requestPermission().then((x) => x === "granted" ? "yes" : "no")),
              fullscreen: await tried(() => document.body.requestFullscreen().then(() => "yes")),
              share: await tried(() => navigator.share({ url: "https://a.named.test/" }).then(() => "yes")),
              passkey: await tried(() => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } }).then(() => "yes")),
@@ -394,7 +401,6 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
         assert!(said.starts_with("no"), "{device}: {said}");
     }
     refused(&rig, "p", "location");
-    refused(&rig, "p", "notifications");
 
     pressed_by_the_user(app, &rig, &page);
 
@@ -623,6 +629,18 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
         rig.shown(panel);
         rig.service.show(page_ref(panel), 1, visible);
     }
+    // In use: it has the keyboard, and lies under a menu.
+    stand_in(app);
+    rig.service.focus(page_ref("used"), 1);
+    let place = Place {
+        x: 20.0,
+        y: 30.0,
+        width: 400.0,
+        height: 300.0,
+        under: true,
+    };
+    rig.service.place(page_ref("used"), 1, place);
+    assert!(app.until(|| !app.main.has_focus()));
     app.wait(Duration::from_millis(100));
     net.take_served();
     assert!(app.until(|| net.has_served("a.named.test file /busy")));
@@ -631,6 +649,7 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
         rig.event(panel, |state| *state == PageState::NotAllowed);
         assert!(app.until(|| app.views().len() == left), "{panel} is there");
     }
+    types_nowhere(app, "a revoked page");
     // What was under way when it ended may still come, and nothing after it.
     app.wait(Duration::from_millis(300));
     net.take_served();
