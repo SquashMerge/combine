@@ -21,7 +21,7 @@ use super::pages::ways::WAYS;
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
 
-fn js(app: &App, view: &WKWebView, body: &str) -> Value {
+pub fn js(app: &App, view: &WKWebView, body: &str) -> Value {
     app.js(view, &format!("{WAYS}\n{body}"))
 }
 

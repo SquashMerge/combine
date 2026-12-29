@@ -34,14 +34,25 @@ export type PageFace =
 const words = (text: string, offer: PageOffer = null, detail: string | null = null): PageFace =>
   ({ type: 'words', text, detail, offer });
 
-function problemFace(problem: PageProblem): PageFace {
+/**
+ * Whether a page draws the panel: a web panel's own, or one of the plugin whose panel it is. `maybe` is
+ * a plugin's panel whose host doesn't know its type yet: a page of it that is open stays.
+ */
+export function drawnByPage({ renderer, state, page, plugin }: PanelSummary): boolean | 'maybe' {
+  if (state === 'removed') return false;
+  if (renderer === 'web' || page?.plugin !== undefined) return true;
+  return page === undefined && plugin != null && state === 'validating' ? 'maybe' : false;
+}
+
+function problemFace(problem: PageProblem, plugins: boolean): PageFace {
   switch (problem.type) {
     case 'not_supported':
       return problem.why.type === 'platform'
         ? words('Web pages are shown on a Mac only.')
         : words(`Web pages need macOS ${problem.why.needs} or later. This Mac has macOS ${problem.why.has}.`);
     case 'not_enforced':
-      return words("This Mac can't hold the page to its sites, so it wasn't opened.", 'retry', problem.text);
+      return words(plugins ? "This Mac can't keep the page off the internet, so it wasn't opened."
+        : "This Mac can't hold the page to its sites, so it wasn't opened.", 'retry', problem.text);
     case 'page':
       return words("The page couldn't be opened.", 'retry', problem.text);
   }
@@ -60,7 +71,7 @@ export function pageFace(phase: PagePhase, page: PageSummary | null, host: { nam
     case 'app':
       return words("The page couldn't be opened.", 'retry');
     case 'failed':
-      return problemFace(phase.problem);
+      return problemFace(phase.problem, page?.plugin !== undefined);
     case 'idle':
       if (phase.why === 'full') return words(`${PAGES_LOADED_MAX} web pages are open already.`, 'load', 'Hide one, or load this one as well.');
       return words(phase.why === 'stopped' ? 'You stopped the page.' : 'The page was unloaded to save memory.', 'load');
@@ -69,7 +80,8 @@ export function pageFace(phase: PagePhase, page: PageSummary | null, host: { nam
       if (page !== null && page.version === null && page.problem !== null) {
         return words("The page's files can't be used.", null, page.problem);
       }
-      return page === null || page.ask === null || page.version === null ? words('Waiting for the host…') : { type: 'card' };
+      // A plugin's page is approved with its panel, whatever is known of its files.
+      return page === null || page.ask === null || (page.version === null && page.plugin === undefined) ? words('Waiting for the host…') : { type: 'card' };
     case 'waiting':
       if (!host.connected) return offline;
       return page !== null && page.problem !== null
@@ -149,7 +161,7 @@ export interface WebEntry {
   closable: boolean;
 }
 
-/** The strip's entries of the space's open web pages, in the panel list's order. */
+/** The strip's entries of the space's open web pages, in the panel list's order. A plugin's page isn't one: it stays in its panel's own tab. */
 export function pageEntries(panels: readonly PanelSummary[]): WebEntry[] {
   return panels.filter((panel) => panel.renderer === 'web' && panel.state !== 'removed').map((panel) => ({
     kind: 'page',

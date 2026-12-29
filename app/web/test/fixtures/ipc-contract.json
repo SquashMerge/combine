@@ -52,7 +52,8 @@
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"decided","problem":null}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"decided","problem":"changed"}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"driven","agent":"builder"}},
-    {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"driven","agent":null}}
+    {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"driven","agent":null}},
+    {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"unsettled","unsettled":true}}
   ],
   "getFileBaseInvoke": {
     "args": { "hostId": "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c", "space": "/work", "panel": "plan", "known": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f", "from": null }
@@ -81,7 +82,8 @@
   ],
   "webPanels": [
     {"id":"board","title":"Board","renderer":"web","revision":"3","state":"validated","error":null,"createdBy":null,"lifetime":"persistent","plugin":null,"page":{"version":"v2","hosts":["api.example.com"],"files":"3","bytes":"2048","madeHere":true,"ask":null,"newHosts":[],"changed":[],"changedMore":"0","problem":null}},
-    {"id":"board","title":"Board","renderer":"web","revision":"3","state":"validated","error":null,"createdBy":null,"lifetime":"persistent","plugin":null,"page":{"version":"v2","hosts":["*"],"files":"3","bytes":"2048","madeHere":false,"ask":"sites","newHosts":["*"],"changed":["app.js"],"changedMore":"4","problem":"index.html is missing"}}
+    {"id":"board","title":"Board","renderer":"web","revision":"3","state":"validated","error":null,"createdBy":null,"lifetime":"persistent","plugin":null,"page":{"version":"v2","hosts":["*"],"files":"3","bytes":"2048","madeHere":false,"ask":"sites","newHosts":["*"],"changed":["app.js"],"changedMore":"4","problem":"index.html is missing"}},
+    {"id":"board","title":"Board","renderer":"web","revision":"3","state":"validated","error":null,"createdBy":null,"lifetime":"persistent","plugin":null,"page":{"version":"v2","hosts":[],"files":"3","bytes":"2048","madeHere":true,"ask":"panel","newHosts":[],"changed":[],"changedMore":"0","problem":null,"plugin":{"withoutPages":"list"}}}
   ],
   "spaceManagementEvent": "herdr-space-management",
   "spaceManagementInvoke": {

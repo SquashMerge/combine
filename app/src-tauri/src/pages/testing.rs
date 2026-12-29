@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use combine_protocol::{
     DrivePage, DrivenPage, ErrorCode, HostId, PageChanged, PageData, PageDriven, PageFileInfo,
-    PageFiles, PageHosts as Sites, PageOutcome, PagePart, PageProblem, PageRefusal, PageReport,
-    PageScheme, PageSummary, PageTask, PanelLifetime, PanelState, PanelSummary, Panels, Renderer,
-    RequestId, PAGE_PART_MAX,
+    PageFiles, PageHosts as Sites, PageOutcome, PagePart, PagePlugin, PageProblem, PageRefusal,
+    PageReport, PageScheme, PageSummary, PageTask, PanelLifetime, PanelState, PanelSummary, Panels,
+    PluginPanel, Renderer, RequestId, PAGE_PART_MAX,
 };
 use combined::testing::ShortTempDir;
 
-use super::address::{page_version, sha256_hex, PageRef, StoreId};
+use super::address::{page_version, sha256_hex, PageRef, Record, StoreId};
 use super::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
 use super::engine::{
     Engine, EngineEvent, NotSupported, PageContent, PictureTaken, Place, Rested, ViewEvent, ViewId,
@@ -149,12 +149,21 @@ impl Link for FakeLink {
         self.decisions.send((request, decision.clone())).ok()?;
         Some(request)
     }
-    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId> {
+    fn data(
+        &self,
+        page: &PageRef,
+        session: u64,
+        record: &Record,
+        ask: &sdk::Ask,
+    ) -> Option<RequestId> {
         if let Some(saves) = &self.saves {
-            return saves.data(page, session, key, ask);
+            return saves.data(page, session, record, ask);
         }
         let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
-        let of = format!("{} {key}", page.panel);
+        let mut of = format!("{} {}", page.panel, record.key);
+        if let Some(edition) = &record.edition {
+            of = format!("{of} {edition}");
+        }
         self.data.send((request, of, ask.clone())).ok()?;
         Some(request)
     }
@@ -182,6 +191,8 @@ pub struct Rig {
     session: Cell<u64>,
     /// The key of the page's record, in changes and lists of files.
     pub key: String,
+    /// Which install of its plugin the page is of, for a plugin's page.
+    pub edition: Option<String>,
     hosts: HostReports,
     engine: EngineReports,
     calls: Receiver<(Call, Option<PageContent>)>,
@@ -267,6 +278,7 @@ impl Rig {
             store: StoreId([0; 16]),
             session: Cell::new(0),
             key: "key".to_owned(),
+            edition: None,
             hosts,
             engine,
             calls,
@@ -344,10 +356,32 @@ impl Rig {
                         changed_more: 0,
                         problem: None,
                         key: Some((*key).to_owned()),
-                        plugin: None,
+                        plugin: self.edition.clone().map(|edition| {
+                            Box::new(PagePlugin {
+                                edition,
+                                selects: Vec::new(),
+                                follows: Vec::new(),
+                                without_pages: None,
+                            })
+                        }),
                     })),
                     ..panel(id)
                 };
+                if self.edition.is_some() {
+                    panel.renderer = Renderer::Records;
+                    panel.plugin = Some(PluginPanel {
+                        reference: "acme@1/items".to_owned(),
+                        kind: None,
+                        refresh: None,
+                        manifest_hash: None,
+                        announcement: None,
+                        selection_empty: false,
+                        failed_generation: None,
+                        source_approval: None,
+                        worktree: None,
+                        topics: None,
+                    });
+                }
                 change(&mut panel);
                 panel
             })
@@ -369,7 +403,20 @@ impl Rig {
             version: version.map(str::to_owned),
             allowed,
             key: version.map(|_| self.key.clone()),
-            edition: None,
+            edition: self.edition.clone(),
+            problem: false,
+        }));
+    }
+
+    /// The host can't say now whether the plugin's page may run, whose install it takes for this.
+    pub fn unsettled(&self, edition: &str) {
+        self.say(FromHost::Changed(PageChanged {
+            space: page("p").space,
+            panel: "p".to_owned(),
+            version: None,
+            allowed: false,
+            key: None,
+            edition: Some(edition.to_owned()),
             problem: false,
         }));
     }
@@ -382,7 +429,7 @@ impl Rig {
             version: Some(version.to_owned()),
             allowed: true,
             key: Some(self.key.clone()),
-            edition: None,
+            edition: self.edition.clone(),
             problem,
         }));
     }
@@ -452,7 +499,7 @@ impl Rig {
             panel: page.panel,
             version: version.to_owned(),
             key: self.key.clone(),
-            edition: None,
+            edition: self.edition.clone(),
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
             files,
         }));
@@ -527,6 +574,12 @@ impl Rig {
 
     pub fn delete_done(&self, store: StoreId, gone: bool) {
         self.engine.send(EngineEvent::Deleted(store, gone));
+    }
+
+    /// The same for a plugin's page of this install.
+    pub fn shown_plugins(&mut self, text: &str, edition: &str) -> ViewId {
+        self.edition = Some(edition.to_owned());
+        self.shown(text, &[])
     }
 
     /// Opens the page `p` in tile 1, and has it loaded, with this text for `index.html`.

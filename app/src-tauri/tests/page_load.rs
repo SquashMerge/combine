@@ -21,7 +21,7 @@ use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
 use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_app::hosts::web_pages::PageTraffic;
-use combine_app::pages::address::{PageRef, StoreId};
+use combine_app::pages::address::{PageRef, Record, StoreId};
 use combine_app::pages::engine::{
     Engine, EngineEvent, NotSupported, PageContent, Place, Rested, ViewEvent, ViewId,
 };
@@ -154,22 +154,29 @@ impl Link for ToHosts {
         None
     }
 
-    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId> {
-        let (space, panel, key) = (page.space.clone(), page.panel.clone(), key.to_owned());
+    fn data(
+        &self,
+        page: &PageRef,
+        session: u64,
+        record: &Record,
+        ask: &sdk::Ask,
+    ) -> Option<RequestId> {
+        let (space, panel) = (page.space.clone(), page.panel.clone());
+        let Record { key, edition } = record.clone();
         let message = |request| match ask.clone() {
             sdk::Ask::Load => ClientMessage::LoadPageData(LoadPageData {
                 request,
                 space,
                 panel,
                 key,
-                edition: None,
+                edition,
             }),
             sdk::Ask::Save(text) => ClientMessage::SavePageData(SavePageData {
                 request,
                 space,
                 panel,
                 key,
-                edition: None,
+                edition,
                 size: text.len() as u64,
             }),
         };

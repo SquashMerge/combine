@@ -89,6 +89,7 @@ it('hands on every event of the contract, and nothing it can’t read', async ()
     { ...first, event: { type: 'hangs', hangs: 'yes' } },
     { ...first, event: { type: 'decided' } },
     { ...first, event: { type: 'driven' } },
+    { ...first, event: { type: 'unsettled' } },
     { ...first, event: { type: 'failed', problem: { type: 'not_supported', why: { type: 'mood' } } } },
     { ...first, event: { type: 'console', line: { level: 'loud', text: '', source: null, line: null } } },
   ];

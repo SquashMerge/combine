@@ -16,6 +16,16 @@ pub struct PageRef {
     pub panel: String,
 }
 
+/// Which page is at a panel, as its host names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The key of its record.
+    pub key: String,
+    /// Of a plugin's page only: which approved install it is. A view of one ends with it, also when
+    /// the next has the same files.
+    pub edition: Option<String>,
+}
+
 /// A page's own origin, as 32 hex digits: a hash over its panel and the random value of its
 /// approval record. A folder that was deleted and came back has another record, so another key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

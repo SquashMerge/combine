@@ -638,6 +638,81 @@ fn a_text_goes_to_the_host_in_parts_as_they_arrive() {
     assert_eq!(rig.call(), Call::Answer(view, 1, Ok(None)));
 }
 
+/// A denial, taken back at once, and an update: what the view before wanted saved goes nowhere.
+#[test]
+fn a_page_that_ended_saves_nothing_more() {
+    let v1 = version("one", &[]);
+    let long = "1".repeat(PAGE_SAVE_PART + 9);
+    for (update, by_list) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        // One save is between two parts, and another waits behind it.
+        asks(&rig, view, 1, Ask::Save(long.clone()));
+        asks(&rig, view, 2, Ask::Save("2".to_owned()));
+        let (request, ..) = rig.data();
+        let part = |rig: &Rig| rig.parts.recv_timeout(SOON).ok();
+        assert_eq!(part(&rig), Some((request, PAGE_SAVE_PART)));
+        if update {
+            rig.edition = Some("e2".to_owned());
+        } else if by_list {
+            rig.list_with(&[("p", &v1, &[], "key")], |panel| {
+                if let Some(page) = &mut panel.page {
+                    page.ask = Some(combine_protocol::PageAskReason::Panel);
+                }
+            });
+        } else {
+            rig.changed("p", Some(&v1), false);
+        }
+        if by_list {
+            rig.list(&[("p", &v1, &[], "key")]);
+        } else {
+            rig.changed("p", Some(&v1), true);
+        }
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.say(FromHost::Arrived(request));
+        assert_eq!(part(&rig), None, "update: {update}, list: {by_list}");
+        // The host refuses the save that was cut, and has room for the next page's.
+        rig.say(FromHost::Error {
+            request,
+            code: ErrorCode::NotApproved,
+            message: "why".to_owned(),
+        });
+        assert_eq!(code(rig.call()), (1, "not_allowed"));
+        thread::sleep(SOON);
+        assert!(rig.no_data() && rig.calls_nothing());
+        rig.answer_list(&v1, &[], &[("index.html", "one")]);
+        let (view, _) = rig.opened();
+        asks(&rig, view, 1, Ask::Save("3".to_owned()));
+        assert_eq!(rig.data().2, Ask::Save("3".to_owned()));
+    }
+}
+
+/// Its tile is gone when the denial comes, so there is no view to close.
+#[test]
+fn a_denial_ends_what_a_closed_page_left_behind() {
+    let v1 = version("one", &[]);
+    for by_list in [false, true] {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        asks(&rig, view, 1, Ask::Save("1".to_owned()));
+        asks(&rig, view, 2, Ask::Save("2".to_owned()));
+        let (request, ..) = rig.data();
+        rig.service.drop_page(page("p"), 1);
+        assert_eq!(rig.call(), Call::Close(view));
+        if by_list {
+            rig.list(&[]);
+            assert_eq!(rig.call(), Call::Delete(rig.store));
+        } else {
+            rig.changed("p", Some(&v1), false);
+        }
+        rig.changed("p", Some(&v1), true);
+        rig.say(FromHost::Decided(request));
+        assert_eq!(rig.call(), Call::Answer(view, 1, Ok(None)));
+        thread::sleep(SOON);
+        assert!(rig.no_data(), "list: {by_list}");
+    }
+}
+
 #[test]
 fn a_page_waits_for_its_turn_and_every_call_is_answered() {
     let mut rig = Rig::new();

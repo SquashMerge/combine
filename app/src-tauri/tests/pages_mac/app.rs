@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use combine_app::pages::address::{page_version, sha256_hex, PageRef, StoreId};
+use combine_app::pages::address::{page_version, sha256_hex, PageRef, Record, StoreId};
 use combine_app::pages::apps::{AppsQueue, AppsService, Ways};
 use combine_app::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
 use combine_app::pages::engine::Place;
@@ -24,8 +24,9 @@ use combine_app::pages::service::{
     Decision, FromHost, Link, PageEvent, PageSink, PageState, PagesDirs, PagesQueue, PagesService,
 };
 use combine_protocol::{
-    HostId, PageChanged, PageDriven, PageHosts as Sites, PageOutcome, PagePart, PageReport,
-    PageSummary, PanelLifetime, PanelState, PanelSummary, Panels, Renderer, RequestId,
+    HostId, PageChanged, PageDriven, PageHosts as Sites, PageOutcome, PagePart, PagePlugin,
+    PageReport, PageSummary, PanelLifetime, PanelState, PanelSummary, Panels, PluginPanel,
+    Renderer, RequestId,
 };
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
@@ -435,7 +436,7 @@ impl Link for NoHost {
     fn decide(&self, _: &PageRef, _: &Decision) -> Option<RequestId> {
         None
     }
-    fn data(&self, _: &PageRef, _: u64, _: &str, _: &sdk::Ask) -> Option<RequestId> {
+    fn data(&self, _: &PageRef, _: u64, _: &Record, _: &sdk::Ask) -> Option<RequestId> {
         None
     }
     fn part(&self, _: &HostId, _: u64, _: RequestId, _: Vec<u8>) -> bool {
@@ -632,6 +633,15 @@ impl<'a> Rig<'a> {
 
     /// Gives the host a page that may load, or a new version of one.
     pub fn put(&self, panel: &str, hosts: &[&str], files: &[(&str, &str)]) {
+        self.put_page(panel, None, hosts, files);
+    }
+
+    /// Gives the host a plugin's page that may load, or another install of it.
+    pub fn put_plugins(&self, panel: &str, edition: &str, files: &[(&str, &str)]) {
+        self.put_page(panel, Some(edition), &[], files);
+    }
+
+    fn put_page(&self, panel: &str, edition: Option<&str>, hosts: &[&str], files: &[(&str, &str)]) {
         let hashes: Vec<(&str, String)> = files
             .iter()
             .map(|(path, text)| (*path, sha256_hex(text.as_bytes())))
@@ -642,6 +652,7 @@ impl<'a> Rig<'a> {
             version: page_version(&sites, &hashes).expect("a version"),
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
             key: "record".to_owned(),
+            edition: edition.map(str::to_owned),
             allowed: true,
             files: files
                 .iter()
@@ -667,7 +678,7 @@ impl<'a> Rig<'a> {
             version: Some(page.version.clone()),
             allowed: false,
             key: Some(page.key.clone()),
-            edition: None,
+            edition: page.edition.clone(),
             problem: false,
         }));
     }
@@ -677,13 +688,27 @@ impl<'a> Rig<'a> {
         let panels = pages.iter().map(|(id, page)| PanelSummary {
             id: id.clone(),
             title: None,
-            renderer: Renderer::Web,
+            renderer: match page.edition {
+                Some(_) => Renderer::Records,
+                None => Renderer::Web,
+            },
             revision: 1,
             state: PanelState::Validated,
             error: None,
             created_by: None,
             lifetime: PanelLifetime::Persistent,
-            plugin: None,
+            plugin: page.edition.is_some().then(|| PluginPanel {
+                reference: "acme@1/items".to_owned(),
+                kind: None,
+                refresh: None,
+                manifest_hash: None,
+                announcement: None,
+                selection_empty: false,
+                failed_generation: None,
+                source_approval: None,
+                worktree: None,
+                topics: None,
+            }),
             file: None,
             page: Some(Box::new(PageSummary {
                 version: Some(page.version.clone()),
@@ -697,7 +722,14 @@ impl<'a> Rig<'a> {
                 changed_more: 0,
                 problem: None,
                 key: Some(page.key.clone()),
-                plugin: None,
+                plugin: page.edition.clone().map(|edition| {
+                    Box::new(PagePlugin {
+                        edition,
+                        selects: Vec::new(),
+                        follows: Vec::new(),
+                        without_pages: None,
+                    })
+                }),
             })),
         });
         self.say(FromHost::Panels(Panels {

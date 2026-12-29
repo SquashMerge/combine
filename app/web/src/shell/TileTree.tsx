@@ -37,6 +37,7 @@ import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
 import { type ShellThreads, sendHint } from './usePanelThreads';
 import { panelOfName } from '../model/panelThreads';
 import { NO_WEB_PAGES } from '../model/render';
+import { drawnByPage } from '../model/webPanel';
 import type { WebPages } from '../panels/webPages';
 import { WebPage } from './WebPage';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
@@ -163,6 +164,8 @@ interface TileTreeProps {
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
   onReviewApprove?: (panel: string) => void;
   onReviewSources?: DataPanelProps['onReviewSources'];
+  /** Makes a panel of the type `reference` in the tile, for a plugin's page that can't be shown. Null while no panel can be made. */
+  onShowInstead?: ((tile: string, reference: string) => void) | null;
   /** The stored table view state of a panel: undefined while the client state is unknown, null when none. */
   storedTable?: (panel: string) => unknown;
   /** Stores a table panel's view state for the space, or removes it with null. */
@@ -412,6 +415,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onPinPanel,
     onReviewApprove,
     onReviewSources,
+    onShowInstead = null,
     storedTable,
     onTableView,
     storedView,
@@ -674,17 +678,27 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
               port: panelPort,
               ...(openUrlPort === undefined ? {} : { openUrlPort }),
             };
-            if (entry.kind === 'listed' && entry.summary.renderer === 'web') {
+            const page = { hostId: space.hostId, space: space.path, panel: active };
+            const drawn = entry.kind === 'listed' && drawnByPage(entry.summary);
+            if (entry.kind === 'listed' && (drawn === true || (drawn === 'maybe' && webPages?.openedPage(page) != null))) {
               if (webPages === undefined) return <p className="view-panel-status" role="status">{NO_WEB_PAGES}</p>;
               return (
                 <WebPage
                   key={key}
                   pages={webPages}
-                  page={{ hostId: space.hostId, space: space.path, panel: active }}
+                  page={page}
                   summary={entry.summary}
                   host={{ name: terminalTabs?.hostName ?? space.hostId, connected: panels?.connected ?? false }}
                   onFocusTile={() => onFocus(node.id)}
                   openUrlPort={openUrlPort}
+                  {...(entry.summary.renderer === 'web' ? {} : {
+                    plugin: {
+                      onReviewApprove: onReviewApprove === undefined ? undefined : () => onReviewApprove(active),
+                      plugins: reviews?.plugins ?? null,
+                      onShowInstead: onShowInstead === null || readOnly || offline !== null ? null
+                        : (reference: string) => onShowInstead(node.id, reference),
+                    },
+                  })}
                 />
               );
             }

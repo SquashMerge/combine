@@ -168,6 +168,7 @@ import { useItemPresses } from './trackerPresses';
 import { TRACKER_RAIL_STATE, TrackerSection, showWaiting } from './TrackerSection';
 import { type Press, type Presses, useCurrentPress } from './currentPress';
 import type { IntentOutcome } from '../model/layoutQueue';
+import { drawnByPage } from '../model/webPanel';
 import { usePanelPress } from './usePanelPress';
 import { TRACKER_TILE_STATE, TrackerTile } from './TrackerTile';
 import { useWebPages } from './useWebPages';
@@ -641,6 +642,8 @@ export function App({
     keyHeld: boolean;
     awaitingSplit: boolean;
     opener: Element | null;
+    /** The panel type a tile's button asked for: it is made at once, or asked its parameters. */
+    type?: string | undefined;
   } | null>(null);
   const [chooser, setChooser] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean; awaitingSplit: boolean } | null>(null);
   // Per space, the terminal of the last tile that gained the focus while showing an agent. In memory only.
@@ -2018,7 +2021,7 @@ export function App({
   useEffect(() => {
     if (webPages === undefined || selected === null || panelList === null || layout.panels?.authoritative !== true) return;
     webPages.keep(selected.hostId, selected.path, new Set(panelList.panels.flatMap((panel) =>
-      panel.renderer === 'web' && panel.state !== 'removed' ? [panel.id] : [])));
+      drawnByPage(panel) !== false ? [panel.id] : [])));
   }, [webPages, selected, panelList, layout.panels?.authoritative]);
   // An app URL lives as long as its space has the Web tab: until then a port of this Mac is open for it.
   useEffect(() => {
@@ -2348,12 +2351,12 @@ export function App({
   }, [focusGesture]);
 
   // Opens the picker for a tile, only on a gesture and only over a live, writable layout. Only the
-  // chooser's Plugin option calls it.
+  // chooser's Plugin option calls it, and with a `type` a plugin's page that can't be shown.
   const openPicker = useCallback(
-    (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit: boolean, opener: Element | null) => {
+    (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit: boolean, opener: Element | null, type?: string) => {
       if (panelPort === undefined || !layoutEditable || selectedId === null) return;
       if (spaceKeyId(space) !== selectedId) return;
-      setPicker({ kind: 'panel', space, tile, keyHeld, awaitingSplit, opener });
+      setPicker({ kind: 'panel', space, tile, keyHeld, awaitingSplit, opener, type });
     },
     [layoutEditable, panelPort, selectedId],
   );
@@ -3452,6 +3455,9 @@ export function App({
           busyPanels={busyPanels}
           onCloseTab={(tile, panel, opener) => selected !== null && closePanel(selected, tile, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
+          onShowInstead={!layoutEditable || !hostConnected || panelPort === undefined ? null : (tile, reference) => {
+            if (selected !== null) openPicker(selected, tile, enterDown.current, false, null, reference);
+          }}
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           {...(pluginManagementPort === undefined ? {} : {
             onReviewSources: (target: PluginTarget, invoker: HTMLButtonElement) => {
@@ -3694,6 +3700,7 @@ export function App({
           port={panelPort}
           keyHeld={shownPicker.keyHeld}
           opener={shownPicker.opener}
+          type={shownPicker.type}
           waiting={pickerWaiting ? 'Waiting for the new tile to be created…' : null}
           onPlaced={(panel) => void panelPlaced(shownPicker.space, shownLayoutTab.id, panel)}
           onClose={() => setPicker(null)}

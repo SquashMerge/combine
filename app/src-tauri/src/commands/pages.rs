@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 use crate::hosts::outbound::{Outbound, RequestKind};
 use crate::hosts::service::HostsService;
 use crate::hosts::web_pages::PageTraffic;
-use crate::pages::address::PageRef;
+use crate::pages::address::{PageRef, Record};
 use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
 use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
 use crate::pages::engine::{AppEngine, Go, NoEngine, Place};
@@ -71,10 +71,16 @@ impl Link for HostsLink {
             .ok()
     }
 
-    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId> {
+    fn data(
+        &self,
+        page: &PageRef,
+        session: u64,
+        record: &Record,
+        ask: &sdk::Ask,
+    ) -> Option<RequestId> {
         self.0
             .ask_in(&page.host, session, RequestKind::Page, |request| {
-                data(page, key, ask, request)
+                data(page, record, ask, request)
             })
             .ok()
     }
@@ -85,22 +91,23 @@ impl Link for HostsLink {
     }
 }
 
-fn data(page: &PageRef, key: &str, ask: &sdk::Ask, request: RequestId) -> ClientMessage {
-    let (space, panel, key) = (page.space.clone(), page.panel.clone(), key.to_owned());
+fn data(page: &PageRef, record: &Record, ask: &sdk::Ask, request: RequestId) -> ClientMessage {
+    let (space, panel) = (page.space.clone(), page.panel.clone());
+    let Record { key, edition } = record.clone();
     match ask {
         sdk::Ask::Load => ClientMessage::LoadPageData(LoadPageData {
             request,
             space,
             panel,
             key,
-            edition: None,
+            edition,
         }),
         sdk::Ask::Save(text) => ClientMessage::SavePageData(SavePageData {
             request,
             space,
             panel,
             key,
-            edition: None,
+            edition,
             size: text.len() as u64,
         }),
     }
@@ -567,6 +574,7 @@ mod tests {
                 agent: Some("builder".to_owned()),
             },
             PageState::Driven { agent: None },
+            PageState::Unsettled { unsettled: true },
         ];
         let events: Vec<Value> = states
             .into_iter()
@@ -632,19 +640,23 @@ mod tests {
             space: space.clone(),
             panel: panel.clone(),
             key: key.clone(),
-            edition: None,
+            edition: Some("e".to_owned()),
         });
-        assert_eq!(data(&page, "k", &sdk::Ask::Load, request), load);
+        let record = Record {
+            key: key.clone(),
+            edition: Some("e".to_owned()),
+        };
+        assert_eq!(data(&page, &record, &sdk::Ask::Load, request), load);
         let save = ClientMessage::SavePageData(SavePageData {
             request,
             space,
             panel,
             key,
-            edition: None,
+            edition: Some("e".to_owned()),
             size: 3,
         });
         let ask = sdk::Ask::Save("[1]".to_owned());
-        assert_eq!(data(&page, "k", &ask, request), save);
+        assert_eq!(data(&page, &record, &ask, request), save);
     }
 
     #[test]
@@ -950,6 +962,10 @@ mod tests {
         // Which of them the connection took, but for what is told of a run.
         let send = |session| {
             let text = sdk::Ask::Save("1".to_owned());
+            let record = Record {
+                key: "key".to_owned(),
+                edition: None,
+            };
             let bytes = vec![7];
             let part = PagePart { run: 1, bytes };
             let why = PageRefusal::Busy;
@@ -961,7 +977,7 @@ mod tests {
                 Link::part(&pages, &host, session, RequestId(1), vec![7]),
                 forwards.send(&host, session, end),
                 // What the part is of, and what the stream is.
-                pages.data(&shown, session, "key", &text).is_some(),
+                pages.data(&shown, session, &record, &text).is_some(),
                 forwards.start(&host, session, "/s", &app).is_some(),
             ]
         };

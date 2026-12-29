@@ -100,7 +100,7 @@ export function shownError(message: string): string {
   return `${chars.slice(0, PLUGIN_ERROR_SHOWN_MAX - 1).join('').trimEnd()}…`;
 }
 
-const UNTRUSTED_COPY = "This panel won't run until you approve it.";
+export const UNTRUSTED_COPY = "This panel won't run until you approve it.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
 /** What the status says, after a `·`, while a newer result or revision is pulled or drawn. */
 export const PENDING_COPY = 'loading newer…';

@@ -61,7 +61,7 @@ const listingOf = (plugins: PluginEntry[], over: Partial<SpacePlugins> = {}): Sp
 
 function mount(
   listing: SpacePlugins | null,
-  over: { keyHeld?: boolean; port?: MemoryPanelPort; opener?: Element | null } = {},
+  over: { keyHeld?: boolean; type?: string; port?: MemoryPanelPort; opener?: Element | null } = {},
 ) {
   const port = over.port ?? new MemoryPanelPort();
   const onPlaced = vi.fn();
@@ -75,6 +75,7 @@ function mount(
       listing={listing}
       port={port}
       keyHeld={over.keyHeld}
+      type={over.type}
       onPlaced={onPlaced}
       onClose={onClose}
     />,
@@ -90,6 +91,21 @@ afterEach(() => {
 });
 
 describe('PanelPicker list', () => {
+  it('starts with the type that was asked for, if the host has it', () => {
+    const asks = type('layers', 'Layers', 'table', [param({ name: 'path' })]);
+    const listing = listingOf([entry({ types: [type('prs', 'Pull requests', 'table'), asks] })]);
+    const { port, unmount } = mount(listing, { type: 'gh@1/prs' });
+    expect(port.creates).toMatchObject([{ plugin: 'gh@1/prs', tile: 't1' }]);
+    unmount();
+    const form = mount(listing, { type: 'gh@1/layers' });
+    expect(screen.getByLabelText(/path/)).toBeTruthy();
+    expect(form.port.creates).toEqual([]);
+    form.unmount();
+    const none = mount(listing, { type: 'gh@1/gone' });
+    expect(option('Pull requests table')).toBeTruthy();
+    expect(none.port.creates).toEqual([]);
+  });
+
   it('groups_types_by_plugin_with_title_and_produces', () => {
     mount(listingOf([entry(), entry({ name: 'jira', description: null, types: [type('board', 'Board', 'chart')] })]));
     const gh = screen.getByRole('group', { name: 'gh' });

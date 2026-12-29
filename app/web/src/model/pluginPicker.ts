@@ -47,6 +47,13 @@ export function pickerGroups(listing: SpacePlugins): PickerGroup[] {
   return groups;
 }
 
+/** The plugin's type `reference`, when a panel of it can be made as the host lists it now. */
+export function typeToPlace(listing: SpacePlugins | null, reference: string): PanelTypeListing | null {
+  if (listing === null || listing.settings.state === 'loading') return null;
+  const usable = listing.plugins.filter(({ availability }) => availability === 'available');
+  return usable.flatMap(({ types }) => types).find((type) => type.reference === reference) ?? null;
+}
+
 /** The panels that come with Combine, listed after the plugins. */
 export function builtInGroups(): PickerGroup[] {
   return [
