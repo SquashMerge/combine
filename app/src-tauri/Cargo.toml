@@ -8,6 +8,9 @@ repository.workspace = true
 
 [features]
 csp-probe = []
+# Web pages on Linux, until all of it is there (#555). Never in a build that is given out: what has it
+# holds a text that tools/verify and tools/release/build refuse.
+linux-pages = []
 
 [dependencies]
 combine-protocol = { path = "../../crates/combine-protocol" }
@@ -31,6 +34,17 @@ block2 = "=0.6.2"
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKContentRuleList", "WKContentRuleListStore", "WKContentWorld", "WKDownload", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKOpenPanelParameters", "WKPreferences", "WKScriptMessage", "WKScriptMessageHandler", "WKScriptMessageHandlerWithReply", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKUIDelegate", "WKURLSchemeHandler", "WKURLSchemeTask", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures"] }
 raw-window-handle = "=0.6.2"
 wry = { version = "=0.58.2", default-features = false }
+
+# The view of a web page on Linux (src/pages/linux/, and nowhere else: tools/arch-guard), at the
+# versions Tauri itself builds on. `webkit2gtk` has no calls for the content filter and the engine's
+# features, which `webkit2gtk-sys` has.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "=0.19.0"
+javascriptcore-rs = "=2.1.0"
+libc = "=0.2.192"
+soup3 = "=0.9.0"
+webkit2gtk = { version = "=3.1.0", features = ["v2_40"] }
+webkit2gtk-sys = { version = "=3.1.0", features = ["v2_42"] }
 
 [dev-dependencies]
 combined = { path = "../../crates/combined", version = "=0.2.1", features = ["test-support"] }
