@@ -78,6 +78,7 @@ const WAYS = {
     }),
   "worker fetch": (U) => blobWorker(`fetch("${U}").catch(()=>0)`),
   "worker websocket": (U, W) => blobWorker(`new WebSocket("${W}")`),
+  "worker eventsource": (U) => blobWorker(`new EventSource("${U}")`),
   "worker importScripts": (U) => blobWorker(`importScripts("${U}")`),
   "worker from file": (U) => new Worker(`worker.js?${encodeURIComponent(U)}`),
   "worker in worker": (U) =>

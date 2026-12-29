@@ -113,7 +113,7 @@ An agent can build a page for you: an explainer, a small tool, a dashboard. It o
 
 Web pages need the app on macOS 14 or later. They have been tried on macOS 27 only: an older version may lack a control Combine needs to hold a page to its sites, and then the page doesn't open and says why.
 
-- **What it may reach:** the button above the page names its sites. `any site` means the whole internet. A page can't reach Combine, your terminals or your files.
+- **What it may reach:** the button above the page names its sites. `any site` means the whole internet. A page can't reach Combine, your terminals or your files. A web page has no WebSocket: the engine follows a socket's redirect to sites the page didn't name.
 - **Approval:** a page an agent made on that host opens by itself. One that came with a repository asks first: check who made it and its sites, then press **Open page**, which takes a press once the card has been there for a second. Tick **Allow changes** to let later versions open too. To take it back, choose **Stop allowing this page** in the `⋯` menu.
 - **Keyboard:** click the page to type in it, or press `Enter` on its tab. `Escape` leaves it, and Combine's own shortcuts keep working. If a page closes while you type in it, the rest of what you type goes nowhere, not into a terminal.
 - **Links** in a page don't open by themselves. Combine shows the address with **Open in browser**.

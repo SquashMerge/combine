@@ -246,6 +246,15 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
     let kind = if socket { "socket" } else { "file" };
     let line = format!("{host} {kind} {}", path.split('?').next().unwrap_or("/"));
     seen.served.lock().unwrap().push(line);
+    let header = |name: &str| {
+        let mut lines = request.lines().filter_map(|line| line.split_once(": "));
+        lines.find_map(|(is, value)| is.eq_ignore_ascii_case(name).then_some(value))
+    };
+    // What isn't read would cut the answer off.
+    let size = header("content-length").and_then(|size| size.parse().ok());
+    stream.read_exact(&mut vec![0; size.unwrap_or(0)])?;
+    // A beacon is only sent on by an answer that names its page.
+    let origin = header("origin").unwrap_or("*").to_owned();
     let to = decode(path.split_once('?').map_or("", |(_, to)| to));
     let (status, header, body) = if path.starts_with("/to?") {
         ("302 Found", format!("location: {to}"), String::new())
@@ -255,6 +264,11 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
             format!("location: {to}"),
             String::new(),
         )
+    } else if let Some(status) = ["301", "302", "307", "308"]
+        .into_iter()
+        .find(|status| path.starts_with(&format!("/{status}?")))
+    {
+        (status, format!("location: {to}"), String::new())
     } else if path.starts_with("/list?") {
         let list = format!(
             "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n{to}seg.ts\n#EXT-X-ENDLIST\n"
@@ -286,8 +300,8 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
     };
     write!(
         stream,
-        "HTTP/1.1 {status}\r\n{header}\r\naccess-control-allow-origin: *\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{header}\r\naccess-control-allow-origin: {origin}\r\n\
+         access-control-allow-credentials: true\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )?;
     stream.conn.send_close_notify();

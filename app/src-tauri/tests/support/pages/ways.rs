@@ -36,7 +36,7 @@ impl Tries {
                     .map(|(way, _)| way)
             })
             .collect();
-        assert_eq!(ways.len(), 52);
+        assert_eq!(ways.len(), 53);
         for way in ways {
             add(way.to_owned(), way, "https://localhost:PORT/");
         }
@@ -135,6 +135,56 @@ impl Tries {
         let list = self.list.iter();
         list.map(|(_, way, url)| (way.as_str(), url.as_str()))
     }
+}
+
+/// How a site can send a request on.
+const SENDS_ON: [u16; 4] = [301, 302, 307, 308];
+/// The ways whose requests are sent on: from the page, a worker and a frame.
+const SENT_ON: [&str; 15] = [
+    "fetch",
+    "fetch no-cors",
+    "xhr",
+    "beacon",
+    "eventsource",
+    "link ping",
+    "img",
+    "script",
+    "video",
+    "websocket",
+    "worker fetch",
+    "worker eventsource",
+    "worker websocket",
+    "blank frame fetch",
+    "srcdoc img",
+];
+
+/// Requests a named site answers with each kind of redirect: to this computer, with and without
+/// TLS, and to a site that isn't named. A socket is only sent on to an address of a socket. Gives `(name, way, address)`, and for the last kind the
+/// name is what the proxy is asked for.
+pub fn sent_on(net: &Net) -> Vec<(String, &'static str, String)> {
+    let mut list = Vec::new();
+    for way in SENT_ON {
+        let socket = way.ends_with("websocket");
+        let [plain, secure] = if socket {
+            ["ws", "wss"]
+        } else {
+            ["http", "https"]
+        };
+        for status in SENDS_ON {
+            let mut add = |name: String, to: String| {
+                let to = to.replace(':', "%3A").replace('/', "%2F");
+                list.push((name, way, format!("https://a.named.test/{status}?{to}")));
+            };
+            for scheme in [plain, secure] {
+                let name = format!("{way} | {status} to {scheme}");
+                let port = net.port(&name);
+                add(name, format!("{scheme}://localhost:{port}/"));
+            }
+            let site = format!("{}-{status}.unnamed.test", way.replace(' ', "-"));
+            add(format!("{site}:443"), format!("{secure}://{site}/"));
+        }
+    }
+    list
 }
 
 /// The script that makes `tries`, each a way and an address.

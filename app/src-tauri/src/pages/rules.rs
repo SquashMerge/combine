@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use super::address::PageKey;
 
-/// The page's own files, `data:` and `blob:`, and the sites named, by `https` and `wss` at port
-/// 443 only. Libraries need inline script and `eval`; frames, plugins and forms are never needed.
+/// The page's own files, `data:` and `blob:`, and the sites named, by `https` at port 443 only. A
+/// WebSocket is for none: see [`rule_list`]. Libraries need inline script and `eval`; frames, plugins and forms are never needed.
 pub fn policy(key: &PageKey, hosts: &PageHosts) -> String {
     let mut own = key.origin();
     let names: Vec<&str> = match hosts {
@@ -16,7 +16,7 @@ pub fn policy(key: &PageKey, hosts: &PageHosts) -> String {
         PageHosts::Names(names) => names.iter().map(String::as_str).collect(),
     };
     for name in names {
-        own.push_str(&format!(" https://{name} wss://{name}"));
+        own.push_str(&format!(" https://{name}"));
     }
     let code = "'unsafe-inline' 'unsafe-eval' data: blob:";
     format!(
@@ -38,6 +38,9 @@ fn allow(pattern: &str) -> Value {
 /// The rules as the engine's JSON: everything is blocked, then the page's own addresses and its
 /// sites are let through. A name is matched whole, up to the slash, so a port, a user name and a
 /// longer name never match.
+///
+/// No WebSocket passes, not to a named site either: the engine follows a redirect of one to any
+/// address, and checks no rule then.
 pub fn rule_list(key: &PageKey, hosts: &PageHosts) -> String {
     let mut rules = vec![
         block(".*"),
@@ -49,9 +52,7 @@ pub fn rule_list(key: &PageKey, hosts: &PageHosts) -> String {
     match hosts {
         PageHosts::Any => {
             // Any name with a dot whose last part starts with a letter: no address, no port.
-            for scheme in ["https", "wss"] {
-                rules.push(allow(&format!("^{scheme}://[^/:@]+\\.[a-z][^/:@.]*\\.?/")));
-            }
+            rules.push(allow("^https://[^/:@]+\\.[a-z][^/:@.]*\\.?/"));
             for local in ["localhost", "local"] {
                 rules.push(block(&format!("^[a-z]+://[^/]*\\.{local}\\.?[:/]")));
             }
@@ -59,12 +60,14 @@ pub fn rule_list(key: &PageKey, hosts: &PageHosts) -> String {
         PageHosts::Names(names) => {
             for name in names {
                 let name = name.replace('.', "\\.");
-                for scheme in ["https", "wss"] {
-                    rules.push(allow(&format!("^{scheme}://{name}/")));
-                }
+                rules.push(allow(&format!("^https://{name}/")));
             }
         }
     }
+    rules.push(json!({
+        "trigger": { "url-filter": ".*", "resource-type": ["websocket"] },
+        "action": { "type": "block" },
+    }));
     Value::Array(rules).to_string()
 }
 
@@ -86,7 +89,7 @@ mod tests {
     }
 
     /// Whether the list lets `url` through, read as the engine reads it: the last rule that
-    /// matches decides, and letters match in either case.
+    /// matches decides, and letters match in either case. The one type a rule names is a socket's.
     fn passes(hosts: &PageHosts, url: &str) -> bool {
         let rules: Vec<Value> = serde_json::from_str(&rule_list(&key(), hosts)).unwrap();
         let mut blocked = false;
@@ -96,7 +99,8 @@ mod tests {
                 .case_insensitive(true)
                 .build()
                 .unwrap();
-            if pattern.is_match(url) {
+            let any_type = rule["trigger"]["resource-type"].is_null();
+            if pattern.is_match(url) && (any_type || url.starts_with("ws")) {
                 blocked = rule["action"]["type"] == "block";
             }
         }
@@ -108,7 +112,6 @@ mod tests {
         let hosts = PageHosts::parse(&["api.example.com", "x-y.example"]).unwrap();
         for url in [
             "https://api.example.com/",
-            "wss://api.example.com/socket",
             "https://x-y.example/a?b=http://c/",
             "data:text/plain,x",
             "blob:combine-page://x/1",
@@ -120,6 +123,7 @@ mod tests {
         for url in [
             "http://api.example.com/",
             "ws://api.example.com/",
+            "wss://api.example.com/socket",
             "https://api.example.com:8443/",
             "https://apixexample.com/",
             "https://sub.api.example.com/",
@@ -145,13 +149,14 @@ mod tests {
     fn any_site_is_any_public_looking_name() {
         for url in [
             "https://example.com/",
-            "wss://a.b.example/x",
+            "https://a.b.example/x",
             "https://example.com./",
         ] {
             assert!(passes(&PageHosts::Any, url), "{url}");
         }
         for url in [
             "http://example.com/",
+            "wss://a.b.example/x",
             "https://example.com:8443/",
             "https://user@example.com/",
             "https://localhost/",
@@ -174,7 +179,7 @@ mod tests {
     fn the_policy_names_the_page_and_its_sites() {
         let hosts = PageHosts::parse(&["a.example"]).unwrap();
         let text = policy(&key(), &hosts);
-        let own = format!("{} https://a.example wss://a.example", key().origin());
+        let own = format!("{} https://a.example", key().origin());
         assert!(text.starts_with("default-src 'none'; "));
         for part in [
             "script", "style", "img", "font", "media", "worker", "connect",
@@ -184,7 +189,8 @@ mod tests {
         for never in ["frame-src", "object-src", "form-action", "base-uri"] {
             assert!(text.contains(&format!("{never} 'none'")), "{never}");
         }
-        assert!(policy(&key(), &PageHosts::Any).contains(" https://* wss://* "));
+        assert!(policy(&key(), &PageHosts::Any).contains(" https://* "));
+        assert!(!policy(&key(), &PageHosts::Any).contains("wss:"));
         assert!(!policy(&key(), &PageHosts::default()).contains("https:"));
     }
 }

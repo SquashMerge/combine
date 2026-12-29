@@ -3,18 +3,25 @@
 //! The same tries run in a view without any of Combine's rules first. A try that isn't noticed
 //! there proves nothing in the others.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
-use block2::DynBlock;
+use block2::{DynBlock, RcBlock};
 use combine_app::pages::address::StoreId;
+use combine_app::pages::rules::rule_list;
+use combine_protocol::PageHosts;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, Encode, Encoding, MainThreadMarker, MainThreadOnly};
-use objc2_foundation::{NSObject, NSObjectProtocol};
-use objc2_web_kit::{WKNavigationDelegate, WKWebView, WKWebViewConfiguration};
+use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_web_kit::{
+    WKContentRuleList, WKContentRuleListStore, WKNavigationDelegate, WKWebView,
+    WKWebViewConfiguration,
+};
 use serde_json::Value;
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtMacOS};
 
@@ -22,8 +29,8 @@ use super::app::{key, set_proxy, store, App, Parent, Rig};
 use super::net::Https;
 use super::pages::net::Net;
 use super::pages::ways::{
-    asked_as, at_443, at_other_names, attack_script, judge_what_works, past_the_rules, Tries,
-    OTHER_NAMES, WAYS, WHAT_WORKS,
+    asked_as, at_443, at_other_names, attack_script, judge_what_works, past_the_rules, sent_on,
+    Tries, OTHER_NAMES, WAYS, WHAT_WORKS,
 };
 
 /// How long an address that shouldn't be reached is watched. The control's take under two.
@@ -232,6 +239,212 @@ pub fn only_named_sites(app: &App, dir: &Path) {
     }
 }
 
+/// Tries a socket to a named site, and one that it sends on to `ws` on this computer, from each
+/// place a script runs in. Gives what each came to.
+fn sockets(app: &App, net: &Net, page: &WKWebView) -> Value {
+    let script = r#"
+        const code = (url) => `const socket = new WebSocket("${url}");
+          socket.onopen = () => tell("open"); socket.onerror = () => tell("error");`;
+        const inWorker = (code) => new Promise((done) => {
+          const worker = blobWorker(`const tell = postMessage; ${code}`);
+          worker.onmessage = (e) => done(e.data);
+          worker.onerror = () => done("error");
+        });
+        const inFrame = (frame, code) => new Promise((done) => {
+          frame.contentWindow.tell = done;
+          frame.contentWindow.eval(code);
+        });
+        const said = {};
+        for (const url of URLS) {
+          said[`page ${url}`] = await tried(() => new Promise((tell) => eval(code(url))));
+          said[`worker ${url}`] = await tried(() => inWorker(code(url)));
+          said[`frame ${url}`] = await tried(() => inFrame(add("iframe", {}), code(url)));
+        }
+        return Object.values(said);"#;
+    let to = format!("ws%3A%2F%2Flocalhost%3A{}%2F", net.port("sent on to ws"));
+    let urls = serde_json::json!([
+        "wss://a.named.test/socket",
+        format!("wss://a.named.test/302?{to}"),
+        format!("wss://a.named.test/307?{to}"),
+    ]);
+    js(app, page, &script.replace("URLS", &urls.to_string()))
+}
+
+/// A list of rules as the engine compiles it.
+fn compiled(app: &App, dir: &Path, rules: &str) -> Retained<WKContentRuleList> {
+    let folder = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+    let list = Rc::new(RefCell::new(None));
+    let kept = Rc::clone(&list);
+    let done = RcBlock::new(move |list: *mut WKContentRuleList, _: *mut NSError| {
+        // SAFETY: null, or a list that lives for the call; `retain` keeps it.
+        *kept.borrow_mut() = unsafe { Retained::retain(list) };
+    });
+    // SAFETY: on the main thread, with the block type WebKit calls.
+    unsafe {
+        let store = WKContentRuleListStore::storeWithURL(Some(&folder), app.mtm).expect("a store");
+        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str("rules")),
+            Some(&NSString::from_str(rules)),
+            Some(&done),
+        );
+    }
+    assert!(
+        app.until(|| list.borrow().is_some()),
+        "the rules weren't taken"
+    );
+    let list = list.borrow_mut().take();
+    list.expect("the rules")
+}
+
+/// A web page has no WebSocket, not to a site it names either: the engine follows a redirect of one
+/// to any address, and asks no rule.
+pub fn a_socket_isnt_sent_on(app: &App, dir: &Path) {
+    let net = Net::new(dir);
+    let tries = Tries::new(&net);
+    set_proxy(&store(StoreId([7; 16]), app.mtm), net.proxy);
+    let (view, trusts) = unruled(app, &tries, app.mtm);
+    let web = view.webview().into_super();
+    net.take_served();
+    let said = sockets(app, &net, &web);
+    app.wait(Duration::from_millis(500));
+    // Three places, and three addresses in each.
+    let of_sockets = |net: &Net| {
+        let served = net.take_served();
+        served
+            .iter()
+            .filter(|line| line.contains(" socket "))
+            .count()
+    };
+    let reached = net.take_reached();
+    println!("sockets without rules: {said}, {reached:?}");
+    assert_eq!(of_sockets(&net), 9, "the test sees too little");
+    assert!(reached.contains("sent on to ws"), "nothing was sent on");
+    // The list of rules holds it by itself, also where no policy is.
+    let own = key("control");
+    for hosts in [
+        PageHosts::parse(&["a.named.test"]).expect("a site"),
+        PageHosts::Any,
+    ] {
+        let rules = compiled(app, dir, &rule_list(&own, &hosts));
+        // SAFETY: calls on a live view, on the main thread.
+        let lists = unsafe { web.configuration().userContentController() };
+        // SAFETY: as above.
+        unsafe { lists.addContentRuleList(&rules) };
+        let said = sockets(app, &net, &web);
+        app.wait(Duration::from_millis(500));
+        println!("sockets with the list alone: {said}");
+        assert_eq!(of_sockets(&net), 0, "a site was asked for one");
+        assert_eq!(net.take_reached(), BTreeSet::new(), "got out");
+        // SAFETY: as above.
+        unsafe { lists.removeAllContentRuleLists() };
+    }
+    drop((web, view, trusts, net));
+
+    let rig = Rig::new(app, dir);
+    for (panel, hosts) in [("named", "a.named.test"), ("any", "*")] {
+        let net = Net::new(dir);
+        rig.put(
+            panel,
+            &[hosts],
+            &[("index.html", "<title>page</title><body>page")],
+        );
+        let held = store(StoreId::new(&key(panel), 0), app.mtm);
+        set_proxy(&held, net.proxy);
+        let page = rig.shown(panel);
+        trust_made_up_sites();
+        let site = js(
+            app,
+            &page,
+            "return (await fetch('https://a.named.test/x')).status;",
+        );
+        assert_eq!(site, serde_json::json!(200), "{panel}");
+        let said = sockets(app, &net, &page);
+        app.wait(Duration::from_millis(500));
+        println!("sockets in a page with {hosts}: {said}");
+        let none = |said: &Value| {
+            said.as_str()
+                .is_some_and(|said| said == "error" || said.starts_with("no: SecurityError"))
+        };
+        let said = said.as_array().expect("nine answers");
+        assert!(
+            said.len() == 9 && said.iter().all(none),
+            "{panel}: {said:?}"
+        );
+        assert_eq!(of_sockets(&net), 0, "{panel}: a site was asked for one");
+        assert_eq!(net.take_reached(), BTreeSet::new(), "{panel}: got out");
+    }
+}
+
+/// Whatever a named site answers, a request of the page goes to no other: each kind of redirect, by
+/// the ways that ask for something, from the page, a worker and a frame.
+pub fn nothing_is_sent_on(app: &App, dir: &Path) {
+    let net = Net::new(dir);
+    set_proxy(&store(StoreId([7; 16]), app.mtm), net.proxy);
+    let (view, trusts) = unruled(app, &Tries::new(&net), app.mtm);
+    let web = view.webview().into_super();
+    let tries = sent_on(&net);
+    let make = |view: &WKWebView, tries: &[(String, &str, String)]| {
+        attack(
+            app,
+            view,
+            tries.iter().map(|(_, way, url)| (*way, url.as_str())),
+        );
+    };
+    // What got out, by the name of its try.
+    let watch = |net: &Net| {
+        let mut got = BTreeSet::new();
+        let started = std::time::Instant::now();
+        app.until(|| {
+            got.extend(net.take_reached());
+            got.extend(net.take_asked());
+            started.elapsed() > WATCH
+        });
+        got
+    };
+    make(&web, &tries);
+    let got = watch(&net);
+    let missed: Vec<_> = tries
+        .iter()
+        .filter(|(name, ..)| !got.contains(name))
+        .collect();
+    let names: Vec<_> = missed.iter().map(|(name, ..)| name).collect();
+    println!(
+        "{} of {} sent on without rules; not noticed: {names:?}",
+        tries.len() - missed.len(),
+        tries.len()
+    );
+    assert!(missed.is_empty(), "the test sees too little");
+    drop((web, view, trusts, net));
+
+    let rig = Rig::new(app, dir);
+    for (panel, hosts) in [("named", "a.named.test"), ("any", "*")] {
+        let net = Net::new(dir);
+        rig.put(
+            panel,
+            &[hosts],
+            &[("index.html", "<title>page</title><body>page")],
+        );
+        let held = store(StoreId::new(&key(panel), 0), app.mtm);
+        set_proxy(&held, net.proxy);
+        let page = rig.shown(panel);
+        trust_made_up_sites();
+        net.take_served();
+        make(&page, &sent_on(&net));
+        let mut got = watch(&net);
+        let asked = |status: &str| net.has_served(&format!("a.named.test file /{status}"));
+        assert!(
+            ["301", "302", "307", "308"].into_iter().all(asked),
+            "{panel}"
+        );
+        got.remove("a.named.test:443");
+        if hosts == "*" {
+            // Such a page may reach any site.
+            got.retain(|name| !name.ends_with(".unnamed.test:443"));
+        }
+        assert_eq!(got, BTreeSet::new(), "{panel}: got past the rules");
+    }
+}
+
 /// The same page with Combine's rules.
 fn ruled(app: &App, rig: &Rig<'_>, net: &Net, https: &Https, panel: &str, hosts: &[&str]) {
     let tries = Tries::new(net);
@@ -283,16 +496,8 @@ fn ruled(app: &App, rig: &Rig<'_>, net: &Net, https: &Https, panel: &str, hosts:
 fn works(app: &App, net: &Net, page: &WKWebView, sites: bool) {
     net.take_served();
     let found = js(app, page, WHAT_WORKS);
-    js(
-        app,
-        page,
-        r#"try { new WebSocket("wss://a.named.test/socket"); } catch {}"#,
-    );
     judge_what_works(&found, sites);
-    let socket = "a.named.test socket /socket";
-    if sites {
-        assert!(app.until(|| net.has_served(socket)), "no WebSocket");
-    } else {
+    if !sites {
         app.wait(Duration::from_millis(500));
         assert_eq!(net.take_served(), Vec::<String>::new());
     }
