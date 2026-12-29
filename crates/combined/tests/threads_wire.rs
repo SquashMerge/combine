@@ -264,6 +264,25 @@ impl Rig {
     }
 }
 
+/// Sends again while a daemon that was just restarted hasn't read `PANEL` yet. It says so then,
+/// and does nothing, as with a panel that is away.
+fn once_read<T: PartialEq>(
+    mut send: impl FnMut() -> Result<T, (ErrorCode, String)>,
+) -> Result<T, (ErrorCode, String)> {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let away = Err((
+        ErrorCode::UnknownPanel,
+        format!("the panel {PANEL} can't be read now"),
+    ));
+    loop {
+        let done = send();
+        if done != away || Instant::now() >= deadline {
+            return done;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A client watching the project, and the threads it was pushed.
 struct Window {
     client: WireClient,
@@ -1500,7 +1519,10 @@ fn the_first_answer_wins() {
 
     let mut first = rig.window();
     let mut second = rig.window();
-    assert_eq!(first.send(PANEL, "this one", None, Some(7)), Ok(None));
+    assert_eq!(
+        once_read(|| first.send(PANEL, "this one", None, Some(7))),
+        Ok(None)
+    );
     assert_eq!(
         second.send(PANEL, "that one", None, Some(7)),
         Err((
@@ -2442,7 +2464,7 @@ fn a_passage_of_an_issues_text_is_typed_with_its_author() {
         }],
         terminal: Some(rig.term.clone()),
     };
-    window.act(PANEL, action).unwrap();
+    once_read(|| window.act(PANEL, action.clone())).unwrap();
     window.delivered(PANEL, &[Sent]);
     let typed = format!(
         "\n[request {}] A comment on a passage of a comment on \"acme/widgets#12\", as it was when \
