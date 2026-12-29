@@ -398,6 +398,9 @@ dependencies = [
  "combine-protocol",
  "combined",
  "futures",
+ "gtk",
+ "javascriptcore-rs",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -408,9 +411,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "soup3",
  "tauri",
  "tauri-build",
  "url",
+ "webkit2gtk",
+ "webkit2gtk-sys",
  "wry",
 ]
 

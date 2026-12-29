@@ -3,8 +3,8 @@
 //! has no Tauri object, no handler and no scheme of the app. Nothing here imports Tauri or the
 //! host connections; `commands/` hands it what the daemon said and the place in the window.
 //!
-//! Only `mac/` knows the web engine. The rest speaks through [`engine::Engine`], so another engine
-//! or platform needs only its own implementation of that.
+//! Only `mac/` and `linux/` know their web engine. The rest speaks through [`engine::Engine`], so
+//! another engine or platform needs only its own implementation of that.
 
 pub mod address;
 pub mod apps;
@@ -17,6 +17,8 @@ pub mod engine;
 pub mod fetch;
 pub mod hold;
 pub mod links;
+#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod needs;
