@@ -1,102 +1,16 @@
-//! A page's console. A script put in before the page's own passes on what the page logs; the
-//! handler takes it as text and nothing else, since the page can call it too.
+//! The handler of a page's console (`pages/console.rs`). It takes text and nothing else, since the
+//! page can call it too.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use objc2_web_kit::{WKScriptMessage, WKScriptMessageHandler};
-use serde::Deserialize;
 
-use super::super::console::{ConsoleLine, Level};
+use super::super::console::{line, MESSAGE_MAX};
 use super::super::engine::ViewId;
 use super::super::service::EngineReports;
 use super::border::{answer, text};
-
-pub const HANDLER: &str = "combinePageConsole";
-/// The most UTF-16 units of a message. The script's own are far shorter.
-pub const MESSAGE_MAX: usize = 32 * 1024;
-
-pub const CONSOLE_SCRIPT: &str = r#"(() => {
-  const bridge = window.webkit.messageHandlers.combinePageConsole;
-  const post = bridge.postMessage.bind(bridge);
-  const { stringify } = JSON;
-  // JSON writes half a character in a way that isn't read back.
-  const whole = Function.prototype.call.bind(String.prototype.toWellFormed);
-  const say = (level, text, source, line) => {
-    try {
-      post(stringify({
-        level,
-        text: whole(String(text).slice(0, 4096)),
-        source: source ? whole(String(source).slice(0, 512)) : null,
-        line: line > 0 ? line : null,
-      }));
-    } catch {}
-  };
-  const shown = (value) => {
-    if (typeof value === "string") return value;
-    if (value instanceof Error) {
-      return value.stack ? `${value}\n${value.stack}` : String(value);
-    }
-    if (typeof value === "object" && value !== null) {
-      try {
-        const text = stringify(value);
-        if (text !== undefined) return text;
-      } catch {}
-    }
-    return String(value);
-  };
-  const levels = { debug: "debug", log: "log", info: "info", warn: "warn", error: "error" };
-  for (const [name, level] of Object.entries(levels)) {
-    const own = console[name].bind(console);
-    console[name] = (...values) => {
-      own(...values);
-      let text = "";
-      try {
-        text = values.slice(0, 50).map(shown).join(" ");
-      } catch {}
-      say(level, text);
-    };
-  }
-  addEventListener("error", (event) => {
-    if (event.message) say("error", event.message, event.filename, event.lineno);
-  });
-  addEventListener("unhandledrejection", (event) => {
-    let text = "";
-    try {
-      text = shown(event.reason);
-    } catch {}
-    say("error", `Unhandled rejection: ${text}`);
-  });
-  addEventListener("securitypolicyviolation", (event) => {
-    const what = event.blockedURI || "something";
-    say("refused", `The page may not reach ${what} (${event.effectiveDirective}).`,
-      event.sourceFile, event.lineNumber);
-  });
-})();"#;
-
-#[derive(Deserialize)]
-struct Line {
-    level: String,
-    text: String,
-    source: Option<String>,
-    line: Option<u32>,
-}
-
-/// The line a message holds, or none for one the script didn't make.
-fn line(message: &str) -> Option<ConsoleLine> {
-    let line: Line = serde_json::from_str(message).ok()?;
-    let level = match line.level.as_str() {
-        "debug" => Level::Debug,
-        "log" => Level::Log,
-        "info" => Level::Info,
-        "warn" => Level::Warn,
-        "error" => Level::Error,
-        "refused" => Level::Refused,
-        _ => return None,
-    };
-    Some(ConsoleLine::new(level, line.text, line.source, line.line))
-}
 
 /// A message, if it is a text. A page can send any value, and for some, such as `undefined`, WebKit
 /// gives null, though it declares that it never does.

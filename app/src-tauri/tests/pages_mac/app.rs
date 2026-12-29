@@ -7,13 +7,13 @@ use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use combine_app::pages::address::{page_version, sha256_hex, PageKey, PageRef, StoreId};
+use combine_app::pages::address::{page_version, sha256_hex, PageRef, StoreId};
 use combine_app::pages::apps::{AppsQueue, AppsService, Ways};
 use combine_app::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
 use combine_app::pages::engine::Place;
@@ -21,13 +21,11 @@ use combine_app::pages::fetch::Ask;
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::sdk;
 use combine_app::pages::service::{
-    Decision, FromHost, HostReports, Link, PageEvent, PageSink, PageState, PagesDirs, PagesQueue,
-    PagesService,
+    Decision, FromHost, Link, PageEvent, PageSink, PageState, PagesDirs, PagesQueue, PagesService,
 };
 use combine_protocol::{
-    ErrorCode, HostId, PageChanged, PageData, PageDriven, PageFileInfo, PageFiles,
-    PageHosts as Sites, PageOutcome, PagePart, PageReport, PageSummary, PanelLifetime, PanelState,
-    PanelSummary, Panels, Renderer, RequestId, MAX_PAGE_CHUNK,
+    HostId, PageChanged, PageDriven, PageHosts as Sites, PageOutcome, PagePart, PageReport,
+    PageSummary, PanelLifetime, PanelState, PanelSummary, Panels, Renderer, RequestId,
 };
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
@@ -43,6 +41,9 @@ use objc2_web_kit::{WKWebView, WKWebsiteDataStore};
 use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, WindowHandle};
 use serde_json::Value;
 use wry::{WebView, WebViewBuilder};
+
+pub use super::pages::host::{host, key, page_ref};
+use super::pages::host::{Host, HostPage, Saved};
 
 /// The longest any one thing may take. Nothing waits this long unless it is broken.
 pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -350,148 +351,6 @@ pub fn store(id: StoreId, mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore>
     autoreleasepool(|_| unsafe {
         WKWebsiteDataStore::dataStoreForIdentifier(&NSUUID::from_bytes(id.0), mtm)
     })
-}
-
-/// A page as its host has it.
-#[derive(Clone, Default)]
-pub struct HostPage {
-    pub version: String,
-    pub hosts: Vec<String>,
-    pub key: String,
-    pub allowed: bool,
-    pub files: BTreeMap<String, String>,
-}
-
-/// The host the test plays. It answers each ask at once.
-struct Host {
-    pages: Arc<Mutex<BTreeMap<String, HostPage>>>,
-    reports: HostReports,
-    /// The number of the connection to it.
-    session: Arc<AtomicU64>,
-    next: AtomicU64,
-    saved: Arc<Saved>,
-}
-
-/// What the pages of the host saved, by panel, and how the host takes what they ask.
-#[derive(Default)]
-pub struct Saved {
-    pub texts: Mutex<BTreeMap<String, String>>,
-    pub asked: AtomicUsize,
-    /// It answers nothing for now.
-    pub silent: AtomicBool,
-}
-
-pub fn host() -> HostId {
-    HostId("host".to_owned())
-}
-
-pub fn page_ref(panel: &str) -> PageRef {
-    PageRef {
-        host: host(),
-        space: "/space".to_owned(),
-        panel: panel.to_owned(),
-    }
-}
-
-impl Link for Host {
-    fn ask(&self, ask: &Ask) -> Option<RequestId> {
-        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
-        let session = self.session.load(Ordering::Relaxed);
-        let (Ask::Version { page, version } | Ask::File { page, version, .. }) = ask;
-        let pages = self.pages.lock().unwrap();
-        let known = pages.get(&page.panel);
-        let Some(known) = known.filter(|known| known.allowed && known.version == *version) else {
-            self.reports.send(
-                &page.host,
-                session,
-                FromHost::Error {
-                    request,
-                    code: ErrorCode::NotApproved,
-                    message: "not approved".to_owned(),
-                },
-            );
-            return Some(request);
-        };
-        match ask {
-            Ask::Version { .. } => {
-                let files = known.files.iter().map(|(path, text)| PageFileInfo {
-                    path: path.clone(),
-                    size: text.len() as u64,
-                    hash: sha256_hex(text.as_bytes()),
-                });
-                let files = PageFiles {
-                    request,
-                    space: page.space.clone(),
-                    panel: page.panel.clone(),
-                    version: version.clone(),
-                    key: known.key.clone(),
-                    hosts: known.hosts.clone(),
-                    files: files.collect(),
-                };
-                self.reports
-                    .send(&page.host, session, FromHost::Files(files));
-            }
-            Ask::File { path, .. } => {
-                self.send(page, request, known.files[path].as_bytes());
-            }
-        }
-        Some(request)
-    }
-
-    fn decide(&self, _: &PageRef, _: &Decision) -> Option<RequestId> {
-        None
-    }
-
-    fn data(&self, page: &PageRef, _: u64, _: &str, ask: &sdk::Ask) -> Option<RequestId> {
-        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
-        self.saved.asked.fetch_add(1, Ordering::Relaxed);
-        if self.saved.silent.load(Ordering::Relaxed) {
-            return Some(request);
-        }
-        let mut texts = self.saved.texts.lock().unwrap();
-        match ask {
-            sdk::Ask::Save(text) => {
-                texts.insert(page.panel.clone(), text.clone());
-                self.say(page, FromHost::Decided(request));
-            }
-            sdk::Ask::Load => {
-                let text = texts.get(&page.panel).cloned().unwrap_or_default();
-                self.send(page, request, text.as_bytes());
-            }
-        }
-        Some(request)
-    }
-
-    // It took the whole text when it was asked.
-    fn part(&self, _: &HostId, _: u64, _: RequestId, _: Vec<u8>) -> bool {
-        true
-    }
-}
-
-impl Host {
-    fn say(&self, page: &PageRef, said: FromHost) {
-        let session = self.session.load(Ordering::Relaxed);
-        self.reports.send(&page.host, session, said);
-    }
-
-    /// Sends bytes in the parts a host sends them in.
-    fn send(&self, page: &PageRef, request: RequestId, bytes: &[u8]) {
-        let mut offset = 0;
-        loop {
-            let end = bytes.len().min(offset + MAX_PAGE_CHUNK);
-            let data = PageData {
-                request,
-                offset: offset as u64,
-                size: bytes.len() as u64,
-                bytes: bytes[offset..end].to_vec(),
-            };
-            self.say(page, FromHost::Data(data));
-            offset = end;
-            if offset == bytes.len() {
-                return;
-            }
-        }
-    }
 }
 
 struct Sink(Sender<PageEvent>);
@@ -939,8 +798,4 @@ impl<'a> Rig<'a> {
 
 pub fn rules_dir(dir: &Path) -> PathBuf {
     dir.join("rules")
-}
-
-pub fn key(panel: &str) -> PageKey {
-    PageKey::new(&page_ref(panel), "record")
 }

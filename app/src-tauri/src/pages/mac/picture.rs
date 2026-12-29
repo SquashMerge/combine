@@ -6,7 +6,6 @@ use std::ptr::null_mut;
 use std::thread;
 
 use block2::RcBlock;
-use combine_protocol::PAGE_PICTURE_MAX;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{AllocAnyThread, MainThreadMarker};
@@ -18,13 +17,8 @@ use objc2_foundation::{NSDictionary, NSError, NSNumber, NSPoint, NSRect, NSSize}
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 
 use super::super::engine::{Picture, PictureTaken};
+use super::super::shrink::{fitting, starts_at};
 use super::border::caught;
-
-/// The most pixels of a picture's longer side: a model sees no more of a larger one.
-const LONG_SIDE_MAX: f64 = 1_568.0;
-const QUALITIES: [f64; 4] = [0.8, 0.6, 0.4, 0.2];
-/// How often a picture is halved that doesn't fit at the least quality.
-const HALVINGS: u32 = 4;
 
 /// An image on its way to the thread that packs it.
 struct Passed(Retained<NSImage>);
@@ -36,13 +30,9 @@ unsafe impl Send for Passed {}
 /// Takes a picture of what `web` draws, and packs it on a thread of its own.
 pub fn take(web: &WKWebView, taken: PictureTaken, mtm: MainThreadMarker) {
     let size = web.bounds().size;
-    let long = size.width.max(size.height);
-    if long < 1.0 {
+    let Some((width, height)) = starts_at(size.width, size.height) else {
         return taken(None);
-    }
-    let scale = (LONG_SIDE_MAX / long).min(1.0);
-    let side = |points: f64| (points * scale).round().max(1.0);
-    let (width, height) = (side(size.width), side(size.height));
+    };
     let taken = Cell::new(Some(taken));
     let done = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
         caught(|| {
@@ -70,22 +60,13 @@ pub fn take(web: &WKWebView, taken: PictureTaken, mtm: MainThreadMarker) {
 }
 
 fn packed(image: &NSImage, width: f64, height: f64) -> Option<Picture> {
-    for halving in 0..=HALVINGS {
-        let less = f64::from(1u32 << halving);
-        let (width, height) = ((width / less).max(1.0), (height / less).max(1.0));
-        let drawn = drawn(image, width, height)?;
-        for quality in QUALITIES {
-            let jpeg = jpeg(&drawn, quality)?;
-            if jpeg.len() <= PAGE_PICTURE_MAX {
-                return Some(Picture {
-                    width: u32::try_from(drawn.pixelsWide()).ok()?,
-                    height: u32::try_from(drawn.pixelsHigh()).ok()?,
-                    jpeg,
-                });
-            }
-        }
-    }
-    None
+    let draw = |width, height| drawn(image, width, height);
+    let (drawn, jpeg) = fitting(width, height, draw, |drawn, quality| jpeg(drawn, quality))?;
+    Some(Picture {
+        width: u32::try_from(drawn.pixelsWide()).ok()?,
+        height: u32::try_from(drawn.pixelsHigh()).ok()?,
+        jpeg,
+    })
 }
 
 /// The image as a bitmap with a pixel for each point.

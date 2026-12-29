@@ -1,4 +1,4 @@
-# Combine — Spec (rev 221)
+# Combine — Spec (rev 219)
 
 Updated 2026-12-28
 
@@ -34,6 +34,10 @@ One Tauri window shows one herdr space at a time: its agent terminals plus the p
 - **A CLI source's `timeout_ms` may be up to 30,000.** The default stays 8,000, so no definition's hash or approval changes. An MCP server's stays 8,000 at most.
 - **`run_loader` takes `time_limit_secs`** with the same bounds, but not with `lines`.
 - No wire change. An older Combine refuses a plugin that names `time_limit_secs`, and a settings file with a longer timeout.
+
+**Changes from rev 218 (#555: getting ready for web pages on Linux):**
+
+- **What needs no view left `src/pages/mac/`,** so that a second engine can use it: the scripts, the limits and the reading of what a page says, the calls of `window.combine`, where a page may go, the headers of its files and the size of its picture. macOS's pages do what they did (Repository layout).
 
 **Changes from rev 216 (Done closes the popup):**
 
@@ -5468,10 +5472,10 @@ app/
     src/main.rs, src/commands/      entry: Tauri commands
     src/hosts/                      SSH bridge, local socket, reconnect, host ID check
     src/state/                      per-client state files
-    src/pages/                      web pages: getting a version, the page's address, rules, data and console, and the engine that draws it, WebKit in mac/ (layer app-pages)
+    src/pages/                      web pages: getting a version, the page's address, rules, data and console, and the engine that draws it: WebKit on macOS in mac/, which holds only what needs its views (layer app-pages)
     src/forward/                    app URLs of other hosts: the app's one listener (listen.rs) and the connections it carries to a daemon (layer app-forward)
     src/look/                       Combine's own look settings and the read-only herdr look (layer app-look)
-    tests/                          integration tests: in-process daemons on the fake backend; pages_mac, real web views in a window nobody sees (hidden layer app-tests)
+    tests/                          integration tests: in-process daemons on the fake backend; pages_mac, real web views in a window nobody sees; support/pages/, what such tests share without a view (hidden layer app-tests)
   web/                              TypeScript frontend (package.json)
     src/main.ts, src/shell/         rail, palette, layout
     src/panels/                     panel host: lifetime, attach, data delivery

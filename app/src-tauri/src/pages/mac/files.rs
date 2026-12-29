@@ -93,19 +93,7 @@ impl Files {
         let method = request.HTTPMethod().map(whole).unwrap_or_default();
         let range = request.valueForHTTPHeaderField(ns_string!("Range"));
         let answer = files.answer(key, &method, &address, range.map(whole).as_deref());
-        let length = answer.body.len().to_string();
-        let mut headers = vec![
-            ("Content-Type", answer.kind),
-            ("Content-Length", &length),
-            ("Content-Security-Policy", policy),
-            ("X-Content-Type-Options", "nosniff"),
-            ("Referrer-Policy", "no-referrer"),
-            ("Cache-Control", "no-store"),
-            ("Accept-Ranges", "bytes"),
-        ];
-        if let Some(range) = &answer.range {
-            headers.push(("Content-Range", range));
-        }
+        let headers = answer.headers(policy);
         let names: Vec<Retained<NSString>> = headers
             .iter()
             .map(|(name, _)| NSString::from_str(name))

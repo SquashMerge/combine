@@ -28,6 +28,23 @@ impl Answer {
             body: Vec::new(),
         }
     }
+
+    /// The headers it goes out with. `policy` holds the page to its sites.
+    pub fn headers(&self, policy: &str) -> Vec<(&'static str, String)> {
+        let mut headers = vec![
+            ("Content-Type", self.kind.to_owned()),
+            ("Content-Length", self.body.len().to_string()),
+            ("Content-Security-Policy", policy.to_owned()),
+            ("X-Content-Type-Options", "nosniff".to_owned()),
+            ("Referrer-Policy", "no-referrer".to_owned()),
+            ("Cache-Control", "no-store".to_owned()),
+            ("Accept-Ranges", "bytes".to_owned()),
+        ];
+        if let Some(range) = &self.range {
+            headers.push(("Content-Range", range.clone()));
+        }
+        headers
+    }
 }
 
 /// The media type of a file by its extension. A browser runs no script and applies no style of
@@ -239,5 +256,25 @@ mod tests {
             assert_eq!(answer.range.as_deref(), said, "{range}");
         }
         assert_eq!(get("/empty.txt", Some("bytes=0-")).status, 416);
+    }
+    #[test]
+    fn every_answer_holds_the_page_to_its_sites() {
+        let of = |answer: &Answer, name: &str| {
+            let headers = answer.headers("default-src 'none'");
+            let found = headers.into_iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| value)
+        };
+        let part = get("/a%20b/%C3%BC.js", Some("bytes=8-"));
+        for (answer, length, range) in [
+            (get("/", None), "4", None),
+            (part, "2", Some("bytes 8-9/10")),
+            (get("/none.js", None), "0", None),
+        ] {
+            let policy = of(&answer, "Content-Security-Policy");
+            assert_eq!(policy.as_deref(), Some("default-src 'none'"));
+            assert_eq!(of(&answer, "Content-Length").as_deref(), Some(length));
+            assert_eq!(of(&answer, "Content-Range").as_deref(), range);
+            assert_eq!(of(&answer, "Content-Type").as_deref(), Some(answer.kind));
+        }
     }
 }

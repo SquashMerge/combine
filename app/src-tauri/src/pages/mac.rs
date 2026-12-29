@@ -51,22 +51,24 @@ use wry::{
 
 use self::border::{answer, caught, text};
 use self::copy::Cover;
-use self::delegates::{Home, Navigation, Permissions};
+use self::delegates::{Navigation, Permissions};
 use self::files::Files;
 #[cfg(test)]
 pub use self::keyboard::shortcuts;
-use self::messages::{Messages, CONSOLE_SCRIPT, HANDLER};
-use self::scroll::{Scroll, Spot};
+use self::messages::Messages;
+use self::scroll::Scroll;
 use self::sdk::Sdk;
 use self::title::Title;
 use super::address::{StoreId, SCHEME};
-use super::console::ConsoleLine;
+use super::console::{ConsoleLine, CONSOLE_SCRIPT, HANDLER};
 use super::engine::{
     Engine, EngineEvent, Input, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
     Script, ScriptAnswer, ViewEvent, ViewId,
 };
 use super::hold::Hold;
+use super::links::Home;
 use super::rules::policy;
+use super::scroll::Spot;
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
 
@@ -350,7 +352,7 @@ impl Engine for MacEngine {
             let views = shared.state.get(mtm).views.borrow();
             let native = views.get(&view).and_then(|entry| entry.native.as_ref());
             if let Some(own) = native.and_then(|native| native.own.as_ref()) {
-                own.sdk.answer(call, answer);
+                own.sdk.answer(call, &answer);
             }
         });
     }

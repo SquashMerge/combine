@@ -10,11 +10,8 @@ use objc2_foundation::{NSDictionary, NSError, NSString};
 use objc2_web_kit::{WKContentWorld, WKWebView};
 
 use super::super::engine::{Script, ScriptAnswer};
-use super::super::steps::{FIND, GUARD};
+use super::super::steps::{AGENT_WORLD, ANSWER_MAX, FIND, GUARD};
 use super::border::caught;
-
-/// The longest answer that is taken.
-const ANSWER_MAX: usize = 512 * 1024;
 
 thread_local! {
     /// The world of [`FIND`], where it keeps the numbers of a page's controls. WebKit makes a new one
@@ -23,7 +20,7 @@ thread_local! {
 }
 
 fn world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
-    let name = NSString::from_str("combine.agent");
+    let name = NSString::from_str(AGENT_WORLD);
     // SAFETY: on the main thread; the name is ours.
     let made = || unsafe { WKContentWorld::worldWithName(&name, mtm) };
     WORLD.with(|world| world.get_or_init(made).clone())
