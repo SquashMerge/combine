@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import type { AboutInfo, AboutPort } from '../ipc/port';
-import type { HostView } from '../model/hosts';
+import { type HostView, isLive } from '../model/hosts';
 import { FREE_USE, LICENSE_GOVERNS, LICENSE_LIMITS, LICENSE_NAME, licenseFacts } from '../model/license';
 import { moveTab } from './ApproveSheet';
 import logoUrl from './combine-icon-small.svg';
@@ -151,7 +151,6 @@ function FullText({ label, text }: { label: string; text: string }) {
 function Hosts({ hosts, protocol }: { hosts: readonly HostView[]; protocol: number | null }) {
   const id = useId();
   if (hosts.length === 0) return null;
-  const connected = hosts.some((host) => host.connection.kind === 'connected');
   return (
     <section aria-labelledby={id}>
       <h3 id={id}>Hosts</h3>
@@ -162,17 +161,19 @@ function Hosts({ hosts, protocol }: { hosts: readonly HostView[]; protocol: numb
             <dd>
               {/* A connection is only made between equal protocols. */}
               {host.connection.kind === 'connected' && protocol !== null
-                ? `Connected, protocol ${protocol}${host.backend === null ? '' : `, terminals from ${host.backend.id}`}`
+                ? `Connected, protocol ${protocol}`
                 : describeConnection(host.connection).replace(/^protocol /, 'Protocol ')}
+              {/* What an earlier connection said may be of an older daemon. */}
+              {isLive(host) && host.backend !== null && (
+                <>
+                  <div>Daemon {host.backend.daemonVersion ?? 'version unknown'}</div>
+                  <div>{host.backend.id} {host.backend.version ?? 'version unknown'}</div>
+                </>
+              )}
             </dd>
           </div>
         ))}
       </dl>
-      {connected && (
-        <p className="about-note">
-          Hosts don't tell the app their versions yet. On a host, <code>combined --version</code> and <code>herdr-core --version</code> print them.
-        </p>
-      )}
     </section>
   );
 }

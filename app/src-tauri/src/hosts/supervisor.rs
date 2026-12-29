@@ -1062,6 +1062,8 @@ mod tests {
         BackendView {
             id: "backend-a".to_string(),
             instance: Some("core-a".to_string()),
+            version: None,
+            daemon_version: None,
         }
     }
 

@@ -1045,6 +1045,8 @@ mod tests {
         let backend = |instance: &str| BackendView {
             id: "herdr-core".to_string(),
             instance: Some(instance.to_string()),
+            version: None,
+            daemon_version: None,
         };
         let send = |expected: &ExpectedSession| {
             send_in_session(

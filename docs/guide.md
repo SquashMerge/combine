@@ -546,11 +546,11 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 
 ## About Combine
 
-**About Combine** shows the version, commit and protocol version of the app, how each host is connected, and what the license allows. Open it from the **Combine** menu on macOS, from the command palette, or from the end of **Settings**.
+**About Combine** shows the version, commit and protocol version of the app, how each host is connected, the versions of its daemon and of herdr-core, and what the license allows. Open it from the **Combine** menu on macOS, from the command palette, or from the end of **Settings**.
 
 - **Copy for a bug report** copies the version, commit, protocol and system, and nothing about your hosts.
 - **Read the LICENSE** and **Third-party notices** show the whole texts, also offline. On an agent host, `combine license` prints the LICENSE and says where the notices are.
-- Hosts don't tell the app their versions yet. Run `combined --version` and `herdr-core --version` on the host.
+- The versions of a host show while it is connected. One the host doesn't tell shows as `version unknown`: run `combined --version` or `herdr-core --version` there.
 
 At its first start, and again when the license changes, Combine shows a short notice of the license at the top of the rail. It never takes the keyboard. **OK** closes it.
 

@@ -282,12 +282,16 @@ pub struct ExpectedSession {
 }
 
 /// The backend behind a host's terminals. `id` is trimmed external text; `instance` is passed
-/// whole because a layout tab ID is built from it.
+/// whole because a layout tab ID is built from it. The versions are trimmed external text, for the user
+/// to read in About Combine; `None` when the daemon doesn't say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendView {
     pub id: String,
     pub instance: Option<String>,
+    pub version: Option<String>,
+    /// The version of the daemon that named this backend.
+    pub daemon_version: Option<String>,
 }
 
 /// `reason` and `message` are Combine text; `detail` is external text.
@@ -830,6 +834,8 @@ mod tests {
                     Some(BackendView {
                         id: "herdr-core".to_string(),
                         instance: Some("4bcff4a58f4d97d505396e5a43a807e6".to_string()),
+                        version: Some("0.9.4".to_string()),
+                        daemon_version: Some("0.3.0".to_string()),
                     }),
                 ),
                 view(
