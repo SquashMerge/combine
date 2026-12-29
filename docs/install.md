@@ -62,6 +62,8 @@ It doesn't install Claude Code, Codex or any other agent. Install the ones you u
 
 **After you clicked,** it can still stop, for instance when the background service is switched off or doesn't answer. What was done until then stays: the programs, herdr-core and the service's file may be there already. The page shows which steps are done, which one failed, which never started, and which may still be running. Do what the page says, then click **Look again**: Combine offers to do what is left, or says what is in the way.
 
+**To undo it,** whether it got to its end or not, follow [Remove Combine from a Mac](#remove-combine-from-a-mac).
+
 Then go on with [Open your first panel](#open-your-first-panel).
 
 ## 1. Install `combined` and `combine`
@@ -162,7 +164,7 @@ Set `herdr_core_socket` if herdr-core runs in a non-default session, or if your 
 
 ## 3. Run the daemon as a service
 
-The daemon should run whenever you are logged in, and start again when it stops. From 0.3.0 on it starts herdr-core if that isn't running. When it can't, it exits 3 and the service manager retries every 10 seconds. 0.2.1 only connects: it exits 3 whenever no core answers. Combine never installs a service itself; you run these commands.
+The daemon should run whenever you are logged in, and start again when it stops. From 0.3.0 on it starts herdr-core if that isn't running. When it can't, it exits 3 and the service manager retries every 10 seconds. 0.2.1 only connects: it exits 3 whenever no core answers. If you [set this Mac up from the app](#set-up-this-mac-from-the-app), the service is there already. Otherwise Combine installs none; you run these commands.
 
 ### macOS: launchd
 
@@ -192,7 +194,7 @@ When it worked, `launchctl print` shows `state = running`, `~/Library/Logs/combi
 launchd starts the daemon with a minimal environment, so it uses the default herdr-core socket unless `daemon.json` names another one.
 
 - **Restart after an upgrade:** `launchctl kickstart -k gui/$(id -u)/com.squashmerge.combined`
-- **Remove the service:** `launchctl bootout gui/$(id -u)/com.squashmerge.combined`, then delete the plist.
+- **Remove the service:** `launchctl bootout gui/$(id -u)/com.squashmerge.combined`, then delete the plist. To remove all of Combine, see [Remove Combine from a Mac](#remove-combine-from-a-mac).
 
 ### Linux: systemd user service
 
@@ -427,6 +429,103 @@ Go straight to 0.2.1.
 
 - **On the host:** the layout of a space with more than one layout tab or a named one, and `~/.config/combine/trust.json` with the approval of a web page or of a detail popup for every space.
 - **On your client:** the app's `hosts/<host-id>.json`, once a space of that host has had a second layout tab. The 0.1.0 app then uses its defaults for that host, such as the order of spaces, and saves nothing for it.
+
+## Remove Combine from a Mac
+
+This undoes [Set up this Mac](#set-up-this-mac-from-the-app), also one that didn't get to its end, and an installation by hand with the paths of this page. Go through it in this order.
+
+**herdr-core stays, with the terminals and agents that run in it.** They are yours and don't need Combine: `~/.local/bin/herdr-core ls` in a terminal lists them. Leave its programs `herdr-core` and `hc` in `~/.local/bin`, and its folders `herdr-core` in `~/.local/share`, `~/.local/state` and `~/.config`, as they are. Your projects stay as they are too, with what is in their `.workspace` folders. If you also want to remove herdr-core, follow [its own documentation](https://github.com/herdrdev/herdr-core); that ends every terminal it runs.
+
+### Stop Combine
+
+If a setup is still running, wait until it has ended: it goes on when you quit Combine, and would put files back. While it runs there is a folder `~/.local/bin/.combine-install.lock`. If that folder stays and surely nothing is installing Combine any more (after a restart of the Mac nothing is), remove it with `rmdir ~/.local/bin/.combine-install.lock`.
+
+Quit Combine (Cmd+Q). Then open **Terminal** and stop the background service:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.squashmerge.combined"
+launchctl print "gui/$(id -u)/com.squashmerge.combined"
+```
+
+It is stopped when the second command says `Could not find service`. If it still prints the service, wait a few seconds and run the second command again. If the first one says `No such process`, the service wasn't running.
+
+### Delete the service and the programs
+
+If you added keys or other settings to the service's file yourself, copy them first.
+
+```sh
+rm ~/Library/LaunchAgents/com.squashmerge.combined.plist
+rm ~/.local/bin/combined ~/.local/bin/combine
+rm -r ~/.local/bin/combine-starters
+rm -f ~/Library/Application\ Support/com.squashmerge.combine/setup-unfinished.json
+```
+
+After a setup that didn't get to its end, some of these aren't there: `rm` then says `No such file or directory`, and you can go on.
+
+An installation that was interrupted can leave more: folders in `~/.local/bin` whose name is `.combine-install.` with a random ending, and files in `~/Library/LaunchAgents` and in `~/Library/Application Support/com.squashmerge.combine` whose name begins with `.combine-setup.` and ends in `.tmp`. `ls -A` shows them. Delete each by its full name.
+
+If you installed by hand, also delete the folder `~/.local/share/doc/combined`.
+
+Now either [keep the app](#keep-the-app-without-this-mac), or move `Combine.app` to the Trash. It is in the folder where you put it, usually **Applications**.
+
+### Keep the app, without this Mac
+
+Do this if you use Combine for other machines, or want to set this Mac up again. Do it also if you move the app to the Trash but keep its folder `com.squashmerge.combine` ([below](#delete-your-data-too)): a later setup can't use an old entry of this Mac once the daemon's data is gone.
+
+While Combine is closed, open `~/Library/Application Support/com.squashmerge.combine/hosts.json` in a text editor and delete each entry of this Mac, from its `{` to its `}`:
+
+- the one whose `socket` is that of the daemon you removed. That is `~/Library/Application Support/com.squashmerge.combined/combined.sock`, written out in full, unless `~/.config/combine/daemon.json` sets another `socket`, or a `data_dir`, which then holds `combined.sock`;
+- one with `ssh` that leads to this Mac, if you added it that way too.
+
+Keep all others.
+
+**Mind the commas:** there must be one between two entries, and none after the last. Otherwise Combine can't read the file, and shows none of your machines until it is put right. If no other machine is left, delete the file instead:
+
+```sh
+rm ~/Library/Application\ Support/com.squashmerge.combine/hosts.json
+```
+
+With no machine left, the rail offers **Set up this Mac** again. Otherwise it is in the **Combine** menu.
+
+If Combine on another computer connects to this Mac, delete the entry in that computer's `hosts.json` too.
+
+### Delete your data too
+
+This is a separate choice, and **it can't be undone**. If you may use Combine on this Mac again, keep these folders: it goes on with them. If you aren't sure, copy them somewhere else first.
+
+| Path | Holds |
+| --- | --- |
+| `~/Library/Application Support/com.squashmerge.combined` | the Tracker, requests and comments on panels, panels and layouts that aren't in a project's folder, and this Mac's ID |
+| `~/.config/combine` | the daemon's settings, the sources and approvals, the installed plugins, and any file you put there yourself, such as a key |
+| `~/Library/Application Support/com.squashmerge.combine` | the app's list of machines (**also the other ones**), its settings, and the tabs and order of your spaces |
+| `~/Library/Caches/com.squashmerge.combine` and `~/Library/WebKit/com.squashmerge.combine` | the app's temporary files, and what web pages and app URLs in it saved, such as sign-ins |
+| `~/Library/Logs/combined.log` | the service's log |
+
+**If `~/.config/combine/daemon.json` sets a `data_dir`,** the daemon's data is in that folder instead of the first one of the table, and the commands below don't delete it. Note its path before you delete `~/.config/combine`. A `socket` it sets is a file you can delete too.
+
+Leave out the lines for what you want to keep; if you keep the app, leave out its three folders:
+
+```sh
+rm -r ~/Library/Application\ Support/com.squashmerge.combined
+rm -r ~/.config/combine
+rm ~/Library/Logs/combined.log
+rm -r ~/Library/Application\ Support/com.squashmerge.combine
+rm -r ~/Library/Caches/com.squashmerge.combine
+rm -r ~/Library/WebKit/com.squashmerge.combine
+```
+
+### Undo what you added yourself
+
+The setup doesn't change your agents' settings or your shell files. If you did, as its last page suggests:
+
+- **Claude Code:** `claude mcp remove --scope user combine`
+- **Codex:** `codex mcp remove combine`
+- **OpenCode:** delete the entry `combine` under `mcp` in `~/.config/opencode/opencode.json`.
+- **Antigravity:** `agy mcp remove combine`
+- **Projects:** delete the entry `combine` in each `.mcp.json` where you added it.
+- **`~/.zprofile`:** the line that puts `~/.local/bin` on your `PATH`. Keep it if you use `herdr-core`, `hc` or other programs from that folder.
+
+Each of these takes effect when an agent or a terminal starts the next time. Agents that are running can finish their work; only Combine's tools no longer answer them.
 
 ## Building from source
 

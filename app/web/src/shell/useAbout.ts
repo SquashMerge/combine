@@ -10,6 +10,8 @@ export function useAbout(port: AboutPort | undefined, onRequested: () => void): 
   loaded: LoadedAbout;
   noticeDue: boolean;
   closeNotice: () => void;
+  /** The user has read it elsewhere, and the app remembers that by itself. */
+  noticeRead: () => void;
 } | null {
   const [loaded, setLoaded] = useState<LoadedAbout>(null);
   const [closed, setClosed] = useState(false);
@@ -32,6 +34,7 @@ export function useAbout(port: AboutPort | undefined, onRequested: () => void): 
       stop?.();
     };
   }, [port]);
+  const noticeRead = useCallback(() => setClosed(true), []);
   // It goes at once. When that can't be remembered the next start shows it again, which is no
   // trouble worth an error over the user's work.
   const closeNotice = useCallback(() => {
@@ -39,5 +42,5 @@ export function useAbout(port: AboutPort | undefined, onRequested: () => void): 
     port?.closeNotice().catch(failed);
   }, [port]);
   if (port === undefined) return null;
-  return { loaded, noticeDue: !closed && loaded !== null && 'noticeDue' in loaded && loaded.noticeDue, closeNotice };
+  return { loaded, noticeDue: !closed && loaded !== null && 'noticeDue' in loaded && loaded.noticeDue, closeNotice, noticeRead };
 }

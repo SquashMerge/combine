@@ -76,6 +76,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('takes the license’s notice from the rail once a run began, and not for one that was refused', async () => {
+  const setup = new MemorySetupPort();
+  setup.finds = planned('set_up', PLAN.steps);
+  const about = new MemoryAboutPort({ noticeDue: true });
+  await mount(setup, [], about);
+  const notice = () => screen.queryByRole('region', { name: 'Combine’s license' });
+  await press('Set up this Mac', screen.getByRole('navigation', { name: 'Spaces' }));
+  setup.refusal = 'not now';
+  await press('Set up this Mac');
+  expect(notice()).not.toBeNull();
+  setup.refusal = null;
+  await press('Set up this Mac');
+  expect(setup.asked).toEqual(['look', 'run plan-1', 'run plan-1']);
+  expect(notice()).toBeNull();
+  // The app remembers it with the run.
+  expect(about.closes).toBe(0);
+});
+
 describe('where it is offered', () => {
   it('no_button: without the archive or on Linux there is only the guide', async () => {
     const { openUrl } = await mount(new MemorySetupPort({ kind: 'unavailable' }));
