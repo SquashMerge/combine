@@ -23,6 +23,7 @@ pub mod supervisor;
 pub mod terminal_actions;
 pub mod terminals;
 pub mod text;
+pub mod this_mac;
 pub mod threads;
 pub mod web_pages;
 
