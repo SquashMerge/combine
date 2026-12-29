@@ -666,6 +666,81 @@ pub fn space_management(
     require_clean_exit("daemon", daemon.wait_exit())
 }
 
+/// **New space…** on a core whose `herdr-app` document was never written, next to a terminal that
+/// was started without a space.
+pub fn first_space(target: &mut HerdrCoreTarget, scratch: &ShortTempDir) -> Result<(), String> {
+    use SpaceManagementOp as Op;
+    use SpaceManagementOutcome as Reply;
+
+    let initial = read_layout(target)?;
+    assert_eq!((initial.value.get(), initial.version), ("null", 0));
+    let (theirs, ours) = (target.scratch_dir("theirs"), target.scratch_dir("ours"));
+    let spec = target.spawn_spec(&theirs, 80, 24);
+    let started = target.pinned_probe(
+        "terminal.run",
+        json!({"argv": spec.argv, "cwd": spec.cwd, "env": spec.env, "no_parent": true}),
+    )?;
+    let started: Value = serde_json::from_str(started.get()).map_err(|error| error.to_string())?;
+    let plain = TermId(format!("hc:{}", started["address"].as_str().unwrap()));
+
+    let mut daemon = start_daemon(target, scratch);
+    let (mut bridge, welcome) = BridgeClient::open(scratch, daemon.socket());
+    let instance = target.pinned_core_id().to_owned();
+    let mut expected = Vec::new();
+    // In a folder of its own, and in the one that is listed for the plain terminal already.
+    for (request, folder) in [(1, &ours), (2, &theirs)] {
+        bridge.send(&ClientMessage::SpaceManagement(SpaceManagement {
+            request: RequestId(request),
+            host_id: welcome.host_id.clone(),
+            instance: instance.clone(),
+            op: Op::Create {
+                folder: folder.clone(),
+                name: "First".into(),
+            },
+        }));
+        let result = wait_daemon(&bridge, |message| match message {
+            DaemonMessage::SpaceManagementResult(receipt)
+                if receipt.request == RequestId(request) =>
+            {
+                Some(receipt.result.clone())
+            }
+            _ => None,
+        })?;
+        let Reply::Created { space, terminal } = result else {
+            return Err(format!("no space on an unwritten document: {result:?}"));
+        };
+        let address = terminal.0.strip_prefix("hc:").unwrap();
+        managed_shell(target, address, folder, &space.id)?;
+        expected.push(json!({"id": space.id, "name": "First", "folder": folder, "tabs": []}));
+        let written = read_layout(target)?;
+        assert_eq!(written.version, request);
+        assert_eq!(
+            serde_json::from_str::<Value>(written.value.get()).unwrap(),
+            json!({"spaces": expected})
+        );
+    }
+
+    // Each folder is listed once, with everything that runs in it.
+    watch_request(&mut bridge, 3);
+    let listing = wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Terminals(list) if list.terminals.len() == 3 => Some(list.clone()),
+        _ => None,
+    })?;
+    check_pin(&listing, target);
+    let count = |folder: &String| {
+        let rows = listing.spaces.iter().filter(|space| space.id == *folder);
+        rows.map(|space| space.terminals.len()).collect::<Vec<_>>()
+    };
+    assert_eq!((count(&ours), count(&theirs)), (vec![1], vec![2]));
+    assert!(listing
+        .spaces
+        .iter()
+        .any(|space| space.id == theirs && space.terminals.contains(&plain)));
+    drop(bridge);
+    daemon.terminate();
+    require_clean_exit("daemon", daemon.wait_exit())
+}
+
 fn terminal_record(target: &HerdrCoreTarget, address: &str) -> Result<Value, String> {
     let record = target.pinned_probe("terminal.get", json!({"terminal": address}))?;
     serde_json::from_str(record.get()).map_err(|error| error.to_string())

@@ -41,9 +41,9 @@ print(v)' "$@"; }
 found() { # the codes of what a plan found
   python3 -I -c 'import json,sys; print(" ".join(f["code"] for f in json.load(sys.stdin)["found"]))'
 }
-shell_answers() { # <a plan or a run's lines>: starts a terminal, and uses one through Combine
-  local first; first=$("$HOME/.local/bin/hc" run --json --bg --cwd "$HOME" /bin/zsh | field address)
-  python3 -I "$here/terminal.py" "$(field host socket <"$1")" "$first"
+new_space() { # <a plan or a run's lines> <project>: New space in the project, and its shell answers
+  mkdir -p "$HOME/$2"
+  python3 -I "$here/terminal.py" "$(field host socket <"$1")" "$HOME/$2"
 }
 plan() { helper plan | tee "$out/$1.json"; id=$(field id <"$out/$1.json"); kind=$(field plan <"$out/$1.json"); }
 loaded() { launchctl print "$domain/$label" >/dev/null 2>&1; }
@@ -69,7 +69,7 @@ check "ready" [ "$(field type <"$out/fresh-run.json")" = ready ]
 [ "$(field type <"$out/fresh-run.json")" = ready ] || { tail -30 "$HOME/Library/Logs/combined.log"; launchctl print "$domain/$label"; exit 1; }
 check "the archive is gone" [ ! -e "$unpacked" ]
 check "the core runs" "$HOME/.local/bin/hc" server status --json
-check "a live terminal" shell_answers "$out/fresh-run.json"
+check "New space has a live terminal" new_space "$out/fresh-run.json" first
 "$HOME/.local/bin/herdr-core" --version; ls -la "$HOME/.local/bin"
 ls -la@ "$HOME/.local/bin/combined"; tail -5 "$HOME/Library/Logs/combined.log"
 unpack; plan fresh-again; check "connect: the daemon answers" [ "$kind" = connect ]
@@ -82,7 +82,7 @@ helper run "$id" --delete-archive | head -1
 for _ in $(seq 100); do [ -e "$unpacked" ] || break; sleep 1; done
 check "it went on to its end" [ ! -e "$unpacked" ]
 unpack; plan own-again; check "connect" [ "$kind" = connect ]
-check "a live terminal" shell_answers "$out/own-again.json"
+check "New space has a live terminal" new_space "$out/own-again.json" second
 check "the core is the same" [ "$core" = "$(shasum "$HOME/.local/bin/herdr-core" "$HOME/.local/share/herdr-core/active/"*/Contents/MacOS/herdr-core)" ]
 
 part "switched_off in Login Items & Extensions"
