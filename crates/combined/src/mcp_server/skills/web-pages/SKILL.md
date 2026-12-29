@@ -14,6 +14,8 @@ The app shows a page on a Mac with macOS 14 or later, in the tile you placed it 
 - What the page logs, and what Combine refused, is in a line under it that the user can read. You get the same lines from `page_check`.
 - After you change the files, the page loads the new version by itself, scrolled to where it was. While the user or you use the page, and for 10 seconds after, it waits. What the page held in memory is gone after a load: save what should last.
 
+A page can also come with a plugin, whose loader fetches its data: see `skill://combine/plugins/references/pages.md`. What follows is about pages made with `create_panel` and `renderer` "web"; `page_check`, `page_read` and `page_act` work for both.
+
 ## Make one
 
 1. Ask the user where to put it, unless they told you: `placement` is the ID of a layout tile, as for every panel.
@@ -82,7 +84,7 @@ page_act {"app": "http://localhost:3000", "target": "test", "steps": [{"do": "cl
 
 ## When it doesn't work
 
-- `no_app`: no Combine app is connected. `app_gone`: it left meanwhile. `timeout`: no answer within 60 s. Try again later, or tell the user that it is unchecked.
+- `no_app`: no Combine app is connected. `app_gone`: it left meanwhile. `timeout`: no answer within 60 s. `space_not_open`: a plugin's page needs its space open in Combine, so ask the user to open it. Try again later, or tell the user that it is unchecked.
 - `not_supported`: that app can't show web pages, the panel isn't one, or you asked for a website or for the user's own tab of an app.
 - `unknown_app`: the space has no such app URL. The message lists the ones it has.
 - `not_approved`: the user has to approve the page or the app URL in Combine first. Don't work around it.

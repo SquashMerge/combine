@@ -51,6 +51,27 @@ impl Selections {
         self.spaces.insert(space, (number, values));
     }
 
+    /// What is selected for these keys in a space, for a copy of a page there. None before the
+    /// window said.
+    pub fn of(&self, page: &PageRef, follows: &[String]) -> Option<BTreeMap<String, String>> {
+        let (_, values) = self.spaces.get(&(page.host.clone(), page.space.clone()))?;
+        let its = follows.iter().filter_map(|key| {
+            let value = values.get(key)?.get().to_owned();
+            Some((key.clone(), value))
+        });
+        Some(its.collect())
+    }
+
+    /// A copy selects a value, for itself alone, or clears the key.
+    pub fn pick(&mut self, page: &PageRef, key: String, value: Option<String>) {
+        let space = (page.host.clone(), page.space.clone());
+        let (_, values) = self.spaces.entry(space).or_default();
+        match value.and_then(|value| RawValue::from_string(value).ok()) {
+            Some(value) => values.insert(key, value),
+            None => values.remove(&key),
+        };
+    }
+
     /// What the page is to be told, if that isn't what it was told last. A key it follows that
     /// nothing is selected for has the value null. Nothing before the window said what is selected.
     pub fn news(&mut self, page: &PageRef, follows: &[String]) -> Option<News> {

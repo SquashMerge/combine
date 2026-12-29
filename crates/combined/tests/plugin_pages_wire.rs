@@ -690,6 +690,89 @@ fn an_agents_run_ends_with_the_edition() {
     }
 }
 
+/// The page has its data only in an app that shows its space.
+#[test]
+fn a_plugin_page_needs_its_space() {
+    let rig = PluginRig::new();
+    let mut app = rig.app();
+    rig.install(&plugin("acme", "1.0.0", "one"));
+    rig.declare(ITEMS);
+    let mut agent = agent(&rig);
+    let check = |agent: &mut McpWire| agent.send_call("page_check", json!({"panel": PAGE}));
+    let code = |agent: &mut McpWire, id: u64| {
+        let answer = agent.recv();
+        assert_eq!(answer["id"], json!(id));
+        tool_result(&answer).code().to_owned()
+    };
+    app.asks(PageAskReason::Panel);
+    let id = check(&mut agent);
+    assert_eq!(code(&mut agent, id), "not_approved");
+    rig.approve(&mut app);
+    allowed(&mut app);
+
+    // The app the user used last shows another space, so the other one is asked.
+    let other = rig.second_project();
+    let mut elsewhere = App::open(&rig.server.socket, &other);
+    elsewhere.used();
+    let id = check(&mut agent);
+    let run = app.asked().run;
+    let report = PageReport {
+        loaded: true,
+        ..PageReport::default()
+    };
+    app.answer(run, report, &[]);
+    let answer = agent.recv();
+    assert_eq!(answer["id"], json!(id));
+    assert!(!tool_result(&answer).is_error, "{answer}");
+
+    // Its copy is used where it is, and none is made where the space isn't shown.
+    drop(app);
+    let id = loop {
+        let id = check(&mut agent);
+        let answer = agent.recv();
+        assert_eq!(answer["id"], json!(id));
+        if tool_result(&answer).code() != "app_gone" {
+            break answer;
+        }
+    };
+    assert_eq!(tool_result(&id).code(), "space_not_open");
+    assert!(elsewhere.asked_nothing());
+}
+
+/// In the agent's copy and in the page the user has open.
+#[test]
+fn a_denied_plugin_page_ends_the_run() {
+    let rig = PluginRig::new();
+    let mut app = rig.app();
+    rig.opened(&mut app);
+    let mut agent = agent(&rig);
+    let done = || PageReport {
+        loaded: true,
+        ..PageReport::default()
+    };
+    for target in ["test", "shown"] {
+        agent.send_call("page_check", json!({"panel": PAGE}));
+        let run = app.asked().run;
+        app.answer(run, done(), &[]);
+        agent.recv();
+        let id = agent.send_call("page_read", json!({"panel": PAGE, "target": target}));
+        let run = app.asked().run;
+        deny(&rig, &mut app, Denial::TakenBack, 0);
+        let answer = agent.recv();
+        assert_eq!(answer["id"], json!(id));
+        assert_eq!(tool_result(&answer).code(), "not_approved", "{target}");
+        let (mut stopped, mut gone) = (false, false);
+        while !(stopped && gone) {
+            match app.drive() {
+                DaemonMessage::StopPageDrive(stop) => stopped = stop.run == run,
+                DaemonMessage::PageAgentGone(_) => gone = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        allow(&rig, &mut app, Denial::TakenBack);
+    }
+}
+
 /// Only a panel that is gone is told of without a version and an edition: the app deletes what the
 /// page stored in it then.
 #[test]

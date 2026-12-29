@@ -81,6 +81,7 @@ fn skills_are_listed_got_read_and_verified_through_the_shim() {
             expected.push("skill://combine/loaders/references/envelope.json".to_owned());
         } else if name == "plugins" {
             expected.push(VIEW_GUIDE_URI.to_owned());
+            expected.push("skill://combine/plugins/references/pages.md".to_owned());
         }
         let resources = entry["resources"].as_array().expect("resources");
         let uris: Vec<&str> = resources
@@ -109,7 +110,7 @@ fn skills_are_listed_got_read_and_verified_through_the_shim() {
                     )
                 );
                 "text/markdown"
-            } else if uri.ends_with("/SKILL.md") {
+            } else if uri.ends_with(".md") {
                 "text/markdown"
             } else {
                 "application/json"

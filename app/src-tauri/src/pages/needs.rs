@@ -1,27 +1,33 @@
 //! What an agent's steps ask of the pages, whichever service has them: to hold one, to run a script
 //! of ours or make an event in it, and what it said meanwhile.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{AppUrl, PageHosts};
 
-use super::address::PageRef;
+use super::address::{PageRef, Record};
 use super::console::{Console, ConsoleLine};
 use super::engine::{Engine, Input, PictureTaken, Script, ScriptAnswer, ViewId};
 use super::hold::Hold;
+use super::results::Loaned;
 
 /// The longest a run waits to hear what its page said.
 pub(super) const LINES_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a copy waits for what its page has: for a panel just made, its loader's first run too.
+pub(super) const LEND_WITHIN: Duration =
+    Duration::from_millis(if cfg!(test) { 400 } else { 12_000 });
 
 /// What the host said that an agent may use, when it asked for the run. The page's view must be
 /// that by then: what the host says of a page and what an agent asks come on ways of their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approved {
-    /// A panel's page, by its record's key and the sites it may reach.
+    /// A panel's page, by its record and the sites it may reach.
     Page {
-        key: String,
+        record: Record,
         hosts: PageHosts,
     },
     App(AppUrl),
@@ -88,9 +94,24 @@ impl Lines {
     }
 }
 
+/// What a plugin's page has where the user has it, for an agent's copy of it.
+#[derive(Debug, Default)]
+pub struct Loan {
+    pub selects: Vec<String>,
+    pub follows: Vec<String>,
+    pub data: Loaned,
+    /// What is selected for the keys it follows, as JSON.
+    pub selected: Option<BTreeMap<String, String>>,
+}
+
+/// Takes a loan, once it is there.
+pub(super) type LoanTaken = Box<dyn FnOnce(Loan) + Send>;
+
 /// What an agent's steps ask of a service of pages.
 pub(super) enum Need {
     Use(Use),
+    /// What the page of this record has, open or not. Answered within [`LEND_WITHIN`].
+    Lend(PageRef, Record, LoanTaken),
     /// The agent is done with the page.
     Unuse(PageRef, Arc<Hold>),
     /// What the view said since it had said so many lines.
@@ -145,6 +166,11 @@ impl PagesHandle {
             answer,
         }));
         answered
+    }
+
+    /// Asks for what a plugin's page has, for a copy of it.
+    pub(super) fn lend(&self, page: PageRef, record: Record, taken: LoanTaken) {
+        (self.0)(Need::Lend(page, record, taken));
     }
 
     pub fn unuse(&self, page: PageRef, hold: Arc<Hold>) {

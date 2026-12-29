@@ -17,12 +17,12 @@ use combine_protocol::{
     PAGE_ADDRESS_MAX_BYTES, PAGE_LINES_MAX, PAGE_LINE_MAX_BYTES, PAGE_TITLE_MAX_BYTES,
 };
 
-use super::address::PageRef;
+use super::address::{PageRef, Record};
 use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
 use super::console::{cut, Console, ConsoleLine, Level};
 use super::engine::{Picture, Place};
 use super::hold::{Hold, HoldEnd};
-use super::needs::{Approved, PagesHandle};
+use super::needs::{Approved, Loan, PagesHandle};
 use super::sdk::Theme;
 use super::service::{
     FromHost, HostReports, PageEvent, PageSink, PageState, PagesService, Problem,
@@ -108,6 +108,8 @@ impl CopySlot {
 enum Later {
     Page(usize, PageEvent),
     Picture(usize, u32, Option<Picture>),
+    /// What the page has that the copy in a slot is of. The copy opens with it.
+    Lent(usize, u32, Loan),
     /// Answers a session's run that got no copy.
     Refuse(HostId, u64, u64, PageRefusal),
     Worked(Worked),
@@ -172,6 +174,7 @@ struct Copy {
     run: Option<u64>,
     /// When that has to be answered.
     by: Instant,
+    place: Place,
     /// The steps done in it.
     work: Option<(u64, Arc<Hold>)>,
     stage: Stage,
@@ -401,12 +404,18 @@ impl Drives {
             DrivenPage::App { url, .. } => app_page(host.clone(), space, url),
         };
         let approved = match &driven {
-            DrivenPage::Panel { key, hosts, .. } => {
-                Sites::parse(hosts).ok().map(|hosts| Approved::Page {
+            DrivenPage::Panel {
+                key,
+                edition,
+                hosts,
+                ..
+            } => Sites::parse(hosts).ok().map(|hosts| Approved::Page {
+                record: Record {
                     key: key.clone(),
-                    hosts,
-                })
-            }
+                    edition: edition.clone(),
+                },
+                hosts,
+            }),
             DrivenPage::App { url, ports, .. } => {
                 AppUrl::parse("app", url, ports).ok().map(Approved::App)
             }
@@ -504,15 +513,24 @@ impl Drives {
                     panel: page.panel.clone(),
                     version: Some(version.clone()),
                     allowed: true,
-                    key: Some(key),
-                    edition,
+                    key: Some(key.clone()),
+                    edition: edition.clone(),
                     problem: false,
                 };
                 // The host's own word, before whatever it says next.
                 slot.hosts.send(host, session, FromHost::Connected);
                 slot.hosts.send(host, session, FromHost::Changed(changed));
                 slot.service.set_scheme(scheme);
-                slot.service.open(page.clone(), opened, place, true);
+                let shown = self.0.shown.get().filter(|_| edition.is_some());
+                if let Some(shown) = shown {
+                    let later = self.0.later.clone();
+                    let taken = Box::new(move |loan| {
+                        let _ = later.send(Later::Lent(at, opened, loan));
+                    });
+                    shown.lend(page.clone(), Record { key, edition }, taken);
+                } else {
+                    slot.service.open(page.clone(), opened, place, true);
+                }
                 Ok((version, None))
             }
             DrivenPage::App { url, ports, path } => {
@@ -535,6 +553,7 @@ impl Drives {
             opened,
             run: Some(run),
             by: now + times.all,
+            place,
             work: None,
             stage: Stage::Loading(now + times.load),
             loaded: false,
@@ -804,6 +823,10 @@ impl Drives {
                     None
                 }
                 Ok(Later::Page(at, event)) => self.page_said(at, event),
+                Ok(Later::Lent(at, opened, loan)) => {
+                    self.lent(at, opened, loan);
+                    None
+                }
                 Ok(Later::Worked(worked)) => self.worked(worked, link),
                 Ok(Later::Picture(at, opened, picture)) => self.pictured(at, opened, picture, link),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -814,6 +837,28 @@ impl Drives {
             }
             sends.go(Instant::now(), link);
         }
+    }
+
+    /// Opens the copy of a plugin's page with what that has, and says to its agent what it got.
+    fn lent(&self, at: usize, opened: u32, loan: Loan) {
+        let mut state = self.state();
+        let copy = state.copies[at].as_mut();
+        let copy = copy.filter(|copy| copy.opened == opened);
+        let (Some(copy), Some(slot)) = (copy, self.slots().get(at)) else {
+            return;
+        };
+        let text = match (loan.data.has, &loan.data.trouble) {
+            (true, None) if loan.data.stale => "Combine: combine.data is an older result, perhaps of an earlier selection, and no newer one is here yet. It stays as it is in this copy: call page_check again once panel_status says that the loader ran.".to_owned(),
+            (true, None) => "Combine: combine.data is what the user's Combine has for this panel now, loaded for what the user has selected there. It stays as it is in this copy: call page_check again for newer data.".to_owned(),
+            (true, Some(why)) => format!("Combine: combine.data is an older result, since there is no newer one: {}", why.message),
+            (false, Some(why)) => format!("Combine: the panel has no result, so combine.data.value is null: {}", why.message),
+            (false, None) => "Combine: the panel has no result yet, so combine.data.value is null. Follow its loader with panel_status, then call page_check again.".to_owned(),
+        };
+        let line = ConsoleLine::new(Level::Info, text, None, None);
+        copy.console.keep(line);
+        slot.service.borrow(copy.page.clone(), loan);
+        slot.service
+            .open(copy.page.clone(), opened, copy.place, true);
     }
 
     /// What the page in slot `at` says.
@@ -1125,12 +1170,13 @@ impl PageHosts {
 #[cfg(test)]
 mod tests {
     use combine_protocol::PageRefusal::{Busy, NotApproved, NotSupported as Unsupported};
-    use combine_protocol::PageScheme;
+    use combine_protocol::{PageScheme, PanelState, ResultAnnouncement, ResultMark};
 
     use super::super::console::ConsoleLine;
-    use super::super::engine::{Gesture, NotSupported, ViewEvent};
+    use super::super::engine::{Gesture, NotSupported, ViewEvent, ViewId};
     use super::super::needs::{Lines, Need, NoUse, Used};
-    use super::super::sdk::{About, Act};
+    use super::super::results::tests::{answer, failed, list, offer};
+    use super::super::sdk::{About, Act, Feed, Pick, Saves, SELECTION_MAX};
     use super::super::testing::{page, version, version_of, Call, DriveRig, Rig, LONG_TIMES};
     use super::*;
 
@@ -1206,6 +1252,200 @@ mod tests {
         assert!(report.console[1].text.contains("https://example.com/"));
     }
 
+    /// Makes the user's Combine list the plugin's page `p`, which no tile shows, with this state and
+    /// result. It selects and follows `file`.
+    fn has(shown: &Rig, state: PanelState, result: Option<u64>) {
+        list(shown, result.map(offer), |panel| {
+            panel.state = state;
+            let page = panel.page.as_mut().unwrap().plugin.as_mut().unwrap();
+            page.selects = vec!["file".to_owned()];
+            page.follows = vec!["file".to_owned()];
+        });
+    }
+
+    fn select(shown: &Rig, value: &str, number: u64) {
+        let PageRef { host, space, .. } = page("p");
+        let values = BTreeMap::from([("file".to_owned(), value.to_owned())]);
+        shown.service.selection(host, space, values, number);
+    }
+
+    /// The user's Combine with that page, and agents.
+    fn with_plugins(state: PanelState, result: Option<u64>) -> (Rig, DriveRig) {
+        let mut shown = Rig::new();
+        shown.edition = Some("e1".to_owned());
+        shown.connect(1);
+        has(&shown, state, result);
+        let mut rig = DriveRig::at(LONG_TIMES, shown.service.handle());
+        rig.edition.clone_from(&shown.edition);
+        (shown, rig)
+    }
+
+    fn json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The line of Combine's own that a check begins with.
+    fn first_line(rig: &DriveRig, run: u64, view: ViewId) -> String {
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(1));
+        let report = rig.report(run);
+        assert!(report.loaded);
+        assert_eq!(report.console[0].level, "info");
+        report.console[0].text.clone()
+    }
+
+    #[test]
+    fn a_copy_has_what_the_users_page_would_have() {
+        let (shown, rig) = with_plugins(PanelState::Validated, Some(1));
+        select(&shown, r#""a.rs""#, 1);
+        rig.ask(1, 9, "one", &[]);
+        // Fetched for it alone, since no tile shows the page.
+        answer(&shown, 1, "[1]");
+        let (view, content) = rig.fetched(0, "one", &[]);
+        assert_eq!((content.saves, content.feed), (Saves::InView, Feed::Copy));
+        assert_eq!(json(&content.news.1)["value"], serde_json::json!([1]));
+        let selected = json(&content.selection.1);
+        assert_eq!(selected["values"], serde_json::json!({"file": "a.rs"}));
+        let line = first_line(&rig, 1, view);
+        assert!(line.contains("call page_check again"), "{line}");
+        // Newer data and another selection leave it as it was checked, and nothing more is fetched.
+        has(&shown, PanelState::Validated, Some(2));
+        select(&shown, r#""b.rs""#, 2);
+        assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
+        assert!(shown.pulls.try_recv().is_err() && rig.slots[0].hears_nothing());
+    }
+
+    #[test]
+    fn a_copy_waits_for_the_first_result_and_not_for_ever() {
+        let (shown, rig) = with_plugins(PanelState::Fetching, None);
+        rig.ask(1, 9, "one", &[]);
+        assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
+        has(&shown, PanelState::Validated, Some(1));
+        answer(&shown, 1, "[1]");
+        let (view, content) = rig.fetched(0, "one", &[]);
+        assert_eq!(json(&content.news.1)["value"], serde_json::json!([1]));
+        first_line(&rig, 1, view);
+
+        // One that has a result while a newer one is still made.
+        let (shown, rig) = with_plugins(PanelState::Validated, None);
+        let old = ResultAnnouncement {
+            mark: ResultMark::Stale,
+            ..offer(1)
+        };
+        list(&shown, Some(old), |panel| {
+            panel.state = PanelState::Validated
+        });
+        rig.ask(1, 9, "one", &[]);
+        answer(&shown, 1, "[1]");
+        let (view, content) = rig.fetched(0, "one", &[]);
+        assert_eq!(json(&content.news.1)["stale"], serde_json::json!(true));
+        let line = first_line(&rig, 1, view);
+        assert!(line.contains("is an older result"), "{line}");
+
+        // One whose loader takes too long, and one that failed at once.
+        let (_shown, rig) = with_plugins(PanelState::Fetching, None);
+        rig.ask(1, 9, "one", &[]);
+        let (view, content) = rig.fetched(0, "one", &[]);
+        assert_eq!(json(&content.news.1)["value"], serde_json::json!(null));
+        let line = first_line(&rig, 1, view);
+        assert!(line.contains("no result yet"), "{line}");
+        let (shown, rig) = with_plugins(PanelState::Validated, None);
+        list(&shown, None, failed);
+        rig.ask(1, 9, "one", &[]);
+        let (view, _) = rig.fetched(0, "one", &[]);
+        let line = first_line(&rig, 1, view);
+        assert!(line.contains("not logged in"), "{line}");
+    }
+
+    #[test]
+    fn a_copy_changes_nothing_outside() {
+        let (shown, rig) = with_plugins(PanelState::Validated, Some(1));
+        select(&shown, r#""a.rs""#, 1);
+        rig.ask(1, 9, "one", &[]);
+        answer(&shown, 1, "[1]");
+        let (view, _) = rig.fetched(0, "one", &[]);
+        rig.view(0, view, ViewEvent::Document(1));
+        let act = |act, number: Option<u64>| {
+            let gesture = number.map(|number| Gesture { number, view });
+            let document = 1;
+            rig.view(
+                0,
+                view,
+                ViewEvent::Acts {
+                    act,
+                    document,
+                    watch: 0,
+                    gesture,
+                },
+            );
+        };
+        let pick = |call, key: &str, value: Option<&str>| {
+            let (key, value) = (key.to_owned(), value.map(str::to_owned));
+            let pick = Pick { key, value };
+            Act::Select { call, pick }
+        };
+        let refused = |call: u64, code: &str| match rig.call(0) {
+            Call::Answer(to, of, Err(why)) => assert_eq!((to, of, why.code), (view, call, code)),
+            other => panic!("{code}: {other:?}"),
+        };
+        let selected = |call: u64| match rig.call(0) {
+            Call::Answer(_, of, Ok(Some(now))) if of == call => json(&now)["values"].take(),
+            other => panic!("{other:?}"),
+        };
+        act(pick(1, "file", Some("1")), None);
+        refused(1, "no_gesture");
+        act(pick(2, "team", Some("1")), Some(1));
+        refused(2, "not_declared");
+        let long = format!("\"{}\"", "x".repeat(SELECTION_MAX - 1));
+        act(pick(3, "file", Some(&long)), Some(1));
+        refused(3, "too_large");
+        act(pick(4, "file", Some(r#""b.rs""#)), Some(1));
+        assert_eq!(selected(4), serde_json::json!({"file": "b.rs"}));
+        act(pick(5, "file", None), Some(1));
+        assert_eq!(selected(5), serde_json::json!({"file": null}));
+        act(Act::Refresh, Some(1));
+        let (label, text) = ("save".to_owned(), "calls".to_owned());
+        let about = About { label, text };
+        act(Act::Ask { call: 6, about }, Some(1));
+        refused(6, "copy");
+
+        first_line(&rig, 1, view);
+        assert!(shown.calls_nothing() && shown.no_data());
+        assert!(shown.events.try_recv().is_err() && shown.refreshes.try_recv().is_err());
+
+        // The next copy in its place starts with what the user has selected.
+        rig.ask(2, 9, "one", &[]);
+        assert_eq!(rig.call(0), Call::Close(view));
+        answer(&shown, 1, "[1]");
+        let (_, content) = rig.listed(0, "one", &[]);
+        let now = json(&content.selection.1);
+        assert_eq!(now["values"], serde_json::json!({"file": "a.rs"}));
+    }
+
+    /// The same files, but another install than the one the host lets the agent use.
+    #[test]
+    fn a_page_of_another_edition_is_not_used() {
+        let mut rig = Rig::new();
+        rig.shown_plugins("one", "e1");
+        let pages = rig.service.handle();
+        let uses = |edition: &str| {
+            let record = Record {
+                key: "key".to_owned(),
+                edition: Some(edition.to_owned()),
+            };
+            let hosts = Sites::default();
+            let approved = Approved::Page { record, hosts };
+            let hold = Arc::new(Hold::default());
+            let agent = Some(("an agent".to_owned(), Duration::ZERO));
+            let used = pages.use_page(page("p"), approved, Arc::clone(&hold), agent);
+            let used = used.recv_timeout(Duration::from_secs(10)).unwrap();
+            pages.unuse(page("p"), hold);
+            used.map(|_| ())
+        };
+        assert_eq!(uses("e2"), Err(NoUse::NotApproved));
+        assert_eq!(uses("e1"), Ok(()));
+    }
+
     #[test]
     fn what_a_copy_would_ask_about_is_told() {
         let rig = DriveRig::new(LONG_TIMES, None);
@@ -1266,8 +1506,9 @@ mod tests {
         let pages = rig.service.handle();
         let uses = |key: &str, hosts: &[&str]| {
             let hosts: Vec<String> = hosts.iter().map(|host| (*host).to_owned()).collect();
+            let key = key.to_owned();
             let approved = Approved::Page {
-                key: key.to_owned(),
+                record: Record { key, edition: None },
                 hosts: Sites::parse(&hosts).unwrap(),
             };
             let hold = Arc::new(Hold::default());
@@ -1295,8 +1536,9 @@ mod tests {
         let view = rig.shown(TEXT, &[]);
         let pages = rig.service.handle();
         let uses = |leave_alone, hold: &Arc<Hold>, shown: bool| {
+            let key = "key".to_owned();
             let approved = Approved::Page {
-                key: "key".to_owned(),
+                record: Record { key, edition: None },
                 hosts: Sites::default(),
             };
             let agent = shown.then(|| ("an agent".to_owned(), leave_alone));
@@ -1481,6 +1723,7 @@ mod tests {
                 opened: 1,
                 run: None,
                 by: now,
+                place: Place::default(),
                 work: None,
                 stage: Stage::Loading(now),
                 loaded: true,

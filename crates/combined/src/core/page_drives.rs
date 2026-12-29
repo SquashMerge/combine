@@ -60,6 +60,8 @@ pub enum PageDriveError {
     /// The files aren't a page that can be shown, and why.
     Files(String),
     NoApp,
+    /// No app shows the space of a plugin's page, which has its data only there.
+    SpaceNotOpen,
     AppGone,
     /// The app shows no web pages.
     NotSupported,
@@ -90,6 +92,7 @@ impl PageDriveError {
             PageDriveError::NotApproved | PageDriveError::AppNotApproved => "not_approved",
             PageDriveError::Files(_) => "page_problem",
             PageDriveError::NoApp => "no_app",
+            PageDriveError::SpaceNotOpen => "space_not_open",
             PageDriveError::AppGone => "app_gone",
             PageDriveError::NotSupported => "not_supported",
             PageDriveError::Busy => "busy",
@@ -109,7 +112,7 @@ impl fmt::Display for PageDriveError {
         f.write_str(match self {
             PageDriveError::UnknownPanel => "this space has no such panel",
             PageDriveError::NotAPage => {
-                "that panel isn't a web page of this space. Only panels with renderer web can be used this way"
+                "that panel isn't a web page of this space. Only panels with renderer web and plugins' panels with a page of their own can be used this way"
             }
             PageDriveError::NotApproved => {
                 "the page isn't approved as it is now: it waits for the user, was revoked, or may reach fewer sites. Ask the user to look at it in Combine; no tool approves it"
@@ -125,6 +128,9 @@ impl fmt::Display for PageDriveError {
             }
             PageDriveError::NoApp => {
                 "no Combine app is connected to this host, and a page needs one. Tell the user that the page wasn't tried"
+            }
+            PageDriveError::SpaceNotOpen => {
+                "no Combine window shows this space, so the page would have no data. Ask the user to open the space, then try again"
             }
             PageDriveError::AppGone => "the Combine app disconnected before it answered",
             PageDriveError::NotSupported => {

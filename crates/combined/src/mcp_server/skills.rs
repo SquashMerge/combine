@@ -91,7 +91,7 @@ static SPACE_EVENTS: [SkillFile; 1] = [SkillFile {
     text: include_str!("skills/space-events/SKILL.md"),
 }];
 
-static PLUGINS: [SkillFile; 2] = [
+static PLUGINS: [SkillFile; 3] = [
     SkillFile {
         path: "SKILL.md",
         mime_type: MARKDOWN,
@@ -101,6 +101,11 @@ static PLUGINS: [SkillFile; 2] = [
         path: "references/view-language.md",
         mime_type: MARKDOWN,
         text: include_str!("skills/plugins/references/view-language.md"),
+    },
+    SkillFile {
+        path: "references/pages.md",
+        mime_type: MARKDOWN,
+        text: include_str!("skills/plugins/references/pages.md"),
     },
 ];
 

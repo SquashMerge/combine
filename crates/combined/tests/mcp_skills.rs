@@ -28,6 +28,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 const NAMES: [&str; 5] = ["panels", "loaders", "space-events", "plugins", "web-pages"];
 const VIEW_GUIDE_URI: &str = "skill://combine/plugins/references/view-language.md";
+const PAGES_URI: &str = "skill://combine/plugins/references/pages.md";
 const MAX_FILES: usize = 512;
 const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
 const SKILL_MD_MAX_BYTES: usize = 16_384;
@@ -36,7 +37,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 83] = [
+const NOT_TOOLS: [&str; 84] = [
     "app_gone",
     "approve_panel",
     "as_of",
@@ -102,6 +103,7 @@ const NOT_TOOLS: [&str; 83] = [
     "source_failed",
     "source_timeout",
     "space_loading",
+    "space_not_open",
     "stale_run",
     "steps_done",
     "time_limit",
@@ -316,7 +318,7 @@ fn skills_list_is_the_five_shipped_skills_in_one_page() {
             );
             expected.push("skill://combine/loaders/references/envelope.json".to_owned());
         } else if name == "plugins" {
-            expected.push(VIEW_GUIDE_URI.to_owned());
+            expected.extend([VIEW_GUIDE_URI, PAGES_URI].map(String::from));
         }
         assert_eq!(resources, expected);
     }
@@ -528,7 +530,7 @@ fn resources_list_and_read_serve_every_skill_file() {
                     .collect()
             );
             assert_eq!(resource["name"], uri.rsplit('/').next().unwrap());
-            let mime = if uri == VIEW_GUIDE_URI {
+            let mime = if [VIEW_GUIDE_URI, PAGES_URI].contains(&uri) {
                 "text/markdown"
             } else {
                 "application/json"
@@ -582,6 +584,7 @@ fn skills_get_answers_each_skill_and_refuses_the_rest() {
         "skill://combine/loaders/references/row.json",
         "skill://combine/panels",
         VIEW_GUIDE_URI,
+        PAGES_URI,
     ] {
         assert_eq!(error_of(&get(uri)).0, -32602, "{uri}");
     }
@@ -917,6 +920,29 @@ fn the_plugins_skill_links_to_the_generated_view_guide() {
     )
     .unwrap();
     assert_eq!(text_of(&server, VIEW_GUIDE_URI).as_bytes(), on_disk);
+}
+
+#[test]
+fn the_plugins_skill_links_to_the_guide_for_pages() {
+    let (server, _) = server();
+    assert!(skill_md(&server, "plugins").contains("(references/pages.md)"));
+    assert!(skill_md(&server, "web-pages").contains(PAGES_URI));
+    let guide = text_of(&server, PAGES_URI);
+    assert!(guide.len() <= SKILL_MD_MAX_BYTES, "{}", guide.len());
+    for named in [
+        "`loads_for`",
+        "`without_pages`",
+        "combine.data",
+        "combine.refresh()",
+        "combine.selection.set(key, value)",
+        "combine.ask({ label, text })",
+        "`no_gesture`",
+        "`space_not_open`",
+        "has no network at all",
+        "Such a key counts as the user's input",
+    ] {
+        assert!(guide.contains(named), "{named}");
+    }
 }
 
 #[test]
