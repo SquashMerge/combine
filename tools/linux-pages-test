@@ -1,0 +1,158 @@
+#!/bin/sh
+# Runs the tests of web pages in real WebKitGTK views (app/src-tauri/tests/pages_linux) on Linux.
+#
+#   tools/linux-pages-test [NAME...]
+#
+# NAMEs pick cases, as cargo test's do. Without one all have to pass, and none may be left out.
+#
+# They run in a network and a mount namespace of their own, for which this asks sudo, and as the
+# user who called. There they have
+# - nothing but the loopback interface, with the test as its only name server;
+# - two made-up authorities for certificates, only one of which the system trusts;
+# - a virtual screen with a window manager, and a D-Bus session;
+# - small scripts that start the engine's programs, so that a test can hold a start back.
+#
+# Needs: xvfb openbox xdotool dbus iproute2 util-linux openssl.
+#
+# COMBINE_PAGES_RUNS=20       runs them that many times.
+# COMBINE_PAGES_PROGRAM=path  takes this program instead of building it.
+# COMBINE_PAGES_ALONE=1       changes this system itself, and has no namespaces: for root in a
+#                             container that is made for these tests and thrown away, with no
+#                             network.
+set -eu
+
+die() {
+  echo "linux-pages-test: $*" >&2
+  exit 1
+}
+
+# --- Second part: as root, in the namespaces.
+if [ "${1-}" = --inside ]; then
+  program=$2 uid=$3 gid=$4 runs=$5
+  shift 5
+  alone=${COMBINE_PAGES_ALONE-}
+  work=$(mktemp -d /tmp/linux-pages.XXXXXX)
+  screen='' manager=''
+  leave() {
+    for one in $manager $screen; do kill "$one" 2>/dev/null || :; done
+    if [ -z "$alone" ]; then umount "$work/engine" 2>/dev/null || :; fi
+    # The engine's own programs may be mounted in there.
+    if ! mountpoint -q "$work/engine"; then rm -rf "$work"; fi
+  }
+  trap leave EXIT
+
+  # Puts a file in the place of one of the system's.
+  put() {
+    if [ -n "$alone" ]; then cat "$1" >"$2"; else mount --bind "$1" "$2"; fi
+  }
+
+  ip link set lo up
+  # An address on the internet, as far as the pages can tell.
+  ip address add 192.0.2.7/32 dev lo
+  if [ -z "$alone" ]; then
+    mount --make-rprivate /
+    sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+  fi
+  echo 'nameserver 127.0.0.1' >"$work/resolv.conf"
+  echo 'hosts: files dns' >"$work/nsswitch.conf"
+  printf '127.0.0.1 localhost\n::1 localhost\n' >"$work/hosts"
+  grep -v '^hosts:' /etc/nsswitch.conf >>"$work/nsswitch.conf" || :
+  for name in resolv.conf nsswitch.conf hosts; do put "$work/$name" "/etc/$name"; done
+
+  mkdir "$work/sites"
+  echo 'subjectAltName = DNS:*.named.test, DNS:any.public.test' >"$work/names"
+  for kind in trusted untrusted; do
+    at=$work/sites/$kind
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=pages test, $kind" \
+      -keyout "$work/$kind.key" -out "$work/$kind.pem" 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -subj /CN=named.test -keyout "$at.key" -out "$work/ask" \
+      2>/dev/null
+    openssl x509 -req -in "$work/ask" -CA "$work/$kind.pem" -CAkey "$work/$kind.key" \
+      -CAcreateserial -days 2 -extfile "$work/names" -out "$at.pem" 2>/dev/null
+  done
+  authorities=/etc/ssl/certs/ca-certificates.crt
+  cat "$authorities" "$work/trusted.pem" >"$work/authorities"
+  put "$work/authorities" "$authorities"
+
+  engine=$(find /usr/lib /usr/libexec -path '*webkit2gtk-4.1/WebKitNetworkProcess' | head -n 1)
+  [ -n "$engine" ] || die "WebKitGTK 4.1 isn't there"
+  engine=$(dirname "$engine")
+  mkdir "$work/engine" "$work/hold"
+  if [ -n "$alone" ]; then
+    cp -a "$engine/." "$work/engine"
+  else
+    mount --bind "$engine" "$work/engine"
+  fi
+  for name in WebKitNetworkProcess WebKitWebProcess; do
+    cat >"$work/$name" <<END
+#!/bin/sh
+# A test holds this start back with a file that says for how many seconds, and is told that it is.
+seconds=\$(cat '$work/hold/$name' 2>/dev/null) && echo held >>'$work/hold/$name.held' &&
+  sleep "\${seconds:-0}"
+exec '$work/engine/$name' "\$@"
+END
+    chmod 755 "$work/$name"
+    # In a container the file is new, since the one that is there may be in use.
+    if [ -n "$alone" ]; then rm "$engine/$name" && cp -p "$work/$name" "$engine/$name"
+    else mount --bind "$work/$name" "$engine/$name"; fi
+  done
+
+  mkdir -m 700 "$work/runtime" "$work/temp"
+  chmod 755 "$work"
+  chown -R "$uid:$gid" "$work/runtime" "$work/temp" "$work/hold" "$work/sites"
+  as_user() {
+    setpriv --reuid="$uid" --regid="$gid" --clear-groups env -u DBUS_SESSION_BUS_ADDRESS \
+      -u WAYLAND_DISPLAY -u XAUTHORITY HOME="$work/temp" TMPDIR="$work/temp" \
+      XDG_RUNTIME_DIR="$work/runtime" DISPLAY="${DISPLAY-}" NO_AT_BRIDGE=1 \
+      LIBGL_ALWAYS_SOFTWARE=1 COMBINE_PAGES_DISPLAY=x11 COMBINE_PAGES_SITES="$work/sites" \
+      COMBINE_PAGES_HOLD="$work/hold" "$@"
+  }
+  mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+  as_user Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$work/runtime/screen" \
+    2>"$work/temp/screen.log" &
+  screen=$!
+  tries=100
+  while [ ! -s "$work/runtime/screen" ]; do
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || die "no screen: $(cat "$work/temp/screen.log")"
+    sleep 0.1
+  done
+  DISPLAY=:$(cat "$work/runtime/screen")
+  as_user openbox --sm-disable >/dev/null 2>&1 &
+  manager=$!
+
+  cases=$(as_user "$program" --list "$@" | grep -c ': test$') || die "no case is called $*"
+  run=1
+  while [ "$run" -le "$runs" ]; do
+    rm -f "$work/passed"
+    { as_user dbus-run-session -- "$program" "$@" && : >"$work/passed"; } 2>&1 | tee "$work/said"
+    [ -e "$work/passed" ] || die "run $run of $runs failed"
+    grep -q "^test result: ok\. $cases passed; 0 failed; 0 ignored;" "$work/said" ||
+      die "run $run of $runs left out some of the $cases cases"
+    run=$((run + 1))
+  done
+  echo "linux-pages-test: $cases cases passed, $runs times"
+  exit 0
+fi
+
+# --- First part: as the user who called.
+[ "$(uname -s)" = Linux ] || die "these views are Linux's"
+cd "$(dirname "$0")/.."
+runs=${COMBINE_PAGES_RUNS:-1}
+program=${COMBINE_PAGES_PROGRAM-}
+if [ -z "$program" ]; then
+  program=$(cargo test --locked -p combine-app --features linux-pages --test pages_linux --no-run \
+    --message-format=json | python3 -I -c '
+import json, sys
+made = [json.loads(line) for line in sys.stdin if line.startswith("{")]
+made = [one["executable"] for one in made if one.get("executable") and one["target"]["name"] == "pages_linux"]
+print(made[-1])')
+fi
+[ -x "$program" ] || die "$program isn't there"
+if [ -n "${COMBINE_PAGES_ALONE-}" ]; then
+  [ "$(id -u)" = 0 ] || die "COMBINE_PAGES_ALONE is for root in a container"
+  # Not root's own: the engine and the tests are the ones of a user.
+  exec sh tools/linux-pages-test --inside "$program" 65534 65534 "$runs" "$@"
+fi
+exec sudo unshare --net --mount sh "$PWD/tools/linux-pages-test" --inside "$program" "$(id -u)" \
+  "$(id -g)" "$runs" "$@"

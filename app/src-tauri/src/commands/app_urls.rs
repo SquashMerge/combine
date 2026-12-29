@@ -11,7 +11,7 @@ use combine_protocol::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
-use super::pages::{engine, TauriPageSink};
+use super::pages::{engine, PagesFolder, TauriPageSink};
 use crate::forward::service::{
     Blocked as NoWay, ForwardQueue, ForwardService, FromHost, HostReports, Hosts, Way, WayId,
 };
@@ -265,17 +265,18 @@ pub fn start(
     pages: AppsQueue,
     ways: Forwards,
     drives: Drives,
-    data_dir: &Path,
+    folder: &PagesFolder,
     cache_dir: &Path,
 ) -> AppsService {
     let engine = engine(
         app,
         pages.engine(),
         cache_dir.join("pages").join("app-rules"),
+        folder,
     );
     AppsService::start(
         pages,
-        Some(&data_dir.join("pages").join("app-stores.json")),
+        folder.list("app-stores.json").as_deref(),
         Box::new(TabWays { ways, drives }),
         Box::new(TauriPageSink(app.clone())),
         engine,

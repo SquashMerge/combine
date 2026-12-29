@@ -217,17 +217,22 @@ class GuardTest(unittest.TestCase):
     def test_web_engine_stays_in_pages_and_pages_know_no_tauri(self):
         self.assertFlags(
             {
-                "app/src-tauri/Cargo.toml": package("combine-app", '[dependencies]\nwry = "0.58"\nobjc2-web-kit = "0.3"\n'),
+                "app/src-tauri/Cargo.toml": package("combine-app", '[dependencies]\nwry = "0.58"\nobjc2-web-kit = "0.3"\nwebkit2gtk-sys = "3.1"\n'),
                 "crates/combine/Cargo.toml": package("combine", '[dependencies]\nwry = "0.58"\n'),
+                "crates/combine-protocol/Cargo.toml": package("combine-protocol", '[dependencies]\nwebkit2gtk-sys = "3.1"\n'),
                 "app/src-tauri/src/pages/mac.rs": "use objc2_web_kit::WKWebView;\nuse wry::WebViewBuilder;\n",
+                "app/src-tauri/src/pages/linux/enforce.rs": "use webkit2gtk_sys as sys;\n",
                 "app/src-tauri/src/pages/service.rs": "use tauri::AppHandle;\n",
+                "app/src-tauri/src/look/screen.rs": "use webkit2gtk_sys as sys;\n",
                 "app/src-tauri/src/commands/pages.rs": "use tauri::AppHandle;\nuse wry::WebView;\n",
                 "app/src-tauri/src/commands/app.rs": "fn f() { let _ = objc2::class!(WKWebView); }\n",
                 "app/src-tauri/tests/pages_mac.rs": "use objc2_web_kit::WKWebView;\n",
             },
             ("web-engine-only-in-the-app", "crates/combine/Cargo.toml"),
+            ("web-engine-only-in-the-app", "crates/combine-protocol/Cargo.toml"),
             ("pages-know-no-tauri", "app/src-tauri/src/pages/service.rs"),
             ("web-engine-only-in-pages", "app/src-tauri/src/commands/pages.rs"),
+            ("web-engine-only-in-pages", "app/src-tauri/src/look/screen.rs"),
             ("web-engine-classes-only-in-pages", "app/src-tauri/src/commands/app.rs"),
         )
 

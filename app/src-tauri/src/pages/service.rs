@@ -287,8 +287,14 @@ impl PagesQueue {
         EngineReports(Reports::Pages(self.0.clone()))
     }
 
-    /// What the engine reported next, if anything.
-    #[cfg(test)]
+    /// Hears what a view says, as the service does for each it opens. For tests.
+    #[cfg(any(test, feature = "linux-pages"))]
+    pub fn admit(&self, view: ViewId) {
+        self.0.admit(view);
+    }
+
+    /// What the engine reported next, if anything. For tests.
+    #[cfg(any(test, feature = "linux-pages"))]
     pub fn reported(&self) -> Option<EngineEvent> {
         match self.0.next(Some(Instant::now()))? {
             Message::Engine(event) => Some(event),
@@ -311,10 +317,15 @@ impl PagesService {
         engine: Box<dyn Engine>,
     ) -> PagesService {
         let PagesQueue(queue) = queue;
+        // The files belong to the Combine that has the pages, as their data does.
+        let cache = match engine.refuses() {
+            Some(_) => FileCache::none(),
+            None => FileCache::new(&dirs.cache),
+        };
         let worker = Worker {
             queue: queue.clone(),
             fetches: Fetches::default(),
-            cache: FileCache::new(&dirs.cache),
+            cache,
             stores: dirs.stores.as_deref().map(Stores::load),
             scheme: PageScheme::default(),
             link,
@@ -1923,6 +1934,9 @@ impl Worker {
     }
 
     fn clear(&mut self, page: &PageRef) -> Result<(), String> {
+        if let Some(why) = self.engine.refuses() {
+            return Err(why);
+        }
         // The page gets a store that never held anything, and the old one is deleted. So it is
         // empty even when the engine can't delete the old one yet, and nothing the page still
         // writes while it ends can be in the new one.
@@ -1956,7 +1970,7 @@ impl Worker {
         };
         if matches!(
             event,
-            ViewEvent::Failed(_) | ViewEvent::Crashed | ViewEvent::Broke
+            ViewEvent::Failed(_) | ViewEvent::Crashed | ViewEvent::Broke | ViewEvent::Strayed
         ) {
             // What it wrote before that may say why.
             for last in self.queue.dismiss(id) {
@@ -1986,6 +2000,10 @@ impl Worker {
             }
             ViewEvent::Broke => {
                 let text = "Combine failed at something the page did, and ended it.".to_owned();
+                self.fail(&page, version, Problem::Page { text });
+            }
+            ViewEvent::Strayed => {
+                let text = "The page left its own address.".to_owned();
                 self.fail(&page, version, Problem::Page { text });
             }
             ViewEvent::Title(title) => {
@@ -2814,6 +2832,15 @@ mod tests {
         assert_ne!(rig.opened().1.store, Some(store));
     }
 
+    #[test]
+    fn a_combine_without_the_pages_says_why_it_clears_nothing() {
+        let rig = Rig::refused("another has them");
+        rig.service.app_loaded();
+        let refused = Err("another has them".to_owned());
+        assert_eq!(rig.service.clear(page("p")), refused);
+        assert!(rig.calls_nothing());
+    }
+
     /// A page whose data was cleared must not find it again because the file that says so is
     /// unreadable.
     #[test]
@@ -2848,6 +2875,17 @@ mod tests {
         rig.view(view, ViewEvent::Broke);
         assert_eq!(rig.state(), PageState::Console { line });
         assert!(matches!(rig.state(), PageState::Failed { .. }));
+        assert_eq!(rig.call(), Call::Close(view));
+    }
+
+    #[test]
+    fn a_page_that_left_its_address_is_ended_also_after_it_loaded() {
+        let mut rig = Rig::new();
+        let view = rig.shown("one", &[]);
+        rig.view(view, ViewEvent::Strayed);
+        let text = "The page left its own address.".to_owned();
+        let problem = Problem::Page { text };
+        assert_eq!(rig.state(), PageState::Failed { problem });
         assert_eq!(rig.call(), Call::Close(view));
     }
 

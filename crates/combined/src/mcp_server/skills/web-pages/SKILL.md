@@ -121,7 +121,7 @@ combine.theme.addEventListener("change", redraw);
 
 ## Sites
 
-A page reaches only the sites in `hosts`, over HTTPS. With none it uses only its own files. A web page has no WebSocket: the engine follows a socket's redirect to sites the page didn't name. Ask again with `fetch`, or use `EventSource`.
+A page reaches only the sites in `hosts`, over HTTPS. With none it uses only its own files. A web page has no WebSocket: the engine follows a socket's redirect to sites the page didn't name. `new WebSocket` throws or gives `error`. Poll with `fetch`, or use `EventSource`.
 
 - Give exact names in lower case, such as `api.example.com`: no `https://`, port, path or IP address, and not `localhost`. A subdomain is another name: `example.com` doesn't cover `www.example.com`.
 - A font or a CDN needs each of its names listed. A font service often has two, one for the style sheet and one for the font files. Copying the files into the folder needs none.

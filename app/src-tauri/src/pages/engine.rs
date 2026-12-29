@@ -128,6 +128,9 @@ pub enum ViewEvent {
     Gone(bool),
     /// Combine itself failed at something the page did. The view must be closed.
     Broke,
+    /// The page went to an address that isn't its own, where the engine couldn't refuse it. The view
+    /// must be closed.
+    Strayed,
 }
 
 /// An app URL's page to be opened (#520): an ordinary web page of its own origin, with a store of
@@ -277,6 +280,10 @@ impl Rested {
 pub trait Engine: Send {
     /// Whether this app can show pages at all. Asked before anything else.
     fn supported(&self) -> Result<(), NotSupported>;
+    /// Why this Combine may not touch what the pages keep, if so. Another one that runs has it.
+    fn refuses(&self) -> Option<String> {
+        None
+    }
     /// Makes a view and loads `content`'s `index.html` in it, or says why not. It never takes the
     /// keyboard.
     fn open(&self, view: ViewId, content: PageContent, place: Place, visible: bool);
