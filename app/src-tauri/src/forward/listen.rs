@@ -63,33 +63,56 @@ fn no_port(port: u16, error: &io::Error) -> NoPort {
     }
 }
 
-impl Port {
-    /// Listens on `port` of both addresses, or on none.
-    pub fn open(port: u16, accept: Arc<dyn Accept>) -> Result<Port, NoPort> {
-        let at = ADDRESSES.map(|address| SocketAddr::new(address, port));
-        if at.into_iter().any(answers) {
-            return Err(NoPort::Taken(holder(port)));
+/// Listens on both addresses of every one of `ports`, or on none: nothing is accepted before all
+/// are had. The error names the port it is about.
+pub fn open_all(
+    ports: &[u16],
+    accept: impl Fn(u16) -> Arc<dyn Accept>,
+) -> Result<Vec<Port>, (u16, NoPort)> {
+    let mut bound = Vec::new();
+    for port in ports {
+        match bind(*port) {
+            Ok(listeners) => bound.push((*port, listeners)),
+            Err(error) => {
+                // Finding out who has it can take seconds, and the others aren't held meanwhile.
+                drop(bound);
+                return Err((*port, no_port(*port, &error)));
+            }
         }
-        let mut listeners = Vec::new();
-        for at in at {
-            let listener = TcpListener::bind(at).map_err(|error| no_port(port, &error))?;
-            listeners.push((at, listener));
-        }
-        let mut open = Port {
-            stop: Arc::new(AtomicBool::new(false)),
-            accept,
-            threads: Vec::new(),
-        };
-        for (at, listener) in listeners {
-            let (stop, accept) = (Arc::clone(&open.stop), Arc::clone(&open.accept));
-            let thread = thread::Builder::new()
-                .name(format!("app URL port {port}"))
-                .spawn(move || run(&listener, at.is_ipv6(), &stop, &*accept))
-                .map_err(|error| NoPort::Failed(error.to_string()))?;
-            open.threads.push((at, thread));
-        }
-        Ok(open)
     }
+    let start = |(port, listeners)| run_all(port, listeners, accept(port)).map_err(|e| (port, e));
+    bound.into_iter().map(start).collect()
+}
+
+fn bind(port: u16) -> io::Result<Vec<(SocketAddr, TcpListener)>> {
+    let at = ADDRESSES.map(|address| SocketAddr::new(address, port));
+    if at.into_iter().any(answers) {
+        return Err(ErrorKind::AddrInUse.into());
+    }
+    at.into_iter()
+        .map(|at| Ok((at, TcpListener::bind(at)?)))
+        .collect()
+}
+
+fn run_all(
+    port: u16,
+    listeners: Vec<(SocketAddr, TcpListener)>,
+    accept: Arc<dyn Accept>,
+) -> Result<Port, NoPort> {
+    let mut open = Port {
+        stop: Arc::new(AtomicBool::new(false)),
+        accept,
+        threads: Vec::new(),
+    };
+    for (at, listener) in listeners {
+        let (stop, accept) = (Arc::clone(&open.stop), Arc::clone(&open.accept));
+        let thread = thread::Builder::new()
+            .name(format!("app URL port {port}"))
+            .spawn(move || run(&listener, at.is_ipv6(), &stop, &*accept))
+            .map_err(|error| NoPort::Failed(error.to_string()))?;
+        open.threads.push((at, thread));
+    }
+    Ok(open)
 }
 
 fn run(listener: &TcpListener, v6: bool, stop: &AtomicBool, accept: &dyn Accept) {
@@ -192,6 +215,13 @@ mod tests {
         free_port()
     }
 
+    fn open(port: u16, took: &Arc<Took>) -> Result<Port, NoPort> {
+        let opened = open_all(&[port], |_| took.clone());
+        opened
+            .map(|mut open| open.remove(0))
+            .map_err(|(_, why)| why)
+    }
+
     fn accept() -> (Arc<Took>, std::sync::mpsc::Receiver<bool>) {
         let (tx, rx) = channel();
         (Arc::new(Took(Mutex::new(tx))), rx)
@@ -202,13 +232,13 @@ mod tests {
         let (took, takes) = accept();
         let port = free();
         for _ in 0..3 {
-            let open = Port::open(port, took.clone()).unwrap();
+            let held = open(port, &took).unwrap();
             for (address, v6) in [("127.0.0.1", false), ("::1", true)] {
                 let mut stream = TcpStream::connect((address, port)).unwrap();
                 assert_eq!(takes.recv(), Ok(v6));
                 assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
             }
-            drop(open);
+            drop(held);
             for address in ["127.0.0.1", "::1"] {
                 assert!(TcpStream::connect((address, port)).is_err());
             }
@@ -221,7 +251,7 @@ mod tests {
             let theirs = TcpListener::bind(address).unwrap();
             let port = theirs.local_addr().unwrap().port();
             let (took, takes) = accept();
-            let refused = Port::open(port, took).err();
+            let refused = open(port, &took).err();
             let Some(NoPort::Taken(name)) = refused else {
                 panic!("{address}: {refused:?}");
             };
@@ -242,9 +272,24 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_accepted_when_another_of_the_ports_is_taken() {
+        let (first, second) = (free(), free());
+        let _theirs = TcpListener::bind(("127.0.0.1", second)).unwrap();
+        let accepts = std::cell::Cell::new(0);
+        let (took, _takes) = accept();
+        let opened = open_all(&[first, second], |_| {
+            accepts.set(accepts.get() + 1);
+            took.clone()
+        });
+        assert!(matches!(opened, Err((port, NoPort::Taken(_))) if port == second));
+        assert_eq!(accepts.get(), 0);
+        assert!(TcpStream::connect(("127.0.0.1", first)).is_err());
+    }
+
+    #[test]
     fn a_port_of_the_systems_is_said_to_be_one() {
         // Port 1 is nobody's on a Mac, and nobody but root may have it on a loopback address.
         let (took, _takes) = accept();
-        assert_eq!(Port::open(1, took).err(), Some(NoPort::NotAllowed));
+        assert_eq!(open(1, &took).err(), Some(NoPort::NotAllowed));
     }
 }

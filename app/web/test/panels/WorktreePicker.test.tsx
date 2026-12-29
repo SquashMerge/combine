@@ -446,6 +446,16 @@ describe('while the menu is open', () => {
     expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([ONE]);
   });
 
+  it('does not count one that is still here as left out', async () => {
+    vi.useFakeTimers();
+    const panel = mount();
+    await open(panel);
+    await act(async () => vi.advanceTimersByTime(LIST_AGAIN_MS));
+    await act(async () => panel.port.worktreeLists[1]!.resolve({ worktrees: [OWN], leftOut: 3 }));
+    expect(names()).toEqual(['main', 'feat/one', '1a2b3c4 (no branch)']);
+    expect(menu()!.textContent).toContain("1 older worktree isn't listed.");
+  });
+
   it('takes a new worktree in at its place while the rows still move', async () => {
     vi.useFakeTimers();
     const panel = mount();
@@ -577,6 +587,29 @@ describe('what belongs to a worktree', () => {
     panel.show({ summary: summaryOf(TWO, '12') });
     await panel.pull([file(1, 5)]);
     expect(await ask()).toBe(TWO);
+  });
+});
+
+describe('two worktrees whose paths differ in /private only', () => {
+  const TWIN = '/tmp/app-two';
+  const both = [OWN, tree(TWO, { branch: 'real' }), tree(TWIN, { branch: 'twin' })];
+
+  it('are two, and only the one shown is marked', async () => {
+    const panel = mount({ summary: summaryOf(TWIN) });
+    await open(panel, both);
+    const marked = rows().filter((each) => each.getAttribute('aria-selected') === 'true');
+    expect(marked.map((each) => each.querySelector('.worktree-name')!.textContent)).toEqual(['twin']);
+    fireEvent.click(row('real'));
+    expect(panel.port.worktreeChoices.map(({ path }) => path)).toEqual([TWO]);
+  });
+
+  it('are one when the list has only the other', async () => {
+    const panel = mount({ summary: summaryOf(TWIN) });
+    await open(panel, [OWN, tree(TWO, { branch: 'real' })]);
+    expect(row('real').getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(row('real'));
+    expect(panel.port.worktreeChoices).toEqual([]);
+    expect(menu()).toBeNull();
   });
 });
 

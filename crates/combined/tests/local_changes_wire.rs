@@ -1359,7 +1359,7 @@ fn a_missing_view_is_its_own_error() {
     });
     set_reviews(&world, "not a type");
     let named = told(&world, |told| told.error.is_some());
-    assert!(named.view.is_none());
+    assert!(named.view.is_none() && named.branch.is_none());
     entry_of(&mut world, "local", |entry| {
         entry.state == PanelState::Validated && entry.error.is_none()
     });
@@ -1540,6 +1540,27 @@ fn a_changes_panel_that_cant_run_reads_no_reviews() {
     }});
     world.write(SETTINGS, &settings.to_string());
     told(&world, gone);
+    no_more_runs(&world, 1);
+}
+
+#[test]
+fn another_base_keeps_the_reviews() {
+    let (git, mut world, shown) = running();
+    git.hold();
+    let reads = git.reads().len();
+    let settings = json!({"version": 1, "settings": {
+        "git.reviews": "reviewer@1/mine", "git.base": "release",
+    }});
+    world.write(SETTINGS, &settings.to_string());
+    wait_for("the changes are read again", || git.reads().len() > reads);
+    // It stays while the panel has no result, and after.
+    entry_of(&mut world, "local", |entry| announcement(entry).is_none());
+    let during = told(&world, has_result);
+    assert_eq!(result_of(&during), result_of(&shown));
+    git.release();
+    entry_of(&mut world, "local", |entry| announcement(entry).is_some());
+    let after = told(&world, has_result);
+    assert_eq!(result_of(&after), result_of(&shown));
     no_more_runs(&world, 1);
 }
 

@@ -204,6 +204,12 @@ describe('this space or all', () => {
     expect(tracker()!.textContent).toContain('Nothing from the agents of this space.');
   });
 
+  it('leaves out questions its host had no room to list, whose space is not known', () => {
+    mount([item(1)], { questions: [], questionsTotal: 3 }, there);
+    expect(header().textContent).toContain('4 waiting for you');
+    expect(screen.getByRole('button', { name: 'Nothing here. 1 waiting in others' })).toBeTruthy();
+  });
+
   it('says nothing of others that are away, whose items do not count', () => {
     mount([item(1)], { connection: DROPPED }, there);
     expect(tracker()!.textContent).toContain('Nothing from the agents of this space.');

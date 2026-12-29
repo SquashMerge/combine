@@ -2,12 +2,13 @@
 //! way to the host is bounded, since it shares the connection with what the user types.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use combine_protocol::{
     ClientMessage, HostId, OpenStream, RequestId, StreamClosed, StreamData, StreamEnd, StreamRoom,
@@ -18,6 +19,8 @@ use super::service::Hosts;
 
 /// The most bytes read from a connection at once.
 const READ_MAX: usize = 16 * 1024;
+/// How long a tab may take none of what is left for it once the host closed the stream.
+const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
 enum ToTab {
     Bytes(Vec<u8>),
@@ -27,13 +30,28 @@ enum ToTab {
 struct Stream {
     /// The port of this Mac it came to.
     port: u16,
-    to_tab: Sender<ToTab>,
+    /// None once the host closed it.
+    to_tab: Option<Sender<ToTab>>,
     /// One descriptor a connection: the app may have few.
     socket: Arc<TcpStream>,
     /// How much more the host has room for.
     left: u32,
     /// The connection is over here; it counts until the host says so too.
     over: bool,
+    /// Its writer runs. A stream the host closed counts until that has ended.
+    writing: bool,
+}
+
+impl Stream {
+    fn is_over(&self) -> bool {
+        self.over || self.to_tab.is_none()
+    }
+
+    fn say(&self, to_tab: ToTab) {
+        if let Some(writer) = &self.to_tab {
+            let _ = writer.send(to_tab);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -116,6 +134,7 @@ impl Session {
         stop: &AtomicBool,
     ) {
         let _ = socket.set_nodelay(true);
+        let _ = socket.set_write_timeout(Some(DRAIN));
         let socket = Arc::new(socket);
         let (reads, writes) = (Arc::clone(&socket), Arc::clone(&socket));
         let (to_tab, from_host) = mpsc::channel();
@@ -127,10 +146,11 @@ impl Session {
             let id = number();
             let stream = Stream {
                 port,
-                to_tab,
+                to_tab: Some(to_tab),
                 socket,
                 left: STREAM_WINDOW,
                 over: false,
+                writing: true,
             };
             state.streams.insert(id, stream);
             self.send(ClientMessage::OpenStream(OpenStream {
@@ -148,10 +168,14 @@ impl Session {
             .and_then(|_| {
                 thread::Builder::new()
                     .name("app URL down".to_owned())
-                    .spawn(move || down.write(id, &writes, &from_host))
+                    .spawn(move || {
+                        down.write(id, &writes, &from_host);
+                        down.written(id);
+                    })
             });
         if started.is_err() {
             self.over(id);
+            self.written(id);
         }
     }
 
@@ -164,7 +188,11 @@ impl Session {
             };
             if read == 0 {
                 let state = self.state();
-                if state.streams.get(&id).is_some_and(|stream| !stream.over) {
+                if state
+                    .streams
+                    .get(&id)
+                    .is_some_and(|stream| !stream.is_over())
+                {
                     self.send(ClientMessage::StreamEnd(StreamEnd { stream: id }));
                 }
                 return;
@@ -186,7 +214,10 @@ impl Session {
         let mut state = self.state();
         loop {
             let under_way = state.under_way;
-            let stream = state.streams.get_mut(&id).filter(|stream| !stream.over)?;
+            let stream = state
+                .streams
+                .get_mut(&id)
+                .filter(|stream| !stream.is_over())?;
             let want = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             let now = want
                 .min(stream.left)
@@ -207,11 +238,12 @@ impl Session {
     }
 
     /// What the program says, to the tab.
-    fn write(&self, id: u64, mut socket: &TcpStream, from_host: &Receiver<ToTab>) {
+    fn write(&self, id: u64, socket: &TcpStream, from_host: &Receiver<ToTab>) {
         while let Ok(said) = from_host.recv() {
             match said {
                 ToTab::Bytes(bytes) => {
-                    if socket.write_all(&bytes).is_err() {
+                    if !self.write_all(id, socket, &bytes) {
+                        let _ = socket.shutdown(Shutdown::Both);
                         return self.over(id);
                     }
                     let bytes = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -226,10 +258,44 @@ impl Session {
         let _ = socket.shutdown(Shutdown::Both);
     }
 
+    /// False when the connection broke, or the tab takes nothing more of a stream that is closed.
+    fn write_all(&self, id: u64, mut socket: &TcpStream, mut rest: &[u8]) -> bool {
+        while !rest.is_empty() {
+            // Before the write: a stream closed during it has the whole time still.
+            let closed = self.state().streams.get(&id).is_none_or(Stream::is_over);
+            match socket.write(rest) {
+                Ok(0) => return false,
+                Ok(written) => rest = &rest[written..],
+                Err(error) => match error.kind() {
+                    ErrorKind::Interrupted => {}
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut if !closed => {}
+                    _ => return false,
+                },
+            }
+        }
+        true
+    }
+
+    /// The writer has ended.
+    fn written(&self, id: u64) {
+        let mut state = self.state();
+        if let Some(stream) = state.streams.get_mut(&id) {
+            stream.writing = false;
+            if stream.to_tab.is_none() {
+                state.streams.remove(&id);
+            }
+        }
+        self.changed.notify_all();
+    }
+
     /// The connection broke here.
     fn over(&self, id: u64) {
         let mut state = self.state();
-        if let Some(stream) = state.streams.get_mut(&id).filter(|stream| !stream.over) {
+        if let Some(stream) = state
+            .streams
+            .get_mut(&id)
+            .filter(|stream| !stream.is_over())
+        {
             stream.over = true;
             let _ = stream.socket.shutdown(Shutdown::Both);
             self.send(ClientMessage::StreamClosed(StreamClosed {
@@ -243,7 +309,7 @@ impl Session {
     pub fn data(&self, data: StreamData) {
         let bytes = u32::try_from(data.bytes.len()).unwrap_or(u32::MAX);
         if let Some(stream) = self.state().streams.get(&data.stream) {
-            let _ = stream.to_tab.send(ToTab::Bytes(data.bytes));
+            stream.say(ToTab::Bytes(data.bytes));
         }
         self.send(ClientMessage::StreamsArrived(StreamsArrived { bytes }));
     }
@@ -274,14 +340,20 @@ impl Session {
 
     pub fn program_ended(&self, id: u64) {
         if let Some(stream) = self.state().streams.get(&id) {
-            let _ = stream.to_tab.send(ToTab::End);
+            stream.say(ToTab::End);
         }
     }
 
     /// The host closed a stream.
     pub fn closed(&self, id: u64) {
-        // With the sender gone the writer ends, once it has written what came before.
-        self.state().streams.remove(&id);
+        let mut state = self.state();
+        if let Some(stream) = state.streams.get_mut(&id) {
+            // With the sender gone the writer ends, once it has written what came before.
+            stream.to_tab = None;
+            if !stream.writing {
+                state.streams.remove(&id);
+            }
+        }
         self.changed.notify_all();
     }
 
@@ -312,7 +384,8 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::time::Duration;
+    use std::sync::{OnceLock, Weak};
+    use std::time::Instant;
 
     use combine_protocol::AppUrl;
 
@@ -320,9 +393,19 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    /// The way to a host, on which a frame of one byte is long.
-    struct Slow(Mutex<Sender<StreamData>>);
-    impl Hosts for Slow {
+    /// The way to a host. It says of each frame whether the session was locked as it was sent.
+    struct Sent(Mutex<Sender<(StreamData, bool)>>, OnceLock<Weak<Session>>);
+
+    fn session() -> (Arc<Session>, Receiver<(StreamData, bool)>) {
+        let (tx, sent) = mpsc::channel();
+        let hosts = Arc::new(Sent(Mutex::new(tx), OnceLock::new()));
+        let session = Session::new(HostId("h".to_owned()), 1, hosts.clone());
+        let session = Arc::new(session);
+        let _ = hosts.1.set(Arc::downgrade(&session));
+        (session, sent)
+    }
+
+    impl Hosts for Sent {
         fn is_this_mac(&self, _: &HostId) -> bool {
             false
         }
@@ -331,21 +414,49 @@ mod tests {
         }
         fn send(&self, _: &HostId, _: u64, message: ClientMessage) -> bool {
             if let ClientMessage::StreamData(data) = message {
-                if data.bytes.len() == 1 {
-                    thread::sleep(Duration::from_millis(300));
-                }
-                let queued = self.0.lock().unwrap();
-                return queued.send(data).is_ok();
+                let session = self.1.get().and_then(Weak::upgrade);
+                let locked = session.is_some_and(|session| session.state.try_lock().is_err());
+                return self.0.lock().unwrap().send((data, locked)).is_ok();
             }
             true
         }
     }
 
     #[test]
+    fn a_closed_stream_counts_until_the_tab_has_the_rest_or_takes_none() {
+        let (session, _sent) = session();
+        let at = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = |id| {
+            let tab = TcpStream::connect(at.local_addr().unwrap()).unwrap();
+            let (socket, _) = at.accept().unwrap();
+            let port = (3000, false);
+            session.open(socket, RequestId(1), || id, port, &AtomicBool::default());
+            // More than the system keeps for a connection.
+            let bytes = vec![7; 16 * 1024 * 1024];
+            session.data(StreamData { stream: id, bytes });
+            session.closed(id);
+            assert_eq!(session.port_of(id), Some(3000));
+            tab
+        };
+        let gone = |id| {
+            let until = Instant::now() + WAIT;
+            while session.port_of(id).is_some() {
+                assert!(Instant::now() < until, "stream {id} stays");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut reads = open(1);
+        let mut all = Vec::new();
+        reads.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), 16 * 1024 * 1024);
+        gone(1);
+        let _stops = open(2);
+        gone(2);
+    }
+
+    #[test]
     fn what_arrived_is_of_the_frames_in_the_order_they_went() {
-        let (tx, queued) = mpsc::channel();
-        let hosts = Arc::new(Slow(Mutex::new(tx)));
-        let session = Arc::new(Session::new(HostId("h".to_owned()), 1, hosts));
+        let (session, sent) = session();
         let at = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut tabs = Vec::new();
         for id in 1..=3 {
@@ -355,14 +466,17 @@ mod tests {
             session.open(socket, RequestId(1), || id, port, &AtomicBool::default());
             tabs.push(tab);
         }
-        // Two short frames are still going when a longer one is there.
-        for (tab, bytes) in tabs.iter_mut().zip([1, 1, 100]) {
+        // Each is noted and sent under one lock, so no other can come between the two.
+        tabs[0].write_all(&[7]).unwrap();
+        let (first, locked) = sent.recv_timeout(WAIT).unwrap();
+        assert!(locked);
+        for (tab, bytes) in tabs[1..].iter_mut().zip([1, 100]) {
             tab.write_all(&vec![7; bytes]).unwrap();
-            thread::sleep(Duration::from_millis(50));
         }
-        let mut left: Vec<u32> = std::iter::repeat_with(|| queued.recv_timeout(WAIT).unwrap())
+        let rest = std::iter::repeat_with(|| sent.recv_timeout(WAIT).unwrap().0).take(2);
+        let mut left: Vec<u32> = std::iter::once(first)
+            .chain(rest)
             .map(|data| u32::try_from(data.bytes.len()).unwrap())
-            .take(3)
             .collect();
         while !left.is_empty() {
             let of_all: u32 = left.iter().map(|bytes| bytes + STREAM_HEADER).sum();

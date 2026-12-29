@@ -1972,23 +1972,25 @@ fn both_encode_trust_json_alike() {
     // The caps evict the same records: a file at 4096 user approvals takes one more.
     let records: Vec<Value> = (0..4_096).map(|n| approval_json(n + 100, "user")).collect();
     let bytes = trust(vec![], records);
-    let newest = |n: u64| (n, true, 1_000_000, vec![]);
-    let spec = Spec {
-        installs: vec![],
-        approvals: vec![newest(1)],
-    };
     let daemon_full = daemon::parse_trust_file(&bytes).unwrap();
     let cli_full = cli_trust::parse_trust_file(&bytes).unwrap();
-    let extra_daemon = build_daemon(&spec).manifests()[0].clone();
-    let extra_cli = build_cli(&spec).manifests()[0].clone();
-    let (daemon_after, cli_after) = (
-        daemon_full.with_approval(extra_daemon),
-        cli_full.with_approval(extra_cli),
-    );
-    assert_eq!(cli_after.encode(), daemon_after.encode());
-    assert_eq!(cli_after.manifests().len(), 4_096);
-    assert!(cli_after.approval(&h(100)).is_none());
-    assert!(cli_after.approval(&h(1)).is_some());
+    // The new one stays, also when the clock ran behind.
+    for at_ms in [1_000_000, 0] {
+        let spec = Spec {
+            installs: vec![],
+            approvals: vec![(1, true, at_ms, vec![])],
+        };
+        let extra_daemon = build_daemon(&spec).manifests()[0].clone();
+        let extra_cli = build_cli(&spec).manifests()[0].clone();
+        let (daemon_after, cli_after) = (
+            daemon_full.with_approval(extra_daemon),
+            cli_full.with_approval(extra_cli),
+        );
+        assert_eq!(cli_after.encode(), daemon_after.encode());
+        assert_eq!(cli_after.manifests().len(), 4_096);
+        assert!(cli_after.approval(&h(100)).is_none());
+        assert!(cli_after.approval(&h(1)).is_some());
+    }
 }
 
 /// Both crates read and write the page records alike, and refuse the same ones in the same words.

@@ -663,6 +663,10 @@ fn another_programs_spaces_cannot_move_its_words_onto_a_row_of_their_own() {
         "\u{3000}",
         "\u{2800}",
         "\u{3164}",
+        "\u{ffa0}",
+        "\u{115f}",
+        "\u{1160}",
+        "\u{180e}",
         " \u{200b}",
     ];
     for space in wide {

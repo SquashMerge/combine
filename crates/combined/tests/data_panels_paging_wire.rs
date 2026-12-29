@@ -1309,9 +1309,17 @@ fn a_selected_line_has_the_title_of_the_row_it_was_chosen_in() {
         line("Elsewhere")
     );
     assert_eq!(choose(24, other, None), plain);
-    // A place that names another record is no place: the newest title there is stands.
-    assert_eq!(
-        choose(25, chosen, row("pages", later[0], 0)),
-        line("Elsewhere")
-    );
+    // What names another record, or no place, is no place: the newest title there is stands.
+    let places = [
+        ("another record", row("pages", later[0], 0)),
+        ("a result that is gone", row("pages", later[1] + 1_000, 1)),
+        ("another panel's result", row("heard", later[0], 1)),
+        ("a row past the end", row("pages", later[0], 2)),
+        ("an unknown panel", row("nobody", later[0], 1)),
+    ];
+    for (request, (what, place)) in (25..).step_by(2).zip(places) {
+        let named = choose(request, chosen.clone(), place);
+        assert_eq!(named, line("Elsewhere"), "{what}");
+        assert_eq!(choose(request + 1, selection_ref("a"), None), plain);
+    }
 }

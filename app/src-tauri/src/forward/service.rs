@@ -18,7 +18,7 @@ use combine_protocol::{
     StreamClosed, StreamData, StreamRoom,
 };
 
-use super::listen::{Accept, NoPort, Port};
+use super::listen::{open_all, Accept, NoPort, Port};
 use super::streams::Session;
 
 /// One tab's wish for a way. Never used again, so that what is said of an earlier one can be told
@@ -527,10 +527,8 @@ impl Worker {
             return;
         };
         let (host, ports) = (wish.host.clone(), wish.app.all_ports());
-        for port in &ports {
-            if let Err(why) = self.hold(*port, &host, forward) {
-                return self.block(way, true, why);
-            }
+        if let Err(why) = self.hold(&ports, &host, forward) {
+            return self.block(way, true, why);
         }
         for port in &ports {
             if let Some(held) = self.ports.get_mut(port) {
@@ -543,48 +541,58 @@ impl Worker {
         self.say(way, Way::Open);
     }
 
-    fn hold(&mut self, port: u16, host: &HostId, forward: RequestId) -> Result<(), Blocked> {
+    /// Lets `ports` lead to `host`, or none of them.
+    fn hold(&mut self, ports: &[u16], host: &HostId, forward: RequestId) -> Result<(), Blocked> {
+        let other = |port: &u16| Some((*port, &self.ports.get(port)?.host));
+        let mut held = ports.iter().filter_map(other);
+        if let Some((port, other)) = held.find(|(_, other)| *other != host) {
+            let host = other.clone();
+            return Err(Blocked::OtherHost { port, host });
+        }
         let session = self
             .session(host)
-            .ok_or_else(|| Blocked::Failed("the host isn't connected".to_owned()));
-        if let Some(held) = self.ports.get(&port) {
-            if held.host != *host {
-                let host = held.host.clone();
-                return Err(Blocked::OtherHost { port, host });
-            }
-            // It may be left over from before the host went or took its yes back, with a page that
-            // is still there: it goes on through the session there is now.
-            let mut through = locked(&held.through);
-            through.session = session?;
-            through.ways.insert(forward);
-            return Ok(());
+            .ok_or_else(|| Blocked::Failed("the host isn't connected".to_owned()))?;
+        let mut new: BTreeMap<u16, Arc<Mutex<Through>>> = BTreeMap::new();
+        for port in ports.iter().filter(|port| !self.ports.contains_key(port)) {
+            let through = Through {
+                session: Arc::clone(&session),
+                ways: BTreeSet::from([forward]),
+            };
+            new.insert(*port, Arc::new(Mutex::new(through)));
         }
-        let through = Arc::new(Mutex::new(Through {
-            session: session?,
-            ways: BTreeSet::from([forward]),
-        }));
-        let accept = Forwarded {
-            through: Arc::clone(&through),
-            streams: Arc::clone(&self.streams),
-            port,
-        };
-        let open = if self.hosts.is_this_mac(host) {
-            None
-        } else {
-            let open = Port::open(port, Arc::new(accept));
-            Some(open.map_err(|why| match why {
+        let mut open = BTreeMap::new();
+        if !self.hosts.is_this_mac(host) {
+            let numbers: Vec<u16> = new.keys().copied().collect();
+            let opened = open_all(&numbers, |port| {
+                Arc::new(Forwarded {
+                    through: Arc::clone(&new[&port]),
+                    streams: Arc::clone(&self.streams),
+                    port,
+                })
+            });
+            let opened = opened.map_err(|(port, why)| match why {
                 NoPort::Taken(by) => Blocked::Taken { port, by },
                 NoPort::NotAllowed => Blocked::NotAllowed { port },
                 NoPort::Failed(text) => Blocked::Failed(text),
-            })?)
-        };
-        let held = Held {
-            host: host.clone(),
-            through,
-            pages: BTreeSet::new(),
-            _port: open,
-        };
-        self.ports.insert(port, held);
+            })?;
+            open.extend(numbers.into_iter().zip(opened));
+        }
+        for held in ports.iter().filter_map(|port| self.ports.get(port)) {
+            // It may be left over from before the host went or took its yes back, with a page that
+            // is still there: it goes on through the session there is now.
+            let mut through = locked(&held.through);
+            through.session = Arc::clone(&session);
+            through.ways.insert(forward);
+        }
+        for (port, through) in new {
+            let held = Held {
+                host: host.clone(),
+                through,
+                pages: BTreeSet::new(),
+                _port: open.remove(&port),
+            };
+            self.ports.insert(port, held);
+        }
         Ok(())
     }
 }

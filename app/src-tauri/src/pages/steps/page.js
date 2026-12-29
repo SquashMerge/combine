@@ -201,7 +201,11 @@ function labelsOf(el) {
   return known.get(el) ?? [];
 }
 function nameOf(el) {
-  const by = el.getAttribute('aria-labelledby')?.split(/\s+/).map((id) => el.getRootNode().getElementById?.(id)?.textContent ?? '').join(' ');
+  const by = el.getAttribute('aria-labelledby')?.split(/\s+/).map((id) => {
+    const node = el.getRootNode().getElementById?.(id);
+    // One that is hidden as a whole is there to give the name; of any other what is in sight counts.
+    return node == null ? '' : node === el || isHidden(node) ? node.textContent : without(node, el);
+  }).join(' ');
   const labelled = labelsOf(el).map((label) => without(label, el)).join(' ');
   const own = el.localName === 'select' || el.localName === 'textarea' ? '' : el.innerText;
   return [by, el.getAttribute('aria-label'), labelled, own, el.placeholder, el.title, el.querySelector?.('img[alt]')?.alt,

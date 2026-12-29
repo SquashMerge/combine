@@ -151,6 +151,11 @@ fn the_oldest_approval_goes_first_past_4096() {
     assert!(file.approval(&hash(5_000)).is_some());
     let again = file.with_approval(approval(5_000, Origin::Agent, 1));
     assert_eq!(again, file);
+    // The new one stays although the clock ran behind.
+    let file = file.with_approval(approval(5_001, Origin::User, 1));
+    assert_eq!(file.manifests().len(), 4096);
+    assert!(file.approval(&hash(1)).is_none());
+    assert!(file.approval(&hash(5_001)).is_some());
 }
 
 #[test]
@@ -662,6 +667,16 @@ fn a_full_file_sheds_popups_after_values_and_before_the_users_approvals() {
         let again = next.with_popup(popup(8, at_ms));
         assert_eq!(again.popups().last().unwrap().hash, hash(8), "{at_ms}");
     }
+    // Nor does a value or an approval of the user's, but an agent's takes none of the user's.
+    let next = file.with_value(value("/work/p", "a.b", json!("x".repeat(600)), 1));
+    assert_eq!(left(&next), (0, 1, 0, 68));
+    let next = file.with_approval(ManifestApproval {
+        at_ms: 0,
+        ..fat(300, Origin::User, 100_000)
+    });
+    assert!(next.approval(&hash(300)).is_some() && next.approval(&hash(0)).is_none());
+    let next = file.with_approval(fat(301, Origin::Agent, 100_000));
+    assert_eq!(next, file);
 }
 
 #[test]

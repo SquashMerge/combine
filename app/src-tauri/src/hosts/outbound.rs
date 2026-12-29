@@ -1743,8 +1743,11 @@ impl Outbound {
             if queued || slot.receipts.is_empty() {
                 return Ok(());
             }
-            let sent = slot.tx.send(Outgoing::Receipts);
-            return sent.map_err(|_| SendError::NotConnected);
+            if slot.tx.send(Outgoing::Receipts).is_err() {
+                slot.receipts = Receipts::default();
+                return Err(SendError::NotConnected);
+            }
+            return Ok(());
         }
         let unwatch = matches!(message, ClientMessage::UnwatchLayout(_));
         let retires_detail = unwatch && (slot.detail.is_some() || slot.related.is_some());
@@ -2216,6 +2219,10 @@ impl Registration {
         let mut close = slot
             .as_ref()
             .is_some_and(|slot| slot.detail.is_some() || slot.related.is_some());
+        // What waits here would take the next ones in, and nobody writes them.
+        if let Some(slot) = slot.as_mut() {
+            slot.receipts = Receipts::default();
+        }
         for item in std::iter::once(failed).chain(queue.try_iter()) {
             match item {
                 Outgoing::Message(ClientMessage::RetireDetailModal(_)) => close = true,

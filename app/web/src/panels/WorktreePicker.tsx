@@ -352,7 +352,10 @@ function Menu({
   // One past the list's limit can still be shown by its whole path.
   const wholePath = typed.trim();
   const byPath = held !== null && matches.length === 0 && /^\/./.test(wholePath) ? wholePath : null;
-  const isShown = (row: Worktree) => (shown === null ? row.own : settled(row.path) === settled(shown));
+  // The very path when it is listed: on Linux `/tmp/x` and `/private/tmp/x` can be two worktrees.
+  const exact = shown !== null && [...rows, ...held?.fresh ?? []].some(({ path }) => path === shown);
+  const isShown = (row: { path: string; own: boolean }) =>
+    (shown === null ? row.own : exact ? row.path === shown : settled(row.path) === settled(shown));
   const current = matches.find(({ path }) => path === active)
     ?? (typed === '' ? matches.find(isShown) : undefined) ?? matches.find((row) => row.gone !== true);
 
@@ -409,7 +412,7 @@ function Menu({
 
   async function pick(path: string, own: boolean) {
     if (choosing !== null) return;
-    if (own ? shown === null : shown !== null && settled(path) === settled(shown)) return onClose();
+    if (own ? shown === null : shown !== null && isShown({ path, own })) return onClose();
     setChoosing(path);
     setRefused(null);
     try {
@@ -452,6 +455,8 @@ function Menu({
   const optionId = (path: string) => `${id}-${encodeURIComponent(path)}`;
   const lost = held !== null && shown !== null && !held.fresh.some(isShown) && !rows.some((row) => isShown(row) && row.gone !== true);
   const nowMs = now();
+  // Some that the list left out are still here, tagged.
+  const leftOut = held === null ? 0 : held.leftOut - rows.filter((row) => row.unlisted === true).length;
   const present = rows.filter((row) => row.gone !== true);
   const known = present.filter(({ path }) => looks.has(path)).length;
   return (
@@ -557,9 +562,9 @@ function Menu({
       {!filtered && known < present.length && present.length > SAY_PROGRESS && (
         <p className="data-panel-status worktree-progress">Looking for the newest changes: {known} of {present.length}</p>
       )}
-      {held !== null && held.leftOut > 0 && (
+      {leftOut > 0 && (
         <p className="data-panel-status">
-          {held.leftOut.toLocaleString('en-US')} older {held.leftOut === 1 ? "worktree isn't" : "worktrees aren't"} listed. Type a whole path to show one.
+          {leftOut.toLocaleString('en-US')} older {leftOut === 1 ? "worktree isn't" : "worktrees aren't"} listed. Type a whole path to show one.
         </p>
       )}
     </div>

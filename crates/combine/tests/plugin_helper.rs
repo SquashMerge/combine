@@ -949,6 +949,33 @@ fn a_row_names_no_source_while_the_settings_have_no_room_for_them() {
     assert_eq!(row["not_set_up"], 0);
 }
 
+/// All sources of the plugin are stored, and one server can take no more tools.
+#[test]
+fn a_row_leads_to_the_review_when_only_stored_sources_have_no_room() {
+    let scene = Scene::new();
+    let capabilities = json!({ "cli": ["prs"], "mcp": ["local/one", "local/two"] });
+    scene.install(&scene.plugin("acme", "1.0.0", capabilities), None);
+    let server = json!({ "label": "local", "transport": "http", "url": "https://example.test" });
+    let stored = |approvals: Value| {
+        json!({ "version": 1, "cli": [cli_entry("prs")],
+            "mcp": { "servers": [server], "approvals": approvals } })
+    };
+    scene.write_settings(&stored(json!({})));
+    scene.confirm(&sources(host("acme")));
+    let settings = scene.settings_value();
+    let hash = &settings["mcp"]["approvals"]["local"]["hash"];
+    let tools: Vec<String> = (0..64).map(|n| format!("tool-{n:02}")).collect();
+    scene.write_settings(&stored(
+        json!({ "local": { "hash": hash, "tools": tools } }),
+    ));
+    let refusal = scene.refusal(&sources(host("acme")));
+    assert!(refusal.contains("at most 64 tools"), "{refusal}");
+    let row = scene.row("acme");
+    assert_eq!(row["needs_approval"], json!(["prs", "local"]), "{row}");
+    assert_eq!(row["needs_approval_count"], 2);
+    assert_eq!(row["not_set_up"], 0);
+}
+
 /// The starter's sources are stored with a path where its program isn't any more.
 #[test]
 fn a_starters_program_that_moved_is_found_by_its_review() {

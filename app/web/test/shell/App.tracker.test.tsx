@@ -281,6 +281,20 @@ describe('the number on a space (#540)', () => {
     expect(document.activeElement).toBe(pressed);
   });
 
+  it('closes the times to postpone to with the next item', async () => {
+    await mountApp(ITEMS);
+    click(number('widgets')!);
+    await act(async () => {});
+    const popup = screen.getByRole('dialog');
+    const times = () => within(popup).queryByRole('group', { name: /^Postpone/ });
+    for (const step of ['Next', 'Previous']) {
+      click(within(popup).getByRole('button', { name: 'Postpone' }));
+      expect(times()).not.toBeNull();
+      click(within(popup).getByRole('button', { name: step }));
+      expect(times()).toBeNull();
+    }
+  });
+
   it('leaves the focus on the space when it goes at 0', async () => {
     const { push } = await mountApp(ITEMS);
     act(() => number('widgets')!.focus());

@@ -42,8 +42,8 @@ enum Shown {
     Refused(Option<String>, &'static str),
     /// A worktree whose folder isn't the one that was let in any more.
     Ended(String, &'static str),
-    /// One it hasn't read yet.
-    Unread,
+    /// One it hasn't read yet, or not since the base changed, by the name the entry has for it.
+    Unread(Option<String>),
 }
 
 /// The private name of the view of the worktree at `path`.
@@ -119,6 +119,7 @@ impl Scheduler {
             return (wanted, refused);
         };
         let (mut shown, mut ended) = (BTreeSet::new(), BTreeSet::new());
+        let mut unread = BTreeSet::new();
         for panel in panels.iter().filter_map(|id| sp.panels.get(id)) {
             match shown_by(panel) {
                 Shown::Read(worktree) => {
@@ -131,13 +132,27 @@ impl Scheduler {
                     refused.insert(Some(name.clone()), why);
                     ended.insert(Some(name));
                 }
-                Shown::Unread => {}
+                Shown::Unread(name) if panel_runs(panel) => {
+                    unread.insert(name);
+                }
+                Shown::Unread(_) => {}
             }
         }
         // A panel that couldn't read what another one shows has that one's view.
         shown.retain(|worktree| !ended.contains(worktree));
         refused.retain(|name, _| !shown.contains(name));
         let held = self.reviews.get(space);
+        // A view stays while its folder is only read again, as after a change of the base.
+        let mut again = BTreeMap::new();
+        for name in unread {
+            let view = held.and_then(|held| held.get(&handle_of(name.as_deref())));
+            if let Some(view) = view.filter(|view| view.setting == setting) {
+                if !shown.contains(&name) && !refused.contains_key(&name) {
+                    again.insert(name.clone(), Arc::clone(&view.checkout));
+                    shown.insert(name);
+                }
+            }
+        }
         let has = |worktree: &Option<String>| {
             held.is_some_and(|held| held.contains_key(&handle_of(worktree.as_deref())))
         };
@@ -146,7 +161,8 @@ impl Scheduler {
         shown.sort_by_key(|worktree| (worktree.is_some(), !has(worktree)));
         let mut free = REVIEWS_WORKTREES_MAX;
         for worktree in shown {
-            let Some(checkout) = checkout_of(sp, worktree.as_deref()) else {
+            let read = checkout_of(sp, worktree.as_deref());
+            let Some(checkout) = read.or_else(|| again.get(&worktree).cloned()) else {
                 continue;
             };
             if worktree.is_some() {
@@ -217,7 +233,8 @@ impl Scheduler {
         for (handle, held) in self.reviews.get(space).into_iter().flatten() {
             let view = self.reviews_view(space, handle, settings);
             let error = unnamed(&held.setting);
-            let branch = Some(held.checkout.branch.clone());
+            // It is of the view: a setting that names no panel type has neither.
+            let branch = view.as_ref().map(|_| held.checkout.branch.clone());
             match &held.worktree {
                 None => (message.branch, message.view, message.error) = (branch, view, error),
                 Some(worktree) => message.worktrees.push(WorktreeReviews {
@@ -317,8 +334,16 @@ fn shown_by(panel: &PanelSched) -> Shown {
     match (head, &listed) {
         (Some(head), Some(listed)) if head.worktree == *listed => Shown::Read(listed.clone()),
         _ if failed.is_some() => Shown::Refused(known(), UNREAD),
-        _ => Shown::Unread,
+        _ => Shown::Unread(known()),
     }
+}
+
+/// Whether `panel` can run, so that a read of its folder comes.
+fn panel_runs(panel: &PanelSched) -> bool {
+    panel
+        .eval
+        .as_ref()
+        .is_some_and(|eval| eval.problem.is_none())
 }
 
 /// An evaluation of the view's panel type, refused unless it fills the reviews kind without
