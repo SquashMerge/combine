@@ -23,6 +23,7 @@ mod overlay;
 pub mod owner;
 mod picture;
 mod ping;
+pub mod sandbox;
 pub mod scheme;
 mod scripts;
 mod scroll;

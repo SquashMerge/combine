@@ -54,6 +54,7 @@ mod harness {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    use combine_app::pages::linux::sandbox;
     use combined::testing::ShortTempDir;
 
     use super::app::App;
@@ -210,7 +211,17 @@ mod harness {
         ),
     ];
 
+    /// Says what the trial of the sandbox gives on this system, and nothing else.
+    const SANDBOX: &str = "PAGES_LINUX_SANDBOX";
+
     pub fn main() {
+        sandbox::try_if_asked();
+        if std::env::var_os(SANDBOX).is_some() {
+            let started = std::time::Instant::now();
+            let tried = sandbox::tried(Command::new("/proc/self/exe"), sandbox::TIME);
+            println!("{tried:?} after {:.1?}", started.elapsed());
+            return;
+        }
         if let Some(folder) = std::env::var_os(cases::OWNS) {
             return cases::owns(Path::new(&folder));
         }
