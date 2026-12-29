@@ -88,7 +88,12 @@ impl Needs {
     pub fn new(rules: PathBuf) -> Needs {
         Needs {
             system: 14,
-            features_off: vec!["WebTransportEnabled", "PeerConnectionEnabled"],
+            features_off: vec![
+                "WebTransportEnabled",
+                "PeerConnectionEnabled",
+                // Connects to where a link leads as soon as it is clicked, also by a script.
+                "LinkPreconnect",
+            ],
             rules,
         }
     }
