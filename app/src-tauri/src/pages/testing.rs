@@ -258,7 +258,7 @@ pub struct Rig {
     pub answers: Arc<Mutex<Option<bool>>>,
     /// What it was asked with last.
     pub due: Arc<Mutex<Option<Rested>>>,
-    events: Receiver<PageEvent>,
+    pub events: Receiver<PageEvent>,
     /// While a test has this lock, the pages' thread stands still at the next thing it tells.
     pub held: Arc<Mutex<()>>,
     /// The page that was told last to be loading.
@@ -749,9 +749,16 @@ pub struct SlotEnd {
     calls: Receiver<(Call, Option<PageContent>)>,
     asks: Receiver<(RequestId, Ask)>,
     pictures: Receiver<(ViewId, PictureTaken)>,
+    news: Receiver<(ViewId, News)>,
+    selections: Receiver<(ViewId, News)>,
 }
 
 impl SlotEnd {
+    /// Whether its page was told of no other data or selection since it opened.
+    pub fn hears_nothing(&self) -> bool {
+        self.news.try_recv().is_err() && self.selections.try_recv().is_err()
+    }
+
     /// What its engine is asked within this time, if anything.
     pub fn next_call(&self, within: Duration) -> Option<Call> {
         self.calls.recv_timeout(within).ok().map(|(call, _)| call)
@@ -767,6 +774,8 @@ fn slot(
     let (call_tx, calls) = mpsc::channel();
     let (ask_tx, asks) = mpsc::channel();
     let (picture_tx, pictures) = mpsc::channel();
+    let (news_tx, news) = mpsc::channel();
+    let (selection_tx, selections) = mpsc::channel();
     let queue = PagesQueue::default();
     let (hosts, engine) = (queue.hosts(), queue.engine());
     let link = FakeLink {
@@ -784,8 +793,8 @@ fn slot(
         refuses: None,
         calls: call_tx,
         pictures: picture_tx,
-        news: mpsc::channel().0,
-        selections: mpsc::channel().0,
+        news: news_tx,
+        selections: selection_tx,
         reports: engine.clone(),
         leaves: mpsc::channel().0,
         forgets: mpsc::channel().0,
@@ -802,6 +811,8 @@ fn slot(
         calls,
         asks,
         pictures,
+        news,
+        selections,
     };
     (
         CopySlot {
@@ -826,6 +837,8 @@ pub struct DriveRig {
     /// The pages the user has open, which are none.
     _shown: PagesService,
     told: Receiver<Told>,
+    /// Of a plugin's page: which install the host says it is.
+    pub edition: Option<String>,
     _temp: ShortTempDir,
 }
 
@@ -896,6 +909,7 @@ impl DriveRig {
             slots: ends,
             _shown: shown,
             told,
+            edition: None,
             _temp: temp,
         }
     }
@@ -932,7 +946,7 @@ impl DriveRig {
             panel: of.panel,
             version: version(text, hosts),
             key: "key".to_owned(),
-            edition: None,
+            edition: self.edition.clone(),
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
         };
         self.ask_of(driven, what, run, agent);
@@ -989,7 +1003,7 @@ impl DriveRig {
             panel: of.panel.clone(),
             version: version(text, hosts),
             key: "key".to_owned(),
-            edition: None,
+            edition: self.edition.clone(),
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
             files: vec![PageFileInfo {
                 path: "index.html".to_owned(),

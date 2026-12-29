@@ -197,6 +197,12 @@ fn comes_of(app: &App, rig: &Rig, page: &WKWebView, call: &str, has: &str) -> St
     did.as_str().expect("an outcome").to_owned()
 }
 
+/// What a copy that nobody clicked in hears when it selects something.
+fn selects_in_copy(app: &App, own: &WKWebView) -> serde_json::Value {
+    let set = "return combine.selection.set('picked', 2).then(() => 'yes', (error) => error.code);";
+    js(app, own, set)
+}
+
 /// Each line of the table in SPEC.md, "The user's input in a page".
 pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
     let rig = Rig::new(app, dir);
@@ -346,17 +352,29 @@ pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
         json!(no),
         "an agent's click"
     );
+    rig.give("items", 1, r#"{"items":["a"]}"#);
     ask(&rig, 2, 9, "items", USUAL);
     copies.report(app, 2);
     let own = copy(app);
+    // It has the data that the user's page has, and selects for itself alone.
+    let has = "return [combine.data.value?.items, combine.selection.get('picked')];";
+    let users = app.js(&page, "return combine.selection.get('picked')");
+    assert!(users.is_number(), "{users}");
+    assert_eq!(app.js(&own, has), json!([["a"], users]));
     app.js(
         &own,
-        "document.querySelector('button').onclick = () =>
-           combine.selection.set('picked', 1).catch((error) => { window.did = error.code; });",
+        "const own = (error) => { window.did = error?.code ?? combine.selection.get('picked'); };
+         document.querySelector('button').onclick = () => combine.selection.set('picked', 'own').then(own, own);",
     );
+    assert_eq!(selects_in_copy(app, &own), json!("no_gesture"));
     ask_for(&rig, 3, 9, "items", act(PageTarget::Test));
-    copies.report(app, 3);
-    // It counts there, where a page still changes nothing outside.
-    assert_eq!(app.js(&own, "return window.did"), json!("copy"));
+    let (report, _) = copies.report(app, 3);
+    assert_eq!(app.js(&own, "return window.did"), json!("own"));
+    let said = |text: &str| report.console.iter().any(|line| line.text.contains(text));
+    assert!(said("in this copy only"), "{:?}", report.console);
+    assert_eq!(
+        app.js(&page, "return combine.selection.get('picked')"),
+        users
+    );
     assert_eq!(js(app, &other, "return window.did ?? null"), json!(null));
 }

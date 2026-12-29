@@ -1,8 +1,8 @@
 # Writing a Combine plugin
 
-A Combine plugin is a folder containing `plugin.json`, JavaScript loaders and optional kind JSON files. Installing a plugin adds new panel types and kinds to a host without rebuilding the app or the daemon.
+A Combine plugin is a folder containing `plugin.json`, JavaScript loaders, and optional kind JSON files and web pages. Installing a plugin adds new panel types and kinds to a host without rebuilding the app or the daemon.
 
-If you are an agent using Combine over MCP, the same rules are also served built-in as `skill://combine/plugins/SKILL.md`, `skill://combine/loaders/SKILL.md` and `skill://combine/plugins/references/view-language.md`.
+If you are an agent using Combine over MCP, the same rules are also served built-in as `skill://combine/plugins/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/plugins/references/view-language.md` and `skill://combine/plugins/references/pages.md`.
 
 ## Folder layout and limits
 
@@ -14,12 +14,15 @@ my-plugin/
   detail.js            # loader ES module
   kinds/
     my-item.json       # optional custom kind definition
+  pages/
+    board/             # optional web page that draws a panel
+      index.html
 ```
 
 Plugin limits enforced at install and load:
 
 - At most **16 panel types** and **16 kinds**, with at least one of either.
-- At most **64 files** (including `plugin.json` and `kinds/*.json`), each at most **204,800 bytes**, **1 MiB** total.
+- At most **64 files** (including `plugin.json` and `kinds/*.json`), each at most **204,800 bytes**, **1 MiB** total. The files of [pages](#pages-draw-a-panel-with-your-own-html) have limits of their own.
 - Paths are 1–512 bytes, at most 8 segments deep; each segment is 1–128 bytes of `[A-Za-z0-9_.-]` and can't start with `.`. Dotfiles and dot-directories are skipped at install; symlinks and non-regular files are refused.
 - At most **64 capabilities** (`capabilities.cli` and `capabilities.mcp` combined) and **32 parameters** per panel type.
 - Strict JSON: repeated object keys are refused, and nesting is capped at 32 levels.
@@ -107,6 +110,7 @@ Each entry under `panels.<type>` defines a panel type that users place from the 
   - `combine/series@1` requires `x_axis` (`"time"` or `"category"`).
   - `combine/object@1` shows one thing that isn't a row, such as a deployment's facts: `{ title?, fields: [{ label, value }] }`. The fields keep their order, a label may repeat, and a `value` is any JSON: at most 8 levels deep, each text and name in it up to 4 KiB. Several records are drawn one under the other. The app rounds whole numbers above 9,007,199,254,740,991, so send a longer ID as text.
   - Table types may declare `paging`: `{ "mode": "append" | "snapshot", "key": ... }`, with `key` `/key` for `combine/row@1` and `/ref` for issue, pull request and check tables (note: only kind panels with a View currently draw Load more in the app).
+- **Page panel type (`"page"`):** your own web page draws what the loader returns. See [Pages](#pages-draw-a-panel-with-your-own-html).
 
 ### Refresh policies
 
@@ -230,7 +234,7 @@ export default async function load(ctx) {
 If you have an agent connected to `combine mcp`, use `run_loader` to iterate on a loader before installing it (pass `source`, `type`, optional `params`, `paging`, `columns`, `x_axis`, `plugin`, or `lines` to test `onLines`). Note that `run_loader`:
 
 - runs approved CLI commands for real in the space's folder;
-- supports shipped registry types only — test kind-defined records, View validation/binding, selection (`ctx.state`) and `ctx.mcp.call` by installing the plugin and placing a panel.
+- supports shipped registry types and `combine/page@1` only — test kind-defined records, View validation/binding, selection (`ctx.state`) and `ctx.mcp.call` by installing the plugin and placing a panel.
 
 ## Views
 
@@ -267,6 +271,218 @@ A `markdown` node's `about` says which text of an issue or a pull request it dra
 - **Gesture or automatic** (`appear`, `disappear`): `set_state { key, value }` (view-local state; does not reload the loader) and `refresh` (automatic refresh obeys Interval deadlines only).
 
 For the complete node, binding and action grammar, see [crates/combined/src/mcp_server/skills/plugins/references/view-language.md](../crates/combined/src/mcp_server/skills/plugins/references/view-language.md).
+
+## Pages: draw a panel with your own HTML
+
+A panel type can bring its own web page instead of a View. Your loader fetches the data as usual, and your HTML, CSS and JavaScript draw it. Use this when a table, a log, a chart or a View can't show it: a board, a map, a tree of layers. If a View can, prefer the View: it looks like the rest of Combine and needs no code of yours in the app.
+
+The app shows pages on a Mac with **macOS 14 or later**. On an older Mac and in Combine for Linux it shows none yet, so also give a plain panel type for those, as `without_pages` does below. The plugin's host can be a Mac or Linux.
+
+### A small example
+
+```
+layers/
+  plugin.json
+  layers.js              # the loader
+  table.js               # the loader of the plain table
+  pages/
+    tree/
+      index.html         # the page
+      app.js
+```
+
+`plugin.json`:
+
+```json
+{
+  "version": 1,
+  "name": "layers",
+  "release": "1.0.0",
+  "panels": {
+    "tree": {
+      "title": "Layers",
+      "page": "pages/tree",
+      "loader": "layers.js",
+      "refresh": { "interval_secs": 120 },
+      "selects": ["layer"],
+      "follows": ["layer"],
+      "without_pages": "table"
+    },
+    "table": {
+      "title": "Layer table",
+      "produces": "combine/row@1",
+      "loader": "table.js",
+      "columns": [{ "id": "name", "label": "Name", "type": "text" }]
+    }
+  }
+}
+```
+
+`layers.js` returns one value, which can be any JSON:
+
+```js
+import { ok } from "@combine/loader";
+
+const layers = [
+  { id: "app", name: "App" },
+  { id: "core", name: "Core" },
+  { id: "store", name: "Storage" },
+];
+
+export default function load() {
+  return ok("combine/page@1", { layers });
+}
+```
+
+`table.js` returns the same layers as rows, for where no page can be shown:
+
+```js
+import { ok } from "@combine/loader";
+
+const layers = [
+  { id: "app", name: "App" },
+  { id: "core", name: "Core" },
+  { id: "store", name: "Storage" },
+];
+
+export default function load() {
+  return ok("combine/row@1", layers.map(({ id, name }) => ({ key: id, cells: { name } })));
+}
+```
+
+`pages/tree/index.html`:
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>Layers</title>
+<style>body { color: var(--combine-text, #222); background: var(--combine-background, #fff); }</style>
+<p id="note" role="status"></p>
+<div id="layers"></div>
+<script type="module" src="app.js"></script>
+```
+
+`pages/tree/app.js` draws the layers. It keeps the buttons it has and changes only what is new, so a user who went to one with Tab doesn't lose their place when they press it or when new data comes:
+
+```js
+const note = document.querySelector("#note");
+const list = document.querySelector("#layers");
+const buttons = new Map(); // by the layer's id
+
+function buttonOf(id) {
+  if (!buttons.has(id)) {
+    const button = document.createElement("button");
+    button.onclick = () =>
+      combine.selection.set("layer", { id }).catch((why) => { note.textContent = why.message; });
+    buttons.set(id, button);
+  }
+  return buttons.get(id);
+}
+
+function draw() {
+  const { value, stale, error } = combine.data;
+  note.textContent = error ? error.message : stale ? "This may be out of date." : "";
+  if (value === null) return;
+  const selected = combine.selection.get("layer");
+  const there = new Set(value.layers.map((layer) => layer.id));
+  for (const [id, button] of buttons) {
+    if (!there.has(id)) { button.remove(); buttons.delete(id); }
+  }
+  value.layers.forEach((layer, at) => {
+    const button = buttonOf(layer.id);
+    button.textContent = layer.name;
+    button.setAttribute("aria-pressed", String(selected?.id === layer.id));
+    // One that is in its place stays there, and keeps the keyboard.
+    if (list.children[at] !== button) list.insertBefore(button, list.children[at] ?? null);
+  });
+}
+
+combine.addEventListener("data", draw);
+combine.selection.addEventListener("change", draw);
+draw();
+```
+
+Install it with `combine plugin install layers`, add the panel **Layers** to a tile and approve it. The layers are written into the loaders here, so this works on any host. In a plugin of your own the loaders read them from a source: name it in `capabilities`, as in [`plugin.json`](#pluginjson) above, call it with `ctx.cli.run` or `ctx.mcp.call` ([What `ctx` provides](#what-ctx-provides)), and have the user [approve it](#3-approve-sources-and-panels).
+
+### The fields
+
+A panel type has exactly one of `kind`, `produces` and `page`. With `page`:
+
+- **`page`**: a folder of your plugin with an `index.html` in it. Two panel types may use the same folder. Keep loaders and kind files out of it.
+- **`selects`** and **`follows`**: the selection keys your page may set, and those it is told of. At most 4 each, of lower-case letters, digits and `_`, starting with a letter.
+- **`loads_for`**: those of `follows` for which your loader runs again when the user selects something else. The loader finds the values in `ctx.state`. It also runs with nothing selected, when `ctx.state` is `{}`: return something to choose from. Can't be combined with `refresh.on_event`.
+- **`without_pages`**: another panel type of your plugin, one without `page`. Where Combine can't show pages, such as on Linux or on a Mac before macOS 14, it offers that one with a button.
+- `params`, `refresh` and `time_limit_secs` work as for any panel. `min_minor`, `paging`, `columns`, `x_axis` and `reads` can't be used, and a page can't be a tab of the detail popup.
+
+Sizes: at most **1 MiB** for one file of a page and **3 MiB** for all page files of the plugin. They count among its 64 files, but not against the limits for its other files. What the loader returns is at most **960 KiB**.
+
+### What a page can't do
+
+A plugin's page has **no network**. It loads its own files, and nothing from any site: no CDN, no web font, no `fetch` to an API. Copy what it needs into its folder, and fetch data in the loader. It can't open windows, download files, print or show `alert` either. A link shows its address, with a button that opens it in the browser.
+
+### What Combine gives it
+
+Your scripts find `window.combine`, with nothing to load:
+
+- **`combine.data`** is `{ value, at, stale, error }`. `value` is what your loader returned, and `at` when, in milliseconds since 1970. Both are `null` until the first result, and can be while your script starts, so draw again at every `data` event of `combine`. When a run fails the old value stays, `stale` is true and `error` has a `code` and a `message`.
+- **`combine.refresh()`** asks for newer data. After the user's click it is the panel's **Refresh**. Called by itself it runs the loader only once the panel's interval is over, so a timer in the page gains nothing.
+- **`combine.selection.get(key)`** gives what is selected for a key in `follows`: `null` for nothing, `undefined` until the first `change` event of `combine.selection` and for other keys.
+- **`combine.selection.set(key, value)`** selects something for all panels of the space that follow the key, and `null` clears it. A value has at most 4,096 bytes of JSON. If a kind sets the same key, the value has to fit that kind's `selection.schema`.
+- **`combine.ask({ label, text })`** puts a label and a quoted text in the panel's request box. The user adds their question and sends it to an agent, or not. The label is one line of at most 128 bytes, the text at most 20 lines and 4,096 bytes. An `@` or `$` that an agent could take for a file or a skill is written `\u0040` or `\u0024` in the box, and counts as those 6 bytes.
+- **`combine.save(value)`** and **`combine.load()`** keep one JSON value of up to 1 MB with the panel. `load` gives `undefined` when nothing was saved. It is a file in the project, so save no secrets.
+- **`combine.theme`** has `mode`, `colors` and a `change` event. The same colours are the CSS variables `--combine-background`, `-surface`, `-raised`, `-text`, `-muted`, `-border`, `-accent`, `-accent-text`, `-red`, `-green`, `-yellow` and `-blue`.
+
+### Only after a click or a key
+
+`selection.set` and `ask` work only within a second after the user clicked in the page or pressed a key in it. So does a refresh at once. Call them straight from your event handler, not after a slow `await`: a click or a key elsewhere in Combine ends the second early. A page can't select or ask by itself, for example when it loads or from a timer.
+
+One click can set two keys, but it gives only one `ask`, and nothing after that. Scrolling, moving the pointer and holding a key down don't count.
+
+When a call is refused, its promise rejects with an `Error` that has a `code`, and the page's console, the line under the page, says so:
+
+| `code` | Meaning |
+| --- | --- |
+| `no_gesture` | The user didn't click or press a key in the page in the last second. |
+| `not_declared` | The key isn't in `selects`. |
+| `too_large` | The value, the label or the text is too long. |
+| `empty` | An ask without a label. |
+| `refused` | Combine or the host said no. The message says why, such as a value that doesn't fit the key. |
+| `busy` | The user has something open or unsent in the panel's request box, or went on to something else, such as a terminal. |
+| `dropped` | The page was closed or loaded again before its turn came. |
+| `offline`, `unsettled`, `unknown` | The host isn't connected, can't say now whether the page may run, or didn't answer in time. After `unknown` a selection may have been made all the same. |
+| `copy` | An ask in the hidden copy that an agent tests. |
+
+`save` and `load` fail in the same way, with `offline`, `too_large`, `too_many`, `not_allowed`, `failed` or `ended`. A `load` that failed doesn't mean that nothing was saved, so don't save over it.
+
+### Make it work without a mouse
+
+Use real controls: `<button>`, `<a href>`, `<input>`, `<select>`. They can be reached with Tab, and Space or Enter on them counts as the user's input. If you build a control of other elements, give it `tabindex="0"`, a `role`, a name, and a key handler for Space and Enter.
+
+With VoiceOver, its own press command (VO-Space) presses a control, but doesn't count as the user's input yet: a button that selects or asks then gets `no_gesture`. Moving the keyboard's focus to the control and pressing Space does work. So never make something that can only be clicked, and show the message of a refused call where a screen reader hears it, as the example does with `role="status"`.
+
+### Approval and updates
+
+A page is your code running in Combine, so the user sees that when they add or approve the panel. The approval is for the exact files that were installed. After an update the open page closes, and starts again once the panel is approved.
+
+What a page saved stays with the panel when you publish a new release, as long as the plugin's name, its major version and the panel type stay the same. Keep reading what an older release saved.
+
+### Test a page
+
+Files in your folder change nothing until you install the plugin again with `combine plugin install <dir>`. Then approve the panel if it asks for it.
+
+An agent connected to `combine mcp` can try the page for you:
+
+- `run_loader` with `type` `combine/page@1` runs the loader alone.
+- `page_check` opens a hidden copy of the page and answers with its errors, its console and a picture. `page_read` and `page_act` with `"target": "test"` read that copy and click in it:
+
+  ```
+  page_check {"panel": "panel-3"}
+  page_read {"panel": "panel-3", "target": "test"}
+  page_act {"panel": "panel-3", "target": "test", "steps": [{"do": "click", "on": "Core"}]}
+  ```
+
+- For `page_check` the panel's space has to be open in Combine, since a page gets its data there; otherwise the agent gets `space_not_open`. Once there is a copy, `page_read` and `page_act` go on in it when you open another space.
+- The copy has the data your panel has now and starts with what you have selected. It changes nothing outside: what it selects, asks and saves stays in the copy, and no loader runs. So try what `loads_for` does by hand.
 
 ## Declaring sources in `sources.json`
 

@@ -16,8 +16,8 @@ use std::time::Duration;
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
 use combined::adapters::sources::McpBroker;
-use combined::core::{SourceBroker, SourceParts};
-use combined::model::{parse_host_settings, Scope, SpaceId};
+use combined::core::{check_plugin, SourceBroker, SourceParts};
+use combined::model::{parse_host_settings, parse_plugin_manifest, Scope, SpaceId};
 use combined::ports::{
     ApprovedMcp, CliAnswer, CliCall, CliSources, LoaderEngine, LoaderEngineError, LoaderRequest,
     LoaderRun, McpAccess, McpExecution, McpFailure, McpResult, McpRunner, McpSources, McpTool,
@@ -553,6 +553,64 @@ fn run_loader_checks_objects(era: Era) {
 }
 
 both_eras!(run_loader_checks_objects);
+
+/// The files of the example of a page in `guide`, as it prints them.
+fn example(guide: &str) -> Vec<String> {
+    let paths = [
+        "plugin.json",
+        "layers.js",
+        "table.js",
+        "pages/tree/index.html",
+        "pages/tree/app.js",
+    ];
+    let start = guide.find(r#""name": "layers""#).expect("the example");
+    let start = guide[..start].rfind("`plugin.json`").expect("its manifest");
+    let text = |path: &str| {
+        let at = guide[start..].find(&format!("\n`{path}`"));
+        let at = match at {
+            None if path == paths[0] => start,
+            at => start + at.unwrap_or_else(|| panic!("no {path}")),
+        };
+        let (_, block) = guide[at..].split_once("\n```").expect("a fence");
+        let (_, block) = block.split_once('\n').expect("its first line");
+        block.split_once("\n```").expect("its end").0.to_owned()
+    };
+    paths.map(text).to_vec()
+}
+
+fn the_guides_example_works_as_printed(era: Era) {
+    let files = example(include_str!("../../../docs/plugins.md"));
+    let skill = include_str!("../src/mcp_server/skills/plugins/references/pages.md");
+    assert_eq!(files, example(skill), "the guide and the skill differ");
+    let manifest = parse_plugin_manifest(files[0].as_bytes()).expect("a manifest");
+    check_plugin(&manifest).expect("a plugin");
+    let manifest: Value = serde_json::from_str(&files[0]).unwrap();
+    // Nothing that a host has to approve first.
+    assert_eq!(manifest.get("capabilities"), None);
+    let columns = manifest["panels"]["table"]["columns"].clone();
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let page = wire.tool(
+        "run_loader",
+        json!({"source": files[1], "type": "combine/page@1"}),
+    );
+    assert_eq!(page.body["outcome"], "ok", "{page:?}");
+    let layers = page.body["records"][0]["layers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(layers.len(), 3);
+    let table = wire.tool(
+        "run_loader",
+        json!({"source": files[2], "type": "combine/row@1", "columns": columns}),
+    );
+    assert_eq!(table.body["outcome"], "ok", "{table:?}");
+    let rows = layers
+        .iter()
+        .map(|layer| json!({"key": layer["id"], "cells": {"name": layer["name"]}}));
+    assert_eq!(table.body["records"], rows.collect::<Value>());
+}
+
+both_eras!(the_guides_example_works_as_printed);
 
 fn run_loader_wraps_a_pages_value(era: Era) {
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);

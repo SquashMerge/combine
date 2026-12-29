@@ -11,7 +11,7 @@ use combine_protocol::{HostId, PageScheme, RequestId};
 use super::address::PageRef;
 use super::console::{cut, ConsoleLine, Rate, LINES_MAX, PER_SECOND};
 use super::engine::{AppEvent, EngineEvent, PictureTaken, Place, ViewEvent, ViewId};
-use super::needs::Need;
+use super::needs::{Loan, Need};
 use super::sdk::{Act, Theme};
 use super::service::{Decision, FromHost, Undone};
 
@@ -45,6 +45,8 @@ pub(super) enum Message {
     Theme(Theme),
     /// What is selected in a space now, as JSON by key, and the number of this word of it.
     Selection(HostId, String, BTreeMap<String, String>, u64),
+    /// What the page a test copy is to be of has.
+    Loan(PageRef, Loan),
     /// What came of what the page of this view wanted in the call with this number.
     Acted {
         page: PageRef,
