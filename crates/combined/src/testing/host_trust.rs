@@ -287,14 +287,16 @@ impl HostTrust for FixedHostTrust {
         Ok(())
     }
 
-    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
+    fn record_values(&self, approvals: Vec<ValueApproval>) -> Result<(), TrustWriteError> {
         if self.state().fail_records {
             return Err(TrustWriteError::Io("a scripted failure".to_string()));
         }
+        let file = self.current().file.with_values(&approvals);
+        let file = file.ok_or(TrustWriteError::Full)?;
         self.update(|state| {
-            state.recorded_values.push(approval.clone());
+            state.recorded_values.extend(approvals);
             state.snapshot.state = TrustState::Loaded;
-            state.snapshot.file = Arc::new(state.snapshot.file.with_value(approval));
+            state.snapshot.file = Arc::new(file);
         });
         Ok(())
     }

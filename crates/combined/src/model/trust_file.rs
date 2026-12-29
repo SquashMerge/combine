@@ -243,8 +243,13 @@ enum Kept<'a> {
     /// The hashes of all approvals of one write.
     Approvals(&'a BTreeSet<String>),
     Popup(&'a str),
-    Value(&'a ValueApproval),
+    Values(&'a [ValueApproval]),
     Page(&'a PageRecord),
+}
+
+/// Whether both approve the same value of the same setting.
+fn same_value(a: &ValueApproval, b: &ValueApproval) -> bool {
+    a.space == b.space && a.key == b.key && a.value == b.value
 }
 
 /// Drops the oldest of the `records` that `may_go`. False when none may.
@@ -419,21 +424,33 @@ impl TrustFile {
     /// newer `at_ms`. Past [`VALUE_APPROVALS_MAX`] records, the oldest goes; past
     /// [`TRUST_MAX_BYTES`] of encoding, records go as [`TrustFile::with_approval`] says.
     pub fn with_value(&self, approval: ValueApproval) -> TrustFile {
+        self.adding_values(&[approval])
+    }
+
+    /// The file with all of `approvals` in it, as [`TrustFile::with_value`] adds one: none of them
+    /// makes room for another. None when they don't all fit.
+    pub fn with_values(&self, approvals: &[ValueApproval]) -> Option<TrustFile> {
+        let next = self.adding_values(approvals);
+        let fits = next.values.len() <= VALUE_APPROVALS_MAX && !next.encoded_len_over_max();
+        fits.then_some(next)
+    }
+
+    /// It is past a cap only when what was added is too much by itself.
+    fn adding_values(&self, approvals: &[ValueApproval]) -> TrustFile {
         let mut next = self.clone();
-        let same = |other: &ValueApproval| {
-            other.space == approval.space
-                && other.key == approval.key
-                && other.value == approval.value
-        };
-        match next.values.iter().position(same) {
-            Some(at) => next.values[at].at_ms = next.values[at].at_ms.max(approval.at_ms),
-            None => next.values.push(approval.clone()),
+        for approval in approvals {
+            match next
+                .values
+                .iter_mut()
+                .find(|held| same_value(held, approval))
+            {
+                Some(held) => held.at_ms = held.at_ms.max(approval.at_ms),
+                None => next.values.push(approval.clone()),
+            }
         }
-        let kept = Kept::Value(&approval);
+        let kept = Kept::Values(approvals);
         next = next.sorted();
-        while next.values.len() > VALUE_APPROVALS_MAX {
-            next.evict_value(kept);
-        }
+        while next.values.len() > VALUE_APPROVALS_MAX && next.evict_value(kept) {}
         next.shrink(kept, Origin::User);
         next
     }
@@ -519,13 +536,14 @@ impl TrustFile {
     }
 
     fn evict_value(&mut self, kept: Kept) -> bool {
-        let same = |a: &ValueApproval, b: &ValueApproval| {
-            a.space == b.space && a.key == b.key && a.value == b.value
+        let is_kept = |record: &ValueApproval| match kept {
+            Kept::Values(kept) => kept.iter().any(|kept| same_value(kept, record)),
+            _ => false,
         };
         evict_oldest(
             &mut self.values,
             |record| record.at_ms,
-            |record| !matches!(kept, Kept::Value(kept) if same(kept, record)),
+            |record| !is_kept(record),
         )
     }
 

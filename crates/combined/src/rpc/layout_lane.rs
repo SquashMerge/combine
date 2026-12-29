@@ -297,13 +297,15 @@ async fn run(store: &dyn FileStore, trust: &dyn HostTrust, work: LayoutWork) -> 
                 AppUrlJobKind::Approve => Ok(None),
             };
             // What wasn't saved isn't approved either, nor taken back.
-            let records = |apps| approvals(&job.space, apps, job.at_ms).into_iter();
+            let records = |apps| approvals(&job.space, apps, job.at_ms);
             let approved = if outcome.is_ok() {
                 records(&job.withdraw)
-                    .try_for_each(|approval| trust.forget_value(&approval))
-                    .and(
-                        records(&job.approve).try_for_each(|approval| trust.record_value(approval)),
-                    )
+                    .iter()
+                    .try_for_each(|approval| trust.forget_value(approval))
+                    .and_then(|()| match records(&job.approve) {
+                        none if none.is_empty() => Ok(()),
+                        all => trust.record_values(all),
+                    })
             } else {
                 Ok(())
             };
