@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use super::address::PageKey;
 
 /// The page's own files, `data:` and `blob:`, and the sites named, by `https` at port 443 only. A
-/// WebSocket is for none: see [`rule_list`]. Libraries need inline script and `eval`; frames, plugins and forms are never needed.
+/// WebSocket is for none: see [`rule_list`]. Libraries need inline script and `eval`; frames,
+/// plugins and forms are never needed.
 pub fn policy(key: &PageKey, hosts: &PageHosts) -> String {
     let mut own = key.origin();
     let names: Vec<&str> = match hosts {

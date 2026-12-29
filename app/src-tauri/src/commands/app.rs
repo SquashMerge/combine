@@ -193,11 +193,12 @@ pub fn run() {
                 Some(space_management::sink(app.handle().clone())),
                 Some(plugin_management::sink(app.handle().clone())),
             );
+            let folder = pages::PagesFolder::take(&data_dir);
             let shown = pages::start(
                 app.handle(),
                 page_queue,
                 service.outbound(),
-                &data_dir,
+                &folder,
                 &cache_dir,
             );
             let tabs = AppsQueue::default();
@@ -205,7 +206,7 @@ pub fn run() {
             let asks = std::iter::once(&tabs).chain(&hidden).map(AppsQueue::ways);
             let ways = app_urls::Forwards::start(forward_queue, &service, asks.collect());
             pages::start_drives(
-                &|reports, rules| pages::engine(app.handle(), reports, rules),
+                &|reports, rules| pages::engine(app.handle(), reports, rules, &folder),
                 &drives,
                 shown.handle(),
                 &service,
@@ -220,9 +221,10 @@ pub fn run() {
                 tabs,
                 ways,
                 drives,
-                &data_dir,
+                &folder,
                 &cache_dir,
             ));
+            app.manage(folder);
             app.manage(service);
             app.manage(terminal_sink);
             #[cfg(not(feature = "csp-probe"))]

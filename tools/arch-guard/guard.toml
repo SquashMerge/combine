@@ -73,7 +73,7 @@ reason = "The outbound MCP client belongs to the daemon's sources adapter."
 
 [[crate_scope]]
 id = "web-engine-only-in-the-app"
-crates = ["wry", "objc2-web-kit", "webkit2gtk", "webview2-com"]
+crates = ["wry", "objc2-web-kit", "webkit2gtk", "webkit2gtk-sys", "webview2-com"]
 packages = ["combine-app"]
 reason = "Web pages are drawn by the desktop app only."
 
@@ -130,7 +130,7 @@ reason = "Only the sources adapter may use the outbound MCP client dependencies.
 id = "web-engine-only-in-pages"
 in = ["**"]
 except = ["app/src-tauri/src/pages/**"]
-forbid = ["wry", "objc2_web_kit", "webkit2gtk", "webview2_com", "tauri::wry"]
+forbid = ["wry", "objc2_web_kit", "webkit2gtk", "webkit2gtk_sys", "webview2_com", "tauri::wry"]
 reason = "A web page's view is made in one place, with its rules; everything else goes through its engine trait."
 
 # The same by name, for a class reached through the Objective-C runtime.

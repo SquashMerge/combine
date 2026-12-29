@@ -70,6 +70,8 @@ pub enum Call {
 
 struct FakeEngine {
     unsupported: Option<NotSupported>,
+    /// Why another Combine has the pages, if so.
+    refuses: Option<String>,
     calls: Sender<(Call, Option<PageContent>)>,
     /// Where a picture that is asked for is to go.
     pictures: Sender<(ViewId, PictureTaken)>,
@@ -88,6 +90,9 @@ impl FakeEngine {
 impl Engine for FakeEngine {
     fn supported(&self) -> Result<(), NotSupported> {
         self.unsupported.map_or(Ok(()), Err)
+    }
+    fn refuses(&self) -> Option<String> {
+        self.refuses.clone()
     }
     fn open(&self, view: ViewId, content: PageContent, _: Place, _: bool) {
         let _ = self.calls.send((Call::Open(view), Some(content)));
@@ -222,12 +227,17 @@ impl Rig {
     }
 
     pub fn with(unsupported: Option<NotSupported>) -> Rig {
-        Rig::at(ShortTempDir::new(), unsupported, None)
+        Rig::at(ShortTempDir::new(), unsupported, None, None)
+    }
+
+    /// Of a Combine that hasn't got the pages, and so no list of stores either.
+    pub fn refused(why: &str) -> Rig {
+        Rig::at(ShortTempDir::new(), None, None, Some(why.to_owned()))
     }
 
     /// What its pages save goes through `link`.
     pub fn saving(link: Box<dyn Link>) -> Rig {
-        let rig = Rig::at(ShortTempDir::new(), None, Some(link));
+        let rig = Rig::at(ShortTempDir::new(), None, Some(link), None);
         rig.service.app_loaded();
         rig
     }
@@ -236,6 +246,7 @@ impl Rig {
         temp: ShortTempDir,
         unsupported: Option<NotSupported>,
         saves: Option<Box<dyn Link>>,
+        refuses: Option<String>,
     ) -> Rig {
         let (call_tx, calls) = mpsc::channel();
         let (ask_tx, asks) = mpsc::channel();
@@ -252,7 +263,7 @@ impl Rig {
             queue,
             &PagesDirs {
                 cache: temp.path().join("files"),
-                stores: Some(temp.path().join("stores.json")),
+                stores: refuses.is_none().then(|| temp.path().join("stores.json")),
             },
             Box::new(FakeLink {
                 next: AtomicU64::new(1),
@@ -265,6 +276,7 @@ impl Rig {
             Box::new(FakeSink(event_tx)),
             Box::new(FakeEngine {
                 unsupported,
+                refuses,
                 calls: call_tx,
                 pictures: mpsc::channel().0,
                 reports: engine.clone(),
@@ -299,7 +311,7 @@ impl Rig {
     pub fn restarted(self) -> Rig {
         let Rig { service, temp, .. } = self;
         drop(service);
-        Rig::at(temp, None, None)
+        Rig::at(temp, None, None, None)
     }
 
     pub fn open(&self, panel: &str, opened: u32) {
@@ -668,6 +680,7 @@ fn slot(
     };
     let plays = FakeEngine {
         unsupported,
+        refuses: None,
         calls: call_tx,
         pictures: picture_tx,
         reports: engine.clone(),

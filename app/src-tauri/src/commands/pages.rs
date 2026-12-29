@@ -245,12 +245,54 @@ pub fn report(pages: &PageHosts, host_id: &HostId, native_session: u64, traffic:
     pages.send(host_id, native_session, said);
 }
 
+/// The folder of the app's data that says which store each page has, and on Linux has the stores.
+pub struct PagesFolder {
+    path: PathBuf,
+    /// This Combine's right to it, or why it hasn't got it. macOS keeps the stores by itself.
+    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    owned: Result<crate::pages::linux::owner::Owned, String>,
+}
+
+impl PagesFolder {
+    /// To be kept for as long as the app runs.
+    pub fn take(data_dir: &Path) -> PagesFolder {
+        let path = data_dir.join("pages");
+        PagesFolder {
+            #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+            owned: crate::pages::linux::owner::own(&path, std::time::Duration::from_secs(3))
+                .inspect_err(|why| eprintln!("web pages don't work: {why}")),
+            path,
+        }
+    }
+
+    /// Where a list of stores is. None when it isn't this Combine's to read.
+    pub(super) fn list(&self, name: &str) -> Option<PathBuf> {
+        #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+        if self.owned.is_err() {
+            return None;
+        }
+        Some(self.path.join(name))
+    }
+
+    /// The engine of a Combine that hasn't got the folder.
+    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    fn refusing(&self, reports: &EngineReports) -> Option<Box<dyn AppEngine>> {
+        let why = self.owned.as_ref().err()?.clone();
+        let reports = reports.clone();
+        Some(Box::new(crate::pages::linux::owner::Refusing {
+            why,
+            reports,
+        }))
+    }
+}
+
 /// The engine that draws pages over the main window, or one that says there is none.
 #[cfg(target_os = "macos")]
 pub(super) fn engine(
     app: &AppHandle,
     reports: EngineReports,
     rules: PathBuf,
+    _: &PagesFolder,
 ) -> Box<dyn AppEngine> {
     use crate::pages::mac::{MacEngine, Needs};
     use objc2::rc::Retained;
@@ -285,8 +327,53 @@ pub(super) fn engine(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn engine(_: &AppHandle, _: EngineReports, _: PathBuf) -> Box<dyn AppEngine> {
+#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+pub(super) fn engine(
+    app: &AppHandle,
+    reports: EngineReports,
+    rules: PathBuf,
+    folder: &PagesFolder,
+) -> Box<dyn AppEngine> {
+    use crate::pages::linux::{LinuxEngine, Needs};
+    use tauri::Manager;
+
+    if let Some(refusing) = folder.refusing(&reports) {
+        return refusing;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let main = app.clone();
+    let needs = Needs::new(folder.path.clone(), rules);
+    // This runs in Tauri's setup, on the main thread, where `with_webview` calls at once.
+    let asked = app.get_webview_window("main").map(|window| {
+        window.with_webview(move |webview| {
+            let on_main = Box::new(move |call| {
+                // Once the app ends nothing is run any more, and nothing needs to be.
+                let _ = main.run_on_main_thread(call);
+            });
+            let _ = tx.send(LinuxEngine::new(&webview.inner(), needs, reports, on_main));
+        })
+    });
+    match (asked, rx.try_recv()) {
+        (Some(Ok(())), Ok(Ok(engine))) => Box::new(engine),
+        (_, Ok(Err(why))) => {
+            eprintln!("web pages don't work: {why}");
+            Box::new(NoEngine)
+        }
+        _ => {
+            eprintln!("web pages don't work: the main window has no view");
+            Box::new(NoEngine)
+        }
+    }
+}
+
+/// Linux has none until all of it is there (#555).
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "linux-pages"))))]
+pub(super) fn engine<R: Runtime>(
+    _: &AppHandle<R>,
+    _: EngineReports,
+    _: PathBuf,
+    _: &PagesFolder,
+) -> Box<dyn AppEngine> {
     Box::new(NoEngine)
 }
 
@@ -295,21 +382,28 @@ pub fn start(
     app: &AppHandle,
     queue: PagesQueue,
     outbound: Arc<Outbound>,
-    data_dir: &Path,
+    folder: &PagesFolder,
     cache_dir: &Path,
 ) -> PagesService {
     let cache = cache_dir.join("pages");
-    let engine = engine(app, queue.engine(), cache.join("rules"));
-    PagesService::start(
-        queue,
-        &PagesDirs {
-            cache: cache.join("files"),
-            stores: Some(data_dir.join("pages").join("stores.json")),
-        },
-        Box::new(HostsLink(outbound)),
-        Box::new(TauriPageSink(app.clone())),
-        engine,
-    )
+    let engine = engine(app, queue.engine(), cache.join("rules"), folder);
+    let sink = Box::new(TauriPageSink(app.clone()));
+    start_drawn(queue, outbound, folder, &cache, sink, engine)
+}
+
+fn start_drawn(
+    queue: PagesQueue,
+    outbound: Arc<Outbound>,
+    folder: &PagesFolder,
+    cache: &Path,
+    sink: Box<dyn PageSink>,
+    engine: Box<dyn AppEngine>,
+) -> PagesService {
+    let dirs = PagesDirs {
+        cache: cache.join("files"),
+        stores: folder.list("stores.json"),
+    };
+    PagesService::start(queue, &dirs, Box::new(HostsLink(outbound)), sink, engine)
 }
 
 fn page(host_id: String, space: String, panel: String) -> PageRef {
@@ -500,6 +594,109 @@ mod tests {
         );
         let text = std::fs::read_to_string(path).expect("fixture is readable");
         serde_json::from_str(&text).expect("fixture is JSON")
+    }
+
+    /// Until slice 6 of #555 turns it round.
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "linux-pages"))))]
+    #[test]
+    fn a_build_for_linux_that_is_given_out_draws_no_page() {
+        let app = tauri::test::mock_app();
+        let folder = PagesFolder::take(Path::new("/nowhere"));
+        let reports = PagesQueue::default().engine();
+        let engine = engine(app.handle(), reports, PathBuf::new(), &folder);
+        assert_eq!(engine.supported(), Err(NotSupported::Platform));
+    }
+
+    /// Started as the app starts them: the pages the user has open, and the agents' copies.
+    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[test]
+    fn a_combine_without_the_pages_leaves_the_files_of_the_one_that_has_them() {
+        use crate::commands::terminals::TauriTerminalSink;
+        use crate::hosts::model::HostsSnapshot;
+        use crate::hosts::service::{ServiceDeps, SnapshotSink};
+        use crate::hosts::session::LayoutSink;
+        use crate::hosts::spawn::{SpawnReply, SpawnSink};
+        use combine_protocol::{AppUrl, ErrorCode, LayoutSnapshot};
+        use combined::testing::ShortTempDir;
+        use std::fs;
+
+        struct Ignore;
+        impl PageSink for Ignore {
+            fn page(&self, _: PageEvent) {}
+        }
+        impl LayoutSink for Ignore {
+            fn layout(&self, _: &HostId, _: Option<RequestId>, _: LayoutSnapshot) {}
+            fn layout_error(&self, _: &HostId, _: RequestId, _: ErrorCode, _: String) {}
+            fn layout_disconnected(&self, _: &HostId) {}
+        }
+        impl SpawnSink for Ignore {
+            fn spawn_reply(&self, _: &HostId, _: SpawnReply) {}
+        }
+        impl SnapshotSink for Ignore {
+            fn publish(&self, _: &HostsSnapshot) {}
+        }
+        #[derive(Clone)]
+        struct NoWays;
+        impl Ways for NoWays {
+            fn open(&self, _: &PageRef, _: &AppUrl) -> u64 {
+                0
+            }
+            fn close(&self, _: u64) {}
+            fn left(&self, _: u64) {}
+        }
+
+        let data = ShortTempDir::new();
+        let cache = data.path().join("cache");
+        let unfinished = format!("{}.new", "a".repeat(64));
+        let shown = cache.join("pages/files").join(&unfinished);
+        let copies = cache.join("page-copies/0/files").join(&unfinished);
+        for file in [&shown, &copies] {
+            fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+            fs::write(file, "half").expect("a file");
+        }
+        let start = |folder: &PagesFolder| {
+            let deps = ServiceDeps::system(
+                Arc::new(Ignore),
+                Arc::new(Ignore),
+                Arc::new(TauriTerminalSink::default()),
+            );
+            let hosts = HostsService::start(data.path(), deps, Arc::new(Ignore));
+            // One that has the folder draws nothing here, which is no matter to the files.
+            let engine = |reports: EngineReports, _: PathBuf| {
+                let refusing = folder.refusing(&reports);
+                refusing.unwrap_or_else(|| Box::new(NoEngine))
+            };
+            let queue = PagesQueue::default();
+            let drawn = engine(queue.engine(), PathBuf::new());
+            let pages = cache.join("pages");
+            let sink = Box::new(Ignore);
+            let service = start_drawn(queue, hosts.outbound(), folder, &pages, sink, drawn);
+            let drives = Drives::default();
+            let apps = vec![AppsQueue::default()];
+            let handle = service.handle();
+            start_drives(&engine, &drives, handle, &hosts, apps, &NoWays, &cache);
+            (service, drives, hosts)
+        };
+        let page = page("h".to_owned(), "/s".to_owned(), "p".to_owned());
+
+        let first = PagesFolder::take(data.path());
+        let second = PagesFolder::take(data.path());
+        assert!(first.owned.is_ok() && second.owned.is_err());
+        let refused = start(&second);
+        // Its answer comes after all it does at its start.
+        let why = refused.0.clear(page.clone()).expect_err("it says why");
+        assert!(why.starts_with("Another Combine is running"), "{why}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(shown.exists() && copies.exists());
+        drop(refused);
+
+        let has = start(&first);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while shown.exists() || copies.exists() {
+            assert!(std::time::Instant::now() < end, "the owner tidies up");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(has);
     }
 
     #[test]
