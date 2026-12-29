@@ -30,7 +30,7 @@ Agents can leave you a note of what they need: a decision, a review, or work the
   - **A question's answer** goes to its panel, which shows how it stands. **Answer on the panel** takes you there instead. In a tile, a click on the question goes there at once.
 - **Go to the agent:** press **Go to terminal** in the popup, or click the line under the title in a tile. It shows the agent's terminal, or the space if the terminal is gone. Nothing is sent.
 - **Start** (on a to-do) tells the agent to begin. The item then shows whether the message has arrived; **Drop request** takes it back while it waits, or stops following it. If **Start** is dimmed, point at it to see why.
-- **Done** closes an item, and **Reopen** in the **Done** group brings it back.
+- **Done** finishes an item and closes its window, unless you wrote an answer that isn't sent yet. **Reopen** in the **Done** group brings it back.
 - **Postpone** puts an item away until later: in 1 hour, tomorrow or Monday at 9:00, or a date and time of your own, at most a year ahead. It waits in **Postponed**, isn't counted in the list or on the dock icon, and returns by itself at its time, without a sound or a notice. **Bring back** returns it at once. Questions can't be postponed.
 - **In a tile:** click a tile's `+` and pick **Tracker**, or run **Show the tracker here** in the command palette, to have the list beside your terminals. While it is empty, it says what shows up there. Above it, **Show** picks all items, those of this space, or those of the selected agent, the one whose terminal is active. The rail has its own choice.
 

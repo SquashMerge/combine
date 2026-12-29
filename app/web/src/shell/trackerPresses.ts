@@ -18,8 +18,8 @@ export interface ItemPress {
 
 export interface ItemPresses {
   pressOf: (row: TrackerRow) => ItemPress | null;
-  /** `onRefused` runs before the reason is drawn, unless a newer press took this one's place. */
-  act: (row: TrackerRow, action: ItemAction, onRefused?: () => void) => void;
+  /** `onRefused` runs before the reason is drawn, and `onTaken` once the daemon took it, unless a newer press took this one's place. */
+  act: (row: TrackerRow, action: ItemAction, onRefused?: () => void, onTaken?: () => void) => void;
   /** Follows a link; `onAnswer` runs before what is drawn of the item changes. */
   follow: (row: TrackerRow, to: ItemLinkView['to'], onAnswer?: () => void) => Promise<void>;
 }
@@ -49,6 +49,8 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
   const [presses, setPresses] = useState<ReadonlyMap<string, ItemPress>>(new Map());
   const calls = useRef(0);
   const newestOf = useRef<ReadonlyMap<string, Newest>>(new Map());
+  // The newest action of an item until it is answered, also once the item has gone: an older one's answer says nothing.
+  const waitsFor = useRef(new Map<string, number>());
   // What the user pressed goes with its item.
   const items = useMemo(() => new Map(view.groups.flatMap(({ rows }) => itemRows(rows).map((row) => [row.key, row.item] as const))), [view]);
   const [known, setKnown] = useState(items);
@@ -66,7 +68,7 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
     setPresses((current) => new Map(current).set(row.key, { ...press, statusMs: row.item.statusMs }));
   }, []);
 
-  const act = useCallback<ItemPresses['act']>((row, action, onRefused) => {
+  const act = useCallback<ItemPresses['act']>((row, action, onRefused, onTaken) => {
     const { port: to } = now.current;
     if (row.session === null || to === undefined) return;
     settle(row, { out: true, error: null });
@@ -76,18 +78,26 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
       newestOf.current = new Map(newestOf.current).set(row.key, { page: 0, ...newestOf.current.get(row.key), act: call, out });
     };
     note(true);
+    waitsFor.current.set(row.key, call);
     /** Whether this is still the item's newest press. */
     const answered = (): boolean => {
-      if (newestOf.current.get(row.key)?.act !== call) return false;
-      note(false);
+      if (waitsFor.current.get(row.key) !== call) return false;
+      waitsFor.current.delete(row.key);
       return true;
     };
     to.actOnItem(row.hostId, row.item.id, action, row.session).then(
       () => {
-        if (answered()) settle(row, { out: false, error: null });
+        if (!answered()) return;
+        // An item that has gone meanwhile has no press left to settle, but its action was taken all the same.
+        if (newestOf.current.has(row.key)) {
+          note(false);
+          settle(row, { out: false, error: null });
+        }
+        onTaken?.();
       },
       (cause: unknown) => {
-        if (!answered()) return;
+        if (!answered() || !newestOf.current.has(row.key)) return;
+        note(false);
         onRefused?.();
         settle(row, {
           out: false,

@@ -126,7 +126,7 @@ describe('what it shows', () => {
 });
 
 describe('its actions', () => {
-  it('are the row’s, and it stays open for what comes of them', async () => {
+  it('are the row’s, and it stays open for what comes of a Start', async () => {
     const { actions, push } = mount([item(1, { status: 'todo' }), item(2)]);
     open('Item 1');
     act(() => button('Start').focus());
@@ -141,10 +141,71 @@ describe('its actions', () => {
     act(() => button('Done').focus());
     click(button('Done'));
     await settle();
+    expect(closed()).toBe(true);
+  });
+
+  it('Done closes it once it was taken, and gives the focus back to the row', async () => {
+    const { actions, push } = mount([item(1), item(2)]);
+    actions.defer();
+    open('Item 1');
+    act(() => button('Done').focus());
+    click(button('Done'));
+    // Not before the daemon answered: it may refuse.
     push([item(1, { status: 'done', doneBy: 'user', statusMs: NOW }), item(2)]);
-    expect(popup().textContent).toContain('Done by you');
-    expect(names()).toEqual(['Go to terminal', 'Reopen']);
+    expect(closed()).toBe(false);
     expect(document.activeElement).toBe(heading());
+    await act(async () => actions.resolve());
+    expect(closed()).toBe(true);
+    expect(document.activeElement).toBe(document.querySelector('.tracker h2 > button, .tracker-tile .tracker-body'));
+  });
+
+  it('Done closes it too when the item has left the list before the answer', async () => {
+    const { actions, push } = mount([item(1), item(2)]);
+    actions.defer();
+    open('Item 1');
+    click(button('Done'));
+    push([item(2)]);
+    expect(closed()).toBe(false);
+    await act(async () => actions.resolve());
+    expect(closed()).toBe(true);
+  });
+
+  it('a Done answered after a newer Reopen closes nothing, not even once the item has left the list', async () => {
+    const { actions, push } = mount([item(1), item(2)]);
+    actions.defer();
+    open('Item 1');
+    click(button('Done'));
+    push([item(1, { status: 'done', doneBy: 'user', statusMs: NOW }), item(2)]);
+    click(button('Reopen'));
+    expect(actions.itemCalls.map(({ action }) => action.type)).toEqual(['done', 'reopen']);
+    push([item(2)]);
+    await act(async () => actions.resolve());
+    expect(closed()).toBe(false);
+  });
+
+  it('a refused Done leaves it open with the reason', async () => {
+    const { actions } = mount([item(1)]);
+    actions.defer();
+    open('Item 1');
+    click(button('Done'));
+    await act(async () => actions.reject('No reply'));
+    expect(within(popup()).getByRole('alert').textContent).toBe('No reply');
+  });
+
+  it('a Done of the agent, or a Done answered only after another item was opened, closes nothing', async () => {
+    const { actions, push } = mount([item(1), item(2)]);
+    open('Item 2');
+    push([item(1), item(2, { status: 'done', doneBy: 'agent', statusMs: NOW })]);
+    expect(heading().textContent).toBe('Item 2');
+    click(button('Close'));
+    actions.defer();
+    open('Item 1');
+    click(button('Done'));
+    click(button('Close'));
+    push([item(1), item(2)]);
+    open('Item 2');
+    await act(async () => actions.resolve());
+    expect(heading().textContent).toBe('Item 2');
   });
 
   it('postpone: Escape closes the times first, then the popup', async () => {

@@ -484,6 +484,42 @@ describe('the answer box of an item', () => {
     expect([field()!.value, field()!.readOnly]).toEqual(['Half a thought', false]);
   });
 
+  it('Done closes the popup, but not over an answer that wasn’t sent', async () => {
+    mount([item(1), item(2)]);
+    openRow('Item 1');
+    write('Half a thought');
+    click(button('Done'));
+    await settle();
+    expect(closed()).toBe(false);
+    // Blank text can't be sent, so nothing is lost with it.
+    write(' \n');
+    click(button('Done'));
+    await settle();
+    expect(closed()).toBe(true);
+    openFlag();
+    expect(position()).toBe('1 of 2');
+    click(button('Done'));
+    await settle();
+    expect(closed()).toBe(true);
+    expect(document.activeElement).toBe(flag());
+  });
+
+  it('a Done answered after Next closes nothing', async () => {
+    const { actions } = mount([item(1), item(2)]);
+    openFlag();
+    actions.defer();
+    click(button('Done'));
+    click(button('Next'));
+    await act(async () => actions.resolve());
+    expect(title().textContent).toBe('Item 2');
+  });
+
+  it('a held key on the number opens once', () => {
+    mount([item(1)]);
+    expect(fireEvent.keyDown(flag()!, { key: 'Enter' })).toBe(true);
+    expect(fireEvent.keyDown(flag()!, { key: 'Enter', repeat: true })).toBe(false);
+  });
+
   it('forgets the text of an item that has gone once the popup is closed, not that of one it isn’t sure of', () => {
     const { push } = mount([item(1)]);
     openRow('Item 1');
