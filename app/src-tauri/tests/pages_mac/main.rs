@@ -56,14 +56,13 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod harness {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::Instant;
 
     use combined::testing::ShortTempDir;
 
     use super::app::App;
+    use super::pages::program::{asked, print_result, run};
     use super::{
         apps, cases, drives, hidden_apps, own, plugin, reach, steps, through, whole_way, window,
     };
@@ -208,54 +207,6 @@ mod harness {
         owner(Path::new("/dev/console")) == program.and_then(|program| owner(&program))
     }
 
-    struct Asked {
-        names: Vec<String>,
-        skip: Vec<String>,
-        exact: bool,
-        list: bool,
-        ignored: bool,
-    }
-
-    fn asked() -> Asked {
-        let mut asked = Asked {
-            names: Vec::new(),
-            skip: Vec::new(),
-            exact: false,
-            list: false,
-            ignored: false,
-        };
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--exact" => asked.exact = true,
-                "--list" => asked.list = true,
-                "--ignored" => asked.ignored = true,
-                "--skip" => asked.skip.extend(args.next()),
-                "--test-threads" | "--format" | "--color" | "-Z" | "--logfile" => {
-                    args.next();
-                }
-                flag if flag.starts_with('-') => {}
-                name => asked.names.push(name.to_owned()),
-            }
-        }
-        asked
-    }
-
-    impl Asked {
-        fn takes(&self, name: &str) -> bool {
-            let is = |other: &String| {
-                if self.exact {
-                    name == other
-                } else {
-                    name.contains(other.as_str())
-                }
-            };
-            !self.ignored
-                && (self.names.is_empty() || self.names.iter().any(is))
-                && !self.skip.iter().any(is)
-        }
-    }
-
     /// Names a file that gets a line when the tests can't run here: tools/verify ends with it.
     const NOT_RUN: &str = "COMBINE_VERIFY_NOT_RUN";
 
@@ -316,43 +267,22 @@ mod harness {
         };
         let home = PathBuf::from(home);
         let app = App::new();
-        println!("\nrunning {} tests", wanted.len());
-        let mut failed = Vec::new();
-        for (name, case) in &wanted {
+        let names: Vec<&str> = wanted.iter().map(|(name, _)| *name).collect();
+        let failed = run(&names, CASES.len() - wanted.len(), |name| {
+            let (_, case) = wanted.iter().find(|(of, _)| *of == name).expect("a case");
             let dir = home.join(name);
             std::fs::create_dir_all(&dir).expect("a folder");
-            let started = Instant::now();
-            let passed = catch_unwind(AssertUnwindSafe(|| {
-                case(&app, &dir);
-                assert!(!app.is_in_front(), "the program came to the front");
-                let left = app.until(|| app.views().is_empty());
-                assert!(
-                    left,
-                    "a page is there after its case: {}",
-                    app.views().len()
-                );
-            }));
-            let word = if passed.is_ok() { "ok" } else { "FAILED" };
-            println!("test {name} ... {word} ({:.1?})", started.elapsed());
-            if passed.is_err() {
-                failed.push(*name);
-            }
-        }
-        for name in &failed {
-            println!("failed: {name}");
-        }
-        let passed = wanted.len() - failed.len();
-        print_result(passed, failed.len(), 0, CASES.len() - wanted.len());
-        if !failed.is_empty() {
+            case(&app, &dir);
+            assert!(!app.is_in_front(), "the program came to the front");
+            let left = app.until(|| app.views().is_empty());
+            assert!(
+                left,
+                "a page is there after its case: {}",
+                app.views().len()
+            );
+        });
+        if failed > 0 {
             std::process::exit(101);
         }
-    }
-
-    fn print_result(passed: usize, failed: usize, ignored: usize, filtered: usize) {
-        let word = if failed == 0 { "ok" } else { "FAILED" };
-        println!(
-            "\ntest result: {word}. {passed} passed; {failed} failed; {ignored} ignored; \
-             0 measured; {filtered} filtered out\n"
-        );
     }
 }

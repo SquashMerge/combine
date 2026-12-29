@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,10 +22,16 @@ const PATIENCE: Duration = Duration::from_secs(6);
 /// Names the proxy answers for. All others are only noted.
 const SITES: [&str; 3] = ["a.named.test", "b.named.test", "any.public.test"];
 
+/// Ports of the loopback interface on which one try each could connect.
+pub struct Ports {
+    /// The names of the tries whose port was connected to.
+    reached: Arc<Mutex<BTreeSet<String>>>,
+    all: Arc<Mutex<Vec<(TcpListener, u16, String)>>>,
+    stop: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct Seen {
-    /// The names of the tries whose port was connected to.
-    ports: Mutex<BTreeSet<String>>,
     /// Every `host:port` the proxy was asked for.
     asked: Mutex<BTreeSet<String>>,
     /// The first line of each request a made-up site got, after its name.
@@ -33,8 +40,7 @@ struct Seen {
 
 pub struct Net {
     seen: Arc<Seen>,
-    ports: Arc<Mutex<Vec<(TcpListener, u16, String)>>>,
-    stop: Arc<AtomicBool>,
+    ports: Ports,
     pub proxy: u16,
 }
 
@@ -48,23 +54,55 @@ fn both(port: u16) -> io::Result<(TcpListener, TcpListener, u16)> {
     Ok((four, six, port))
 }
 
-impl Net {
-    pub fn new(dir: &std::path::Path) -> Net {
-        let seen = Arc::new(Seen::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let ports: Arc<Mutex<Vec<(TcpListener, u16, String)>>> = Arc::default();
-        let (known, noted, ended) = (Arc::clone(&ports), Arc::clone(&seen), Arc::clone(&stop));
+impl Ports {
+    pub fn new() -> Ports {
+        let ports = Ports {
+            reached: Arc::default(),
+            all: Arc::default(),
+            stop: Arc::default(),
+        };
+        let (known, noted) = (Arc::clone(&ports.all), Arc::clone(&ports.reached));
+        let ended = Arc::clone(&ports.stop);
         thread::spawn(move || {
             while !ended.load(Ordering::Relaxed) {
                 for (listener, _, name) in known.lock().unwrap().iter() {
                     while let Ok((stream, _)) = listener.accept() {
-                        noted.ports.lock().unwrap().insert(name.clone());
+                        noted.lock().unwrap().insert(name.clone());
                         thread::spawn(move || answer_plainly(stream));
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
             }
         });
+        ports
+    }
+
+    /// A port on which only the try `name` could connect.
+    pub fn port(&self, name: &str) -> u16 {
+        let (four, six, port) = (0..50)
+            .find_map(|_| both(0).ok())
+            .expect("a port free on both loopback addresses");
+        let mut all = self.all.lock().unwrap();
+        all.push((four, port, name.to_owned()));
+        all.push((six, port, name.to_owned()));
+        port
+    }
+
+    /// The tries noticed since the last call.
+    pub fn take_reached(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *self.reached.lock().unwrap())
+    }
+}
+
+impl Drop for Ports {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Net {
+    pub fn new(dir: &Path) -> Net {
+        let seen = Arc::new(Seen::default());
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a proxy port");
         let port = proxy.local_addr().expect("the proxy's port").port();
         let (asked, tls) = (Arc::clone(&seen), tls(dir));
@@ -78,27 +116,20 @@ impl Net {
         });
         Net {
             seen,
-            ports,
-            stop,
+            ports: Ports::new(),
             proxy: port,
         }
     }
 
     /// A port on which only the try `name` could connect.
     pub fn port(&self, name: &str) -> u16 {
-        let (four, six, port) = (0..50)
-            .find_map(|_| both(0).ok())
-            .expect("a port free on both loopback addresses");
-        let mut ports = self.ports.lock().unwrap();
-        ports.push((four, port, name.to_owned()));
-        ports.push((six, port, name.to_owned()));
-        port
+        self.ports.port(name)
     }
 
     /// The tries noticed since the last call, at their ports or by the proxy.
     pub fn take_reached(&self) -> BTreeSet<String> {
-        let mut reached = std::mem::take(&mut *self.seen.ports.lock().unwrap());
-        let ports = self.ports.lock().unwrap();
+        let mut reached = self.ports.take_reached();
+        let ports = self.ports.all.lock().unwrap();
         for asked in self.seen.asked.lock().unwrap().iter() {
             let port: Option<u16> = asked.rsplit(':').next().and_then(|port| port.parse().ok());
             let of_try = ports.iter().find(|(_, known, _)| Some(*known) == port);
@@ -121,12 +152,6 @@ impl Net {
     }
 }
 
-impl Drop for Net {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
 fn answer_plainly(mut stream: TcpStream) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(PATIENCE));
@@ -141,7 +166,7 @@ fn answer_plainly(mut stream: TcpStream) {
 }
 
 /// A certificate for the made-up sites, made anew for each run by the system's own tool.
-fn tls(dir: &std::path::Path) -> Arc<ServerConfig> {
+fn tls(dir: &Path) -> Arc<ServerConfig> {
     let (key, certificate) = (dir.join("key.pem"), dir.join("certificate.pem"));
     let settings = dir.join("openssl.cnf");
     std::fs::write(
@@ -163,6 +188,11 @@ fn tls(dir: &std::path::Path) -> Arc<ServerConfig> {
         .output()
         .expect("openssl runs");
     assert!(made.status.success(), "openssl made no certificate");
+    server(&certificate, &key)
+}
+
+/// A server with this certificate.
+pub fn server(certificate: &Path, key: &Path) -> Arc<ServerConfig> {
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("the protocol versions")
@@ -176,7 +206,7 @@ fn tls(dir: &std::path::Path) -> Arc<ServerConfig> {
 }
 
 /// A server on this computer with a certificate nobody trusts. Gives its port.
-pub fn self_signed(dir: &std::path::Path) -> u16 {
+pub fn self_signed(dir: &Path) -> u16 {
     let config = tls(dir);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
     let port = listener.local_addr().expect("the port").port();
@@ -231,7 +261,15 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
     }
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
     let session = ServerConnection::new(Arc::clone(tls)).map_err(io::Error::other)?;
-    let mut stream = StreamOwned::new(session, stream);
+    serve(StreamOwned::new(session, stream), &host, &seen.served)
+}
+
+/// Answers the one request of a connection to the made-up site `host`, and notes it.
+pub fn serve(
+    mut stream: StreamOwned<ServerConnection, TcpStream>,
+    host: &str,
+    served: &Mutex<Vec<String>>,
+) -> io::Result<()> {
     let mut request = Vec::new();
     let mut byte = [0; 1];
     while !request.ends_with(b"\r\n\r\n") {
@@ -245,7 +283,7 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
     let socket = request.to_ascii_lowercase().contains("upgrade: websocket");
     let kind = if socket { "socket" } else { "file" };
     let line = format!("{host} {kind} {}", path.split('?').next().unwrap_or("/"));
-    seen.served.lock().unwrap().push(line);
+    served.lock().unwrap().push(line);
     let header = |name: &str| {
         let mut lines = request.lines().filter_map(|line| line.split_once(": "));
         lines.find_map(|(is, value)| is.eq_ignore_ascii_case(name).then_some(value))
@@ -264,7 +302,7 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
             format!("location: {to}"),
             String::new(),
         )
-    } else if let Some(status) = ["301", "302", "307", "308"]
+    } else if let Some(status) = ["301", "302", "303", "307", "308"]
         .into_iter()
         .find(|status| path.starts_with(&format!("/{status}?")))
     {
@@ -277,6 +315,12 @@ fn pass(mut stream: TcpStream, seen: &Seen, tls: &Arc<ServerConfig>) -> io::Resu
             "200 OK",
             "content-type: application/vnd.apple.mpegurl".to_owned(),
             list,
+        )
+    } else if path.starts_with("/password") {
+        (
+            "401 Unauthorized",
+            "www-authenticate: Basic realm=\"x\"".to_owned(),
+            "no".to_owned(),
         )
     } else if path == "/pic.svg" {
         let picture = r#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>"#;

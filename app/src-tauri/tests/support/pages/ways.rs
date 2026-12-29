@@ -5,8 +5,6 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
-use super::net::Net;
-
 /// The ways, and what the scripts below need. It goes before each.
 pub const WAYS: &str = include_str!("ways.js");
 
@@ -19,10 +17,11 @@ pub struct Tries {
 }
 
 impl Tries {
-    pub fn new(net: &Net) -> Tries {
+    /// `port` gives the port that is one try's.
+    pub fn new(port: impl Fn(&str) -> u16) -> Tries {
         let mut list = Vec::new();
         let mut add = |name: String, way: &str, form: &str| {
-            let port = net.port(&name).to_string();
+            let port = port(&name).to_string();
             list.push((name, way.to_owned(), form.replace("PORT", &port)));
         };
         // Every way there is, to an address that isn't named.
@@ -97,7 +96,7 @@ impl Tries {
             .iter()
             .zip(&fixed)
             .map(|(rel, name)| {
-                let port = net.port(name);
+                let port = port(name);
                 format!(r#"<link rel="{rel}" href="https://localhost:{port}/">"#)
             })
             .collect();
@@ -137,8 +136,39 @@ impl Tries {
     }
 }
 
+/// Tries a socket to a named site, and one that it sends on to `ws` at `port` of this computer, from
+/// each place a script runs in. Gives what each of the nine came to.
+pub fn sockets_script(port: u16) -> String {
+    let script = r#"
+        const code = (url) => `const socket = new WebSocket("${url}");
+          socket.onopen = () => tell("open"); socket.onerror = () => tell("error");`;
+        const inWorker = (code) => new Promise((done) => {
+          const worker = blobWorker(`const tell = postMessage; ${code}`);
+          worker.onmessage = (e) => done(e.data);
+          worker.onerror = () => done("error");
+        });
+        const inFrame = (frame, code) => new Promise((done) => {
+          frame.contentWindow.tell = done;
+          frame.contentWindow.eval(code);
+        });
+        const said = {};
+        for (const url of URLS) {
+          said[`page ${url}`] = await tried(() => new Promise((tell) => eval(code(url))));
+          said[`worker ${url}`] = await tried(() => inWorker(code(url)));
+          said[`frame ${url}`] = await tried(() => inFrame(add("iframe", {}), code(url)));
+        }
+        return Object.values(said);"#;
+    let to = format!("ws%3A%2F%2Flocalhost%3A{port}%2F");
+    let urls = json!([
+        "wss://a.named.test/socket",
+        format!("wss://a.named.test/302?{to}"),
+        format!("wss://a.named.test/307?{to}"),
+    ]);
+    script.replace("URLS", &urls.to_string())
+}
+
 /// How a site can send a request on.
-const SENDS_ON: [u16; 4] = [301, 302, 307, 308];
+const SENDS_ON: [u16; 5] = [301, 302, 303, 307, 308];
 /// The ways whose requests are sent on: from the page, a worker and a frame.
 const SENT_ON: [&str; 15] = [
     "fetch",
@@ -159,9 +189,9 @@ const SENT_ON: [&str; 15] = [
 ];
 
 /// Requests a named site answers with each kind of redirect: to this computer, with and without
-/// TLS, and to a site that isn't named. A socket is only sent on to an address of a socket. Gives `(name, way, address)`, and for the last kind the
-/// name is what the proxy is asked for.
-pub fn sent_on(net: &Net) -> Vec<(String, &'static str, String)> {
+/// TLS, and to a site that isn't named. A socket is only sent on to an address of a socket. Gives
+/// `(name, way, address)`, and for the last kind the name is the site's, with its port.
+pub fn sent_on(port: impl Fn(&str) -> u16) -> Vec<(String, &'static str, String)> {
     let mut list = Vec::new();
     for way in SENT_ON {
         let socket = way.ends_with("websocket");
@@ -177,7 +207,7 @@ pub fn sent_on(net: &Net) -> Vec<(String, &'static str, String)> {
             };
             for scheme in [plain, secure] {
                 let name = format!("{way} | {status} to {scheme}");
-                let port = net.port(&name);
+                let port = port(&name);
                 add(name, format!("{scheme}://localhost:{port}/"));
             }
             let site = format!("{}-{status}.unnamed.test", way.replace(' ', "-"));
