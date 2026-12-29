@@ -366,10 +366,11 @@ impl Drop for AppsService {
 }
 
 /// An app's page has no version, and no sites it is held to.
-fn whole() -> PageState {
+fn whole(unsandboxed: bool) -> PageState {
     PageState::Loaded {
         version: String::new(),
         hosts: Vec::new(),
+        unsandboxed,
     }
 }
 
@@ -999,7 +1000,7 @@ impl Worker {
                     tab.again = None;
                     // An agent looks at a page once it is whole.
                     if tab.hidden.is_none() {
-                        self.state(page, whole());
+                        self.state(page, whole(self.engine.unsandboxed()));
                     }
                 }
                 if let Some(led) = led {
@@ -1072,7 +1073,9 @@ impl Worker {
             return;
         };
         match event {
-            ViewEvent::Loaded if tab.hidden.is_some() => self.state(page, whole()),
+            ViewEvent::Loaded if tab.hidden.is_some() => {
+                self.state(page, whole(self.engine.unsandboxed()))
+            }
             ViewEvent::Title(title) if tab.hidden.is_some() => {
                 tab.title = Some(title.clone());
                 self.tell(page, PageState::Title { title });
@@ -1216,6 +1219,7 @@ mod tests {
     use super::super::console::{ConsoleLine, Level};
     use super::super::engine::{Engine, Led, NotSupported, PageContent};
     use super::super::sdk;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Receiver;
 
     use super::*;
@@ -1262,6 +1266,8 @@ mod tests {
         Option<EngineReports>,
         /// Why another Combine has the pages, if so.
         Option<String>,
+        /// Whether its pages go without the engine's sandbox.
+        Arc<AtomicBool>,
     );
     impl FakeEngine {
         fn call(&self, call: Call) {
@@ -1274,6 +1280,9 @@ mod tests {
         }
         fn refuses(&self) -> Option<String> {
             self.3.clone()
+        }
+        fn unsandboxed(&self) -> bool {
+            self.4.load(Ordering::Relaxed)
         }
         fn open(&self, _: ViewId, _: PageContent, _: Place, _: bool) {
             panic!("an app URL isn't a panel's page");
@@ -1330,6 +1339,7 @@ mod tests {
         engine: EngineReports,
         calls: Receiver<Call>,
         events: Receiver<PageEvent>,
+        unsandboxed: Arc<AtomicBool>,
         _temp: Arc<ShortTempDir>,
     }
 
@@ -1345,6 +1355,7 @@ mod tests {
         PageState::Loaded {
             version: String::new(),
             hosts: Vec::new(),
+            unsandboxed: false,
         }
     }
 
@@ -1411,12 +1422,19 @@ mod tests {
             let (ways, engine) = (queue.ways(), queue.engine());
             let closed = closes_at_once.then(|| queue.engine());
             let stores = temp.path().join("app-stores.json");
+            let unsandboxed = Arc::<AtomicBool>::default();
             let service = AppsService::start(
                 queue,
                 has_stores.then_some(&*stores),
                 Box::new(FakeWays(call_tx.clone(), Mutex::new(0))),
                 Box::new(FakeSink(event_tx)),
-                Box::new(FakeEngine(call_tx, supported, closed, refuses)),
+                Box::new(FakeEngine(
+                    call_tx,
+                    supported,
+                    closed,
+                    refuses,
+                    Arc::clone(&unsandboxed),
+                )),
             );
             service.app_loaded();
             Rig {
@@ -1425,6 +1443,7 @@ mod tests {
                 engine,
                 calls,
                 events,
+                unsandboxed,
                 _temp: temp,
             }
         }
@@ -1935,6 +1954,25 @@ mod tests {
         rig.engine.send(EngineEvent::View(view, ViewEvent::Loaded));
         assert_eq!(rig.state(), loaded());
         view
+    }
+
+    #[test]
+    fn an_app_is_told_to_go_without_the_sandbox() {
+        let rig = Rig::new();
+        rig.unsandboxed.store(true, Ordering::Relaxed);
+        rig.open(1, &[]);
+        rig.call();
+        rig.ways.send(1, WayNews::Open);
+        let Call::Open(view, _, address) = rig.call() else {
+            panic!("no view");
+        };
+        rig.app(view, at(&address, true));
+        let without = loop {
+            if let PageState::Loaded { unsandboxed, .. } = rig.state() {
+                break unsandboxed;
+            }
+        };
+        assert!(without);
     }
 
     #[test]

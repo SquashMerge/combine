@@ -13,7 +13,8 @@ export type PagePhase =
   | { type: 'waiting' }
   | { type: 'not_allowed' }
   | { type: 'loading' }
-  | { type: 'loaded' }
+  /** `unsandboxed`: WebKit's own sandbox isn't there for it. */
+  | { type: 'loaded'; unsandboxed?: true }
   | { type: 'failed'; problem: PageProblem }
   | { type: 'crashed' }
   /** An app URL that can't be shown now. */

@@ -8,7 +8,7 @@ import type { OpenUrlPort } from '../ipc/port';
 import type { PanelSummary } from '../model/panels';
 import type { PageConsoleLine, PageRef } from '../model/webPage';
 import {
-  anySite, canAllow, changesText, claimOf, filesText, madeBy, pageFace, sitesInShort, whyAsked, type PageOffer,
+  anySite, canAllow, changesText, claimOf, filesText, madeBy, pageFace, sitesInShort, whyAsked, type PageOffer, type PagePhase,
 } from '../model/webPanel';
 import { isElsewhere } from '../panels/filledBox';
 import { NO_BOX, type PageTile, type WebPages } from '../panels/webPages';
@@ -258,12 +258,20 @@ export function PageConsole({ lines }: { lines: readonly PageConsoleLine[] }) {
   );
 }
 
+export const isUnsandboxed = (phase: PagePhase): boolean => phase.type === 'loaded' && phase.unsandboxed === true;
+
+/** Says in the page's line that WebKit's sandbox isn't there. A press explains it. */
+export function Unsandboxed({ open, onOpen }: { open: boolean; onOpen: (open: boolean) => void }) {
+  return <button type="button" className="web-reach" aria-expanded={open} onClick={() => onOpen(!open)}>without sandbox</button>;
+}
+
 export const WebPage = memo(function WebPage({ pages, page, summary, host, onFocusTile, openUrlPort, onModal, plugin }: WebPageProps) {
   const { hostId, space, panel } = page;
   const view = useSyncExternalStore(pages.subscribe, () => pages.view(page));
   const onRefresh = usePageRefresh(pages, page, summary, plugin?.onRetry ?? null);
   const { hole, tile } = usePageHole(pages, page, onFocusTile, onRefresh, plugin?.onAsk);
   const [sites, setSites] = useState(false);
+  const [sandbox, setSandbox] = useState(false);
   const [clearing, setClearing] = useState(false);
   useModal(clearing, onModal);
   const ref: PageRef = { hostId, space, panel };
@@ -274,6 +282,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
   const agent = here ? view.agent : null;
   // The page that is shown may be an older version, with other sites than the panel names by now.
   const hosts = view.sites ?? info?.hosts ?? [];
+  const unsandboxed = here && isUnsandboxed(view.phase);
   const offer = (what: Exclude<PageOffer, null>): void => {
     if (what === 'load') pages.load(ref);
     else pages.reload(ref);
@@ -325,6 +334,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
           <button type="button" className="web-reach" data-any={anySite(hosts) ? 'true' : undefined} aria-expanded={sites}
             title="The sites this page may reach" onClick={() => setSites(!sites)}>{sitesInShort(hosts)}</button>
         )}
+        {agent === null && unsandboxed && <Unsandboxed open={sandbox} onOpen={setSandbox} />}
         <WebMenu label="Page actions" text="⋯" items={[
           { label: 'Reload', act: () => pages.reload(ref) },
           { label: 'Stop the page', act: () => pages.stop(ref) },
@@ -338,6 +348,9 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
         ]} />
       </div>
       {sites && <div className="web-row"><Sites hosts={hosts} /></div>}
+      {sandbox && unsandboxed && (
+        <div className="web-row"><span>WebKit&apos;s extra sandbox isn&apos;t available here. The page is held to its sites all the same.</span></div>
+      )}
       {here && view.hangs && <PageHangs pages={pages} page={ref} />}
       {here && view.newer && (
         <div className="web-row" role="status">

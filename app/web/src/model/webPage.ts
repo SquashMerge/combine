@@ -52,9 +52,9 @@ export type PageProblem =
 export type PageEvent =
   | { type: 'waiting' }
   | { type: 'not_allowed' }
-  /** `hosts` are the sites this version may reach, once its host has named them. */
-  | { type: 'loaded'; version: string; hosts?: readonly string[] }
-  /** The same; `view` is the view it loads in, once there is one. */
+  /** `hosts` are the sites this version may reach, once its host has named them. `unsandboxed`: WebKit's own sandbox isn't there for it. */
+  | { type: 'loaded'; version: string; hosts?: readonly string[]; unsandboxed?: true }
+  /** `view` is the view it loads in, once there is one. */
   | { type: 'loading'; version: string; hosts?: readonly string[]; view?: number }
   /** A newer version waits, since the page is in use. */
   | { type: 'newer'; version: string }
@@ -185,10 +185,12 @@ function parseEvent(value: unknown): PageEvent {
     case 'loading':
     case 'loaded': {
       const version = text(event['version'], 'web page version');
-      const hosts = event['hosts'];
+      const { hosts, unsandboxed } = event;
       if (hosts !== undefined && !Array.isArray(hosts)) throw new ModelError('web page sites must be a list');
+      if (unsandboxed !== undefined && typeof unsandboxed !== 'boolean') throw new ModelError('web page unsandboxed must be a boolean');
       const sites = hosts === undefined ? {} : { hosts: hosts.map((host) => text(host, 'web page site')) };
-      const view = type === 'loading' && event['view'] !== undefined ? { view: count(event['view'], 'web page view') } : {};
+      if (type === 'loaded') return unsandboxed === true ? { type, version, ...sites, unsandboxed } : { type, version, ...sites };
+      const view = event['view'] === undefined ? {} : { view: count(event['view'], 'web page view') };
       return { type, version, ...sites, ...view };
     }
     case 'driven': {
