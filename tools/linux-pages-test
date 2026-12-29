@@ -31,7 +31,9 @@ die() {
 # What differs with the way to the screen, and nothing else: a page's place, its keyboard, the
 # clipboard, and what is refused with a press.
 on_wayland='in_its_place never_takes_the_keyboard a_held_key_ends_with_its_page crash_and_hang nothing_by_default
-  the_shield_is_in_every_frame the_shield_comes_back'
+  the_shield_is_in_every_frame the_shield_comes_back no_step_pastes
+  the_clipboard_is_the_users user_takes_over an_agents_keys_reach_that_page_alone
+  a_copy_never_takes_the_keyboard'
 
 # --- Second part: as root, in the namespaces.
 if [ "${1-}" = --inside ]; then

@@ -25,6 +25,7 @@ use super::super::hold::{Hold, HoldEnd};
 use super::super::service::EngineReports;
 use super::border::caught;
 use super::clipboard::Shield;
+use super::input::is_making;
 
 /// A shortcut of Combine's (`app/web/src/shell/useGlobalShortcut.ts`), always with Control: the
 /// character, the key's place on the keyboard where that counts too, and whether Shift is part of
@@ -70,7 +71,7 @@ pub fn shortcuts() -> Vec<(&'static str, bool)> {
     SHORTCUTS.iter().map(|one| (one.key, one.shift)).collect()
 }
 
-fn is_shortcut(typed: Option<char>, code: u16, held: ModifierType) -> bool {
+pub fn is_shortcut(typed: Option<char>, code: u16, held: ModifierType) -> bool {
     let shift = held.contains(ModifierType::SHIFT_MASK);
     if held - ModifierType::SHIFT_MASK != ModifierType::CONTROL_MASK {
         return false;
@@ -206,6 +207,9 @@ impl Key {
         (self.time, self.code) == (other.time, other.code)
     }
 }
+
+/// Of a key that no user pressed.
+const NO_STRETCH: u64 = u64::MAX;
 
 /// The view that got a key, and the stretch it was in.
 #[derive(Debug, PartialEq)]
@@ -460,6 +464,18 @@ impl Keyboard {
         Propagation::Stop
     }
 
+    /// An agent's key goes to a page. When the page has no use for it, it belongs to nobody.
+    pub fn made(&self, view: &WebView, event: &EventKey) {
+        let key = Key {
+            stretch: NO_STRETCH,
+            ..self.key(event)
+        };
+        let at = address(view);
+        if self.page(at).is_some() {
+            self.given.borrow_mut().put(at, key);
+        }
+    }
+
     fn key(&self, event: &EventKey) -> Key {
         Key {
             time: event.time(),
@@ -477,6 +493,9 @@ impl Keyboard {
         self.pages.borrow_mut().push(Rc::new(page));
         let own = Rc::downgrade(self);
         view.connect_button_press_event(move |_, event| {
+            if is_making() {
+                return Propagation::Proceed;
+            }
             caught(|| {
                 let page = own.upgrade().and_then(|own| own.page(at));
                 // A second click soon after is told again as a double one.
@@ -489,6 +508,9 @@ impl Keyboard {
         });
         let own = Rc::downgrade(self);
         view.connect_scroll_event(move |_, _| {
+            if is_making() {
+                return Propagation::Proceed;
+            }
             caught(|| {
                 if let Some(page) = own.upgrade().and_then(|own| own.page(at)) {
                     page.is_used();
@@ -517,6 +539,14 @@ impl Keyboard {
             page.shield.release();
         }
         page.hold.replace(hold);
+    }
+
+    /// Whether an agent uses a page the user has open.
+    pub fn is_held(&self, view: &WebView) -> bool {
+        self.page(address(view)).is_some_and(|page| {
+            let hold = page.hold.borrow();
+            hold.as_ref().is_some_and(|hold| hold.ended().is_none())
+        })
     }
 
     /// Whether the user is done with a page: it doesn't have the keyboard, and they haven't used it

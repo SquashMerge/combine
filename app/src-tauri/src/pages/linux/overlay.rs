@@ -73,6 +73,11 @@ impl Stage {
 
     /// Lets a page under Combine's own be seen where that one paints nothing. Combine's page paints
     /// its whole canvas itself, so without a hole in it nothing looks different.
+    /// The view of Combine's own page.
+    pub fn app(&self) -> &WebView {
+        &self.app
+    }
+
     pub fn see_through(&self) {
         self.app
             .set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
