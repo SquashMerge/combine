@@ -1,14 +1,16 @@
 //! Whether WebKit's own sandbox works here. Where it can't start, asking for it ends the program
 //! that asks, so it is asked for in one of its own first: this program again, with an argument only
 //! for that. It is the same program, from the same package and under the same rules of the system.
+//! Unless a page is shown to run in a sandbox there, pages go without, and their tiles say so.
 
 use std::cell::Cell;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use gtk::glib;
+use gtk::{gio, glib};
 use webkit2gtk::{LoadEvent, WebContext, WebContextExt, WebView, WebViewExt};
 
 use super::border::caught;
@@ -20,6 +22,35 @@ pub const TIME: Duration = Duration::from_secs(10);
 
 const LOADED_WITHOUT: i32 = 3;
 const NOT_LOADED: i32 = 4;
+
+/// What the trial said, for as long as this program runs.
+static WORKS: OnceLock<bool> = OnceLock::new();
+
+/// Calls `then` once it is known whether the sandbox works. The first call has it tried, away from
+/// the main thread, on which this is to be called. An app that opens no page never tries it.
+pub fn when_known(then: impl FnOnce() + 'static) {
+    if WORKS.get().is_some() {
+        return then();
+    }
+    glib::spawn_future_local(async {
+        // When that fails it isn't known to work, and pages go without.
+        let _ = gio::spawn_blocking(|| WORKS.get_or_init(works)).await;
+        then();
+    });
+}
+
+/// Whether pages have the sandbox.
+pub fn is_on() -> bool {
+    WORKS.get() == Some(&true)
+}
+
+fn works() -> bool {
+    let tried = tried(Command::new("/proc/self/exe"), TIME);
+    if tried != Tried::Works {
+        eprintln!("web pages go without WebKit's sandbox, which doesn't work here: {tried:?}");
+    }
+    tried == Tried::Works
+}
 
 /// What became of the trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

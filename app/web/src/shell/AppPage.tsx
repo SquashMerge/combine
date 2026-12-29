@@ -9,7 +9,7 @@ import { pageFace, type PagePhase } from '../model/webPanel';
 import type { AppUrls } from '../panels/appUrls';
 import type { WebPages } from '../panels/webPages';
 import { ConfirmDialog } from './ConfirmDialog';
-import { Globe, PageConsole, PageHangs, PageLink, useModal, usePageHole, WebMenu } from './WebPage';
+import { Globe, isUnsandboxed, PageConsole, PageHangs, PageLink, Unsandboxed, useModal, usePageHole, WebMenu } from './WebPage';
 
 export interface AppPageProps {
   pages: WebPages;
@@ -64,6 +64,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
   const [question, setQuestion] = useState<'clear' | readonly AppUrl[] | null>(null);
   useModal(question !== null, onModal);
   const [here, setHere] = useState(true);
+  const [sandbox, setSandbox] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const ref: PageRef = { hostId: space.hostId, space: space.path, panel: appPanel(app.url) };
   const view = useSyncExternalStore(pages.subscribe, () => pages.view(ref));
@@ -87,6 +88,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
     if (opened !== null) apps.step(opened, to);
   };
   const at = view.at;
+  const unsandboxed = app.allowed && here && isUnsandboxed(view.phase);
 
   return (
     <div className="web-page" data-panel-id={ref.panel} data-drawn={app.allowed && here && view.drawn ? 'true' : undefined}>
@@ -101,6 +103,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
         <Globe />
         <span className="web-title" title={at?.address ?? app.url}>{shortAddress(at?.address ?? app.url)}</span>
         <span className="web-by">on {host.name}</span>
+        {unsandboxed && <Unsandboxed open={sandbox} onOpen={setSandbox} />}
         <WebMenu label="Page actions" text="⋯" items={[
           { label: 'Edit…', disabled: away !== undefined, title: away, act: onEdit },
           { label: 'Move left', disabled: first || away !== undefined, title: away, act: () => move(-1) },
@@ -110,6 +113,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
           { label: 'Remove…', disabled: away !== undefined, title: away, act: () => setQuestion(apps.list(space.hostId, space.path).urls) },
         ]} />
       </div>
+      {sandbox && unsandboxed && <div className="web-row"><span>WebKit&apos;s extra sandbox isn&apos;t available here.</span></div>}
       {problem !== null && (
         <div className="web-row" role="alert">
           <span>{problem}</span>

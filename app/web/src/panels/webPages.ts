@@ -513,7 +513,7 @@ export class WebPages {
         return;
       case 'loaded':
         if (!this.admit(page)) return;
-        this.phase(page, { type: 'loaded' }, { problem: null, sites: event.hosts ?? null });
+        this.phase(page, { type: 'loaded', ...(event.unsandboxed ? { unsandboxed: true } : {}) }, { problem: null, sites: event.hosts ?? null });
         return;
       case 'failed':
         this.phase(page, { type: 'failed', problem: event.problem });

@@ -133,6 +133,13 @@ except = ["app/src-tauri/src/pages/**"]
 forbid = ["wry", "objc2_web_kit", "webkit2gtk", "webkit2gtk_sys", "webview2_com", "tauri::wry"]
 reason = "A web page's view is made in one place, with its rules; everything else goes through its engine trait."
 
+[[rust_path]]
+id = "pages-start-one-program"
+in = ["app/src-tauri/src/pages.rs", "app/src-tauri/src/pages/**"]
+except = ["app/src-tauri/src/pages/linux/sandbox.rs"]
+forbid = ["std::process::Command"]
+reason = "Page code starts nothing but the app itself, to try WebKit's sandbox."
+
 # The same by name, for a class reached through the Objective-C runtime.
 [[rust_ident]]
 id = "web-engine-classes-only-in-pages"
