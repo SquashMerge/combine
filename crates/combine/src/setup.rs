@@ -1,6 +1,7 @@
-//! `combine setup plan`: says what setting up this Mac would do, and does nothing (#562).
+//! `combine setup`: `plan` says what setting up this Mac would do, and does nothing; `run` does
+//! it (#562).
 //!
-//! The app runs it from the daemon archive it carries, unpacked. A check without a clear answer
+//! The app runs both from the daemon archive it carries, unpacked. A check without a clear answer
 //! counts as "no": the plan then stops and says what was found. Every place and program comes
 //! from [`Places`], so tests use a scratch home and stand-ins.
 
@@ -8,6 +9,7 @@ pub mod ask;
 pub mod core;
 pub mod daemon;
 pub mod files;
+pub mod run;
 pub mod service;
 
 use std::ffi::OsString;
@@ -56,6 +58,10 @@ pub struct Places {
     pub env: Vec<(OsString, OsString)>,
     /// The longest a program may take to answer.
     pub limit: Duration,
+    /// The longest `install-cli` may take, a start by launchd, and the daemon until it answers.
+    pub install_limit: Duration,
+    pub start_limit: Duration,
+    pub answer_limit: Duration,
 }
 
 impl Places {
@@ -106,6 +112,10 @@ impl Places {
             sysctl: "/usr/sbin/sysctl".into(),
             env,
             limit: LIMIT,
+            install_limit: Duration::from_secs(300),
+            start_limit: Duration::from_secs(30),
+            // The daemon's own limit for starting herdr-core is 60 s.
+            answer_limit: Duration::from_secs(75),
         })
     }
 
@@ -119,9 +129,16 @@ impl Places {
             .join(format!("{}.plist", service::LABEL))
     }
 
+    /// What the service file must say.
+    fn service_text(&self) -> io::Result<String> {
+        let template = self.release.join(format!("{}.plist", service::LABEL));
+        let template = std::fs::read_to_string(template)?;
+        Ok(service::service_file(&template, &self.home))
+    }
+
     /// Panics when a test would look at the real Mac.
     #[cfg(feature = "test-support")]
-    fn refuse_this_mac(&self) {
+    pub(crate) fn refuse_this_mac(&self) {
         let real = std::env::var_os("HOME").map(PathBuf::from);
         if let Some(path) = self.real_place(real.as_deref()) {
             panic!("a test would look at the real Mac: {}", path.display());
@@ -229,6 +246,23 @@ impl Finding {
     pub fn with(self, command: Option<String>) -> Finding {
         Finding { command, ..self }
     }
+
+    fn disabled(mac: &Places) -> Finding {
+        let command = format!("launchctl enable gui/{}/{}", mac.uid, service::LABEL);
+        Finding::new(
+            "service_disabled",
+            "Combine's background service is disabled in launchctl",
+        )
+        .with(Some(command))
+    }
+
+    fn switched_off() -> Finding {
+        Finding::new(
+            "switched_off",
+            "Combine's background service (combined) is switched off in System Settings, \
+             General, Login Items & Extensions",
+        )
+    }
 }
 
 /// The daemon a host entry is for.
@@ -288,6 +322,14 @@ impl Plan {
         Plan::new(mac, Kind::Stop, Vec::new(), found)
     }
 
+    fn locked(mac: &Places) -> Plan {
+        let text = "An installation of Combine is running, or one was interrupted. If neither \
+                    combine setup nor install-cli still runs, remove its lock";
+        let command = format!("rmdir {}", core::quoted(&mac.bin().join(LOCK)));
+        let found = Finding::new("locked", text).with(Some(command));
+        Plan::new(mac, Kind::Locked, Vec::new(), vec![found])
+    }
+
     /// Gives the plan its ID. The log and `combine` are only shown, so they don't count.
     fn identified(mut self) -> Plan {
         let facts = Plan {
@@ -310,18 +352,32 @@ struct Marker {
     target: String,
 }
 
-/// Whether a setup of this archive began here.
-fn has_marker(mac: &Places) -> bool {
+impl Marker {
+    fn of(mac: &Places) -> Marker {
+        Marker {
+            version: mac.version.clone(),
+            target: mac.target.clone(),
+        }
+    }
+}
+
+/// Whether a setup of this archive began here (`Same`), or something else is at the marker's place.
+fn marker(mac: &Places) -> State {
     let path = mac.home.join(APP_DATA).join(MARKER);
+    if !is_there(&path) {
+        return State::Missing;
+    }
     let is_file = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
-    let ours = Marker {
-        version: mac.version.clone(),
-        target: mac.target.clone(),
-    };
-    is_file
+    let ours = Marker::of(mac);
+    let same = is_file
         && std::fs::read(&path).is_ok_and(|bytes| {
             serde_json::from_slice(&bytes).is_ok_and(|found: Marker| found == ours)
-        })
+        });
+    if same {
+        State::Same
+    } else {
+        State::Other
+    }
 }
 
 /// Combine's own files on this Mac.
@@ -353,8 +409,7 @@ fn ours(mac: &Places, also: Vec<PathBuf>) -> io::Result<Ours> {
     let state = compare_tree(&starters, &mac.release.join(STARTERS))?;
     programs &= note(starters, state);
 
-    let template = mac.release.join(format!("{}.plist", service::LABEL));
-    let wanted = service::service_file(&std::fs::read_to_string(template)?, &mac.home);
+    let wanted = mac.service_text()?;
     let file = mac.service_file();
     let state = compare(&file, wanted.as_bytes(), false);
     let service_file = note(file, state);
@@ -410,10 +465,18 @@ fn wrong_architecture(mac: &Places) -> Result<bool, String> {
 pub fn plan(mac: &Places) -> Plan {
     #[cfg(feature = "test-support")]
     mac.refuse_this_mac();
-    decide(mac).identified()
+    look(mac, false).0
 }
 
-fn decide(mac: &Places) -> Plan {
+/// The plan, and the folders of the login shell's `PATH`. `holding` says that the caller holds
+/// `install-cli`'s lock.
+fn look(mac: &Places, holding: bool) -> (Plan, Vec<PathBuf>) {
+    let mut on_path = Vec::new();
+    let plan = decide(mac, holding, &mut on_path);
+    (plan.identified(), on_path)
+}
+
+fn decide(mac: &Places, holding: bool, on_path: &mut Vec<PathBuf>) -> Plan {
     if !mac.target.ends_with("-apple-darwin") {
         let text = "Combine sets up only a Mac from the app";
         return Plan::stop(mac, vec![Finding::new("not_a_mac", text)]);
@@ -430,18 +493,14 @@ fn decide(mac: &Places) -> Plan {
         };
     }
     let lock = mac.bin().join(LOCK);
-    if is_there(&lock) {
-        let text = "An installation of Combine is running, or one was interrupted. If neither \
-                    combine setup nor install-cli still runs, remove its lock";
-        let command = format!("rmdir {}", core::quoted(&lock));
-        let found = Finding::new("locked", text).with(Some(command));
-        return Plan::new(mac, Kind::Locked, Vec::new(), vec![found]);
+    if !holding && is_there(&lock) {
+        return Plan::locked(mac);
     }
     if let Daemon::OtherProtocol { text, .. } = &daemon {
         let found = vec![Finding::new("other_protocol", text)];
         return Plan::new(mac, Kind::OtherProtocol, Vec::new(), found);
     }
-    match decide_from_files(mac, daemon) {
+    match decide_from_files(mac, daemon, on_path) {
         Ok(plan) => plan,
         Err(error) => {
             let text = format!("the unpacked daemon archive isn't whole: {error}");
@@ -451,10 +510,16 @@ fn decide(mac: &Places) -> Plan {
 }
 
 /// The rest of the table, when no daemon answers and nobody holds the lock.
-fn decide_from_files(mac: &Places, daemon: Daemon) -> io::Result<Plan> {
+fn decide_from_files(
+    mac: &Places,
+    daemon: Daemon,
+    shell_path: &mut Vec<PathBuf>,
+) -> io::Result<Plan> {
     let (core, on_path) = core::choose(mac);
+    shell_path.clone_from(&on_path);
     let ours = ours(mac, on_path)?;
-    let marker = has_marker(mac);
+    let noted = marker(mac);
+    let marker = noted == State::Same;
     let mut found = Vec::new();
     let mut unclear = |why: String| found.push(Finding::new("unclear", why));
 
@@ -522,22 +587,27 @@ fn decide_from_files(mac: &Places, daemon: Daemon) -> io::Result<Plan> {
         found.push(Finding::new("service_loaded", text));
     }
     found.extend(foreign);
+    if noted == State::Other {
+        let path = mac.home.join(APP_DATA).join(MARKER);
+        let at = path.display();
+        // `rm` is no advice for a folder, and Combine never makes one there.
+        let (text, command) = if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            let text = format!("{at} is a folder, where Combine notes that a setup began");
+            (text, None)
+        } else {
+            let text = format!(
+                "{at} is there, but isn't this version's: another version of Combine may have \
+                 begun a setup. If none is running, remove the file"
+            );
+            (text, Some(format!("rm {}", core::quoted(&path))))
+        };
+        found.push(Finding::new("setup_marker", text).with(command));
+    }
     if disabled {
-        let command = format!("launchctl enable gui/{}/{}", mac.uid, service::LABEL);
-        found.push(
-            Finding::new(
-                "service_disabled",
-                "Combine's background service is disabled in launchctl",
-            )
-            .with(Some(command)),
-        );
+        found.push(Finding::disabled(mac));
     }
     if off {
-        found.push(Finding::new(
-            "switched_off",
-            "Combine's background service (combined) is switched off in System Settings, \
-             General, Login Items & Extensions",
-        ));
+        found.push(Finding::switched_off());
     }
     let config = crate::socket::default_config_path(Some(&mac.home)).expect("there is a home");
     if is_there(&config) {
