@@ -16,7 +16,7 @@ use combine_app::pages::service::{
 };
 use combine_protocol::{
     PageChanged, PageHosts as Sites, PagePlugin, PageSummary, PanelLifetime, PanelState,
-    PanelSummary, Panels, PluginPanel, Renderer,
+    PanelSummary, Panels, PluginPanel, Renderer, ResultAnnouncement, ResultMark,
 };
 
 use super::host::{host, page_ref, Host, HostPage, Saved};
@@ -140,8 +140,17 @@ impl<'a, A: Turns> Rig<'a, A> {
                 .iter()
                 .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
                 .collect(),
+            value: None,
         };
         self.pages.lock().unwrap().insert(panel.to_owned(), page);
+        self.list();
+    }
+
+    /// Gives a plugin's page the result `number` of its loader, with this value.
+    pub fn give(&self, panel: &str, number: u64, value: &str) {
+        let mut pages = self.pages.lock().unwrap();
+        pages.get_mut(panel).expect("a page").value = Some((number, value.to_owned()));
+        drop(pages);
         self.list();
     }
 
@@ -184,7 +193,7 @@ impl<'a, A: Turns> Rig<'a, A> {
                 kind: None,
                 refresh: None,
                 manifest_hash: None,
-                announcement: None,
+                announcement: page.value.as_ref().map(|(number, _)| offer(*number)),
                 selection_empty: false,
                 failed_generation: None,
                 source_approval: None,
@@ -280,5 +289,26 @@ impl<'a, A: Turns> Rig<'a, A> {
             !own
         });
         told
+    }
+}
+
+fn offer(number: u64) -> ResultAnnouncement {
+    ResultAnnouncement {
+        result_id: number,
+        generation: number,
+        target_generation: None,
+        descriptor_hash: String::new(),
+        record_type: "combine/page@1".to_owned(),
+        bytes: 1,
+        records: 1,
+        errors: 0,
+        records_capped: false,
+        as_of_ms: number,
+        finished_ms: number,
+        mark: ResultMark::Current,
+        fresh_publication: true,
+        later_pages: Vec::new(),
+        subject: None,
+        changes: None,
     }
 }

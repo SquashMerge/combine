@@ -17,6 +17,7 @@ use combine_app::pages::apps::{AppsQueue, AppsService, Ways};
 use combine_app::pages::drive::{CopySlot, DriveLink, Drives, Times, COPIES_MAX};
 use combine_app::pages::fetch::Ask;
 use combine_app::pages::mac::{MacEngine, Needs};
+use combine_app::pages::results::{Pull, Refresh};
 use combine_app::pages::sdk;
 use combine_app::pages::service::{Decision, Link, PageState, PagesDirs, PagesQueue, PagesService};
 use combine_protocol::{HostId, PageDriven, PageOutcome, PagePart, PageReport, RequestId};
@@ -422,6 +423,12 @@ impl Link for NoHost {
         None
     }
     fn data(&self, _: &PageRef, _: u64, _: &Record, _: &sdk::Ask) -> Option<RequestId> {
+        None
+    }
+    fn result(&self, _: &PageRef, _: &Pull) -> Option<RequestId> {
+        None
+    }
+    fn refresh(&self, _: &PageRef, _: &Refresh) -> Option<RequestId> {
         None
     }
     fn part(&self, _: &HostId, _: u64, _: RequestId, _: Vec<u8>) -> bool {

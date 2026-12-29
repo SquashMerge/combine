@@ -12,9 +12,10 @@ use objc2_web_kit::{
     WKUserScript, WKUserScriptInjectionTime,
 };
 
-use super::super::calls::{Calls, Reply, Sent};
+use super::super::calls::{Asked, Calls, Reply, Sent};
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
-use super::super::sdk::{script, Answer, Saves, Way, ASK_MAX, HANDLER};
+use super::super::results::News;
+use super::super::sdk::{script, Answer, Feed, Saves, Way, ASK_MAX, HANDLER};
 use super::super::service::EngineReports;
 use super::border::{answer, text};
 use super::messages::body_text;
@@ -67,16 +68,17 @@ impl Sdk {
     pub fn give(
         view: ViewId,
         saves: Saves,
-        theme: (u64, String),
+        theme: News,
+        (feed, news): (Feed, News),
         content: &WKUserContentController,
         reports: EngineReports,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let source = NSString::from_str(&script(&theme.1, Way::Handler));
+        let source = NSString::from_str(&script(&theme.1, feed, Way::Handler));
         let this = Self::alloc(mtm).set_ivars(Ivars {
             view,
             reports,
-            calls: Calls::new(saves, theme),
+            calls: Calls::new(saves, theme, news),
         });
         // SAFETY: `init` of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -112,9 +114,12 @@ impl Sdk {
                 read: move || text(&asked, ASK_MAX),
             })
         };
-        if let Some((call, ask)) = calls.asked(sent, to) {
-            reports.send(EngineEvent::View(*view, ViewEvent::Asked { call, ask }));
-        }
+        let event = match calls.asked(sent, to) {
+            Some(Asked::Data(call, ask)) => ViewEvent::Asked { call, ask },
+            Some(Asked::Refresh) => ViewEvent::Refresh,
+            None => return,
+        };
+        reports.send(EngineEvent::View(*view, event));
     }
 
     /// Ends the page's call with this number.
@@ -123,8 +128,13 @@ impl Sdk {
     }
 
     /// Combine looks another way.
-    pub fn theme(&self, theme: (u64, String)) {
+    pub fn theme(&self, theme: News) {
         self.ivars().calls.theme(theme);
+    }
+
+    /// There is something newer to say of what the page's panel loaded.
+    pub fn news(&self, news: News) {
+        self.ivars().calls.news(news);
     }
 
     /// Ends every call, since the page goes.

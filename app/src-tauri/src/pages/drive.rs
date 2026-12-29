@@ -344,6 +344,10 @@ impl Drives {
 
     /// Passes on what a host said to the copies of its pages, in its order.
     fn host_said(&self, host: &HostId, session: u64, said: &FromHost) {
+        if matches!(said, FromHost::Result(_)) {
+            // It is for the page the user has open.
+            return;
+        }
         let mut state = self.state();
         if matches!(said, FromHost::Disconnected) {
             self.later(Later::Lost(host.clone(), session));

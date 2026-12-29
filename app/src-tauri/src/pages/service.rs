@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ErrorCode, HostId, PageChanged, PageData, PageFiles, PageHosts, PageProblem, PageScheme,
-    PageSummary, PanelState, Panels, Renderer, RequestId,
+    PageSummary, PanelResult, PanelState, Panels, Renderer, RequestId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,8 @@ use super::fetch::{Ask, Fetched, Fetches, PLUGIN_SITES};
 use super::hold::{Hold, HoldEnd};
 use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
 use super::queue::{Message, Queue, Turn};
-use super::sdk::{self, Saves};
+use super::results::{Pull, Refresh, Results};
+use super::sdk::{self, Feed, Saves};
 use super::serve::PageFolder;
 use super::stores::Stores;
 
@@ -70,6 +71,10 @@ pub trait Link: Send {
         record: &Record,
         ask: &sdk::Ask,
     ) -> Option<RequestId>;
+    /// Asks for what a plugin's page shows, or for a run of its panel's loader if it is due, through
+    /// the connection they name. None when that is over.
+    fn result(&self, page: &PageRef, pull: &Pull) -> Option<RequestId>;
+    fn refresh(&self, page: &PageRef, refresh: &Refresh) -> Option<RequestId>;
     /// Sends the next part of the text that `request` said will come, through the connection with
     /// that number. False when it is over.
     fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool;
@@ -102,7 +107,8 @@ pub enum FromHost {
     Files(PageFiles),
     Problem(PageProblem),
     Data(PageData),
-    /// It took in what the user decided, or what a page saved.
+    Result(Box<PanelResult>),
+    /// It took in what the user decided, what a page saved, or that it wants its panel run again.
     Decided(RequestId),
     /// The part of a text to save that was under way arrived.
     Arrived(RequestId),
@@ -338,6 +344,7 @@ impl PagesService {
             next_view: 0,
             deciding: BTreeMap::new(),
             asks: BTreeMap::new(),
+            results: Results::default(),
             deleting: BTreeSet::new(),
             delete_round: BTreeSet::new(),
             delete_tries: 0,
@@ -442,6 +449,12 @@ impl PagesService {
     /// How Combine looks from now on, which the pages are told.
     pub fn theme(&self, theme: sdk::Theme) {
         self.send(Message::Theme(theme));
+    }
+
+    /// The window watches no space of this host any more, until a watch is answered that is the
+    /// request `next` or a later one.
+    pub fn unwatched(&self, host: HostId, next: RequestId) {
+        self.send(Message::Unwatched(host, next));
     }
 
     /// Combine's own page loaded. Called for each load, before that page's tiles open anything.
@@ -607,6 +620,8 @@ struct Worker {
     deciding: BTreeMap<(HostId, u64), (PageRef, u32)>,
     /// What pages load and save on each host.
     asks: BTreeMap<HostId, HostAsks>,
+    /// What the panels of plugins' pages loaded. Test copies have none yet.
+    results: Results,
     /// The stores the engine was asked to delete and hasn't answered for.
     deleting: BTreeSet<StoreId>,
     /// The stores of the present round of tries, and how many were made.
@@ -765,6 +780,7 @@ impl Worker {
                 self.app_loaded = true;
                 self.delete_soon();
             }
+            Message::Unwatched(host, next) => self.results.unwatched(&host, next),
             Message::Host(host, session, said) => self.host_said(&host, session, said),
             Message::Engine(EngineEvent::View(id, event)) => self.view_said(id, event),
             Message::Engine(EngineEvent::Deleted(store, gone)) => self.deleted(store, gone),
@@ -869,6 +885,7 @@ impl Worker {
                 copy_of: None,
             },
         );
+        self.results.opened(page);
         self.settle(page);
     }
 
@@ -1034,6 +1051,7 @@ impl Worker {
     fn end(&mut self, page: &PageRef) {
         self.blank(page);
         self.tiles.remove(page);
+        self.results.closed(page);
     }
 
     fn fail(&mut self, page: &PageRef, version: String, problem: Problem) {
@@ -1056,6 +1074,35 @@ impl Worker {
         self.bring(page);
         self.tell_unsettled(page);
         self.renew(page);
+        self.feed(page);
+    }
+
+    /// Fetches what a plugin's page is to show, and tells it what is new.
+    fn feed(&mut self, page: &PageRef) {
+        if self.stores.is_none() {
+            return;
+        }
+        if let Some(pull) = self.results.pull(page) {
+            // Without a request the end of the session is on its way here.
+            if let Some(request) = self.link.result(page, &pull) {
+                self.results.asked(page, request);
+            }
+        }
+        let view = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
+        if let Some(view) = view.filter(|view| view.whole.record.edition.is_some()) {
+            if let Some(news) = self.results.news(page) {
+                self.engine.news(view.id, news);
+            }
+        }
+    }
+
+    /// The script of a plugin's page wants newer data.
+    fn refresh(&mut self, page: &PageRef) {
+        if let Some(refresh) = self.results.refresh(page) {
+            if let Some(request) = self.link.refresh(page, &refresh) {
+                self.results.refreshing(page, request);
+            }
+        }
     }
 
     /// Drops what a page that may not run, or that another one replaced, still wants of its host: a
@@ -1078,6 +1125,7 @@ impl Worker {
         let Some(tile) = self.tiles.get_mut(page) else {
             return;
         };
+        self.results.unsettled(page, known);
         let unsettled = known && tile.view.is_some();
         if tile.unsettled != unsettled {
             tile.unsettled = unsettled;
@@ -1255,8 +1303,20 @@ impl Worker {
                 return;
             }
         }
+        let page = match &said {
+            FromHost::Result(result) => self.results.answered(host, result),
+            FromHost::Decided(request) => self.results.refreshed(host, *request),
+            FromHost::Error {
+                request, message, ..
+            } => self.results.refused(host, *request, message),
+            _ => None,
+        };
+        if let Some(page) = page {
+            self.feed(&page);
+            return;
+        }
         let fetched = match said {
-            FromHost::Decided(_) => return,
+            FromHost::Decided(_) | FromHost::Result(_) => return,
             FromHost::Arrived(request) => {
                 if let Some(asks) = self.asks.get_mut(host) {
                     asks.arrived(request);
@@ -1270,6 +1330,7 @@ impl Worker {
                 return;
             }
             FromHost::Panels(list) => {
+                self.results.listed(host, number, &list);
                 self.listed(host, list);
                 return;
             }
@@ -1353,6 +1414,7 @@ impl Worker {
             known.problem = false;
             known.unsettled = false;
         }
+        self.results.disconnected(host);
         for page in self.fetches.disconnected(host) {
             let tile = self.tiles.get(&page);
             if tile.is_some_and(|tile| tile.view.is_none()) {
@@ -1365,6 +1427,7 @@ impl Worker {
             }
             self.tell_unsettled(&page);
             self.keep_undue(&page);
+            self.feed(&page);
         }
     }
 
@@ -1537,6 +1600,10 @@ impl Worker {
         known.allowed = change.allowed && change.key.is_some();
         known.key = change.key;
         known.edition = change.edition;
+        if let (Some(key), Some(_)) = (&known.key, &known.edition) {
+            let (key, edition) = (key.clone(), known.edition.clone());
+            self.results.is_of(&page, &Record { key, edition });
+        }
         known.unsettled = false;
         known.version = change.version;
         known.problem = change.problem;
@@ -1852,12 +1919,24 @@ impl Worker {
         } else {
             Saves::InView
         };
+        let plugins = whole.record.edition.is_some();
+        let feed = match (plugins, store.is_some()) {
+            (false, _) => Feed::None,
+            (true, true) => Feed::Panel,
+            (true, false) => Feed::Copy,
+        };
+        let news = (feed == Feed::Panel).then(|| {
+            self.results.is_of(page, &whole.record);
+            self.results.now(page)
+        });
         let content = PageContent {
             key: whole.key.clone(),
             store,
             hosts: whole.hosts.clone(),
             files: whole.files.clone(),
             saves,
+            feed,
+            news: news.flatten().unwrap_or_else(|| (0, "".into())),
             resume,
             scheme: self.scheme,
         };
@@ -2030,6 +2109,7 @@ impl Worker {
                 }
             }
             ViewEvent::Asked { call, ask } => self.asked(&page, id, call, ask),
+            ViewEvent::Refresh => self.refresh(&page),
             ViewEvent::Gone(true) => {
                 let by_itself = matches!(tile.leaving, Some(Leaving::Rested(_)));
                 let undue = by_itself && !self.may_renew(&page);

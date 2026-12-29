@@ -7,7 +7,7 @@ use super::installed::KindIndex;
 use super::{Kind, BUILT_IN_KIND_MAJOR};
 use crate::core::plugins::{
     chosen_install, installed_releases, installs_named, is_built_in_reference, mismatched_pin,
-    page_types_allowed, scope_word, usable_install, LockInput, Resolved,
+    scope_word, usable_install, LockInput, Resolved,
 };
 use crate::core::trust::{ManifestRead, PanelKinds, Problem, ProblemCode};
 use crate::model::{ApprovedPlugin, KindRef, PageType, PluginInstall, PluginRef, RefreshPolicy};
@@ -451,8 +451,6 @@ pub(crate) fn resolve_selection_kinds(
             page: panel
                 .page
                 .as_ref()
-                // A page that can't be used yet has no part in the selection.
-                .filter(|_| page_types_allowed())
                 .and_then(|page| page_keys(before, reference, page, plugin, lock, index)),
             ..SelectionKinds::default()
         };

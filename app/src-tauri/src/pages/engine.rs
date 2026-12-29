@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::address::{PageKey, StoreId};
 use super::console::ConsoleLine;
 use super::hold::Hold;
-use super::sdk::{Answer, Ask, Saves, Theme};
+use super::results::News;
+use super::sdk::{Answer, Ask, Feed, Saves, Theme};
 use super::serve::PageFolder;
 
 /// One native view. Never used again, so that what a replaced view still says can be told apart.
@@ -52,6 +53,9 @@ pub struct PageContent {
     /// Where `combine.save` puts what it is given. The view the user sees saves on the host; any
     /// other view of the page must not.
     pub saves: Saves,
+    /// Whether it has the data of a panel, and what that is as it starts.
+    pub feed: Feed,
+    pub news: News,
     /// The view, closed just before, whose scroll position this one starts at.
     pub resume: Option<ViewId>,
     /// The appearance a test copy is shown in.
@@ -124,6 +128,8 @@ pub enum ViewEvent {
         call: u64,
         ask: Ask,
     },
+    /// The page's script asks for a run of its panel's loader. Nothing answers it.
+    Refresh,
     /// What came of [`Engine::leave`]: the view is gone, or the user uses it.
     Gone(bool),
     /// Combine itself failed at something the page did. The view must be closed.
@@ -302,6 +308,8 @@ pub trait Engine: Send {
     fn leave(&self, view: ViewId, rested: Option<Rested>);
     /// Answers what the page of `view` asked.
     fn answer(&self, view: ViewId, call: u64, answer: Answer);
+    /// Tells the page of `view` what is new of its panel's data.
+    fn news(&self, view: ViewId, news: News);
     /// How Combine looks from now on, for the pages there are and those to come.
     fn theme(&self, theme: Theme);
     /// Takes a picture of what the view draws, and of nothing else on the screen.
@@ -349,6 +357,7 @@ impl Engine for NoEngine {
     fn close(&self, _: ViewId) {}
     fn leave(&self, _: ViewId, _: Option<Rested>) {}
     fn answer(&self, _: ViewId, _: u64, _: Answer) {}
+    fn news(&self, _: ViewId, _: News) {}
     fn theme(&self, _: Theme) {}
     fn delete(&self, _: StoreId) {}
 }

@@ -1,12 +1,14 @@
 //! What a page asks through `window.combine` (`sdk.rs`), and what becomes of each call: how often
-//! and how much it may ask, which calls wait for the host, and who waits for the next theme. The
-//! engine brings the calls and the way to answer each.
+//! and how much it may ask, which calls wait for the host, and who waits for the next theme or for
+//! newer data. The engine brings the calls and the way to answer each.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::console::Rate;
+use super::results::News;
 use super::sdk::{
     reply, said, Answer, Ask, Refusal, Said, Saves, ASKS_PER_SECOND, ASK_MAX, WAITING_MAX,
 };
@@ -23,6 +25,57 @@ pub struct Sent<F> {
     pub read: F,
 }
 
+/// What a page asks for that isn't answered here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// Something about what it saves. The call with this number waits for [`Calls::answer`].
+    Data(u64, Ask),
+    /// Its panel's loader is to run again, if it is due.
+    Refresh,
+}
+
+/// Something of which a page always waits for the next: its number and text, and who waits. There
+/// is one place to wait, so none of these counts among the calls that wait for the host.
+struct Next<R> {
+    now: RefCell<News>,
+    waits: RefCell<Option<R>>,
+}
+
+impl<R: Reply> Next<R> {
+    fn new(now: News) -> Next<R> {
+        Next {
+            now: RefCell::new(now),
+            waits: RefCell::default(),
+        }
+    }
+
+    /// `to` is told once it isn't the one with the number `known`.
+    fn follow(&self, known: u64, to: &R) {
+        // A document that was replaced may still wait.
+        self.end();
+        let (number, text) = self.now.borrow().clone();
+        if number == known {
+            self.waits.replace(Some(to.clone()));
+        } else {
+            to.give(&format!("={text}"));
+        }
+    }
+
+    fn is(&self, now: News) {
+        let text = Arc::clone(&now.1);
+        self.now.replace(now);
+        if let Some(waits) = self.waits.take() {
+            waits.give(&format!("={text}"));
+        }
+    }
+
+    fn end(&self) {
+        if let Some(waits) = self.waits.take() {
+            end(&waits, &Ok(None));
+        }
+    }
+}
+
 /// The calls of one view. Nothing stays borrowed while one is answered, since the engine may call
 /// back.
 pub struct Calls<R> {
@@ -33,9 +86,8 @@ pub struct Calls<R> {
     rate: RefCell<Rate>,
     calls: Cell<u64>,
     waiting: RefCell<BTreeMap<u64, R>>,
-    /// The theme's number and text, and who waits for the next one.
-    theme: RefCell<(u64, String)>,
-    follows: RefCell<Option<R>>,
+    theme: Next<R>,
+    news: Next<R>,
 }
 
 fn end(to: &impl Reply, answer: &Answer) {
@@ -43,7 +95,8 @@ fn end(to: &impl Reply, answer: &Answer) {
 }
 
 impl<R: Reply> Calls<R> {
-    pub fn new(saves: Saves, theme: (u64, String)) -> Calls<R> {
+    /// `news` is what the page's panel loaded, with 0 for nothing.
+    pub fn new(saves: Saves, theme: News, news: News) -> Calls<R> {
         Calls {
             saves,
             kept: RefCell::default(),
@@ -51,19 +104,19 @@ impl<R: Reply> Calls<R> {
             rate: RefCell::default(),
             calls: Cell::new(0),
             waiting: RefCell::default(),
-            theme: RefCell::new(theme),
-            follows: RefCell::default(),
+            theme: Next::new(theme),
+            news: Next::new(news),
         }
     }
 
     /// Takes a call. `sent` gives its text, or None when it is none or doesn't come from the page's
-    /// own document. Gives the call's number and what is asked when that is for the host: it waits
-    /// for [`Calls::answer`]. Every other call is answered here.
+    /// own document. Gives what is asked when that is for the host. Every other call is answered
+    /// here.
     pub fn asked<F: FnOnce() -> String>(
         &self,
         sent: impl FnOnce() -> Option<Sent<F>>,
         to: &R,
-    ) -> Option<(u64, Ask)> {
+    ) -> Option<Asked> {
         self.asked_in(self.started.elapsed().as_secs(), sent, to)
     }
 
@@ -72,7 +125,7 @@ impl<R: Reply> Calls<R> {
         second: u64,
         sent: impl FnOnce() -> Option<Sent<F>>,
         to: &R,
-    ) -> Option<(u64, Ask)> {
+    ) -> Option<Asked> {
         let refuse = |why| {
             end(to, &Err(why));
             None
@@ -90,27 +143,22 @@ impl<R: Reply> Calls<R> {
         match said((sent.read)()) {
             None => refuse(odd()),
             Some(Said::Theme(known)) => {
-                self.follow(known, to);
+                self.theme.follow(known, to);
                 None
+            }
+            Some(Said::News(known)) => {
+                self.news.follow(known, to);
+                None
+            }
+            Some(Said::Refresh) => {
+                end(to, &Ok(None));
+                Some(Asked::Refresh)
             }
             Some(Said::Data(ask)) => self.data(ask, to),
         }
     }
 
-    fn follow(&self, known: u64, to: &R) {
-        // A document that was replaced may still wait.
-        if let Some(before) = self.follows.take() {
-            end(&before, &Ok(None));
-        }
-        let (rev, theme) = self.theme.borrow().clone();
-        if rev == known {
-            self.follows.replace(Some(to.clone()));
-        } else {
-            end(to, &Ok(Some(theme)));
-        }
-    }
-
-    fn data(&self, ask: Ask, to: &R) -> Option<(u64, Ask)> {
+    fn data(&self, ask: Ask, to: &R) -> Option<Asked> {
         if matches!(&ask, Ask::Save(json) if json.len() >= ASK_MAX) {
             end(to, &Err(Refusal::too_large()));
             return None;
@@ -133,7 +181,7 @@ impl<R: Reply> Calls<R> {
         let call = self.calls.get() + 1;
         self.calls.set(call);
         self.waiting.borrow_mut().insert(call, to.clone());
-        Some((call, ask))
+        Some(Asked::Data(call, ask))
     }
 
     /// Ends the page's call with this number.
@@ -145,11 +193,13 @@ impl<R: Reply> Calls<R> {
     }
 
     /// Combine looks another way.
-    pub fn theme(&self, theme: (u64, String)) {
-        if let Some(follows) = self.follows.take() {
-            end(&follows, &Ok(Some(theme.1.clone())));
-        }
-        self.theme.replace(theme);
+    pub fn theme(&self, theme: News) {
+        self.theme.is(theme);
+    }
+
+    /// The page's panel loaded something, or there is something else to say of what it loaded.
+    pub fn news(&self, news: News) {
+        self.news.is(news);
     }
 
     /// Ends every call, since the page goes.
@@ -158,9 +208,8 @@ impl<R: Reply> Calls<R> {
         for to in waiting.values() {
             end(to, &Err(Refusal::ended()));
         }
-        if let Some(follows) = self.follows.take() {
-            end(&follows, &Ok(None));
-        }
+        self.theme.end();
+        self.news.end();
     }
 }
 
@@ -188,11 +237,11 @@ mod tests {
     }
 
     fn calls(saves: Saves) -> Calls<Heard> {
-        Calls::new(saves, (1, "one".to_owned()))
+        Calls::new(saves, (1, "one".into()), (0, "".into()))
     }
 
     /// Asks in a second of its own, so that no call is one too many.
-    fn ask(calls: &Calls<Heard>, text: &str) -> (Option<(u64, Ask)>, Heard) {
+    fn ask(calls: &Calls<Heard>, text: &str) -> (Option<Asked>, Heard) {
         thread_local! {
             static SECOND: Cell<u64> = const { Cell::new(0) };
         }
@@ -200,7 +249,7 @@ mod tests {
         ask_in(calls, SECOND.get(), text)
     }
 
-    fn ask_in(calls: &Calls<Heard>, second: u64, text: &str) -> (Option<(u64, Ask)>, Heard) {
+    fn ask_in(calls: &Calls<Heard>, second: u64, text: &str) -> (Option<Asked>, Heard) {
         let heard = Heard::default();
         let sent = || {
             Some(Sent {
@@ -221,7 +270,9 @@ mod tests {
         let calls = calls(Saves::Host);
         let (load, loaded) = ask(&calls, "l");
         let (save, saved) = ask(&calls, "s[1]");
-        let (Some((load, Ask::Load)), Some((save, Ask::Save(json)))) = (load, save) else {
+        let (Some(Asked::Data(load, Ask::Load)), Some(Asked::Data(save, Ask::Save(json)))) =
+            (load, save)
+        else {
             panic!("not for the host");
         };
         assert_eq!(json, "[1]");
@@ -244,7 +295,9 @@ mod tests {
         assert!(waiting.iter().all(|(call, _)| call.is_some()));
         let (more, heard) = ask(&calls, "l");
         assert!(more.is_none() && refused(&heard, "too_many"));
-        let first = waiting[0].0.as_ref().unwrap().0;
+        let Some(Asked::Data(first, _)) = waiting[0].0 else {
+            panic!("not for the host");
+        };
         calls.answer(first, &Ok(None));
         assert!(waiting[0].1.text().is_some());
         let (_, next) = ask(&calls, "l");
@@ -324,11 +377,38 @@ mod tests {
         // Another document of the view takes its place.
         let (_, second) = ask(&calls, "t1");
         assert_eq!(first.text().as_deref(), Some("-"));
-        calls.theme((2, "two".to_owned()));
+        calls.theme((2, "two".into()));
         assert_eq!(second.text().as_deref(), Some("=two"));
-        calls.theme((3, "three".to_owned()));
+        calls.theme((3, "three".into()));
         assert_eq!((first.text(), second.text()), (None, None));
         let (_, third) = ask(&calls, "t2");
         assert_eq!(third.text().as_deref(), Some("=three"));
+    }
+
+    #[test]
+    fn newer_data_has_a_waiting_place_of_its_own() {
+        let calls = calls(Saves::Host);
+        let (_, theme) = ask(&calls, "t1");
+        let (_, news) = ask(&calls, "d0");
+        // Neither counts among the calls that wait for the host.
+        let loads: Vec<_> = (0..WAITING_MAX).map(|_| ask(&calls, "l")).collect();
+        assert!(loads.iter().all(|(call, _)| call.is_some()));
+        assert_eq!((theme.text(), news.text()), (None, None));
+        calls.news((4, "four".into()));
+        assert_eq!(news.text().as_deref(), Some("=four"));
+        // What came while it drew that is given at once, and only the newest of it.
+        calls.news((5, "five".into()));
+        calls.news((6, "six".into()));
+        let (_, news) = ask(&calls, "d4");
+        assert_eq!(news.text().as_deref(), Some("=six"));
+        // A document that starts in the same view has none yet.
+        let (_, before) = ask(&calls, "d6");
+        let (_, news) = ask(&calls, "d0");
+        assert_eq!(before.text().as_deref(), Some("-"));
+        assert_eq!(news.text().as_deref(), Some("=six"));
+        assert_eq!(theme.text(), None);
+        let (asked, refresh) = ask(&calls, "r");
+        assert_eq!(asked, Some(Asked::Refresh));
+        assert_eq!(refresh.text().as_deref(), Some("-"));
     }
 }

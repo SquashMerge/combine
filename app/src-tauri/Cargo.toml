@@ -15,7 +15,7 @@ linux-pages = []
 [dependencies]
 combine-protocol = { path = "../../crates/combine-protocol" }
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
 # The hashes a web page's files are kept by (src/pages/).
 sha2 = "=0.11.3"
 tauri = { version = "=2.13.1", features = [] }

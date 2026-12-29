@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use combine_app::pages::address::{sha256_hex, PageKey, PageRef, Record};
 use combine_app::pages::fetch::Ask;
+use combine_app::pages::results::{Pull, Refresh};
 use combine_app::pages::sdk;
 use combine_app::pages::service::{Decision, FromHost, HostReports, Link};
 use combine_protocol::{
-    ErrorCode, HostId, PageData, PageFileInfo, PageFiles, RequestId, MAX_PAGE_CHUNK,
+    ErrorCode, HostId, PageData, PageFileInfo, PageFiles, PanelResult, RequestId, ResultDescriptor,
+    ResultJson, MAX_PAGE_CHUNK,
 };
 
 /// A page as its host has it.
@@ -22,6 +24,8 @@ pub struct HostPage {
     pub edition: Option<String>,
     pub allowed: bool,
     pub files: BTreeMap<String, String>,
+    /// The newest result of a plugin's page, and its number.
+    pub value: Option<(u64, String)>,
 }
 
 /// The host the test plays. It answers each ask at once.
@@ -39,6 +43,8 @@ pub struct Host {
 pub struct Saved {
     pub texts: Mutex<BTreeMap<String, String>>,
     pub asked: AtomicUsize,
+    /// How often a page asked for a new run of its loader.
+    pub refreshed: AtomicUsize,
     /// It answers nothing for now.
     pub silent: AtomicBool,
 }
@@ -128,6 +134,39 @@ impl Link for Host {
     // It took the whole text when it was asked.
     fn part(&self, _: &HostId, _: u64, _: RequestId, _: Vec<u8>) -> bool {
         true
+    }
+
+    fn result(&self, page: &PageRef, pull: &Pull) -> Option<RequestId> {
+        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
+        let pages = self.pages.lock().unwrap();
+        let value = pages.get(&page.panel).and_then(|page| page.value.clone());
+        let (result_id, value) = value.filter(|(id, _)| *id == pull.result)?;
+        let json = format!(r#"{{"type":"combine/page@1","records":[{value}],"errors":[]}}"#);
+        let result = PanelResult {
+            request,
+            space: page.space.clone(),
+            panel: page.panel.clone(),
+            result_id,
+            descriptor_hash: String::new(),
+            kind_hash: None,
+            descriptor: ResultDescriptor {
+                record_type: "combine/page@1".to_owned(),
+                columns: None,
+                x_axis: None,
+            },
+            result: ResultJson::new(json).expect("JSON"),
+            appended: 0,
+            lines_dropped: 0,
+        };
+        self.say(page, FromHost::Result(Box::new(result)));
+        Some(request)
+    }
+
+    fn refresh(&self, page: &PageRef, _: &Refresh) -> Option<RequestId> {
+        let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
+        self.saved.refreshed.fetch_add(1, Ordering::Relaxed);
+        self.say(page, FromHost::Decided(request));
+        Some(request)
     }
 }
 

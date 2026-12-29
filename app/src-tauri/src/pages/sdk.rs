@@ -1,7 +1,8 @@
-//! What a page may ask of Combine: `combine.save`, `combine.load` and `combine.theme`, in words of
-//! neither the engine nor the platform. A page's script asks in short texts and gets a text back.
-//! It can ask by hand too, so nothing but a text of the right shape and size is taken, and none
-//! names a page: whose data it is follows from the view that asked.
+//! What a page may ask of Combine: `combine.save`, `combine.load` and `combine.theme`, and for a
+//! plugin's page its data, `combine.data` and `combine.refresh`, in words of neither the engine nor
+//! the platform. A page's script asks in short texts and gets a text back. It can ask by hand too,
+//! so nothing but a text of the right shape and size is taken, and none names a page: whose data it
+//! is follows from the view that asked.
 
 use std::collections::BTreeMap;
 
@@ -29,6 +30,10 @@ pub enum Said {
     Data(Ask),
     /// The theme, once it isn't the one with this number.
     Theme(u64),
+    /// What the page's panel loaded, once it isn't the one with this number.
+    News(u64),
+    /// Its panel's loader is to run again, if it is due.
+    Refresh,
 }
 
 /// Why a load or save came to nothing. `code` is for the page's script, `text` for its author.
@@ -96,6 +101,8 @@ pub fn said(mut text: String) -> Option<Said> {
             Some(Said::Data(Ask::Save(text)))
         }
         't' => text[1..].parse().ok().map(Said::Theme),
+        'd' => text[1..].parse().ok().map(Said::News),
+        'r' if text.len() == 1 => Some(Said::Refresh),
         _ => None,
     }
 }
@@ -108,6 +115,26 @@ pub enum Saves {
     /// Nowhere: the view starts with nothing saved, and what it saves is gone with it. For a copy of
     /// a page that isn't the one the user sees. None of it leaves the engine.
     InView,
+}
+
+/// Whether a page has the data of a panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feed {
+    /// It has none: only a plugin's page has.
+    None,
+    Panel,
+    /// It is an agent's copy of a plugin's page, which runs no loader.
+    Copy,
+}
+
+impl Feed {
+    fn name(self) -> &'static str {
+        match self {
+            Feed::None => "none",
+            Feed::Panel => "panel",
+            Feed::Copy => "copy",
+        }
+    }
 }
 
 /// The colours a page is told, by the names it knows them by.
@@ -198,10 +225,11 @@ impl Way {
 
 /// The script that makes `window.combine`, before any of the page's own. `theme` is what
 /// [`Theme::told`] gives.
-pub fn script(theme: &str, way: Way) -> String {
+pub fn script(theme: &str, feed: Feed, way: Way) -> String {
     SCRIPT
         .replace("__POST__", &way.post())
         .replace("__MAX__", &PAGE_STORE_MAX.to_string())
+        .replace("__FEED__", feed.name())
         .replace("__THEME__", theme)
 }
 
@@ -361,11 +389,12 @@ const SCRIPT: &str = r#"(() => {
     mode: { get: () => now.mode, enumerable: true },
     colors: { get: () => ({ ...now.colors }), enumerable: true },
   });
-  const follow = async () => {
+  // Asks for the next of something, again and again. Each answer comes when there is a newer one.
+  const follow = async (next, take) => {
     for (;;) {
       let reply;
       try {
-        reply = await post(`t${now.rev}`);
+        reply = await post(next());
       } catch {
         return;
       }
@@ -375,16 +404,42 @@ const SCRIPT: &str = r#"(() => {
         await new Promise((resolve) => setTimeout(resolve, 1000));
         continue;
       }
-      now = parse(reply.slice(1));
-      paint();
-      theme.dispatchEvent(new Event("change"));
+      take(parse(reply.slice(1)));
     }
   };
-  follow();
+  follow(() => `t${now.rev}`, (told) => {
+    now = told;
+    paint();
+    theme.dispatchEvent(new Event("change"));
+  });
+
+  const own = { save, load, theme };
+  const feed = "__FEED__";
+  let combine = Object.freeze(own);
+  if (feed !== "none") {
+    // Its data is a plugin's page's own, so it isn't frozen, but it can't be set.
+    let data = Object.freeze({ value: null, at: null, stale: false, error: null });
+    let number = 0;
+    const log = console.info.bind(console);
+    const refresh = () => {
+      if (feed === "copy") log("combine.refresh() does nothing in an agent's copy of the page.");
+      else post("r").catch(() => {});
+    };
+    combine = new EventTarget();
+    for (const [name, value] of Object.entries({ ...own, refresh })) {
+      Object.defineProperty(combine, name, { value, enumerable: true });
+    }
+    Object.defineProperty(combine, "data", { get: () => data, enumerable: true });
+    follow(() => `d${number}`, ({ number: told, ...news }) => {
+      number = told;
+      data = Object.freeze(news);
+      combine.dispatchEvent(new Event("data"));
+    });
+  }
 
   // It can be replaced, so that a page with a `combine` of its own still works.
   Object.defineProperty(window, "combine", {
-    value: Object.freeze({ save, load, theme }),
+    value: combine,
     configurable: true,
     writable: true,
   });
@@ -401,7 +456,9 @@ mod tests {
         assert_eq!(of("s[1]"), Some(Said::Data(Ask::Save("[1]".to_owned()))));
         assert_eq!(of("s"), Some(Said::Data(Ask::Save(String::new()))));
         assert_eq!(of("t7"), Some(Said::Theme(7)));
-        for other in ["", "l1", "t", "t-1", "tx", "x", "ü", "L"] {
+        assert_eq!(of("d0"), Some(Said::News(0)));
+        assert_eq!(of("r"), Some(Said::Refresh));
+        for other in ["", "l1", "t", "t-1", "tx", "x", "ü", "L", "d", "d-1", "r1"] {
             assert_eq!(of(other), None, "{other}");
         }
     }
@@ -444,7 +501,7 @@ mod tests {
         };
         assert_eq!(light.told(0), r#"{"rev":0,"mode":"light","colors":{}}"#);
         for way in [Way::Handler, Way::Bridge] {
-            let script = script(&light.told(0), way);
+            let script = script(&light.told(0), Feed::Panel, way);
             assert!(script.contains(r#"let now = {"rev":0,"#) && !script.contains("__"));
         }
     }
@@ -452,7 +509,7 @@ mod tests {
     #[test]
     fn the_two_ways_differ_in_one_line_of_the_script() {
         let [handler, bridge] = [Way::Handler, Way::Bridge].map(|way| {
-            let script = script("{}", way);
+            let script = script("{}", Feed::None, way);
             let post = format!("  const post = {};\n", way.post());
             assert_eq!(script.matches(&post).count(), 1);
             script.replace(&post, "")

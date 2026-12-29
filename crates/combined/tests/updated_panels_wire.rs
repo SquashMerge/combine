@@ -989,7 +989,6 @@ fn paged(release: &str, text: &str, edit: impl FnOnce(&mut Value)) -> Vec<(Strin
 
 #[test]
 fn a_type_that_becomes_a_page_asks_alone() {
-    combined::core::allow_page_types();
     let mut rig = rig();
     rig.in_use("items", "acme@1/items", json!({}));
     rig.in_use("log", "acme@1/log", json!({}));

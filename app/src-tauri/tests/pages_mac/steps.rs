@@ -11,7 +11,7 @@ use combine_app::pages::engine::{Engine, PageContent, Place, Script, ViewId};
 use combine_app::pages::hold::{Hold, HoldEnd};
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::needs::Approved;
-use combine_app::pages::sdk::Saves;
+use combine_app::pages::sdk::{Feed, Saves};
 use combine_app::pages::serve::PageFolder;
 use combine_app::pages::service::{PageState, PagesQueue};
 use combine_protocol::{
@@ -887,6 +887,8 @@ pub fn a_click_as_an_agent_takes_the_page_counts(app: &App, dir: &Path) {
         hosts: PageHosts::default(),
         files: PageFolder([("index.html".to_owned(), text)].into()),
         saves: Saves::InView,
+        feed: Feed::None,
+        news: (0, "".into()),
         resume: None,
         scheme: PageScheme::Light,
     };

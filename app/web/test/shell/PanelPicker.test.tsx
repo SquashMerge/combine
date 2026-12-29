@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { PanelRequestError } from '../../src/model/panels';
 import type { ParamListing, PanelTypeListing, PluginEntry, SettingsListing, SpacePlugins } from '../../src/model/panels';
+import { PAGE_LINE } from '../../src/model/approval';
 import { PanelPicker } from '../../src/shell/PanelPicker';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { focusAsAPressDoes } from '../support/focusAsAPressDoes';
@@ -104,6 +105,24 @@ describe('PanelPicker list', () => {
     const none = mount(listing, { type: 'gh@1/gone' });
     expect(option('Pull requests table')).toBeTruthy();
     expect(none.port.creates).toEqual([]);
+  });
+
+  it('says_before_the_choice_that_a_plugin_draws_with_its_own_code', () => {
+    const page = type('map', 'Map', 'combine/page@1');
+    const other = entry({ name: 'jira', types: [type('board', 'Board', 'chart')] });
+    const { port, unmount } = mount(listingOf([entry({ types: [page, type('prs', 'Pull requests', 'table')] }), other]));
+    // Once, with its plugin, and read out with the type that it is about.
+    const line = screen.getByText(PAGE_LINE);
+    expect(line.closest('[data-plugin]')?.getAttribute('data-plugin')).toBe('gh@1');
+    expect(option(/^Map/).getAttribute('aria-describedby')).toBe(line.id);
+    expect(option(/^Pull requests/).getAttribute('aria-describedby')).toBeNull();
+    fireEvent.click(option(/^Map/));
+    expect(port.creates).toMatchObject([{ plugin: 'gh@1/map' }]);
+    unmount();
+    const asks = type('map', 'Map', 'combine/page@1', [param({ name: 'path' })]);
+    mount(listingOf([entry({ types: [asks] })]), { type: 'gh@1/map' });
+    expect(screen.getByLabelText(/path/)).toBeTruthy();
+    expect(screen.getByText(PAGE_LINE)).toBeTruthy();
   });
 
   it('groups_types_by_plugin_with_title_and_produces', () => {

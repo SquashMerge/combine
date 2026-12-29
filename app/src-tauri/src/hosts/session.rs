@@ -316,6 +316,7 @@ impl SessionPhase for LivePhase {
                         }
                         Err(ReadError::Decode(e)) => break SessionEnd::Protocol(e.to_string()),
                     };
+                    let result_for = registration.result_answered(&message);
                     let message = match PanelTraffic::classify(message) {
                         PanelTraffic::Detail(reply) => {
                             notify_detail(registration.detail_reply(reply));
@@ -429,7 +430,11 @@ impl SessionPhase for LivePhase {
                             panel_reply(PanelReply::Panel(panel));
                         }
                         DaemonMessage::PanelResult(result) => {
-                            panel_reply(PanelReply::Result(result));
+                            if result_for == Some(RequestKind::Page) {
+                                page_traffic(PageTraffic::Result(Box::new(result)));
+                            } else {
+                                panel_reply(PanelReply::Result(result));
+                            }
                         }
                         DaemonMessage::Kind(kind) => {
                             panel_reply(PanelReply::Kind(kind));
@@ -450,6 +455,11 @@ impl SessionPhase for LivePhase {
                             });
                         }
                         DaemonMessage::PanelRefreshRequested(reply) => {
+                            let kind = self.outbound.kind_of(host_id, reply.request);
+                            if kind == Some(RequestKind::Page) {
+                                page_traffic(PageTraffic::Decided(reply.request));
+                                continue;
+                            }
                             registration.refresh_reply(
                                 reply.request,
                                 Some((&reply.space, &reply.panel)),
@@ -736,7 +746,8 @@ impl SessionPhase for LivePhase {
                                     );
                                     continue;
                                 }
-                                match self.outbound.kind_of(host_id, request) {
+                                let of = || self.outbound.kind_of(host_id, request);
+                                match result_for.or_else(of) {
                                     Some(RequestKind::Layout) => events.layout_error(
                                         host_id,
                                         request,
@@ -3500,6 +3511,69 @@ mod tests {
         assert_eq!(end_session(rig), SessionEnd::Closed);
         assert_eq!(recv(&rx), (session, PageTraffic::Disconnected));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_page_gets_its_result_however_much_else_is_asked_meanwhile() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(PageEvents(tx)));
+        read_client(&mut rig.daemon);
+        write_daemon(&mut rig, DaemonMessage::Terminals(list()));
+        assert_eq!(recv(&rx).1, PageTraffic::Connected);
+        let pull = |request| {
+            ClientMessage::GetPanelResult(combine_protocol::GetPanelResult {
+                request,
+                space: "/work".to_string(),
+                panel: "page".to_string(),
+                result_id: 5,
+            })
+        };
+        let [good, gone] = [(); 2].map(|()| {
+            let sent = rig.outbound.send(&host_id(HOST_A), RequestKind::Page, pull);
+            read_client(&mut rig.daemon);
+            sent.expect("registered")
+        });
+        for _ in 0..1_100 {
+            let version = |request| {
+                ClientMessage::PageVersion(combine_protocol::PageVersion {
+                    request,
+                    space: "/work".to_string(),
+                    panel: "page".to_string(),
+                    version: "v".to_string(),
+                })
+            };
+            let sent = rig
+                .outbound
+                .send(&host_id(HOST_A), RequestKind::Page, version);
+            sent.expect("registered");
+            read_client(&mut rig.daemon);
+        }
+        let result = PanelResult {
+            request: good,
+            space: "/work".to_string(),
+            panel: "page".to_string(),
+            result_id: 5,
+            descriptor_hash: String::new(),
+            kind_hash: None,
+            descriptor: ResultDescriptor {
+                record_type: "combine/page@1".to_string(),
+                columns: None,
+                x_axis: None,
+            },
+            result: ResultJson::new("{}".to_string()).unwrap(),
+            appended: 0,
+            lines_dropped: 0,
+        };
+        write_daemon(&mut rig, DaemonMessage::PanelResult(result.clone()));
+        write_daemon(&mut rig, error_for(gone, ErrorCode::ResultGone, "gone"));
+        assert_eq!(recv(&rx).1, PageTraffic::Result(Box::new(result)));
+        let error = PageTraffic::Error {
+            request: gone,
+            code: ErrorCode::ResultGone,
+            message: "gone".to_string(),
+        };
+        assert_eq!(recv(&rx).1, error);
+        assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 
     #[test]

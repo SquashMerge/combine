@@ -10,11 +10,14 @@
 //! What the streams of app URLs say of bytes that came waits on the queue as one item, however many
 //! bytes came one at a time: see [`Receipts`].
 //!
+//! Of the results of panels, for tables and for plugins' pages, only a few are asked for at a time:
+//! see [`ResultRequests`].
+//!
 //! Request IDs count up per host across its sessions and are never reused while the app runs, so
 //! a reply from one session, or a webview that learns an ID late, can't be taken for a request of
 //! the next.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -23,12 +26,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ApprovePanel, ClientMessage, DetailModalState, DetailModalView, DetailOutcome, EmitEvent,
-    ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId, PanelRefreshProvenance,
-    PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginReview, RequestId, RequestPage,
-    RequestPanelRefresh, RetireDetailModal, SelectDetailRow, SelectRelatedDetail, SetSelection,
-    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, StreamRoom, StreamsArrived,
-    WireMessage, DETAIL_HANDLE_PREFIX,
+    ApprovePanel, ClientMessage, DaemonMessage, DetailModalState, DetailModalView, DetailOutcome,
+    EmitEvent, ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId,
+    PanelRefreshProvenance, PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginReview,
+    RequestId, RequestPage, RequestPanelRefresh, RetireDetailModal, SelectDetailRow,
+    SelectRelatedDetail, SetSelection, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
+    StreamRoom, StreamsArrived, WireMessage, DETAIL_HANDLE_PREFIX,
 };
 use serde::Deserialize;
 
@@ -77,7 +80,7 @@ pub enum RequestKind {
     TerminalAction,
     /// `save_app_urls`, `approve_app_url` and `start_forward`.
     AppUrl,
-    /// `page_version` and `read_page_file`.
+    /// Whatever the pages ask: for versions, files, decisions, what a page saves and what it shows.
     Page,
 }
 
@@ -167,6 +170,44 @@ impl Receipts {
         let rooms = self.rooms.len().min(RECEIPTS_AT_ONCE - now.len());
         now.extend(self.rooms.drain(..rooms).map(ClientMessage::StreamRoom));
         now
+    }
+}
+
+/// How many `get_panel_result` a connection has unanswered. The host takes four, and counts what its
+/// writer still holds as one of them, whatever that is.
+const RESULTS_AT_ONCE: usize = 3;
+/// How many of them a private view may have. The host holds its requests back while its space isn't
+/// ready, and lets those of tables and pages pass them, for which one is always left.
+const PRIVATE_RESULTS_AT_ONCE: usize = 2;
+
+/// The `get_panel_result` of a connection, whoever asked: a table, a private view or a page. One
+/// that was sent counts until the host has answered it, also when nobody wants it any more.
+#[derive(Debug, Default)]
+struct ResultRequests {
+    /// By request ID, and what each was for: None for a private view's, whose ID says it.
+    sent: BTreeMap<u64, Option<RequestKind>>,
+    /// Those that wait for one of them, with their request IDs already.
+    waiting: VecDeque<(GetPanelResult, Option<RequestKind>)>,
+}
+
+impl ResultRequests {
+    /// The one to be sent now, in the order they came.
+    fn next(&mut self) -> Option<(GetPanelResult, Option<RequestKind>)> {
+        if self.sent.len() >= RESULTS_AT_ONCE {
+            return None;
+        }
+        let is_private = |request: &u64| is_private_request(RequestId(*request));
+        let private = self.sent.keys().filter(|one| is_private(one)).count();
+        let full = private >= PRIVATE_RESULTS_AT_ONCE;
+        let may_go = |(get, _): &(GetPanelResult, _)| !(full && is_private_request(get.request));
+        let at = self.waiting.iter().position(may_go)?;
+        self.waiting.remove(at)
+    }
+
+    /// The private view is closed, so what it still waits for isn't asked for.
+    fn drop_private(&mut self) {
+        self.waiting
+            .retain(|(get, _)| !is_private_request(get.request));
     }
 }
 
@@ -421,6 +462,7 @@ struct SessionSlot {
     related: Option<DetailOwner>,
     detail_timer: bool,
     receipts: Receipts,
+    results: ResultRequests,
 }
 
 #[derive(Debug, Clone)]
@@ -852,6 +894,28 @@ fn valid_draw_token(token: &str) -> bool {
 }
 
 impl SessionSlot {
+    /// Queues a request for the writer, or a `get_panel_result` for when its turn comes. False when
+    /// the writer is gone.
+    fn enqueue(&mut self, message: ClientMessage, kind: Option<RequestKind>) -> bool {
+        if let ClientMessage::GetPanelResult(get) = message {
+            self.results.waiting.push_back((get, kind));
+            return self.send_results();
+        }
+        self.tx.send(Outgoing::Message(message)).is_ok()
+    }
+
+    fn send_results(&mut self) -> bool {
+        while let Some((get, kind)) = self.results.next() {
+            let request = get.request;
+            let get = Outgoing::Message(ClientMessage::GetPanelResult(get));
+            if self.tx.send(get).is_err() {
+                return false;
+            }
+            self.results.sent.insert(request.0, kind);
+        }
+        true
+    }
+
     // An unanswered request can still be refused without changing this watch. Keep
     // already-sent replies correlated to it, but don't admit new operations on it.
     fn current_watch(&self, space: &str) -> Option<RequestId> {
@@ -865,8 +929,14 @@ impl SessionSlot {
     }
 
     fn take_detail(&mut self) -> Option<DetailRetirement> {
-        let owner = self.detail.take()?;
+        let owner = self.end_detail()?;
         Some(self.retirement_for(owner))
+    }
+
+    /// The private view is gone, and what it wanted that wasn't sent.
+    fn end_detail(&mut self) -> Option<DetailOwner> {
+        self.results.drop_private();
+        self.detail.take()
     }
 
     fn take_related(&mut self) -> Option<DetailRetirement> {
@@ -961,6 +1031,7 @@ impl Outbound {
                 related: None,
                 detail_timer: false,
                 receipts: Receipts::default(),
+                results: ResultRequests::default(),
             },
         );
         drop(state);
@@ -1223,9 +1294,9 @@ impl Outbound {
             slot.related = Some(owner);
             None
         } else {
-            slot.detail
-                .replace(owner)
-                .map(|owner| slot.retirement_for(owner))
+            let obsolete = slot.take_detail();
+            slot.detail = Some(owner);
+            obsolete
         };
         let start_timer = !std::mem::replace(&mut slot.detail_timer, true);
         drop(state);
@@ -1374,13 +1445,13 @@ impl Outbound {
         }
         encodable(&message).map_err(|e| e.to_string())?;
         owner.calls.insert(request.0, (call_id, target));
-        if slot.tx.send(Outgoing::Message(message)).is_err() {
+        owner.last_call_id = call_id;
+        if !slot.enqueue(message, None) {
             let retirement = slot.take_detail().expect("matched owner");
             drop(state);
             let _ = retirement.enqueue();
             return Err(SendError::NotConnected.to_string());
         }
-        owner.last_call_id = call_id;
         *next += 1;
         Ok(Some(request))
     }
@@ -1558,13 +1629,18 @@ impl Outbound {
                 "too many pending layout watches".into(),
             ));
         }
-        slot.tx
-            .send(Outgoing::Message(message))
-            .map_err(|_| SendError::NotConnected)?;
+        // What a result is for is kept with it until it is answered, however many others come.
+        let is_result = matches!(message, ClientMessage::GetPanelResult(_));
+        if !slot.enqueue(message, Some(kind)) {
+            return Err(SendError::NotConnected);
+        }
         if let Some(space) = watch {
             slot.watches.insert(request.0, space);
         }
         *next += 1;
+        if is_result {
+            return Ok(request);
+        }
         slot.kinds.insert(request.0, kind);
         while slot.kinds.len() > MAX_KINDS {
             slot.kinds.pop_first();
@@ -1685,7 +1761,7 @@ impl Outbound {
         if unwatch && (sent || retires_detail) {
             slot.watch = None;
             slot.watches.clear();
-            slot.detail = None;
+            slot.end_detail();
             slot.end_related_watch();
         }
         if !sent && retires_detail {
@@ -1705,11 +1781,17 @@ impl Outbound {
         slot.is_none_or(|slot| slot.receipts.is_empty())
     }
 
+    /// The ID of the host's next request: one with a lower ID was sent before now.
+    pub fn next_request(&self, host_id: &HostId) -> RequestId {
+        let next = self.state().next_requests.get(&host_id.0).copied();
+        RequestId(next.unwrap_or(1))
+    }
+
     pub fn kind_of(&self, host_id: &HostId, request: RequestId) -> Option<RequestKind> {
-        self.state()
-            .slots
-            .get(&host_id.0)
-            .and_then(|slot| slot.kinds.get(&request.0).copied())
+        let state = self.state();
+        let slot = state.slots.get(&host_id.0)?;
+        let result = slot.results.sent.get(&request.0).copied().flatten();
+        result.or_else(|| slot.kinds.get(&request.0).copied())
     }
 
     #[cfg(test)]
@@ -1828,8 +1910,7 @@ impl Registration {
         slot.watches.retain(|id, _| *id > request.0);
         slot.watch = Some((request, space.to_owned()));
         slot.end_related_watch();
-        slot.detail
-            .take()
+        slot.end_detail()
             .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
     }
 
@@ -1850,8 +1931,7 @@ impl Registration {
         }
         slot.watch = None;
         slot.end_related_watch();
-        slot.detail
-            .take()
+        slot.end_detail()
             .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
     }
 
@@ -1969,6 +2049,7 @@ impl Registration {
         {
             // The daemon commits replacement in its receipt/snapshot batch. Until that
             // snapshot, private operations still belong to the previous active owner.
+            slot.end_detail();
             slot.detail = slot.related.take();
         }
         let owner = slot.detail.as_mut().filter(|owner| {
@@ -1980,7 +2061,7 @@ impl Registration {
         owner.views.clone_from(&snapshot.views);
         let delivery = self.delivery(owner, DetailEvent::State(snapshot.views));
         if owner.views.is_empty() {
-            slot.detail = None;
+            slot.end_detail();
         }
         Some(delivery)
     }
@@ -2089,6 +2170,22 @@ impl Registration {
         }
         emit(owner.remove().pending);
         true
+    }
+
+    /// Lets the next `get_panel_result` go once `message` answers one, whether or not anybody still
+    /// wants the answer. Gives what that one was for.
+    pub(super) fn result_answered(&self, message: &DaemonMessage) -> Option<RequestKind> {
+        let request = match message {
+            DaemonMessage::PanelResult(result) => result.request,
+            DaemonMessage::Error(error) => error.request?,
+            _ => return None,
+        };
+        let mut state = self.outbound.state();
+        let slot = self.slot(&mut state)?;
+        let kind = slot.results.sent.remove(&request.0)?;
+        // It fails only when the writer is gone, and the session with it.
+        slot.send_results();
+        kind
     }
 
     /// What is written for an [`Outgoing::Receipts`]. The rest goes behind what was queued since.
@@ -2218,7 +2315,7 @@ impl Drop for Registration {
 mod tests {
     use std::sync::mpsc;
 
-    use combine_protocol::{ImageData, WatchLayout, WatchTerminals, MAX_FRAME_LEN};
+    use combine_protocol::{ErrorMessage, ImageData, WatchLayout, WatchTerminals, MAX_FRAME_LEN};
 
     use super::super::testing::{host_id, HOST_A};
     use super::*;
@@ -2370,6 +2467,52 @@ mod tests {
             matches!(queue.try_recv().unwrap(), Outgoing::Message(ClientMessage::SelectDetailRow(m)) if m.request == request)
         );
         request
+    }
+
+    /// Opens a private view, and gives the name of its panel.
+    fn opened_detail(
+        outbound: &Arc<Outbound>,
+        host: &HostId,
+        registration: &Registration,
+        rx: &Receiver<Outgoing>,
+    ) -> &'static str {
+        use combine_protocol::{PanelState, PluginPanel};
+
+        let activation = select_detail(outbound, host, registration, rx);
+        let panel = "@detail/1/0";
+        registration
+            .detail_state(DetailModalState {
+                space: "/work".into(),
+                activation,
+                views: vec![DetailModalView {
+                    panel: panel.into(),
+                    title: "Detail".into(),
+                    state: PanelState::Validated,
+                    error: None,
+                    plugin: PluginPanel {
+                        reference: "gh@2/issue-detail".into(),
+                        kind: None,
+                        refresh: None,
+                        manifest_hash: None,
+                        announcement: None,
+                        selection_empty: false,
+                        failed_generation: None,
+                        source_approval: None,
+                        worktree: None,
+                        topics: None,
+                    },
+                }],
+            })
+            .unwrap();
+        let (_, admission) = registration
+            .take_selection_reply(
+                activation,
+                Some(("/work", "selected_issue", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        assert!(admission.unwrap().receipt_sent());
+        panel
     }
 
     fn send_related(registration: &Registration, token: &str) -> Result<RequestId, String> {
@@ -2867,48 +3010,13 @@ mod tests {
 
     #[test]
     fn shed_private_refreshes_release_call_capacity_without_replaying() {
-        use combine_protocol::{
-            PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelState, PluginPanel,
-        };
+        use combine_protocol::{PanelRefreshRequested, PanelRefreshRequestedOutcome};
 
         let outbound = Arc::new(Outbound::default());
         let host = HostId("host".into());
         let (tx, rx) = mpsc::channel();
         let registration = outbound.register(&host, tx);
-        let activation = select_detail(&outbound, &host, &registration, &rx);
-        let panel = "@detail/1/0";
-        registration
-            .detail_state(DetailModalState {
-                space: "/work".into(),
-                activation,
-                views: vec![DetailModalView {
-                    panel: panel.into(),
-                    title: "Detail".into(),
-                    state: PanelState::Validated,
-                    error: None,
-                    plugin: PluginPanel {
-                        reference: "gh@2/issue-detail".into(),
-                        kind: None,
-                        refresh: None,
-                        manifest_hash: None,
-                        announcement: None,
-                        selection_empty: false,
-                        failed_generation: None,
-                        source_approval: None,
-                        worktree: None,
-                        topics: None,
-                    },
-                }],
-            })
-            .unwrap();
-        let (_, admission) = registration
-            .take_selection_reply(
-                activation,
-                Some(("/work", "selected_issue", true)),
-                Some(DetailOutcome::Opened),
-            )
-            .unwrap();
-        assert!(admission.unwrap().receipt_sent());
+        let panel = opened_detail(&outbound, &host, &registration, &rx);
         let call = |call| {
             outbound.detail_call(
                 &host,
@@ -2985,6 +3093,164 @@ mod tests {
         assert!(
             matches!(received.event, DetailEvent::Reply { call_id, .. } if call_id == limit + 1)
         );
+    }
+
+    #[test]
+    fn a_private_pull_takes_its_turn_and_goes_with_its_view() {
+        let outbound = Arc::new(Outbound::default());
+        let host = HostId("host".into());
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let panel = opened_detail(&outbound, &host, &registration, &rx);
+        let detail = |call| {
+            outbound.detail_call(
+                &host,
+                registration.generation(),
+                "/work".into(),
+                TEST_DETAIL_TOKEN.into(),
+                call,
+            )
+        };
+        assert_eq!(detail(DetailCall::Adopt {}).unwrap(), None);
+        let private = |call_id| {
+            detail(DetailCall::GetPanelResult {
+                call_id,
+                panel: panel.into(),
+                result_id: DecimalU64(17),
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let public = || {
+            outbound
+                .send(&host, RequestKind::Panel, |request| {
+                    ClientMessage::GetPanelResult(GetPanelResult {
+                        request,
+                        space: "/work".into(),
+                        panel: "p".into(),
+                        result_id: 1,
+                    })
+                })
+                .unwrap()
+        };
+        let sent = || match rx.try_recv() {
+            Ok(Outgoing::Message(ClientMessage::GetPanelResult(get))) => Some(get.request),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        };
+        let answered = |request| {
+            registration.result_answered(&DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::ResultGone,
+                message: String::new(),
+                request: Some(request),
+                attachment: None,
+            }));
+        };
+        let waiting = || {
+            let state = outbound.state();
+            state.slots[&host.0].results.waiting.len()
+        };
+        // The host may hold its requests back for long, so it never has all three.
+        let first = [private(1), private(2)];
+        let (kept, table) = (private(3), public());
+        assert_eq!(
+            [sent(), sent(), sent()],
+            [first[0], first[1], table].map(Some)
+        );
+        assert_eq!((sent(), waiting()), (None, 1));
+        answered(table);
+        assert_eq!(sent(), None);
+        let table = public();
+        assert_eq!((sent(), sent()), (Some(table), None));
+        answered(first[0]);
+        assert_eq!((sent(), sent()), (Some(kept), None));
+        let (_, _, last) = (private(4), private(5), public());
+        assert_eq!((sent(), waiting()), (None, 3));
+        // The view is closed: what it still wanted isn't asked for, but what was asked for counts.
+        assert_eq!(detail(DetailCall::Retire {}).unwrap(), None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Outgoing::Message(ClientMessage::RetireDetailModal(_)))
+        ));
+        // None of it stays behind while nothing is answered.
+        assert_eq!((sent(), waiting()), (None, 1));
+        answered(first[0]);
+        assert_eq!(sent(), None, "one answer lets one go");
+        answered(first[1]);
+        assert_eq!((sent(), sent()), (Some(last), None));
+    }
+
+    #[test]
+    fn a_views_waiting_pulls_go_however_it_ends() {
+        type End = fn(&Arc<Outbound>, &Registration, &Receiver<Outgoing>);
+        let ends: [(&str, End); 3] = [
+            ("another space is watched", |outbound, registration, _| {
+                let space = "/other".to_owned();
+                let watch = |request| ClientMessage::WatchLayout(WatchLayout { request, space });
+                let host = &registration.host_id;
+                let watch = outbound.send(host, RequestKind::Layout, watch).unwrap();
+                assert!(registration.watch_answer(watch, "/other").is_some());
+            }),
+            ("its space is gone", |_, registration, _| {
+                assert!(registration.watch_spaces(&[]).is_some());
+            }),
+            (
+                "another view takes its place",
+                |outbound, registration, rx| {
+                    let row = |request| {
+                        let value = combine_protocol::SelectionJson::new("2".into()).unwrap();
+                        let (space, key) = ("/work".into(), "selected_issue".into());
+                        SelectDetailRow::new(
+                            request,
+                            space,
+                            key,
+                            value,
+                            "issues".into(),
+                            1,
+                            1,
+                            0,
+                            None,
+                        )
+                    };
+                    while rx.try_recv().is_ok() {}
+                    let (host, token) = (&registration.host_id, "f".repeat(32));
+                    let session = registration.generation();
+                    outbound
+                        .send_detail_selection(host, session, "gesture-2".into(), token, row)
+                        .unwrap();
+                },
+            ),
+        ];
+        for (name, end) in ends {
+            let outbound = Arc::new(Outbound::default());
+            let host = HostId("host".into());
+            let (tx, rx) = mpsc::channel();
+            let registration = outbound.register(&host, tx);
+            let panel = opened_detail(&outbound, &host, &registration, &rx);
+            let detail = |call| {
+                let (space, token) = ("/work".into(), TEST_DETAIL_TOKEN.into());
+                outbound.detail_call(&host, registration.generation(), space, token, call)
+            };
+            detail(DetailCall::Adopt {}).unwrap();
+            for call_id in 1..=5 {
+                let (panel, result_id) = (panel.into(), DecimalU64(17));
+                let pull = DetailCall::GetPanelResult {
+                    call_id,
+                    panel,
+                    result_id,
+                };
+                detail(pull).unwrap();
+            }
+            let pulls = || {
+                let state = outbound.state();
+                let results = &state.slots[&host.0].results;
+                (results.sent.len(), results.waiting.len())
+            };
+            assert_eq!(pulls(), (2, 3), "{name}");
+            end(&outbound, &registration, &rx);
+            // Those that were sent are still to be answered.
+            assert_eq!(pulls(), (2, 0), "{name}");
+        }
     }
 
     fn selection(request: RequestId) -> SetSelection {
