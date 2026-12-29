@@ -6,7 +6,7 @@ use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use combine_app::pages::address::{PageRef, Record, StoreId};
 use combine_app::pages::apps::{AppsQueue, AppsService, Ways};
-use combine_app::pages::drive::{CopySlot, DriveLink, Drives, Times, COPIES_MAX};
+use combine_app::pages::drive::{CopySlot, Drives, Times};
 use combine_app::pages::fetch::Ask;
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::results::{Pull, Refresh};
 use combine_app::pages::sdk;
 use combine_app::pages::service::{Decision, Link, PageState, PagesDirs, PagesQueue, PagesService};
-use combine_protocol::{HostId, PageDriven, PageOutcome, PagePart, PageReport, RequestId};
+use combine_protocol::{HostId, RequestId};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -36,9 +36,9 @@ use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, Window
 use serde_json::Value;
 use wry::{WebView, WebViewBuilder};
 
-use super::pages::host::Host;
 pub use super::pages::host::{host, key, page_ref};
 use super::pages::rig::Turns;
+pub use super::pages::runs::Copies;
 
 /// The longest any one thing may take. Nothing waits this long unless it is broken.
 pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -348,71 +348,6 @@ pub fn store(id: StoreId, mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore>
     })
 }
 
-enum Told {
-    Part(PagePart),
-    Driven(PageDriven),
-}
-
-/// Whether apps of the host are reached at ports of this Mac, too.
-struct Tells(Sender<Told>, bool, Drives);
-
-impl DriveLink for Tells {
-    fn part(&self, host: &HostId, session: u64, part: PagePart) -> bool {
-        self.2.arrived(host, session, part.run);
-        self.0.send(Told::Part(part)).is_ok()
-    }
-    fn driven(&self, _: &HostId, _: u64, driven: PageDriven) {
-        let _ = self.0.send(Told::Driven(driven));
-    }
-    fn opens_ports(&self, _: &HostId) -> bool {
-        self.1
-    }
-}
-
-/// What the app told the host of the agents' runs.
-pub struct Copies {
-    told: Receiver<Told>,
-    parts: RefCell<Vec<u8>>,
-}
-
-impl Copies {
-    /// The answer to a run, and its picture.
-    #[track_caller]
-    pub fn answer(&self, app: &App, run: u64) -> (PageOutcome, Vec<u8>) {
-        let mut outcome = None;
-        let came = app.until(|| {
-            while let Ok(told) = self.told.try_recv() {
-                match told {
-                    Told::Part(part) => self.parts.borrow_mut().extend(part.bytes),
-                    Told::Driven(driven) => {
-                        assert_eq!(driven.run, run);
-                        outcome = Some(driven.outcome);
-                        return true;
-                    }
-                }
-            }
-            false
-        });
-        assert!(came, "run {run} has no answer");
-        let (mut outcome, mut parts) = (outcome.expect("an answer"), self.parts.take());
-        let mut jpeg = Vec::new();
-        if let PageOutcome::Done { report } = &mut outcome {
-            let words = usize::try_from(report.words).unwrap();
-            jpeg = parts.split_off(words);
-            assert!(words == 0 || report.put_words(&parts));
-        }
-        (outcome, jpeg)
-    }
-
-    #[track_caller]
-    pub fn report(&self, app: &App, run: u64) -> (PageReport, Vec<u8>) {
-        match self.answer(app, run) {
-            (PageOutcome::Done { report }, jpeg) => (*report, jpeg),
-            (other, _) => panic!("{other:?}"),
-        }
-    }
-}
-
 /// A host that is never asked for a page.
 struct NoHost;
 impl Link for NoHost {
@@ -456,7 +391,6 @@ pub fn hidden_apps(
     opens_ports: bool,
     times: Times,
 ) -> Copies {
-    let (tell, told) = mpsc::channel();
     let slots = queues.into_iter().enumerate().map(|(slot, queue)| {
         let dir = dir.join(format!("hidden-{slot}"));
         let engine = |reports, rules: &str| {
@@ -483,16 +417,7 @@ pub fn hidden_apps(
     });
     let slots: Vec<CopySlot> = slots.collect();
     let shown = slots[0].service.handle();
-    drives.start(
-        slots,
-        shown,
-        Box::new(Tells(tell, opens_ports, drives.clone())),
-        times,
-    );
-    Copies {
-        told,
-        parts: RefCell::default(),
-    }
+    Copies::start(drives, slots, shown, opens_ports, times)
 }
 
 impl<'a> Rig<'a> {
@@ -517,47 +442,17 @@ impl<'a> Rig<'a> {
 
     /// Lets agents have test copies of the host's pages. Gives what the app tells the host.
     pub fn copies(&self, dir: &Path, times: Times) -> Copies {
-        let drives = &self.hosts.drives;
-        let (tell, told) = mpsc::channel();
-        let slots = (0..COPIES_MAX).map(|slot| {
-            let dir = dir.join(format!("copy-{slot}"));
-            let queue = PagesQueue::default();
-            let hosts = queue.hosts();
-            let calling = self.app.calling.clone();
-            let engine = MacEngine::new(
-                self.app.main_view().into_super(),
-                Needs::new(rules_dir(&dir)),
+        self.copies_drawn(dir, times, |dir, queue| {
+            let main = self.app.main_view().into_super();
+            let (needs, call) = (Needs::new(rules_dir(dir)), self.app.call());
+            Box::new(MacEngine::new(
+                main,
+                needs,
                 queue.engine(),
-                Box::new(move |call| {
-                    let _ = calling.send(call);
-                }),
+                call,
                 self.app.mtm,
-            );
-            let link = Host {
-                pages: Arc::clone(&self.pages),
-                reports: hosts.clone(),
-                session: Arc::clone(&self.session),
-                next: AtomicU64::new(1),
-                saved: Arc::clone(&self.saved),
-            };
-            let dirs = PagesDirs {
-                cache: dir.join("files"),
-                stores: None,
-            };
-            let sink = Box::new(drives.sink(slot));
-            let service = PagesService::start(queue, &dirs, Box::new(link), sink, Box::new(engine));
-            CopySlot {
-                service,
-                hosts,
-                apps: None,
-            }
-        });
-        let link = Box::new(Tells(tell, false, drives.clone()));
-        drives.start(slots.collect(), self.service.handle(), link, times);
-        Copies {
-            told,
-            parts: RefCell::default(),
-        }
+            ))
+        })
     }
 
     /// Opens a page and gives its view once it loaded.
