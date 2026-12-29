@@ -1,0 +1,300 @@
+//! What an agent asks for in the tests, and what it is told, whatever engine draws the pages.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+use combine_app::pages::drive::{CopySlot, DriveLink, Drives, Times, COPIES_MAX};
+use combine_app::pages::engine::Engine;
+use combine_app::pages::needs::PagesHandle;
+use combine_app::pages::service::{PagesDirs, PagesQueue, PagesService};
+use combine_protocol::{
+    DrivePage, DrivenPage, HostId, PageAt, PageControl, PageDriven, PageOutcome, PagePart,
+    PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
+};
+
+use super::host::{host, page_ref, Host};
+use super::rig::{Rig, Turns};
+
+enum Told {
+    Part(PagePart),
+    Driven(PageDriven),
+}
+
+/// Whether apps of the host are reached at ports of this Mac, too.
+struct Tells(Sender<Told>, bool, Drives);
+
+impl DriveLink for Tells {
+    fn part(&self, host: &HostId, session: u64, part: PagePart) -> bool {
+        self.2.arrived(host, session, part.run);
+        self.0.send(Told::Part(part)).is_ok()
+    }
+    fn driven(&self, _: &HostId, _: u64, driven: PageDriven) {
+        let _ = self.0.send(Told::Driven(driven));
+    }
+    fn opens_ports(&self, _: &HostId) -> bool {
+        self.1
+    }
+}
+
+/// What the app told the host of the agents' runs.
+pub struct Copies {
+    told: Receiver<Told>,
+    parts: RefCell<Vec<u8>>,
+}
+
+impl Copies {
+    /// Lets agents have copies in `slots`, and pages of the user's that `shown` has.
+    pub fn start(
+        drives: &Drives,
+        slots: Vec<CopySlot>,
+        shown: PagesHandle,
+        opens_ports: bool,
+        times: Times,
+    ) -> Copies {
+        let (tell, told) = mpsc::channel();
+        let link = Tells(tell, opens_ports, drives.clone());
+        drives.start(slots, shown, Box::new(link), times);
+        Copies {
+            told,
+            parts: RefCell::default(),
+        }
+    }
+
+    /// The answer to a run, and its picture.
+    #[track_caller]
+    pub fn answer(&self, app: &impl Turns, run: u64) -> (PageOutcome, Vec<u8>) {
+        let mut outcome = None;
+        let came = app.until(|| {
+            while let Ok(told) = self.told.try_recv() {
+                match told {
+                    Told::Part(part) => self.parts.borrow_mut().extend(part.bytes),
+                    Told::Driven(driven) => {
+                        assert_eq!(driven.run, run);
+                        outcome = Some(driven.outcome);
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        assert!(came, "run {run} has no answer");
+        let (mut outcome, mut parts) = (outcome.expect("an answer"), self.parts.take());
+        let mut jpeg = Vec::new();
+        if let PageOutcome::Done { report } = &mut outcome {
+            let words = usize::try_from(report.words).unwrap();
+            jpeg = parts.split_off(words);
+            assert!(words == 0 || report.put_words(&parts));
+        }
+        (outcome, jpeg)
+    }
+
+    #[track_caller]
+    pub fn report(&self, app: &impl Turns, run: u64) -> (PageReport, Vec<u8>) {
+        match self.answer(app, run) {
+            (PageOutcome::Done { report }, jpeg) => (*report, jpeg),
+            (other, _) => panic!("{other:?}"),
+        }
+    }
+}
+
+impl<A: Turns> Rig<'_, A> {
+    /// Lets agents have test copies of the host's pages, drawn by engines that `engine` makes, each
+    /// with a folder and a queue of its own. Gives what the app tells the host.
+    pub fn copies_drawn(
+        &self,
+        dir: &Path,
+        times: Times,
+        engine: impl Fn(&Path, &PagesQueue) -> Box<dyn Engine>,
+    ) -> Copies {
+        let drives = &self.hosts.drives;
+        let slots = (0..COPIES_MAX).map(|slot| {
+            let dir = dir.join(format!("copy-{slot}"));
+            let queue = PagesQueue::default();
+            let hosts = queue.hosts();
+            let drawn = engine(&dir, &queue);
+            let link = Host {
+                pages: Arc::clone(&self.pages),
+                reports: hosts.clone(),
+                session: Arc::clone(&self.session),
+                next: AtomicU64::new(1),
+                saved: Arc::clone(&self.saved),
+            };
+            let dirs = PagesDirs {
+                cache: dir.join("files"),
+                stores: None,
+            };
+            let sink = Box::new(drives.sink(slot));
+            CopySlot {
+                service: PagesService::start(queue, &dirs, Box::new(link), sink, drawn),
+                hosts,
+                apps: None,
+            }
+        });
+        Copies::start(drives, slots.collect(), self.service.handle(), false, times)
+    }
+}
+
+pub struct Size(pub u32, pub u32, pub PageScheme);
+
+pub const USUAL: Size = Size(500, 400, PageScheme::Light);
+
+pub fn ask(
+    rig: &Rig<impl Turns>,
+    run: u64,
+    agent: u64,
+    panel: &str,
+    Size(width, height, scheme): Size,
+) {
+    let what = PageTask::Check {
+        width,
+        height,
+        scheme,
+    };
+    ask_for(rig, run, agent, panel, what);
+}
+
+/// All a read can tell of.
+pub fn read_all(target: PageTarget) -> PageTask {
+    PageTask::Read {
+        target,
+        visible: false,
+        text: true,
+    }
+}
+
+pub fn ask_for(rig: &Rig<impl Turns>, run: u64, agent: u64, panel: &str, what: PageTask) {
+    let page = rig.host_page(panel);
+    let ask = DrivePage {
+        run,
+        agent,
+        agent_name: format!("agent {agent}"),
+        space: page_ref(panel).space,
+        page: DrivenPage::Panel {
+            panel: panel.to_owned(),
+            version: page.version,
+            key: page.key,
+            edition: page.edition,
+            hosts: page.hosts,
+        },
+        what,
+    };
+    rig.hosts.drives.ask(&host(), 1, ask);
+}
+
+pub fn press(on: &str) -> PageStep {
+    let text = on.to_owned();
+    PageStep::Click {
+        at: PageAt::Text { text },
+    }
+}
+
+pub fn write(text: &str) -> PageStep {
+    PageStep::Type {
+        text: text.to_owned(),
+        at: None,
+        clear: false,
+    }
+}
+
+pub fn hit(key: &str) -> PageStep {
+    PageStep::Key {
+        key: key.to_owned(),
+    }
+}
+
+pub fn wait(ms: u64) -> PageStep {
+    PageStep::Wait {
+        ms: Some(ms),
+        text: None,
+    }
+}
+
+pub struct Runs<'a, A: Turns> {
+    pub app: &'a A,
+    pub rig: &'a Rig<'a, A>,
+    pub copies: &'a Copies,
+}
+
+impl<A: Turns> Runs<'_, A> {
+    pub fn act(&self, run: u64, target: PageTarget, steps: Vec<PageStep>) {
+        ask_for(self.rig, run, 9, "p", PageTask::Act { target, steps });
+    }
+
+    #[track_caller]
+    pub fn acted(&self, run: u64, target: PageTarget, steps: Vec<PageStep>) -> PageReport {
+        self.act(run, target, steps);
+        self.copies.report(self.app, run).0
+    }
+
+    #[track_caller]
+    pub fn done(&self, run: u64, target: PageTarget, steps: Vec<PageStep>) -> PageReport {
+        let all = u32::try_from(steps.len()).unwrap();
+        let report = self.acted(run, target, steps);
+        assert_eq!(report.steps_done, Some(all), "{report:?}");
+        assert_eq!((&report.problem, report.ended), (&None, None));
+        report
+    }
+
+    #[track_caller]
+    pub fn refused(&self, run: u64) -> PageRefusal {
+        match self.copies.answer(self.app, run).0 {
+            PageOutcome::Refused { why } => why,
+            other @ PageOutcome::Done { .. } => panic!("{other:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub fn says(&self, run: u64, target: PageTarget) -> PageReport {
+        ask_for(self.rig, run, 9, "p", read_all(target));
+        self.copies.report(self.app, run).0
+    }
+}
+
+/// A page with one of each kind of control.
+pub const FORM: &str = r#"<!doctype html><title>form</title>
+  <style>body { margin: 0 } #far { margin-top: 2000px }</style>
+  <button id="go">Go on</button> <input id="name" placeholder="Name" value="old">
+  <textarea aria-label="Notes"></textarea> <div id="rich" contenteditable aria-label="Rich"></div>
+  <label>Size <select id="size"><option value="s">Small</option><option value="l">Large</option></select></label>
+  <input id="day" type="date" aria-label="Day"> <input type="password" aria-label="Secret" value="hunter2">
+  <button disabled>Never</button> <p style="display:none">not in sight</p>
+  <div id="host"></div> <iframe srcdoc="<button onclick='parent.said(1, event)'>Framed</button>"></iframe>
+  <button id="far">Far away</button>
+  <script>
+    window.got = [];
+    window.said = (what, event) => got.push([what, event.isTrusted]);
+    document.getElementById("go").onclick = (event) => said("go", event);
+    document.getElementById("far").onclick = (event) => said("far", event);
+    document.getElementById("name").onkeydown = (event) => said(event.key, event);
+    document.getElementById("size").onchange = (event) => said(event.target.value, { isTrusted: false });
+    const root = document.getElementById("host").attachShadow({ mode: "open" });
+    root.innerHTML = "<button>Shadowed</button>";
+    root.querySelector("button").onclick = (event) => {
+      said("shadow", event);
+      setTimeout(() => document.body.append("It is ready"), 300);
+    };
+    // What the page would do with the user's own things.
+    document.getElementById("rich").onclick = async (event) => {
+      const own = /native code/.test(document.execCommand) || /native code/.test(navigator.clipboard?.writeText ?? "")
+        || /native code/.test(HTMLInputElement.prototype.showPicker);
+      if (own) return said("unguarded", event);
+      const tried = [document.execCommand("copy")];
+      try { await navigator.clipboard.writeText("x"); tried.push("wrote"); } catch (error) { tried.push(error.name); }
+      try { document.getElementById("day").showPicker(); tried.push("shown"); } catch (error) { tried.push(error.name); }
+      // A list has one in newer versions of WebKit only.
+      const list = document.getElementById("size");
+      try { list.showPicker?.(); tried.push(list.showPicker ? "shown" : "NotAllowedError"); } catch (error) { tried.push(error.name); }
+      said(tried.join(), event);
+    };
+    window.values = () => [...document.querySelectorAll("input,textarea,select")].map((el) => el.value).join("|")
+      + "|" + document.getElementById("rich").textContent;
+  </script>"#;
+
+pub fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
+    let controls = &report.view.as_ref().expect("a view").controls;
+    let found = controls.iter().find(|control| control.name == name);
+    found.unwrap_or_else(|| panic!("no {name}: {controls:?}"))
+}

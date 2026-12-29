@@ -5,10 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use combine_app::pages::drive::Times;
-use combine_protocol::{
-    DrivePage, DrivenPage, PageOutcome, PageRefusal, PageScheme, PageTarget, PageTask,
-    PAGE_PICTURE_MAX,
-};
+use combine_protocol::{PageOutcome, PageRefusal, PageScheme, PAGE_PICTURE_MAX};
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
 use objc2_app_kit::{NSBitmapImageRep, NSView};
@@ -16,49 +13,9 @@ use objc2_foundation::NSData;
 use objc2_web_kit::WKWebView;
 use serde_json::json;
 
-use super::app::{host, page_ref, App, Rig};
+use super::app::{host, App, Rig};
+use super::pages::runs::{ask, Size, USUAL};
 use super::window::{has_keyboard, stand_in};
-
-pub struct Size(pub u32, pub u32, pub PageScheme);
-
-pub const USUAL: Size = Size(500, 400, PageScheme::Light);
-
-pub fn ask(rig: &Rig, run: u64, agent: u64, panel: &str, Size(width, height, scheme): Size) {
-    let what = PageTask::Check {
-        width,
-        height,
-        scheme,
-    };
-    ask_for(rig, run, agent, panel, what);
-}
-
-/// All a read can tell of.
-pub fn read_all(target: PageTarget) -> PageTask {
-    PageTask::Read {
-        target,
-        visible: false,
-        text: true,
-    }
-}
-
-pub fn ask_for(rig: &Rig, run: u64, agent: u64, panel: &str, what: PageTask) {
-    let page = rig.host_page(panel);
-    let ask = DrivePage {
-        run,
-        agent,
-        agent_name: format!("agent {agent}"),
-        space: page_ref(panel).space,
-        page: DrivenPage::Panel {
-            panel: panel.to_owned(),
-            version: page.version,
-            key: page.key,
-            edition: page.edition,
-            hosts: page.hosts,
-        },
-        what,
-    };
-    rig.hosts.drives.ask(&host(), 1, ask);
-}
 
 /// A picture's colour at a point, in parts of 255.
 pub struct Pixels(Retained<NSBitmapImageRep>);
