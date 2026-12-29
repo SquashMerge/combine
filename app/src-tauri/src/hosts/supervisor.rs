@@ -5,7 +5,7 @@
 //! the registry trims. Transient failures retry forever at a capped delay. Everything that
 //! needs the user to act stops the loop until Retry.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -311,8 +311,8 @@ pub fn spawn_supervisor(
     ssh: Option<(String, String)>,
     deps: SupervisorDeps,
     stop: StopSignal,
-) -> JoinHandle<()> {
-    thread::spawn(move || run_supervisor(name, stored, ssh, deps, stop))
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().spawn(move || run_supervisor(name, stored, ssh, deps, stop))
 }
 
 impl Supervisor {
@@ -563,7 +563,8 @@ mod tests {
         ssh: Option<(String, String)>,
     ) {
         let stop = StopSignal::new();
-        let handle = spawn_supervisor("mini".to_string(), stored, ssh, deps, stop.clone());
+        let handle =
+            spawn_supervisor("mini".to_string(), stored, ssh, deps, stop.clone()).expect("start");
         let ended = joins_within(handle, WAIT);
         stop.stop();
         assert!(ended, "the supervisor did not stop within {WAIT:?}");
@@ -624,7 +625,8 @@ mod tests {
             FakeClock::stop_after(1),
         );
         let (store, events) = (rig.store.clone(), rig.events);
-        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new());
+        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new())
+            .expect("start");
         assert_eq!(connection(recv(&events)), ConnectionState::Connecting);
         assert_eq!(recv(&events), Event::HostId("mini".to_string(), a()));
         assert_eq!(connection(recv(&events)), ConnectionState::Connected);
@@ -664,7 +666,8 @@ mod tests {
             )) as Box<dyn SessionPhase>
         });
         let events = rig.events;
-        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new());
+        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new())
+            .expect("start");
         assert_eq!(connection(recv(&events)), ConnectionState::Connecting);
         assert_eq!(recv(&events), Event::HostId("mini".to_string(), a()));
         assert_eq!(connection(recv(&events)), ConnectionState::Connected);
@@ -782,7 +785,8 @@ mod tests {
         let (probe_a, probe_b) = (first.probe(), second.probe());
         let rig = rig(vec![Step::Serve(first), Step::Serve(second)]);
         let (store, events) = (rig.store.clone(), rig.events);
-        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new());
+        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new())
+            .expect("start");
         assert_eq!(connection(recv(&events)), ConnectionState::Connecting);
         assert_eq!(recv(&events), Event::HostId("mini".to_string(), a()));
         assert_eq!(connection(recv(&events)), ConnectionState::Connected);
@@ -910,7 +914,8 @@ mod tests {
         let rig = rig(vec![Step::Serve(first), Step::Serve(second)]);
         let events = rig.events;
         let stop = StopSignal::new();
-        let handle = spawn_supervisor("mini".to_string(), Some(a()), None, rig.deps, stop.clone());
+        let handle = spawn_supervisor("mini".to_string(), Some(a()), None, rig.deps, stop.clone())
+            .expect("start");
         assert_eq!(connection(recv(&events)), ConnectionState::Connecting);
         assert_eq!(connection(recv(&events)), ConnectionState::Connected);
         probe_first.drop_now();
@@ -944,7 +949,8 @@ mod tests {
             None,
             rig.deps,
             StopSignal::new(),
-        );
+        )
+        .expect("start");
         loop {
             if connection(recv(&events)) == ConnectionState::Connected {
                 break;
@@ -1004,7 +1010,8 @@ mod tests {
         let mut rig = rig(vec![Step::Serve(double)]);
         rig.deps.clock = Arc::new(SystemClock);
         let stop = StopSignal::new();
-        let handle = spawn_supervisor("mini".to_string(), Some(a()), None, rig.deps, stop.clone());
+        let handle = spawn_supervisor("mini".to_string(), Some(a()), None, rig.deps, stop.clone())
+            .expect("start");
         assert_eq!(connection(recv(&rig.events)), ConnectionState::Connecting);
         assert_eq!(connection(recv(&rig.events)), ConnectionState::Connected);
         stop.stop();
@@ -1027,7 +1034,8 @@ mod tests {
         );
         let rig = rig(vec![Step::Link(link)]);
         let stop = StopSignal::new();
-        let handle = spawn_supervisor("mini".to_string(), Some(a()), None, rig.deps, stop.clone());
+        let handle = spawn_supervisor("mini".to_string(), Some(a()), None, rig.deps, stop.clone())
+            .expect("start");
         assert_eq!(connection(recv(&rig.events)), ConnectionState::Connecting);
         assert_eq!(connection(recv(&rig.events)), ConnectionState::Connected);
         socket.wait_blocked(1);
@@ -1121,7 +1129,8 @@ mod tests {
         let store = MemoryHostIdStore::failing(StoreError::AlreadyRecorded(a()));
         let rig = rig_with(vec![Step::Serve(double)], store, FakeClock::stop_after(1));
         let events = rig.events;
-        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new());
+        let handle = spawn_supervisor("mini".to_string(), None, None, rig.deps, StopSignal::new())
+            .expect("start");
         assert_eq!(connection(recv(&events)), ConnectionState::Connecting);
         assert_eq!(recv(&events), Event::HostId("mini".to_string(), a()));
         assert_eq!(connection(recv(&events)), ConnectionState::Connected);

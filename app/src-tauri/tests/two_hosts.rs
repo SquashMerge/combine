@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_app::hosts::attachments::{StreamDelivery, StreamId, TerminalSink};
-use combine_app::hosts::config::Transport;
+use combine_app::hosts::config::{HostConfig, Transport};
 use combine_app::hosts::identity::mismatch_message;
 use combine_app::hosts::local::{herdr_core_socket_refusal, LocalSocketConnector, SocketGuardEnv};
 use combine_app::hosts::model::{ConnectionState, HostView, HostsSnapshot};
@@ -298,6 +298,54 @@ fn two_hosts_show_spaces_from_both_and_a_dropped_host_reconnects() {
     beta.start();
     wait_for(&service, "beta reconnected with its space", |s| {
         shows_space(s, "alpha", &alpha) && shows_space(s, "beta", &beta)
+    });
+
+    service.stop();
+    alpha.stop();
+    beta.stop();
+}
+
+/// A host added while the app runs connects, is known as this Mac also to what asked before it was
+/// there, and leaves the other host's connection alone.
+#[test]
+fn host_starts_live() {
+    let scratch = ScratchDir::new();
+    let mut alpha = Daemon::new(&scratch, "alpha", HOST_A);
+    let mut beta = Daemon::new(&scratch, "beta", HOST_B);
+    let client_dir = scratch.path.join("client");
+    write_hosts(
+        &client_dir,
+        serde_json::json!([{ "name": "alpha", "socket": alpha.checked_socket() }]),
+    );
+    let service = start_service(&client_dir);
+    let is_local = service.is_local();
+    wait_for(&service, "alpha connected", |s| {
+        shows_space(s, "alpha", &alpha)
+    });
+    assert!(!is_local(&beta.host_id));
+
+    service.add(HostConfig {
+        name: "beta".to_string(),
+        host_id: Some(beta.host_id.clone()),
+        transport: Transport::Local {
+            socket: beta.checked_socket().to_path_buf(),
+        },
+    });
+    wait_for(&service, "beta connected", |s| {
+        shows_space(s, "beta", &beta)
+    });
+    assert!(is_local(&beta.host_id));
+    let snapshot = service.snapshot();
+    let names: Vec<&str> = snapshot.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    assert!(shows_space(&snapshot, "alpha", &alpha));
+    assert_eq!(host(&snapshot, "alpha").connection_number.0, 1);
+
+    beta.stop();
+    wait_for(&service, "beta dimmed", |s| is_dimmed(host(s, "beta")));
+    beta.start();
+    wait_for(&service, "beta reconnected", |s| {
+        shows_space(s, "beta", &beta)
     });
 
     service.stop();

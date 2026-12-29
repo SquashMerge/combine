@@ -30,6 +30,12 @@ impl HostRegistry {
         }
     }
 
+    /// Adds a host at the end of the rail.
+    pub fn add(&mut self, host: HostView) {
+        self.hosts.push(host);
+        self.revision += 1;
+    }
+
     fn host_mut(&mut self, name: &str) -> Option<&mut HostView> {
         self.hosts.iter_mut().find(|h| h.name == name)
     }
