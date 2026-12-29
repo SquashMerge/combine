@@ -1,0 +1,84 @@
+# Sets up a new Mac from this commit's daemon archive, with the real herdr-core and launchd (SPEC.md,
+# "Setting up a Mac from the app"). It is started by hand, and must have passed before a release.
+#
+# It installs programs and a service, so it runs only on GitHub's own throwaway Macs. Never give a
+# job here another label: the repository's self-hosted runner is somebody's Mac. The first step of
+# each job and tools/setup-mac/run.sh check it again.
+name: setup-mac
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The same toolchains as verify.yml.
+  RUST_TOOLCHAIN: 1.98.1
+  NODE_VERSION: 24.22.1
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Refuse any runner that isn't GitHub's
+        if: runner.environment != 'github-hosted'
+        run: exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build
+        env:
+          COMBINE_RELEASE_TARGETS: aarch64-apple-darwin
+        run: CARGO_TARGET_DIR="$RUNNER_TEMP/combine-target" sh tools/release/build "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daemon
+          path: ${{ runner.temp }}/dist/combined-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  setup:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Refuse any runner that isn't GitHub's
+        if: runner.environment != 'github-hosted'
+        run: exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: daemon
+          path: ${{ runner.temp }}/daemon
+
+      - name: Set up
+        run: bash tools/setup-mac/run.sh "$(echo "$RUNNER_TEMP"/daemon/combined-*.tar.gz)" "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: setup-${{ matrix.runner }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7

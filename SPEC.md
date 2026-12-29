@@ -12,6 +12,7 @@ One Tauri window shows one herdr space at a time: its agent terminals plus the p
 - **Combine writes `~/Library/LaunchAgents` now,** in such a run only, which the user confirmed: one file, `com.squashmerge.combined.plist`, and only when none is there. By hand nothing changes, and on Linux it installs no service.
 - **`install-cli` has a way for the setup** (`--setup`, `--lock-held`) that leaves what is this release's, adds the rest and stops at anything else. Run by hand it works as before.
 - **Nothing in the app uses it yet;** the page comes in a later step.
+- **A workflow started by hand** sets up GitHub's own Macs with the real herdr-core, and must have passed before a release.
 
 **Changes from rev 229 (#562, step 4a: this Mac as a host of the running app):**
 
@@ -5597,10 +5598,12 @@ spike/                              M0 code: disposable, outside the workspace
 tools/                              developer scripts
   release/build                     builds a release's artifacts (Releases and supported platforms)
   release/herdr-core.pin            the herdr-core the daemon archives carry; herdr_core.py checks, fetches and stages it
+  setup-mac/                        that setup's steps and checks; it refuses every Mac that isn't a GitHub-hosted runner
   notices/                          the notices generator (build_notices.py), the distributable check (check_dist.py), and their tests (test_build_notices.py, test_check_dist.py, test_license_text.py)
 .github/workflows/verify.yml        CI: the `linux` job on every pull request and every push to main; `./tools/verify` on the self-hosted macOS runner for pushes to main and dispatches from main
 .github/actionlint.yaml             actionlint's settings: the self-hosted runner's custom label
 .github/workflows/release.yml       release builds; a draft GitHub Release on a `v*` tag
+.github/workflows/setup-mac.yml     by hand: a new Mac set up on GitHub's own Macs (Setting up a Mac from the app)
 ```
 
 Each rule says what checks it today. `rules.toml` checks layer direction between mapped first-party files, and package use where trellis can prove the package. It can't check everything this table needs (verified with fixtures in review 2026-11-20):
@@ -5753,6 +5756,8 @@ A service that was switched off is seen in step 4, after its file was written. W
 - **Added isn't connected:** that a host is connected is said by its state alone. If its connection can't even be started, it is listed as failed, with **Retry**.
 
 **Tests** give every folder and program explicitly: a scratch home, and scripts in place of `launchctl`, `osascript`, the shell and herdr-core. A `test-support` build of `combine` refuses the real ones, the login shell and links to them included, and stops before it runs a herdr-core or `combine`, or connects to a socket, outside the scratch folder.
+
+**On real Macs** `.github/workflows/setup-mac.yml` builds the commit's daemon archive and runs `tools/setup-mac/run.sh` with it on macOS 15 and 26 (arm64), with the real herdr-core, launchd and Login Items: a fresh Mac and one with an installed herdr-core, each up to a shell that answers through Combine, the second with nobody reading the output, a service that is switched off and on again, and one disabled with `launchctl`. It runs the archive's helper, not the app. It is started by hand, has a read-only token and no secrets, and must have passed before a release; a merge doesn't need it. It sets up the Mac it runs on, so it has only GitHub-hosted labels, never the self-hosted runner's, and the workflow and the script both refuse any other runner.
 
 ## Milestones
 
