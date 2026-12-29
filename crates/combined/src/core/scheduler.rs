@@ -55,11 +55,11 @@ use crate::model::{
     ContentHash, EventAncestor, EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval,
     Millis, NotABase, Origin, PluginLock, PluginPanelFile, PopupApproval, Provenance,
     RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId,
-    SpaceSettings, Subject,
+    SpaceSettings, Subject, TIME_LIMIT_DEFAULT_SECS,
 };
 use crate::ports::{
-    HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
-    StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
+    is_long_run, HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext,
+    RecordSchema, StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
 };
 use combine_protocol::{ChosenIn, KindDefinition, PanelKind, PanelState, REVIEWS_HANDLE_PREFIX};
 
@@ -139,7 +139,8 @@ pub const APPROVAL_OVERLAY_MAX: usize = 4_096;
 /// initial load goes next; else, after this many jumps since the last interval refresh, a
 /// waiting interval refresh goes next. Queued or deferred, the waiting run takes the turn.
 pub const JUMP_STREAK_MAX: u32 = 3;
-/// How long dispatching pauses after the engine answered Busy.
+/// How long dispatching pauses after the engine answered Busy: of long runs only, if it was
+/// one's place that was taken.
 pub const BUSY_RETRY_MS: u64 = 1_000;
 
 /// What the scheduler may run at once, and how much it keeps.
@@ -217,6 +218,8 @@ pub struct RunOrder {
     pub manifest_hash: String,
     /// The approved loader source.
     pub loader: Arc<str>,
+    /// How long the run may take: the panel type's limit, or the default in a popup.
+    pub time_limit_secs: u32,
     /// The resolved parameters as the JSON text of an object: `ctx.params`.
     pub params: String,
     /// The CLI labels the plugin declares.
@@ -1009,6 +1012,7 @@ enum LaunchKind {
     /// Runs the plugin's loader.
     Loader {
         loader: Arc<str>,
+        time_limit_secs: u32,
         allowed_cli: Vec<String>,
         mcp_access: McpAccess,
         params_json: String,
@@ -1660,6 +1664,9 @@ struct Ran {
 struct RunSlot {
     /// A local changes read: a pool of its own, of one, outside the engine's permits.
     local: bool,
+    /// A long run ([`is_long_run`]): it has a permit of its own beside the engine's others, and
+    /// takes one of its space's.
+    long: bool,
     key: TargetKey,
     generation: u64,
     priority: Priority,
@@ -1722,6 +1729,18 @@ enum Cause {
     Automatic,
 }
 
+/// Whose turn it is among the runs that share a permit.
+#[derive(Debug, Default)]
+struct Turns {
+    /// Per priority, the space whose run of that priority went last: each priority rotates
+    /// through the spaces on its own.
+    cursors: [Option<SpaceId>; 3],
+    /// Dispatches since the last initial load.
+    since_initial: u32,
+    /// Jumps since the last interval refresh.
+    jumps_since_interval: u32,
+}
+
 /// The run scheduler. See the module docs.
 pub struct Scheduler {
     limits: SchedulerLimits,
@@ -1738,17 +1757,15 @@ pub struct Scheduler {
     /// The runs the full queue gave up, by stamp; each still waits at its own priority.
     deferred: BTreeMap<u64, TargetKey>,
     next_stamp: u64,
-    /// Per priority, the space whose run of that priority went last: each priority rotates
-    /// through the spaces on its own.
-    cursors: [Option<SpaceId>; 3],
-    /// Dispatches since the last initial load.
-    since_initial: u32,
-    /// Jumps since the last interval refresh.
-    jumps_since_interval: u32,
+    turns: Turns,
+    /// The turns among long runs, whose permit is their own: neither kind moves the other's.
+    long_turns: Turns,
     running: BTreeMap<RunTicket, RunSlot>,
     /// Terminal replies held behind S1, in arrival order across all spaces.
     replied: Vec<RunTicket>,
     busy_until: Option<Millis>,
+    /// As `busy_until`, for long runs alone.
+    long_busy_until: Option<Millis>,
     next_ticket: u64,
     next_projection: u64,
     trust: HostTrustSnapshot,
@@ -2029,6 +2046,11 @@ fn evaluate(
             descriptor,
             kind: LaunchKind::Loader {
                 loader: Arc::clone(loader),
+                time_limit_secs: if popup {
+                    TIME_LIMIT_DEFAULT_SECS
+                } else {
+                    resolved.panel_type.time_limit_secs
+                },
                 allowed_cli: manifest.capabilities.clone(),
                 mcp_access: McpAccess::Declared(Arc::clone(&sources.mcp)),
                 params_json: resolution.json,
@@ -2339,12 +2361,12 @@ impl Scheduler {
             queue: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
             deferred: BTreeMap::new(),
             next_stamp: 1,
-            cursors: [None, None, None],
-            since_initial: 0,
-            jumps_since_interval: 0,
+            turns: Turns::default(),
+            long_turns: Turns::default(),
             running: BTreeMap::new(),
             replied: Vec::new(),
             busy_until: None,
+            long_busy_until: None,
             next_ticket: 1,
             next_projection: 1,
             trust: HostTrustSnapshot::missing(),
@@ -5666,12 +5688,12 @@ impl Scheduler {
             .is_some_and(|sp| sp.running < self.limits.space_permits && sp.inputs_current())
     }
 
-    /// The next run of `priority` that may start, taken out of the queue or the deferred list,
-    /// with its stamp. The priority's spaces take turns in byte order after the one it served
+    /// The next run of `priority` that may start, among the long runs or among the others,
+    /// taken out of the queue or the deferred list, with its stamp. The priority's spaces take turns in byte order after the one it served
     /// last; in the chosen space its oldest run goes, queued or deferred. A local changes
-    /// read waits only for the one before it; `loaders_free` says whether the engine has a
-    /// permit for the rest.
-    fn take(&mut self, priority: Priority, loaders_free: bool) -> Option<(TargetKey, u64)> {
+    /// read, which is no long run, waits only for the one before it; `free` says whether the
+    /// engine has a permit for the rest.
+    fn take(&mut self, priority: Priority, long: bool, free: bool) -> Option<(TargetKey, u64)> {
         let mut ready: BTreeMap<SpaceId, bool> = BTreeMap::new();
         let reading = self.running.values().any(|slot| slot.local);
         let mut oldest: BTreeMap<SpaceId, (u64, bool)> = BTreeMap::new();
@@ -5686,6 +5708,9 @@ impl Scheduler {
             })
             .map(|(stamp, key)| (*stamp, key, true));
         for (stamp, key, from_deferred) in queued.chain(deferred) {
+            if self.runs_long(key) != long {
+                continue;
+            }
             let space = &key.panel.0;
             let ok = if self.reads_locally(key) {
                 !reading
@@ -5694,10 +5719,9 @@ impl Scheduler {
                         .get(space)
                         .is_some_and(SpaceSched::inputs_current)
             } else {
-                loaders_free
-                    && *ready
-                        .entry(space.clone())
-                        .or_insert_with(|| self.space_ready(space))
+                free && *ready
+                    .entry(space.clone())
+                    .or_insert_with(|| self.space_ready(space))
             };
             if !ok || self.held(key) {
                 continue;
@@ -5709,7 +5733,7 @@ impl Scheduler {
                 *best = (stamp, from_deferred);
             }
         }
-        let cursor = &self.cursors[priority.index()];
+        let cursor = &self.turns(long).cursors[priority.index()];
         let (_, &(stamp, from_deferred)) = cursor
             .as_ref()
             .and_then(|last| oldest.iter().find(|(space, _)| *space > last))
@@ -5726,6 +5750,14 @@ impl Scheduler {
         Some((key, stamp))
     }
 
+    fn turns(&mut self, long: bool) -> &mut Turns {
+        if long {
+            &mut self.long_turns
+        } else {
+            &mut self.turns
+        }
+    }
+
     fn reads_locally(&self, key: &TargetKey) -> bool {
         self.panel(&key.panel)
             .and_then(|panel| panel.eval.as_ref())
@@ -5733,9 +5765,37 @@ impl Scheduler {
             .is_some_and(|launch| matches!(launch.kind, LaunchKind::Changes(_)))
     }
 
-    /// How many runs hold one of the engine's permits.
-    fn loading(&self) -> usize {
-        self.running.values().filter(|slot| !slot.local).count()
+    fn runs_long(&self, key: &TargetKey) -> bool {
+        self.panel(&key.panel)
+            .and_then(|panel| panel.eval.as_ref())
+            .and_then(|eval| eval.launch.as_ref())
+            .is_some_and(|launch| {
+                matches!(launch.kind, LaunchKind::Loader { time_limit_secs, .. } if is_long_run(time_limit_secs))
+            })
+    }
+
+    /// Whether one of the engine's permits is free, the long run's own aside.
+    fn loader_permit_free(&self) -> bool {
+        let loading = self
+            .running
+            .values()
+            .filter(|slot| !slot.local && !slot.long);
+        loading.count() < self.limits.host_permits
+    }
+
+    /// Whether the permit for a long run is free.
+    fn long_permit_free(&self) -> bool {
+        !self.running.values().any(|slot| slot.long)
+    }
+
+    /// Pauses dispatching until `until`: of long runs, or of the others.
+    fn pause(&mut self, long: bool, until: Millis) {
+        let paused = if long {
+            &mut self.long_busy_until
+        } else {
+            &mut self.busy_until
+        };
+        *paused = (*paused).max(Some(until));
     }
 
     /// Whether the panel's waiting run is automatic work of an inactive space: it stays where it
@@ -5771,23 +5831,24 @@ impl Scheduler {
         }
     }
 
-    /// The next run to dispatch, taken out of its list. Jumps go first, then interval refreshes,
-    /// then initial loads, except for a turn (D50, [`JUMP_STREAK_MAX`]): after three dispatches
+    /// The next run to dispatch, among the long runs or among the others, taken out of its
+    /// list; each kind has turns of its own. Jumps go first, then interval refreshes, then initial loads, except for a turn (D50, [`JUMP_STREAK_MAX`]): after three dispatches
     /// since the last initial load, a waiting initial load goes next; else, after three jumps
     /// since the last interval refresh, a waiting interval refresh goes next. Deferred runs
     /// wait at their own priority beside the queued ones, so the queue cap never holds one
     /// back.
-    fn pick(&mut self, loaders_free: bool) -> Option<(Priority, TargetKey, u64)> {
+    fn pick(&mut self, long: bool, free: bool) -> Option<(Priority, TargetKey, u64)> {
+        let turns = self.turns(long);
         let mut order = Vec::with_capacity(5);
-        if self.since_initial >= JUMP_STREAK_MAX {
+        if turns.since_initial >= JUMP_STREAK_MAX {
             order.push(Priority::Initial);
         }
-        if self.jumps_since_interval >= JUMP_STREAK_MAX {
+        if turns.jumps_since_interval >= JUMP_STREAK_MAX {
             order.push(Priority::Interval);
         }
         order.extend([Priority::Jump, Priority::Interval, Priority::Initial]);
         order.into_iter().find_map(|priority| {
-            let (key, stamp) = self.take(priority, loaders_free)?;
+            let (key, stamp) = self.take(priority, long, free)?;
             Some((priority, key, stamp))
         })
     }
@@ -5819,6 +5880,7 @@ impl Scheduler {
         let (engine, changes) = match &launch.kind {
             LaunchKind::Loader {
                 loader,
+                time_limit_secs,
                 allowed_cli,
                 mcp_access,
                 params_json,
@@ -5826,6 +5888,7 @@ impl Scheduler {
             } => (
                 Some((
                     Arc::clone(loader),
+                    *time_limit_secs,
                     params_json.clone(),
                     allowed_cli.clone(),
                     mcp_access.clone(),
@@ -5837,6 +5900,9 @@ impl Scheduler {
             LaunchKind::Projection { .. } => return,
         };
         let local = engine.is_none();
+        let long = engine
+            .as_ref()
+            .is_some_and(|(_, secs, ..)| is_long_run(*secs));
         let manifest_hash = eval.hash.clone().unwrap_or_default();
         let descriptor = Arc::new(launch.descriptor.clone());
         let kind = eval.fill.clone();
@@ -5891,29 +5957,32 @@ impl Scheduler {
             kind: kind.clone(),
         };
         let effect = match engine {
-            Some((loader, params, allowed_cli, mcp_access, _)) => SchedulerEffect::Run(RunOrder {
-                ticket,
-                space: key.panel.0.clone(),
-                panel: key.panel.1.clone(),
-                generation,
-                manifest_hash: manifest_hash.clone(),
-                loader,
-                params,
-                allowed_cli,
-                checkout,
-                mcp_access,
-                descriptor: (*descriptor).clone(),
-                page,
-                kind: kind.clone(),
-                trigger: trigger.clone().map(Box::new),
-                declared,
-                recent_through,
-                client_dependent: key.audience != Audience::Shared,
-                s2: S2RunOrder {
-                    selection: target.selection.clone().map(Box::new),
-                    validation,
-                },
-            }),
+            Some((loader, time_limit_secs, params, allowed_cli, mcp_access, _)) => {
+                SchedulerEffect::Run(RunOrder {
+                    ticket,
+                    space: key.panel.0.clone(),
+                    panel: key.panel.1.clone(),
+                    generation,
+                    manifest_hash: manifest_hash.clone(),
+                    loader,
+                    time_limit_secs,
+                    params,
+                    allowed_cli,
+                    checkout,
+                    mcp_access,
+                    descriptor: (*descriptor).clone(),
+                    page,
+                    kind: kind.clone(),
+                    trigger: trigger.clone().map(Box::new),
+                    declared,
+                    recent_through,
+                    client_dependent: key.audience != Audience::Shared,
+                    s2: S2RunOrder {
+                        selection: target.selection.clone().map(Box::new),
+                        validation,
+                    },
+                })
+            }
             None => SchedulerEffect::ReadChanges(Box::new(ChangesOrder {
                 ticket,
                 space: key.panel.0.clone(),
@@ -5933,6 +6002,7 @@ impl Scheduler {
             ticket,
             RunSlot {
                 local,
+                long,
                 key: key.clone(),
                 generation,
                 priority,
@@ -5953,36 +6023,45 @@ impl Scheduler {
                 reply: None,
             },
         );
+        let turns = self.turns(long);
         match priority {
             // The turns are between the runs the engine's permits are shared by.
             _ if local => {}
-            Priority::Initial => self.since_initial = 0,
+            Priority::Initial => turns.since_initial = 0,
             Priority::Interval => {
-                self.since_initial = self.since_initial.saturating_add(1);
-                self.jumps_since_interval = 0;
+                turns.since_initial = turns.since_initial.saturating_add(1);
+                turns.jumps_since_interval = 0;
             }
             Priority::Jump => {
-                self.since_initial = self.since_initial.saturating_add(1);
-                self.jumps_since_interval = self.jumps_since_interval.saturating_add(1);
+                turns.since_initial = turns.since_initial.saturating_add(1);
+                turns.jumps_since_interval = turns.jumps_since_interval.saturating_add(1);
             }
         }
+        turns.cursors[priority.index()] = Some(key.panel.0.clone());
         if page_dropped {
             self.page_ends.insert(key.panel.0.clone());
         }
-        self.cursors[priority.index()] = Some(key.panel.0);
         self.effects.push(effect);
     }
 
     /// Refills the queue and dispatches until no permit is free or no waiting run may start:
-    /// a free permit is never left idle while a ready run waits, in any space.
+    /// a free permit is never left idle while a ready run waits, in any space. A long run goes
+    /// before the others, since there is one at a time and it needs one of its space's permits.
     fn pump(&mut self, now: Millis) {
         self.withdraw_stale();
         self.dispatch_projections(now);
         loop {
             self.refill();
-            let loaders_free = self.busy_until.is_none_or(|until| until <= now)
-                && self.loading() < self.limits.host_permits;
-            let Some((priority, key, stamp)) = self.pick(loaders_free) else {
+            let over = |pause: Option<Millis>| pause.is_none_or(|until| until <= now);
+            let loaders_free = over(self.busy_until) && self.loader_permit_free();
+            let long_free = over(self.long_busy_until) && self.long_permit_free();
+            let long = if long_free {
+                self.pick(true, true)
+            } else {
+                None
+            };
+            let Some((priority, key, stamp)) = long.or_else(|| self.pick(false, loaders_free))
+            else {
                 return;
             };
             self.dispatch(priority, key, stamp, now);
@@ -6086,13 +6165,17 @@ impl Scheduler {
         let Some(slot) = self.free_ticket(ticket) else {
             return false;
         };
-        if slot.key.audience == Audience::Shared && matches!(&reply, TerminalReply::Busy) {
+        // Before the check whether the run is still wanted: a refused long run says the place is
+        // taken even when a newer request has replaced it.
+        if (slot.long || slot.key.audience == Audience::Shared)
+            && matches!(&reply, TerminalReply::Busy)
+        {
             if let Some(until) = replied_at
                 .0
                 .checked_add(self.timing.busy_retry_ms)
                 .map(Millis)
             {
-                self.busy_until = self.busy_until.max(Some(until));
+                self.pause(slot.long, until);
             }
         }
         if !self.holds(&slot, ticket) || !self.runnable_target(&slot.key) {
@@ -6109,7 +6192,7 @@ impl Scheduler {
                     .map(Millis)
                 {
                     if until > now {
-                        self.busy_until = self.busy_until.max(Some(until));
+                        self.pause(slot.long, until);
                     }
                     self.requeue(&slot);
                 } else {
@@ -6548,10 +6631,13 @@ impl Scheduler {
         self.apply_terminal(ticket, TerminalReply::Busy, now, None);
     }
 
-    /// Time has come to `now`: the busy pause ends and due interval runs are admitted.
+    /// Time has come to `now`: the busy pauses end and due interval runs are admitted.
     pub fn tick(&mut self, now: Millis) {
         if self.busy_until.is_some_and(|until| until <= now) {
             self.busy_until = None;
+        }
+        if self.long_busy_until.is_some_and(|until| until <= now) {
+            self.long_busy_until = None;
         }
         let due: Vec<_> = self
             .timers()
@@ -6571,16 +6657,26 @@ impl Scheduler {
     /// The earliest time `tick` has work to do. An inactive space's due panels wait, so they
     /// arm no timer.
     pub fn next_deadline(&self) -> Option<Millis> {
-        let busy = self.busy_until.filter(|_| {
-            self.loading() < self.limits.host_permits
-                && self
-                    .queue
-                    .iter()
-                    .flat_map(BTreeMap::values)
-                    .chain(self.deferred.values())
-                    .any(|key| self.space_ready(&key.panel.0) && !self.held(key))
-        });
-        self.timers().map(|(_, due)| due).chain(busy).min()
+        let waits = |long: bool| {
+            self.queue
+                .iter()
+                .flat_map(BTreeMap::values)
+                .chain(self.deferred.values())
+                .any(|key| {
+                    self.runs_long(key) == long && self.space_ready(&key.panel.0) && !self.held(key)
+                })
+        };
+        let busy = self
+            .busy_until
+            .filter(|_| self.loader_permit_free() && waits(false));
+        let long_busy = self
+            .long_busy_until
+            .filter(|_| self.long_permit_free() && waits(true));
+        self.timers()
+            .map(|(_, due)| due)
+            .chain(busy)
+            .chain(long_busy)
+            .min()
     }
 
     fn timers(&self) -> impl Iterator<Item = (TargetKey, Millis)> + '_ {

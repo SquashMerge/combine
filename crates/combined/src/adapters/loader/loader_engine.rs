@@ -16,13 +16,13 @@ use super::diagram_check::{ENGINE_STACK_BYTES, TIME_LIMIT};
 use super::loader_isolate::{
     self, McpHostSources, StartHook, WorkerOutput, WorkerRequest, WorkerRun,
 };
-use crate::model::{cut_json, SpaceId};
+use crate::model::{cut_json, SpaceId, TIME_LIMIT_MAX_SECS};
 use crate::ports::{
-    CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput,
-    LoaderRequest, LoaderRun, McpAccess, McpFailure, McpSources, NoCliSources, RunErrorCode,
-    RunFence, ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, SourceCatalog,
-    Trace, WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS, LINES_WORKERS,
-    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
+    is_long_run, CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
+    LoaderOutput, LoaderRequest, LoaderRun, McpAccess, McpFailure, McpSources, NoCliSources,
+    RunErrorCode, RunFence, ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome,
+    SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS,
+    LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
 /// How many `run_loader` runs may wait while every worker is busy.
@@ -38,13 +38,23 @@ pub const LOADER_GRACE: Duration = Duration::from_secs(1);
 
 /// How many given-up workers may still be running beside a full pool. Each one past that
 /// leaves a place in the pool empty until one ends, so at most
-/// `LOADER_WORKERS + ABANDONED_WORKERS_MAX` worker threads, and runtimes, exist at once.
+/// `LOADER_WORKERS + ABANDONED_WORKERS_MAX` worker threads, and runtimes, exist at once, and
+/// the one for long runs beside them.
 pub const ABANDONED_WORKERS_MAX: usize = 4;
+
+/// How many long runs ([`is_long_run`]) may be admitted: one, on a worker of its own.
+const LONG_PLACES: usize = 1;
+
+/// What a long run gets past its panel type's limit, so that a source's late answer still
+/// becomes a result.
+const LONG_RUN_MARGIN: Duration = Duration::from_secs(2);
 
 const _: () = assert!(LOADER_WORKERS >= 3 && LOADER_WORKERS <= 4);
 const _: () = assert!(LOADER_WORKERS + ABANDONED_WORKERS_MAX <= 8);
-const _: () =
-    assert!((LOADER_WORKERS + ABANDONED_WORKERS_MAX) * LOADER_MEMORY_LIMIT <= 256 * 1024 * 1024);
+const _: () = assert!(
+    (LOADER_WORKERS + ABANDONED_WORKERS_MAX + LONG_PLACES) * LOADER_MEMORY_LIMIT
+        <= 256 * 1024 * 1024
+);
 
 /// How many given-up workers a stream lane tolerates beside its full pool.
 const LINES_ABANDONED_MAX: usize = 2;
@@ -60,8 +70,10 @@ fn stuck(shape: &EngineShape) -> String {
 /// The caps a [`QuickJsLoaderEngine`] enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoaderLimits {
-    /// How long one run may take before it is stopped.
+    /// How long one run may take before it is stopped, unless it is a long one.
     pub time_limit: Duration,
+    /// The most a long run may take, whatever its request says.
+    pub long_time_limit: Duration,
     /// Each worker runtime's heap cap. It is the heap, not the process.
     pub memory_limit: usize,
     /// How many `run_loader` runs may wait while every worker is busy.
@@ -74,6 +86,7 @@ impl Default for LoaderLimits {
     fn default() -> Self {
         LoaderLimits {
             time_limit: TIME_LIMIT,
+            long_time_limit: Duration::from_secs(TIME_LIMIT_MAX_SECS.into()) + LONG_RUN_MARGIN,
             memory_limit: LOADER_MEMORY_LIMIT,
             queue: LOADER_QUEUE,
             grace: LOADER_GRACE,
@@ -83,13 +96,20 @@ impl Default for LoaderLimits {
 
 impl LoaderLimits {
     /// The caps of a run: an `onLines` run gets at most the stream lane's time limit, in the
-    /// stream lane or on the loader pool for `run_loader`, and the same heap cap.
-    pub(super) fn for_run(self, lines: bool) -> LoaderLimits {
+    /// stream lane or on the loader pool for `run_loader`, and the same heap cap. A long `load`
+    /// run gets what its request asks for and [`LONG_RUN_MARGIN`].
+    pub(super) fn for_run(self, lines: bool, time_limit_secs: u32) -> LoaderLimits {
         if lines {
             LoaderLimits {
                 time_limit: self
                     .time_limit
                     .min(Duration::from_millis(LINES_TIME_LIMIT_MS)),
+                ..self
+            }
+        } else if is_long_run(time_limit_secs) {
+            LoaderLimits {
+                time_limit: (Duration::from_secs(time_limit_secs.into()) + LONG_RUN_MARGIN)
+                    .min(self.long_time_limit),
                 ..self
             }
         } else {
@@ -111,6 +131,8 @@ pub struct EngineShape {
     pub run_places: usize,
     /// How many `run_lines` mappings may be admitted, running or waiting.
     pub lines_places: usize,
+    /// How many long runs may be admitted: at most one, on a worker beside `workers`.
+    pub long_places: usize,
     /// How many given-up workers may still be running beside a full pool.
     pub abandoned_max: usize,
     /// The caps each worker runs under.
@@ -131,6 +153,7 @@ impl EngineShape {
             scheduled_places: ENGINE_CONCURRENCY,
             run_places: LOADER_WORKERS + limits.queue,
             lines_places: 0,
+            long_places: LONG_PLACES,
             abandoned_max: ABANDONED_WORKERS_MAX,
             limits,
         }
@@ -143,12 +166,12 @@ impl EngineShape {
             scheduled_places: 0,
             run_places: 0,
             lines_places: LINES_PLACES,
+            long_places: 0,
             abandoned_max: LINES_ABANDONED_MAX,
             limits: LoaderLimits {
                 time_limit: Duration::from_millis(LINES_TIME_LIMIT_MS),
-                memory_limit: LOADER_MEMORY_LIMIT,
                 queue: 0,
-                grace: LOADER_GRACE,
+                ..LoaderLimits::default()
             },
         }
     }
@@ -158,12 +181,14 @@ impl EngineShape {
     }
 }
 
-/// Whose places a run takes: `run_loader`'s, the scheduler's, or a stream lane's.
+/// Whose places a run takes: `run_loader`'s, the scheduler's, a stream lane's, or the one for a
+/// long run, which `run_loader` and the scheduler share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     RunLoader,
     Scheduled,
     Lines,
+    Long,
 }
 
 /// A place in its class's admission count, given back when it is dropped.
@@ -190,6 +215,10 @@ pub(super) struct Job {
 }
 
 impl Job {
+    fn long(&self) -> bool {
+        self.lines.is_none() && is_long_run(self.request.loader.time_limit_secs)
+    }
+
     fn withdrawn(&self) -> bool {
         self.fence.as_ref().is_some_and(RunFence::is_cancelled)
     }
@@ -208,13 +237,15 @@ enum Event {
 /// of its own, and [`LoaderLimits::queue`] `run_loader` runs waiting, shared by every caller of
 /// this engine. Scheduled runs have [`ENGINE_CONCURRENCY`] places of their own beside them,
 /// one per worker, and every run goes through one FIFO to whichever worker is free, so a run
-/// waits behind at most the runs admitted before it, of either kind.
+/// waits behind at most the runs admitted before it, of either kind. A long run
+/// ([`is_long_run`]) goes past the FIFO to a worker of its own, one at a time.
 pub struct QuickJsLoaderEngine {
     shape: EngineShape,
     events: mpsc::Sender<Event>,
     admitted: Arc<AtomicUsize>,
     scheduled: Arc<AtomicUsize>,
     lines: Arc<AtomicUsize>,
+    long: Arc<AtomicUsize>,
     refused: Option<String>,
     sources: Arc<dyn CliSources>,
 }
@@ -327,6 +358,7 @@ impl QuickJsLoaderEngine {
             admitted: Arc::new(AtomicUsize::new(0)),
             scheduled: Arc::new(AtomicUsize::new(0)),
             lines: Arc::new(AtomicUsize::new(0)),
+            long: Arc::new(AtomicUsize::new(0)),
             refused,
             sources,
         }
@@ -347,6 +379,7 @@ impl QuickJsLoaderEngine {
             admitted: Arc::new(AtomicUsize::new(0)),
             scheduled: Arc::new(AtomicUsize::new(0)),
             lines: Arc::new(AtomicUsize::new(0)),
+            long: Arc::new(AtomicUsize::new(0)),
             refused: None,
             sources: Arc::new(NoCliSources),
         };
@@ -354,24 +387,36 @@ impl QuickJsLoaderEngine {
     }
 
     fn admit(&self, class: Admission) -> Result<Ticket, LoaderEngineError> {
-        let (count, places, queued) = match class {
+        let busy = |places: usize| LoaderEngineError::Busy {
+            queued: places.saturating_sub(self.shape.workers),
+        };
+        let (count, places, busy) = match class {
             Admission::RunLoader => (
                 &self.admitted,
                 self.shape.run_places,
-                self.shape.run_places.saturating_sub(self.shape.workers),
+                busy(self.shape.run_places),
             ),
-            Admission::Scheduled => (&self.scheduled, self.shape.scheduled_places, 0),
+            Admission::Scheduled => (
+                &self.scheduled,
+                self.shape.scheduled_places,
+                LoaderEngineError::Busy { queued: 0 },
+            ),
             Admission::Lines => (
                 &self.lines,
                 self.shape.lines_places,
-                self.shape.lines_places.saturating_sub(self.shape.workers),
+                busy(self.shape.lines_places),
+            ),
+            Admission::Long => (
+                &self.long,
+                self.shape.long_places,
+                LoaderEngineError::LongBusy,
             ),
         };
         let before = count.fetch_add(1, Ordering::SeqCst);
         let ticket = Ticket(Arc::clone(count));
         if before >= places {
             drop(ticket);
-            return Err(LoaderEngineError::Busy { queued });
+            return Err(busy);
         }
         Ok(ticket)
     }
@@ -387,6 +432,11 @@ impl QuickJsLoaderEngine {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
         }
+        let class = if lines.is_none() && is_long_run(request.loader.time_limit_secs) {
+            Admission::Long
+        } else {
+            class
+        };
         let ticket = self.admit(class)?;
         let (reply, answer) = oneshot::channel();
         self.events
@@ -543,6 +593,16 @@ fn answer(
     output: WorkerOutput,
     wall: &dyn WallClock,
 ) {
+    drop(ticket);
+    send(reply, output, wall);
+}
+
+/// [`answer`] for a run whose place isn't free yet.
+fn send(
+    reply: oneshot::Sender<Result<ScheduledLoaderRun, LoaderEngineError>>,
+    output: WorkerOutput,
+    wall: &dyn WallClock,
+) {
     let run = output.map(|run| {
         let (finished_ms, view) = run
             .scheduled
@@ -557,7 +617,6 @@ fn answer(
             view,
         )
     });
-    drop(ticket);
     let _ = reply.send(run);
 }
 
@@ -574,6 +633,13 @@ struct Supervisor<'a> {
     idle: Vec<Worker>,
     running: Vec<Running>,
     given_up: Vec<Arc<AtomicBool>>,
+    /// The worker for long runs while it has none. It is apart from the lists above, so a long
+    /// run never takes a place or a replacement from the others.
+    long_idle: Option<Worker>,
+    long_running: Option<Running>,
+    /// The place of a long run given up on, by its worker: kept until the worker's thread ends,
+    /// so no second worker for long runs starts beside it.
+    long_given_up: Option<(u64, Ticket)>,
     next_id: u64,
     hook: Option<StartHook>,
 }
@@ -619,8 +685,14 @@ impl Supervisor<'_> {
     /// Handles one event. False means the engine was dropped.
     fn handle(&mut self, event: Event) -> bool {
         match event {
+            Event::Job(job) if job.long() => self.start_long(job),
             Event::Job(job) => self.waiting.push_back(job),
             Event::Done { worker, output } => {
+                if let Some(run) = self.long_running.take_if(|run| run.worker.id == worker) {
+                    self.long_idle = Some(run.worker);
+                    answer(run.reply, run.ticket, output, self.wall.as_ref());
+                    return true;
+                }
                 // A late answer from a given-up worker finds no running entry and is dropped.
                 if let Some(at) = self.running.iter().position(|run| run.worker.id == worker) {
                     let Running {
@@ -634,6 +706,11 @@ impl Supervisor<'_> {
                 }
             }
             Event::Ended { worker } => {
+                self.long_given_up.take_if(|(id, _)| *id == worker);
+                self.long_idle.take_if(|idle| idle.id == worker);
+                if let Some(run) = self.long_running.take_if(|run| run.worker.id == worker) {
+                    answer(run.reply, run.ticket, Err(stopped()), self.wall.as_ref());
+                }
                 self.idle.retain(|idle| idle.id != worker);
                 if let Some(at) = self.running.iter().position(|run| run.worker.id == worker) {
                     let run = self.running.swap_remove(at);
@@ -661,17 +738,76 @@ impl Supervisor<'_> {
                 } = self.running.swap_remove(at);
                 self.given_up.push(Arc::clone(&worker.ended));
                 drop(worker);
-                let abandoned = WorkerRun {
-                    output: failed(RunErrorCode::TimeLimit, abandoned_summary(&limits), None),
-                    trace: Trace::new(),
-                    stream: None,
-                    scheduled: None,
-                };
-                answer(reply, ticket, Ok(abandoned), self.wall.as_ref());
+                answer(reply, ticket, Ok(abandoned(&limits)), self.wall.as_ref());
             } else {
                 at += 1;
             }
         }
+        if let Some(run) = self
+            .long_running
+            .take_if(|run| run.due.is_some_and(|due| due <= now))
+        {
+            // Its place stays taken: only the worker's end gives it back.
+            self.long_given_up = Some((run.worker.id, run.ticket));
+            send(run.reply, Ok(abandoned(&run.limits)), self.wall.as_ref());
+        }
+    }
+
+    /// Starts a long run on the worker for them. Admission lets one in at a time, and its place
+    /// comes back only once that worker is free or has ended, so nothing waits here.
+    fn start_long(&mut self, job: Job) {
+        let worker = match self.long_idle.take() {
+            Some(worker) => worker,
+            None => {
+                let id = self.next_id;
+                self.next_id += 1;
+                match self.spawn_worker(id, "combined-loader-long".to_owned()) {
+                    Ok(worker) => worker,
+                    Err(reason) => {
+                        let error = LoaderEngineError::Unavailable(reason);
+                        answer(job.reply, job.ticket, Err(error), self.wall.as_ref());
+                        return;
+                    }
+                }
+            }
+        };
+        self.long_running = self.hand_over(worker, job);
+    }
+
+    /// Hands `job` to `worker`; `None`, with the job answered, if the worker has ended.
+    fn hand_over(&self, worker: Worker, job: Job) -> Option<Running> {
+        let Job {
+            request,
+            space,
+            reply,
+            ticket,
+            fence,
+            lines,
+        } = job;
+        let limits = self
+            .limits
+            .for_run(lines.is_some(), request.loader.time_limit_secs);
+        if worker
+            .requests
+            .send(WorkerRequest {
+                request,
+                space,
+                fence,
+                lines,
+            })
+            .is_err()
+        {
+            answer(reply, ticket, Err(stopped()), self.wall.as_ref());
+            return None;
+        }
+        let wait = limits.time_limit.saturating_add(limits.grace);
+        Some(Running {
+            worker,
+            limits,
+            due: Instant::now().checked_add(wait),
+            reply,
+            ticket,
+        })
     }
 
     /// Answers every waiting run whose fence was cancelled, without starting it: its place is
@@ -738,36 +874,8 @@ impl Supervisor<'_> {
                 self.waiting.push_front(job);
                 break;
             };
-            let Job {
-                request,
-                space,
-                reply,
-                ticket,
-                fence,
-                lines,
-            } = job;
-            let limits = self.limits.for_run(lines.is_some());
-            if worker
-                .requests
-                .send(WorkerRequest {
-                    request,
-                    space,
-                    fence,
-                    lines,
-                })
-                .is_err()
-            {
-                answer(reply, ticket, Err(stopped()), self.wall.as_ref());
-                continue;
-            }
-            let wait = limits.time_limit.saturating_add(limits.grace);
-            self.running.push(Running {
-                worker,
-                limits,
-                due: Instant::now().checked_add(wait),
-                reply,
-                ticket,
-            });
+            let run = self.hand_over(worker, job);
+            self.running.extend(run);
         }
     }
 }
@@ -781,6 +889,7 @@ impl Supervisor<'_> {
 /// [`ABANDONED_WORKERS_MAX`] given-up workers beside a full pool are still running, no further
 /// worker starts, and with none left to serve, runs are answered `Unavailable`. Every ready
 /// event is handled before the watchdog, so an answer already queued is never overtaken by it.
+/// A long run has a worker beside these, which isn't replaced before it has ended.
 fn supervise(
     shape: EngineShape,
     sources: &Arc<dyn CliSources>,
@@ -801,11 +910,19 @@ fn supervise(
         idle: Vec::new(),
         running: Vec::new(),
         given_up: Vec::new(),
+        long_idle: None,
+        long_running: None,
+        long_given_up: None,
         next_id: 0,
         hook,
     };
     loop {
-        let due = supervisor.running.iter().filter_map(|run| run.due).min();
+        let due = supervisor
+            .running
+            .iter()
+            .chain(&supervisor.long_running)
+            .filter_map(|run| run.due)
+            .min();
         let first = match due {
             Some(due) => match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
                 Ok(event) => Some(event),
@@ -940,6 +1057,16 @@ pub(super) fn memory_limit_summary(limits: &LoaderLimits) -> String {
         "the loader needed more than the {}-byte memory limit and was stopped",
         limits.memory_limit
     )
+}
+
+/// What a run given up on is answered.
+fn abandoned(limits: &LoaderLimits) -> WorkerRun {
+    WorkerRun {
+        output: failed(RunErrorCode::TimeLimit, abandoned_summary(limits), None),
+        trace: Trace::new(),
+        stream: None,
+        scheduled: None,
+    }
 }
 
 /// For a run given up on: it wasn't stopped, and may still be running.
@@ -1084,6 +1211,7 @@ mod tests {
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
+            time_limit_secs: crate::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: None,
         }
     }
@@ -1091,6 +1219,24 @@ mod tests {
     const ABANDONED: &str =
         "the loader ran past the time limit (200ms) in native code that can't be interrupted; \
          its run was abandoned and may still be running until that code returns";
+
+    #[test]
+    fn a_runs_limit_is_its_panel_types_and_a_margin_past_ten_seconds() {
+        let limits = LoaderLimits::default();
+        for (lines, asked, given) in [
+            (false, 10, 10_000),
+            (false, 11, 13_000),
+            (false, 30, 32_000),
+            (true, 10, LINES_TIME_LIMIT_MS),
+            (true, 30, LINES_TIME_LIMIT_MS),
+        ] {
+            assert_eq!(
+                limits.for_run(lines, asked).time_limit,
+                Duration::from_millis(given),
+                "{asked} s, lines {lines}"
+            );
+        }
+    }
 
     #[test]
     fn v2_watchdog_discards_receipt() {
@@ -1536,6 +1682,7 @@ mod tests {
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
+            time_limit_secs: crate::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: None,
         }
     }

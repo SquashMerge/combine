@@ -56,6 +56,7 @@ fn request(source: &str, params: &str) -> LoaderRequest {
         mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,
+        time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
         record_schema: None,
     }
 }
@@ -1408,6 +1409,205 @@ async fn run_loader_runs_use_every_worker_at_once() {
     assert!(first
         .iter()
         .all(|entry| entry.thread_name.as_deref() == Some("combined-loader-run")));
+}
+
+/// [`calling`] with the longest time limit a panel type may name.
+fn calling_long(label: &str) -> LoaderRequest {
+    LoaderRequest {
+        time_limit_secs: combined::model::TIME_LIMIT_MAX_SECS,
+        ..calling(label)
+    }
+}
+
+/// Asserts that a long run of either kind is refused at once.
+fn assert_long_busy(engine: &QuickJsLoaderEngine) {
+    use futures::FutureExt;
+
+    let loader = Box::pin(engine.run_in(space(), calling_long("second"))).now_or_never();
+    assert_eq!(loader, Some(Err(LoaderEngineError::LongBusy)));
+    let scheduled =
+        Box::pin(engine.run_scheduled(space(), calling_long("second").into(), RunFence::new()))
+            .now_or_never();
+    assert_eq!(scheduled, Some(Err(LoaderEngineError::LongBusy)));
+}
+
+#[tokio::test]
+async fn one_long_run_has_its_own_worker() {
+    use futures::FutureExt;
+
+    // The long run comes from the scheduler or from run_loader, before or after a full lane.
+    for (scheduled, first) in [(true, true), (false, true), (true, false), (false, false)] {
+        let gate = Arc::new(Gate::default());
+        let engine = gated(&gate);
+        let start_long = || async {
+            if scheduled {
+                engine
+                    .run_scheduled(space(), calling_long("long").into(), RunFence::new())
+                    .await
+                    .map(|reply| reply.into_run())
+            } else {
+                engine.run_in(space(), calling_long("long")).await
+            }
+        };
+        let mut long = Box::pin(start_long());
+        if first {
+            assert!((&mut long).now_or_never().is_none());
+            gate.entered_within(1).await;
+        }
+        // Every place of the normal runs, on every normal worker.
+        let mut planned: Vec<_> = (0..ENGINE_CONCURRENCY)
+            .map(|_| Box::pin(engine.run_scheduled(space(), calling("s").into(), RunFence::new())))
+            .collect();
+        let mut loaders: Vec<_> = (0..LOADER_WORKERS + LOADER_QUEUE)
+            .map(|_| Box::pin(engine.run_in(space(), calling("r"))))
+            .collect();
+        for run in &mut planned {
+            assert!(run.now_or_never().is_none());
+        }
+        for run in &mut loaders {
+            assert!(run.now_or_never().is_none());
+        }
+        if !first {
+            gate.entered_within(LOADER_WORKERS).await;
+            assert!((&mut long).now_or_never().is_none());
+        }
+        gate.entered_within(LOADER_WORKERS + 1).await;
+        assert_long_busy(&engine);
+        {
+            let state = gate.lock();
+            assert_eq!(state.inside, LOADER_WORKERS + 1);
+            for entry in &state.order {
+                let worker = if entry.label == "long" {
+                    "combined-loader-long"
+                } else {
+                    "combined-loader-run"
+                };
+                assert_eq!(entry.thread_name.as_deref(), Some(worker));
+            }
+        }
+        // The refused run took no place of the normal runs' either: they still end one by one
+        // with the long run going.
+        gate.open();
+        long.await.expect("the long run finishes");
+        for run in planned {
+            run.await.expect("a scheduled run finishes");
+        }
+        for run in loaders {
+            run.await.expect("a run_loader run finishes");
+        }
+        assert_eq!(gate.lock().most_inside, LOADER_WORKERS + 1);
+        let again = engine.run_in(space(), calling_long("long")).await;
+        assert!(again.is_ok(), "its place came back: {again:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_long_place_comes_back() {
+    let _serial = SERIAL.lock().await;
+    let limit = Duration::from_millis(500);
+    let gate = Arc::new(Gate::default());
+    let engine = gated_with(
+        &gate,
+        LoaderLimits {
+            time_limit: limit,
+            long_time_limit: limit,
+            grace: limit,
+            ..LoaderLimits::default()
+        },
+    );
+    let scheduled = |label: &str, fence: &RunFence| {
+        engine.run_scheduled(space(), calling_long(label).into(), fence.clone())
+    };
+    // Withdrawn before it started: the place is free with the answer.
+    for _ in 0..3 {
+        let fence = RunFence::new();
+        fence.cancel();
+        let skipped = scheduled("skipped", &fence).await;
+        assert_eq!(skipped, Err(LoaderEngineError::Cancelled));
+    }
+    // Withdrawn after it started: only its end gives the place back.
+    let fence = RunFence::new();
+    let mut withdrawn = Box::pin(scheduled("withdrawn", &fence));
+    tokio::select! {
+        run = &mut withdrawn => panic!("the run ended while held: {run:?}"),
+        () = gate.entered_within(1) => {}
+    }
+    fence.cancel();
+    assert_long_busy(&engine);
+    gate.release_one();
+    assert!(withdrawn.await.is_ok());
+
+    // Given up in native code, with every normal worker stuck there too.
+    let given_up = |run: Result<combined::ports::LoaderRun, LoaderEngineError>| {
+        assert_eq!(
+            failure(run.expect("a run").output).code,
+            RunErrorCode::TimeLimit
+        );
+    };
+    let stuck = || {
+        futures::future::join_all(
+            (0..LOADER_WORKERS).map(|_| engine.run_in(space(), calling("stuck"))),
+        )
+    };
+    let (long, normal) =
+        futures::future::join(engine.run_in(space(), calling_long("long")), stuck()).await;
+    given_up(long);
+    normal.into_iter().for_each(given_up);
+    assert_long_busy(&engine);
+    // The normal workers get as many replacements as without it.
+    stuck().await.into_iter().for_each(given_up);
+    let last = engine.run_in(space(), calling("last")).await;
+    assert!(
+        matches!(last, Err(LoaderEngineError::Unavailable(_))),
+        "{last:?}"
+    );
+    assert_long_busy(&engine);
+    assert_eq!(gate.order().len(), 2 + 2 * LOADER_WORKERS);
+    assert_eq!(gate.lock().inside, 1 + 2 * LOADER_WORKERS);
+
+    // Its thread ends, and the next long run starts.
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match engine.run_in(space(), calling_long("next")).await {
+                Err(LoaderEngineError::LongBusy) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                run => break run.expect("the next long run finishes"),
+            }
+        }
+    })
+    .await
+    .expect("the place comes back");
+}
+
+#[tokio::test]
+async fn a_long_run_gets_more_time_than_the_others() {
+    let _serial = SERIAL.lock().await;
+    let gate = Arc::new(Gate::default());
+    let engine = gated_with(
+        &gate,
+        LoaderLimits {
+            time_limit: Duration::from_millis(200),
+            grace: Duration::from_secs(20),
+            ..LoaderLimits::default()
+        },
+    );
+    let both = futures::future::join(
+        engine.run_in(space(), calling("normal")),
+        engine.run_in(space(), calling_long("long")),
+    );
+    let release = async {
+        gate.entered_within(2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gate.open();
+    };
+    let ((normal, long), ()) = futures::future::join(both, release).await;
+    assert_eq!(
+        failure(normal.expect("a run").output).code,
+        RunErrorCode::TimeLimit
+    );
+    assert_eq!(text(long.expect("a run").output), "[]");
 }
 
 #[tokio::test]

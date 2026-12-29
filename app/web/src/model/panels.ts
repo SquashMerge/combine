@@ -1734,7 +1734,7 @@ export class PanelRequestError extends Error {
 }
 
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
-/** A page run waits in the loader queue, then runs for up to 10 s plus its grace. */
+/** A page run waits in the loader queue, then runs for up to 10 s plus its grace, or 33 s in all for a panel type with a longer time limit. That one can also wait behind other long runs: after about three of them this gives up, and the page may still come. */
 export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
 /** Asking for a file at the base waits for the host's running git, then for its own, each up to 30 s. */
 export const FILE_BASE_TIMEOUT_MS = 90_000;

@@ -15,7 +15,7 @@ use super::records::{
     finish_lines_run, format_rfc3339_ms, Descriptor, RecordTypeRegistry, RunReport,
     RESULT_MAX_BYTES,
 };
-use crate::model::{Millis, PanelId, SpaceId};
+use crate::model::{Millis, PanelId, SpaceId, TIME_LIMIT_DEFAULT_SECS};
 use crate::ports::{
     read_cut, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess, StreamCommand,
     StreamEnd, StreamRequest, StreamSpec,
@@ -1079,6 +1079,7 @@ impl Streams {
                         mcp_access: McpAccess::Denied,
                         events: LoaderEvents::default(),
                         may_stream: false,
+                        time_limit_secs: TIME_LIMIT_DEFAULT_SECS,
                         record_schema: None,
                     },
                     lines_json: Value::Array(lines.iter().map(line_json).collect()).to_string(),

@@ -1560,7 +1560,9 @@ impl IsolateState {
             ));
         };
         runtime.interrupted.store(false, Ordering::Relaxed);
-        let limits = self.limits.for_run(lines.is_some());
+        let limits = self
+            .limits
+            .for_run(lines.is_some(), request.time_limit_secs);
         let allowed = u64::try_from(limits.time_limit.as_nanos()).unwrap_or(u64::MAX);
         let due = u64::try_from(runtime.origin.elapsed().as_nanos())
             .unwrap_or(u64::MAX)
@@ -1794,6 +1796,7 @@ mod tests {
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
+            time_limit_secs: crate::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: None,
         }
     }

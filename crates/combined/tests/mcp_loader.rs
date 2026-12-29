@@ -224,6 +224,7 @@ fn run_loader_is_described_with_its_limits(era: Era) {
         "16,384",
         "@combine/loader",
         "10 s",
+        "time_limit_secs (10 to 30",
         heap.as_str(),
         pool.as_str(),
         "64 KiB",
@@ -237,6 +238,11 @@ fn run_loader_is_described_with_its_limits(era: Era) {
         assert!(description.contains(needle), "{needle}");
     }
     assert_eq!(tool["inputSchema"]["properties"]["lines"]["maxItems"], 100);
+    let limit = &tool["inputSchema"]["properties"]["time_limit_secs"];
+    assert_eq!(
+        (&limit["minimum"], &limit["maximum"]),
+        (&json!(10), &json!(30))
+    );
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     assert_eq!(tool["inputSchema"]["required"], json!(["source", "type"]));
 }
@@ -244,7 +250,7 @@ fn run_loader_is_described_with_its_limits(era: Era) {
 both_eras!(run_loader_is_described_with_its_limits);
 
 fn argument_refusals_use_fixed_texts(era: Era) {
-    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, lines an array of strings, and no other field";
+    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, time_limit_secs an integer, lines an array of strings, and no other field";
     let many_lines = json!({"source": "x", "type": "combine/log@1", "lines": vec!["l"; 101]});
     let long_source = "x".repeat(204_801);
     let long_params = format!(r#"{{"a":"{}"}}"#, "x".repeat(16_400));
@@ -325,6 +331,38 @@ fn argument_refusals_use_fixed_texts(era: Era) {
             r#"{"source":"x","type":"combine/log@1","lines":null}"#.to_owned(),
             "invalid_arguments",
             "lines must be an array of 1 to 100 strings; omit it to run load".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","time_limit_secs":null}"#.to_owned(),
+            "invalid_arguments",
+            "time_limit_secs must be from 10 to 30".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","lines":["a"],"time_limit_secs":null}"#
+                .to_owned(),
+            "invalid_arguments",
+            "time_limit_secs must be from 10 to 30".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","time_limit_secs":9}"#.to_owned(),
+            "invalid_arguments",
+            "time_limit_secs must be from 10 to 30".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","time_limit_secs":31}"#.to_owned(),
+            "invalid_arguments",
+            "time_limit_secs must be from 10 to 30".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","time_limit_secs":"20"}"#.to_owned(),
+            "invalid_arguments",
+            arguments_text.to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","lines":["a"],"time_limit_secs":20}"#
+                .to_owned(),
+            "invalid_arguments",
+            "time_limit_secs can't go with lines: onLines has a limit of its own".to_owned(),
         ),
         (
             r#"{"source":"x","type":"combine/log@1","lines":[1]}"#.to_owned(),
@@ -436,6 +474,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
             mcp_access: combined::ports::McpAccess::Denied,
             events: combined::ports::LoaderEvents::default(),
             may_stream: false,
+            time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
         }]
     );
@@ -837,6 +876,7 @@ both_eras!(the_64_kib_cap_is_measured_on_each_eras_encoding);
 fn busy_and_unavailable_are_tool_errors(era: Era) {
     for (answer, code) in [
         (LoaderEngineError::Busy { queued: 4 }, "busy"),
+        (LoaderEngineError::LongBusy, "busy"),
         (
             LoaderEngineError::Unavailable("it died".to_owned()),
             "loader_unavailable",

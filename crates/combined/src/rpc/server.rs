@@ -2336,6 +2336,7 @@ async fn run_order(
         panel,
         generation,
         loader,
+        time_limit_secs,
         params,
         allowed_cli,
         checkout,
@@ -2368,6 +2369,7 @@ async fn run_order(
         mcp_access,
         events,
         may_stream,
+        time_limit_secs,
         record_schema,
     };
     let (admission, view) =
@@ -2460,7 +2462,9 @@ async fn run_order(
                 inputs,
             }
         }
-        Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
+        Err(LoaderEngineError::Busy { .. } | LoaderEngineError::LongBusy) => {
+            RunDone::Busy { ticket }
+        }
         Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
         Err(LoaderEngineError::Unavailable(_)) => RunDone::Finished {
             ticket,
@@ -20191,6 +20195,32 @@ mod tests {
                 ticket: RunTicket(1)
             }
         ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn a_refused_long_run_is_busy() {
+        use futures::FutureExt;
+
+        use crate::testing::{FakeWallClock, HeldLoaderEngine};
+
+        let engine = HeldLoaderEngine::new();
+        let wall = FakeWallClock::new(1);
+        let mut long = order(1);
+        long.time_limit_secs = 30;
+        let mut running = Box::pin(run_order(
+            &engine,
+            &wall,
+            wall.now_unix_ms(),
+            long,
+            LoaderEvents::default(),
+            RunFence::new(),
+            None,
+        ));
+        assert!((&mut running).now_or_never().is_none());
+        assert_eq!(engine.run(0).request.time_limit_secs, 30);
+        engine.finish(0, Err(LoaderEngineError::LongBusy));
+        assert!(matches!(running.await, RunDone::Busy { .. }));
     }
 
     #[cfg(feature = "test-support")]

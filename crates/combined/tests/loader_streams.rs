@@ -115,6 +115,7 @@ fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
         mcp_access: combined::ports::McpAccess::Denied,
         events: LoaderEvents::default(),
         may_stream,
+        time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
         record_schema: None,
     }
 }

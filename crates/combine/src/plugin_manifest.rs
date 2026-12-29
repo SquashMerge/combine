@@ -58,6 +58,11 @@ pub const CAPABILITIES_MAX: usize = 64;
 pub const INTERVAL_MIN_SECS: u32 = 10;
 /// The longest `refresh.interval_secs`.
 pub const INTERVAL_MAX_SECS: u32 = 86_400;
+/// How long a loader run may take when its panel type names no `time_limit_secs`, and the
+/// least it may name.
+pub const TIME_LIMIT_DEFAULT_SECS: u32 = 10;
+/// The most `time_limit_secs` a panel type may name.
+pub const TIME_LIMIT_MAX_SECS: u32 = 30;
 /// The plugin name Combine keeps for its built-in panel types.
 pub const BUILT_IN_PLUGIN: &str = "combine";
 /// The most bytes of a string parameter value.
@@ -305,6 +310,8 @@ pub struct PanelType {
     pub min_minor: u32,
     pub loader: String,
     pub refresh: RefreshPolicy,
+    /// How long one run of the loader may take.
+    pub time_limit_secs: u32,
     pub paging: Option<Value>,
     pub columns: Option<Value>,
     pub x_axis: Option<Value>,
@@ -928,12 +935,13 @@ fn parse_mcp_capabilities(
     Ok(names)
 }
 
-const PANEL_FIELDS: [&str; 11] = [
+const PANEL_FIELDS: [&str; 12] = [
     "title",
     "produces",
     "min_minor",
     "loader",
     "refresh",
+    "time_limit_secs",
     "paging",
     "columns",
     "x_axis",
@@ -1059,6 +1067,19 @@ fn parse_panel_type(
             }
         }
     };
+    let time_limit_secs = match field(entries, "time_limit_secs") {
+        None => TIME_LIMIT_DEFAULT_SECS,
+        Some(value) => value
+            .as_number()
+            .and_then(Number::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (TIME_LIMIT_DEFAULT_SECS..=TIME_LIMIT_MAX_SECS).contains(n))
+            .ok_or_else(|| {
+                panel(format!(
+                    "panels.{t}.time_limit_secs must be from {TIME_LIMIT_DEFAULT_SECS} to {TIME_LIMIT_MAX_SECS}"
+                ))
+            })?,
+    };
     let params = match field(entries, "params") {
         Some(value) => parse_param_schema(t, value)?,
         None => ParamSchema::default(),
@@ -1097,6 +1118,7 @@ fn parse_panel_type(
         min_minor,
         loader: loader.to_owned(),
         refresh,
+        time_limit_secs,
         paging: plain("paging"),
         columns: plain("columns"),
         x_axis: plain("x_axis"),

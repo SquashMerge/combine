@@ -384,6 +384,22 @@ fn a_run_without_a_space_or_with_an_unusable_folder_runs_nothing() {
 }
 
 #[test]
+fn an_entry_may_run_for_30_seconds() {
+    let entry = json!({"label": "deep", "program": "/usr/bin/deep", "timeout_ms": 30_000});
+    let rig = rig_with(vec![entry], None);
+    let answer = thread::scope(|scope| {
+        let _release = Release(&rig);
+        let handle = scope.spawn(|| rig.broker.run(call("deep", None, 31_500)));
+        assert!(rig.runner.wait_for_starts(1));
+        rig.clock.set(29_000);
+        rig.runner.finish(0, ok("x"));
+        handle.join().unwrap()
+    });
+    assert_eq!(rig.runner.command(0).timeout_ms, 30_000);
+    assert_eq!(text_of(&answer), "x");
+}
+
+#[test]
 fn a_fetch_runs_the_resolved_command_in_the_space_folder() {
     let rig = rig();
     run_one(&rig, call("keyed", Some("{\"k\":\"a\"}"), 60_000), ok("x"));

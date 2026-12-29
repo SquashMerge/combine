@@ -1917,7 +1917,7 @@ mod tests {
             |v| v["cli"][0]["env"] = json!({"X": "literal"}),
             |v| v["cli"][0]["mode"] = json!("stream"),
             |v| v["cli"][0]["output"] = Value::Null,
-            |v| v["cli"][0]["timeout_ms"] = json!(8001),
+            |v| v["cli"][0]["timeout_ms"] = json!(30_001),
             |v| v["cli"][0]["slots"]["jql"]["values"] = json!(["raw"]),
             |v| v["cli"][0]["slots"]["jql"] = json!(["string", ".+"]),
             |v| v["cli"][0]["args"][4] = json!("--jql={jql}"),

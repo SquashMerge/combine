@@ -105,6 +105,38 @@ fn a_valid_settings_file_parses_every_field() {
     assert_eq!(empty, HostSettings::empty());
 }
 
+#[test]
+fn timeouts_keep_their_approvals() {
+    let canonical = r#"{"args":[],"env":{},"label":"a","program":"/bin/a","slots":{}}"#;
+    let hash = hex(canonical.as_bytes());
+    let text = json!({"version": 1, "cli": [
+        {"label": "a", "program": "/bin/a"},
+        {"label": "slow", "program": "/bin/a", "timeout_ms": 30_000}
+    ], "approvals": {"a": hash}});
+    let settings = parse_host_settings(&text.to_string()).expect("settings");
+    let [plain, slow] = settings.entries() else {
+        panic!("two entries");
+    };
+    assert_eq!(plain.definition_hash, hash);
+    assert_eq!(settings.state(plain), EntryState::Approved);
+    assert_eq!(plain.timeout_ms_or_default(), 8_000);
+    assert_eq!(slow.timeout_ms_or_default(), 30_000);
+
+    let server = |timeout: u64| {
+        json!({"version": 1, "mcp": {"servers": [{"transport": "stdio", "label": "m",
+            "program": "/bin/a", "cwd": "/work", "timeout_ms": timeout}]}})
+        .to_string()
+    };
+    assert!(parse_host_settings(&server(8_000)).is_ok());
+    assert_eq!(
+        refusal_of(&server(8_001)),
+        (
+            SettingsErrorKind::Entry,
+            "mcp.servers[0].timeout_ms must be from 1 to 8000".to_owned()
+        )
+    );
+}
+
 fn refusal_of(text: &str) -> (SettingsErrorKind, String) {
     let error = parse_host_settings(text).expect_err("a refusal");
     (error.kind, error.detail)
@@ -223,8 +255,8 @@ fn each_refusal_has_its_kind_and_message() {
     assert_eq!(unclosed, comment);
 
     assert_eq!(
-        entry_refusal(json!({"label": "a", "program": "/bin/a", "timeout_ms": 8001})),
-        "cli[0].timeout_ms must be from 1 to 8000"
+        entry_refusal(json!({"label": "a", "program": "/bin/a", "timeout_ms": 30_001})),
+        "cli[0].timeout_ms must be from 1 to 30000"
     );
     assert_eq!(
         entry_refusal(json!({"label": "a", "program": "/bin/a", "ttl_ms": 3_600_001})),
