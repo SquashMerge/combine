@@ -6,7 +6,9 @@ Combine has three parts:
 - **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin setup`, `combine plugin install`, `combine plugin uninstall` and `combine trust`. The app's **Plugins** screen also uses it, so keep it next to `combined`.
 - **Combine**, the desktop app. It runs where you sit (a *client*) and reaches each agent host's daemon over SSH, or over a Unix socket on the same machine.
 
-One machine can be both an agent host and a client. To go from nothing to a working panel, follow steps 1 through 6 in order: install `combined`, `combine`, herdr-core and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
+One machine can be both an agent host and a client.
+
+**On a Mac, start with the app** (from 0.3.0 on): it can install the rest there, see [Set up this Mac from the app](#set-up-this-mac-from-the-app). For other machines, for Linux, and to do it by hand, follow steps 1 through 6 in order: install `combined`, `combine`, herdr-core and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
 
@@ -35,6 +37,32 @@ On Linux, the app shows no [web pages](guide.md#web-pages) or [app URLs](guide.m
 - **OpenSSH.** The app runs `/usr/bin/ssh`; each remote agent host runs an SSH server you can log in to with a key (macOS: System Settings, General, Sharing, Remote Login).
 - **git 2.38 or newer** (2.45 for a partial clone) on an agent host, for the Local changes panel, the changes in a project file, and lines of code below a permalink to one of the project's own commits. Combine looks for it in fixed places, not on your `PATH`: on macOS in the Command Line Tools, Xcode, `/opt/homebrew/bin` and `/usr/local/bin`, on Linux in `/usr/bin` and `/usr/local/bin`. Everything else works without it.
 - **Linux app:** WebKitGTK 4.1 in version 2.42 or newer, and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
+
+## Set up this Mac from the app
+
+From 0.3.0 on, `Combine.app` brings along everything a Mac needs to run agents, for that Mac's processor.
+
+1. [Install the app](#macos) and open it.
+2. In the left rail, click **Set up this Mac**. It is also in the **Combine** menu and in the command palette (Cmd+K).
+3. Combine looks at this Mac and lists what it would do. Nothing is changed until you click **Set up this Mac** below the list.
+4. When it says that this Mac is ready, copy the command for each agent you use, run it in a terminal, and click **New space…**.
+
+It installs `combined`, `combine` and the starter plugins in `~/.local/bin`, and herdr-core if this Mac has none. Then it adds the background service `~/Library/LaunchAgents/com.squashmerge.combined.plist`, starts it, and adds this Mac to the app's `hosts.json`. It doesn't change your shell files or your agents' settings, and it replaces nothing that is already there. The starter plugins can show GitHub, Jira and Linear beside your terminals once you [turn them on](guide.md#the-plugins-screen).
+
+It doesn't install Claude Code, Codex or any other agent. Install the ones you use yourself, and sign in to them, as their own guides say.
+
+**You can close the page** while it works. If you quit Combine, an installation that has begun goes on by itself, but this Mac may not be added to the app yet. Open Combine and **Set up this Mac** again, and you can finish the rest.
+
+**Before you click,** Combine looks at this Mac. If it finds something it isn't sure about, it says so, offers no setup and changes nothing:
+
+- **Combine already runs here, in another version:** see [Upgrading](#upgrading). The setup doesn't update.
+- **An installation may still be running:** wait a few minutes, then click **Look again**. If it was interrupted, and surely isn't running any more (after a restart of the Mac it isn't), remove its lock with the command on the page.
+- **The background service is switched off:** turn it on in **System Settings → General → Login Items & Extensions**, then click **Look again**.
+- **A part of Combine is there already:** go on by hand from step 1.
+
+**After you clicked,** it can still stop, for instance when the background service is switched off or doesn't answer. What was done until then stays: the programs, herdr-core and the service's file may be there already. The page shows which steps are done, which one failed, which never started, and which may still be running. Do what the page says, then click **Look again**: Combine offers to do what is left, or says what is in the way.
+
+Then go on with [Open your first panel](#open-your-first-panel).
 
 ## 1. Install `combined` and `combine`
 
@@ -263,7 +291,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.
 
-When the app install worked, opening Combine shows its window with `No hosts yet. Add them to <path>/hosts.json.` in the left rail until you complete step 5.
+When the app install worked, opening Combine shows its window with `Combine isn’t connected to a machine yet.` and the path of `hosts.json` in the left rail (`No hosts yet.` up to 0.2.1) until you complete step 5.
 
 ## 5. Add hosts
 
@@ -272,7 +300,7 @@ The app reads its hosts from `hosts.json` in its data directory when it starts:
 - macOS: `~/Library/Application Support/com.squashmerge.combine/hosts.json`
 - Linux: `~/.local/share/com.squashmerge.combine/hosts.json` by default; if `XDG_DATA_HOME` is set to an absolute path, the app reads `$XDG_DATA_HOME/com.squashmerge.combine/hosts.json` instead
 
-Create the file by hand, then restart the app. The order of `hosts` is the order of the rail. Each entry has a unique `name` and exactly one of `socket` or `ssh`:
+For the Mac you sit at, [the app's setup](#set-up-this-mac-from-the-app) writes the entry. Otherwise create the file by hand, then restart the app. The order of `hosts` is the order of the rail. Each entry has a unique `name` and exactly one of `socket` or `ssh`:
 
 ```json
 {

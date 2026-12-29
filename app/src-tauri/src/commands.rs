@@ -20,5 +20,5 @@ mod terminal_actions;
 mod terminals;
 mod threads;
 
-pub use app::run;
+pub use app::{build, on_event, run};
 pub use pages::{report as report_pages, start_drives};

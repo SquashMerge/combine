@@ -9,6 +9,9 @@ pub mod state;
 
 mod commands;
 pub use commands::run;
+// For the test that starts the app.
+#[doc(hidden)]
+pub use commands::{build, on_event};
 // For the tests that go from an agent's call to a real view and back.
 #[doc(hidden)]
 pub use commands::{report_pages, start_drives};

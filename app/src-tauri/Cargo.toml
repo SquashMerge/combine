@@ -69,5 +69,11 @@ path = "tests/pages_linux/main.rs"
 harness = false
 required-features = ["linux-pages"]
 
+# So does the whole app.
+[[test]]
+name = "starts_mac"
+path = "tests/starts_mac/main.rs"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }

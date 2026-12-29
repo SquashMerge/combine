@@ -28,6 +28,7 @@ import type {
   HostsPort,
   LayoutPort,
   OpenUrlPort,
+  SetupPort,
   PanelPort,
   PromptPort,
   QuitPort,
@@ -98,6 +99,7 @@ import {
   sameSession,
 } from '../model/terminalActions';
 import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
+import { guideUrl } from '../model/setup';
 import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
@@ -187,6 +189,8 @@ import { LayoutTabs, SHOWN_TAB_ID, TAB_PANEL_ID, layoutTabElement, showsTabs } f
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type LookController, staticLookController } from './lookController';
 import { useAbout } from './useAbout';
+import { SetUpMac } from './SetUpMac';
+import { useSetup } from './useSetup';
 import { useAgentStatus } from './useAgentStatus';
 import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
@@ -211,6 +215,8 @@ interface AppProps {
   quitPort?: QuitPort;
   /** Without it there is no About Combine and no notice of the license. */
   aboutPort?: AboutPort;
+  /** Without it the app can't set up the Mac it runs on. */
+  setupPort?: SetupPort;
   /** Without it the app can't show web pages. */
   webPagePort?: WebPagePort;
   appUrlPort?: AppUrlPort;
@@ -549,6 +555,7 @@ export function App({
   openUrlPort,
   quitPort,
   aboutPort,
+  setupPort,
   webPagePort,
   appUrlPort,
   terminalPort,
@@ -598,6 +605,7 @@ export function App({
   const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
   const shell = useRef<HTMLDivElement>(null);
   const [detail, setDetail] = useState<DetailShowing | null>(null);
   const [relatedNotice, setRelatedNotice] = useState<{ message: string; current(): boolean } | null>(null);
@@ -2037,8 +2045,8 @@ export function App({
   // The question before a quit and About come from the menu, where a page may have the keyboard.
   const quitQuestion = quitAsked !== null;
   useEffect(() => {
-    if (quitQuestion || aboutOpen) webPages?.takeKeyboard();
-  }, [quitQuestion, aboutOpen, webPages]);
+    if (quitQuestion || aboutOpen || setupOpen) webPages?.takeKeyboard();
+  }, [quitQuestion, aboutOpen, setupOpen, webPages]);
 
   const closePanel = useCallback(
     (space: SpaceKey, tile: string | null, panel: string, opener: CloseOpener = 'pointer') => {
@@ -2958,7 +2966,7 @@ export function App({
       ? { ...heldPanel, id: homeless, title: heldPanel.title ?? heldPanel.id }
       : goneStub(homeless));
   const modalFree = panelPort !== undefined && selected !== null && modalLive
-    && managementView === null && pluginsView === null && !aboutOpen && shownEndQuestion?.recovery === undefined;
+    && managementView === null && pluginsView === null && !aboutOpen && !setupOpen && shownEndQuestion?.recovery === undefined;
   const recordsCandidate = modalFree ? (heldQueued ?? goneSummary ?? modalQueue[0] ?? null) : null;
   const modalPanel = detail?.claimed === true || trackerPopup.opened !== null ? null : recordsCandidate;
   const goneShown = modalPanel !== null && modalPanel === goneSummary;
@@ -3006,10 +3014,10 @@ export function App({
   const { answers, errors: answerErrors } = useTrackerAnswers({ view: trackerView, shown: trackerPopup.opened?.entry.key ?? null, port: terminalActionPort });
 
   const modalOpen =
-    aboutOpen || detail !== null || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
+    aboutOpen || setupOpen || detail !== null || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
     || managementView !== null || pluginsView !== null || quitAsked !== null || webModals > 0;
-  overlaysBlockDetail.current = settingsOpen || aboutOpen || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
+  overlaysBlockDetail.current = settingsOpen || aboutOpen || setupOpen || trackerPopup.opened !== null || shownQuestion !== null || shownTabQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
     || shownMovePicker !== null || managementView !== null || pluginsView !== null || quitAsked !== null || webModals > 0;
   const modalOpenRef = useRef(modalOpen);
@@ -3035,6 +3043,18 @@ export function App({
   const about = useAbout(aboutPort, () => {
     if (!paletteShown.current) openAbout();
   });
+  // On the same terms as About.
+  const openSetup = useCallback(() => {
+    if (modalOpenRef.current) return;
+    setSettingsOpen(false);
+    setSetupOpen(true);
+  }, []);
+  const setup = useSetup(setupPort, () => {
+    if (!paletteShown.current) openSetup();
+  });
+  // Until the app says whether it can, nothing offers it, nor the guide in its place.
+  const setupUnknown = setup !== null && setup.state === null && setup.error === null;
+  const canSetUp = setup !== null && setup.state !== null && setup.state.now.kind !== 'unavailable';
 
   // Cmd+Shift+[ and ] step along the layout tabs, wrapping. A dialog, the palette, a rename or a
   // drag keeps the tab.
@@ -3303,6 +3323,8 @@ export function App({
         onTerminalAction={terminalActionSpace === null ? undefined : onTerminalAction}
         busyTerminals={busyTerminals}
         onOpenSettings={openSettings}
+        onSetUp={canSetUp ? openSetup : undefined}
+        onGuide={openUrlPort === undefined || setupUnknown ? undefined : () => void openUrlPort.openUrl(guideUrl('start'))}
         rails={rails}
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
@@ -3520,6 +3542,7 @@ export function App({
         onStopEvents={stopEvents}
         onOpenSettings={openSettings}
         {...(about === null ? {} : { onOpenAbout: openAbout })}
+        {...(canSetUp ? { onOpenSetup: openSetup } : {})}
         blocked={modalOpen || settingsOpen}
         shownRef={paletteShown}
         spaceOrders={spaceOrders}
@@ -3746,6 +3769,21 @@ export function App({
       )}
       {aboutOpen && aboutPort !== undefined && about !== null && (
         <AboutDialog about={about.loaded} port={aboutPort} hosts={snapshot?.hosts ?? NO_HOSTS} onClose={() => setAboutOpen(false)} />
+      )}
+      {setupOpen && setup !== null && (
+        <SetUpMac
+          setup={setup}
+          hosts={snapshot?.hosts ?? NO_HOSTS}
+          hostsPath={snapshot?.config.path ?? 'hosts.json'}
+          aboutPort={aboutPort}
+          openUrlPort={openUrlPort}
+          onRetryHost={retry}
+          onNewSpace={spaceManagementPort === undefined ? undefined : (host) => {
+            setSetupOpen(false);
+            openManagement('new', host, null);
+          }}
+          onClose={() => setSetupOpen(false)}
+        />
       )}
       {stateErrors.length > 0 && (
         <div className="client-state-error" role="alert">

@@ -209,21 +209,22 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
-/// The app menu's own Quit and About. The standard Quit is AppKit's `terminate:`, which nothing can
+/// The app menu's own Quit and About, and Set up this Mac. The standard Quit is AppKit's `terminate:`, which nothing can
 /// hold, and the standard About is a panel that knows neither the license nor the hosts.
 #[cfg(target_os = "macos")]
 pub mod menu {
     use tauri::menu::{Menu, MenuEvent, MenuItem};
     use tauri::{AppHandle, Runtime};
 
-    use super::super::about;
+    use super::super::{about, setup};
     use super::{holds, Leave};
 
     const QUIT_ID: &str = "quit";
     const ABOUT_ID: &str = "about";
+    const SETUP_ID: &str = "setup";
 
     /// Tauri's standard menu with the first and last items of the app's submenu, About and Quit,
-    /// replaced.
+    /// replaced. An app that can set up this Mac has that below About.
     pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         let menu = Menu::default(app)?;
         let items = menu.items()?;
@@ -241,6 +242,11 @@ pub mod menu {
                 true,
                 None::<&str>,
             )?)?;
+            if setup::own_archive(app).is_some() {
+                let label = "Set up this Mac…";
+                let item = MenuItem::with_id(app, SETUP_ID, label, true, None::<&str>)?;
+                submenu.insert(&item, 1)?;
+            }
             let label = format!("Quit {name}");
             let quit = MenuItem::with_id(app, QUIT_ID, label, true, Some("CmdOrCtrl+Q"))?;
             submenu.append(&quit)?;
@@ -251,6 +257,8 @@ pub mod menu {
     pub fn on_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
         if event.id() == ABOUT_ID {
             about::request(app);
+        } else if event.id() == SETUP_ID {
+            setup::request(app);
         } else if event.id() == QUIT_ID && !holds(app, Leave::Quit) {
             app.exit(0);
         }

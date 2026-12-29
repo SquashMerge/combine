@@ -37,6 +37,7 @@ import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn'
 import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
 import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, WebPageEvent } from '../model/webPage';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
+import type { SetupState } from '../model/setup';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, ItemAction, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
 
@@ -277,6 +278,19 @@ export interface AboutPort {
   /** Remembers that the notice was closed. Rejects when it couldn't, and the next start shows it again. */
   closeNotice(): Promise<void>;
   /** The app's menu asks for About Combine. */
+  onRequested(listener: () => void): Promise<Unsubscribe>;
+}
+
+/** Setting up this Mac. The app does it, one at a time, and goes on when the page is gone. */
+export interface SetupPort {
+  state(): Promise<SetupState>;
+  /** Looks at this Mac for a plan and changes nothing. Rejects while a look or a run is going on. */
+  look(): Promise<void>;
+  /** Does the plan the user saw, by its ID. Resolves once it began. */
+  run(id: string): Promise<void>;
+  /** `onInvalid` gets the parse error of a state the model refused. */
+  onState(listener: (state: SetupState) => void, onInvalid: (cause: unknown) => void): Promise<Unsubscribe>;
+  /** The app menu's Set up this Mac. */
   onRequested(listener: () => void): Promise<Unsubscribe>;
 }
 

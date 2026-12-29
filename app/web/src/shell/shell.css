@@ -1191,6 +1191,22 @@ li[data-dimmed="true"] > .terminal-entry .name {
   opacity: var(--disabled-opacity);
 }
 
+.rail-start {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.rail-start button {
+  margin-left: 8px;
+}
+
+.rail-start p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .confirm-backdrop {
   position: fixed;
   inset: 0;
