@@ -697,3 +697,47 @@ pub fn run_plan(mac: Result<Places, String>, out: &mut dyn Write) -> u8 {
     };
     said.unwrap_or(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/install.md, Remove Combine from a Mac: it deletes what a setup makes, by its full name,
+    /// and the data only of Combine. `tools/setup-mac/app.sh` runs these commands on a real Mac.
+    #[test]
+    fn the_guide_deletes_exactly_what_a_setup_makes() {
+        let guide = include_str!("../../../docs/install.md");
+        let (_, part) = guide
+            .split_once("\n## Remove Combine from a Mac\n")
+            .unwrap();
+        let (part, _) = part.split_once("\n## ").unwrap();
+        let found: Vec<&str> = part
+            .lines()
+            .filter(|line| line.starts_with("rm ") || line.starts_with("launchctl "))
+            .collect();
+
+        let job = format!("\"gui/$(id -u)/{}\"", service::LABEL);
+        let service_file = format!("{AGENTS}/{}.plist", service::LABEL);
+        let id = APP_DATA.rsplit_once('/').unwrap().1;
+        let in_app = |file: &str| format!("{APP_DATA}/{file}");
+        let at = |path: &str| format!("~/{}", path.replace(' ', "\\ "));
+        let [combined, combine] = PROGRAMS.map(|name| at(&format!(".local/bin/{name}")));
+        let expected = [
+            format!("launchctl bootout {job}"),
+            format!("launchctl print {job}"),
+            format!("rm {}", at(&service_file)),
+            format!("rm {combined} {combine}"),
+            format!("rm -r {}", at(&format!(".local/bin/{STARTERS}"))),
+            format!("rm -f {}", at(&in_app(MARKER))),
+            format!("rm {}", at(&in_app("hosts.json"))),
+            format!("rm -r {}", at(crate::socket::DATA_DIR_UNDER_HOME)),
+            format!("rm -r {}", at(".config/combine")),
+            format!("rm {}", at(LOG)),
+            format!("rm -r {}", at(APP_DATA)),
+            format!("rm -r {}", at(&format!("Library/Caches/{id}"))),
+            format!("rm -r {}", at(&format!("Library/WebKit/{id}"))),
+        ];
+        assert_eq!(found, expected);
+        assert!(part.contains(&format!("`rmdir ~/.local/bin/{LOCK}`")));
+    }
+}

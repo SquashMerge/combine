@@ -1,10 +1,17 @@
-# Combine — Spec (rev 241)
+# Combine — Spec (rev 242)
 
 Updated 2026-12-29
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 241 (#562, step 6: the app's setup on real Macs):**
+
+- **`setup-mac.yml` also sets up a new Mac with the app itself** (Setting up a Mac from the app, On real Macs), through its window, its menu and its page.
+- **The install guide says how to remove Combine from a Mac** (docs/install.md): the service and the programs, then, as a separate choice, the user's data. herdr-core and its terminals stay. A test holds what it deletes against the paths a setup uses, and `setup-mac.yml` follows it.
+- **The license's notice** also goes from the open window once a run was started, not only from the next start on.
+- **New space… and Manage…** don't scroll sideways for a host with a long name.
 
 **Changes from rev 240 (#554, step 10: agents and the pages of plugins):**
 
@@ -5876,7 +5883,7 @@ A service that was switched off is seen in step 4, after its file was written. W
 - **A run whose plan is old** shows the new plan, for another click.
 - **If only the host couldn't be added,** the app says so: Combine is installed, and this Mac isn't in the hosts. Everything stays. The next plan is `connect` if `hosts.json` is as the app loaded it, and otherwise `stop` with the code `hosts_file`, until the app was started again.
 - **The marker** goes when a connection to this Mac's daemon is there and no run is going on, whichever start of the app that is. It goes only if it is one of this app's archive, with its version and target, and only while the setup's lock isn't there, so that no second app takes it from a run.
-- **#561's notice** counts as read once a run was started: its page shows the license.
+- **#561's notice** counts as read once a run was started: its page shows the license. It goes from the rail at once, and doesn't come back at the next start.
 
 **The page.** **Set up this Mac** is a modal window with About Combine's rules for the focus, Tab, Escape and closing, and for what it may open over. It never opens by itself.
 
@@ -5906,7 +5913,7 @@ A service that was switched off is seen in step 4, after its file was written. W
 
 **Tests** give every folder and program explicitly: a scratch home, a made-up archive for the app, and scripts in place of `launchctl`, `osascript`, the shell and herdr-core. A `test-support` build of `combine` refuses the real ones, the login shell and links to them included, and stops before it runs a herdr-core or `combine`, or connects to a socket, outside the scratch folder.
 
-**On real Macs** `.github/workflows/setup-mac.yml` builds the commit's daemon archive and runs `tools/setup-mac/run.sh` with it on macOS 15 and 26 (arm64), with the real herdr-core, launchd and Login Items: a fresh Mac and one with an installed herdr-core, each up to **New space…** and a shell in it that answers, the second with nobody reading the output, a service that is switched off and on again, and one disabled with `launchctl`. It runs the archive's helper, not the app. It is started by hand, has a read-only token and no secrets, and must have passed before a release; a merge doesn't need it. It sets up the Mac it runs on, so it has only GitHub-hosted labels, never the self-hosted runner's, and the workflow and the script both refuse any other runner.
+**On real Macs** `.github/workflows/setup-mac.yml` builds the commit's daemon archive and runs `tools/setup-mac/run.sh` with it on macOS 15 and 26 (arm64), with the real herdr-core, launchd and Login Items: a fresh Mac and one with an installed herdr-core, each up to **New space…** and a shell in it that answers, the second with nobody reading the output, a service that is switched off and on again, and one disabled with `launchctl`. That part runs the archive's helper, not the app. A job of its own, `tools/setup-mac/app.sh`, sets up another new Mac of each version with the commit's `Combine.app`: it opens the app, chooses **Set up this Mac…** in the app menu, presses the plan's button, and waits for the page to say that the Mac is ready. Then this Mac must be the only host, the marker gone, the service and the core running, and **New space…** must ask for a folder. Then it runs the commands of the install guide's Remove Combine from a Mac, as they stand there: without its service, its programs and `hosts.json` the app offers the setup again, after the last ones nothing of Combine is left, and a terminal that was opened before still has the same process, as the core's own socket says. It finds everything by the names that a screen reader gets, never by a place on the screen, and keeps screenshots. The workflow is started by hand, has a read-only token and no secrets, and must have passed before a release; a merge doesn't need it. It sets up the Mac it runs on, so it has only GitHub-hosted labels, never the self-hosted runner's, and the workflow and the scripts all refuse any other runner.
 
 ## Milestones
 

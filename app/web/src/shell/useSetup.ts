@@ -17,15 +17,17 @@ const words = (cause: unknown): string => (cause instanceof Error ? cause.messag
 
 /**
  * The setup of this Mac, which the app goes on with whether or not a page shows it; null without a
- * port. `onRequested` is the menu's.
+ * port. `onRequested` is the menu's, and `onBegun` follows a press that began a run.
  */
-export function useSetup(port: SetupPort | undefined, onRequested: () => void): Setup | null {
+export function useSetup(port: SetupPort | undefined, onRequested: () => void, onBegun: () => void): Setup | null {
   const [state, setState] = useState<SetupState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
   const revision = state?.revision ?? null;
   const requested = useRef(onRequested);
   requested.current = onRequested;
+  const begun = useRef(onBegun);
+  begun.current = onBegun;
 
   useEffect(() => {
     if (port === undefined) return;
@@ -70,6 +72,6 @@ export function useSetup(port: SetupPort | undefined, onRequested: () => void): 
     });
   }, [port]);
   const look = useCallback(() => send((to) => to.look()), [send]);
-  const run = useCallback((id: string) => send((to) => to.run(id)), [send]);
+  const run = useCallback((id: string) => send((to) => to.run(id).then(() => begun.current())), [send]);
   return port === undefined ? null : { state, error, sent, look, run };
 }
