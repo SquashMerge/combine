@@ -666,6 +666,12 @@ export default async function load(ctx) {
     ok("combine/log@1", [1], null),
     ok("combine/log@1", [1], {}),
     ok("combine/log@1", [1], { errors, as_of: "2023-11-14T22:13:20.000Z", page }),
+    ok("combine/log@1", [1], { retry_in: 60 }),
+    ok("combine/log@1", [1], { retry_in: undefined }),
+    // Kept as written, so the daemon's checks refuse them.
+    ok("combine/log@1", [1], { retry_in: null }),
+    ok("combine/log@1", [1], { retry_in: NaN }),
+    ok("combine/log@1", [1], { retry_in: "60" }),
   ].map((envelope) => JSON.stringify(envelope));
 }"#;
     assert_eq!(
@@ -675,6 +681,11 @@ export default async function load(ctx) {
             r#"{"type":"combine/log@1","records":[1]}"#,
             r#"{"type":"combine/log@1","records":[1]}"#,
             r#"{"type":"combine/log@1","records":[1],"page":{"next_cursor":"c","truncated":false},"as_of":"2023-11-14T22:13:20.000Z","errors":[{"source":"s","code":"failed","message":"m"}]}"#,
+            r#"{"type":"combine/log@1","records":[1],"retry_secs":60}"#,
+            r#"{"type":"combine/log@1","records":[1]}"#,
+            r#"{"type":"combine/log@1","records":[1],"retry_secs":null}"#,
+            r#"{"type":"combine/log@1","records":[1],"retry_secs":null}"#,
+            r#"{"type":"combine/log@1","records":[1],"retry_secs":"60"}"#,
         ])
     );
 }

@@ -67,6 +67,8 @@ pub struct ValidResult {
     pub page: Option<Value>,
     pub as_of: String,
     pub errors: Vec<Value>,
+    /// In how many seconds the loader asks to run again.
+    pub retry_secs: Option<u32>,
 }
 
 impl ValidResult {
@@ -281,6 +283,7 @@ impl ScheduledValidation {
                 errors: None,
                 as_of_unix_ms: None,
                 text: None,
+                retry_secs: None,
             },
             None,
         )
@@ -312,6 +315,7 @@ impl ScheduledValidation {
                     errors: None,
                     as_of_unix_ms: None,
                     text: None,
+                    retry_secs: None,
                 },
                 None,
             ))
@@ -412,6 +416,7 @@ impl ScheduledValidation {
                 errors: Some(valid.errors.len()),
                 as_of_unix_ms: Some(as_of_unix_ms),
                 text: Some(Arc::from(text)),
+                retry_secs: valid.retry_secs,
             },
             refreshed,
             page,
@@ -957,7 +962,7 @@ fn check_result_as_of<'a>(
     };
 
     let default_as_of = format_rfc3339_ms(default_ms);
-    let (shape, records, page, as_of, errors) = match value {
+    let (shape, records, page, as_of, errors, retry_secs) = match value {
         Value::Array(records) => {
             if paged {
                 return Err(root(
@@ -971,6 +976,7 @@ fn check_result_as_of<'a>(
                 None,
                 default_as_of,
                 Vec::new(),
+                None,
             )
         }
         Value::Object(_) => {
@@ -1026,12 +1032,19 @@ fn check_result_as_of<'a>(
                 Some(Value::Array(errors)) => errors,
                 _ => Vec::new(),
             };
+            // The schema has checked that it is a whole number in range, also when it is
+            // written as 60.0.
+            let retry_secs = envelope
+                .get("retry_secs")
+                .and_then(Value::as_f64)
+                .map(|secs| secs as u32);
             (
                 ResultShape::EnvelopeRecords,
                 records,
                 envelope.remove("page"),
                 as_of,
                 errors,
+                retry_secs,
             )
         }
         _ => {
@@ -1109,6 +1122,7 @@ fn check_result_as_of<'a>(
             page,
             as_of,
             errors,
+            retry_secs,
         },
     })
 }

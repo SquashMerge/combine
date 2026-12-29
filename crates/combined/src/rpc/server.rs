@@ -2512,6 +2512,7 @@ fn projection_result(
         errors: None,
         as_of_unix_ms: None,
         text: None,
+        retry_secs: None,
     };
     let registry = match RecordTypeRegistry::shipped() {
         Ok(registry) => registry,
@@ -2552,6 +2553,7 @@ fn projection_result(
                         .unwrap_or(run.finished_ms),
                 ),
                 text: Some(text),
+                retry_secs: None,
             }
         }
     }

@@ -59,6 +59,7 @@ const SELECTION_PLUGIN: &str = r#"{
   "issues":{"title":"Issues","kind":"focus@1/set-issue","loader":"l.js"},
   "other":{"title":"Other","kind":"focus@1/set-other","loader":"l.js"},
   "primary":{"title":"Detail","kind":"focus@1/detail","loader":"l.js","refresh":{"interval_secs":10}},
+  "minutely":{"title":"Detail","kind":"focus@1/detail","loader":"l.js","refresh":{"interval_secs":60}},
   "external-detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-pr","catalog@1/tag"],"loader":"l.js",
     "params":{"type":"object","additionalProperties":false,"properties":{"view":{"type":"string","x-combine-setting":"focus.view"}}}},
   "both":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-pr","focus@1/set-issue"],"loader":"l.js"},
@@ -4380,6 +4381,7 @@ fn ok_result(text: &str, finished: u64) -> ScheduledResult {
         errors: Some(0),
         as_of_unix_ms: Some(finished),
         text: Some(Arc::from(text)),
+        retry_secs: None,
     }
 }
 
@@ -4407,6 +4409,7 @@ fn failed_result(finished: u64) -> ScheduledResult {
         errors: None,
         as_of_unix_ms: None,
         text: None,
+        retry_secs: None,
     }
 }
 
@@ -5371,6 +5374,155 @@ fn interval_reruns_on_its_period() {
     rig.now = 40_000;
     rig.finish(&second[0]);
     assert_eq!(rig.sched.next_deadline(), Some(Millis(70_000)));
+}
+
+/// An empty issue result that asks to run again in `secs`.
+fn again_in(secs: u64) -> ScheduledResult {
+    let mut envelope: Value = serde_json::from_str(EMPTY_ISSUES).unwrap();
+    envelope["retry_secs"] = json!(secs);
+    ok_result(&envelope.to_string(), 1)
+}
+
+#[test]
+fn a_loader_names_its_next_run() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    rig.approve_all();
+    let mut run = rig.take_runs().remove(0);
+    // Never sooner than 10 s, never later than the panel's 30 s.
+    for (asked, waits) in [
+        (1, 10),
+        (9, 10),
+        (10, 10),
+        (12, 12),
+        (30, 30),
+        (31, 30),
+        (86_400, 30),
+    ] {
+        rig.now += 4_000;
+        rig.finish_with(&run, again_in(asked));
+        let status = rig.status(&a, "p").run.unwrap();
+        assert_eq!(status.last.unwrap().outcome, RunOutcome::Ok, "{asked}");
+        let due = rig.now + waits * 1_000;
+        assert_eq!(rig.sched.next_deadline(), Some(Millis(due)), "{asked}");
+        rig.tick(due - 1);
+        assert!(rig.runs.is_empty(), "{asked}");
+        rig.tick(due);
+        run = rig.take_runs().remove(0);
+    }
+
+    // It holds for one run: the next one that doesn't ask waits the interval.
+    rig.finish(&run);
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(rig.now + 30_000)));
+}
+
+#[test]
+fn a_newer_run_drops_the_time_a_loader_asked_for() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.finish_with(&first, again_in(12));
+    let asked = rig.now + 12_000;
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(asked)));
+
+    rig.now += 5_000;
+    rig.refresh(&a, "p").unwrap();
+    let newer = rig.take_runs().remove(0);
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(asked);
+    assert!(rig.runs.is_empty());
+    // A run that fails asks for nothing either.
+    rig.finish_with(&newer, failed_result(1));
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(asked + 30_000)));
+
+    // A wrong time fails the run, which then waits the interval too.
+    rig.tick(asked + 30_000);
+    let wrong = rig.take_runs().remove(0);
+    rig.finish_with(&wrong, again_in(0));
+    let last = rig.status(&a, "p").run.unwrap().last.unwrap();
+    assert_eq!(last.code.as_deref(), Some("invalid_output"));
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(rig.now + 30_000)));
+}
+
+#[test]
+fn a_loader_names_no_next_run_without_an_interval() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("m", "jira@1/list", NONE), ("e", "jira@1/ev", NONE)]);
+    rig.approve_all();
+    let runs = rig.take_runs();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        rig.finish_with(run, again_in(12));
+        let last = rig.status(&a, &run.panel).run.unwrap().last.unwrap();
+        assert_eq!(last.outcome, RunOutcome::Ok);
+    }
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(10_000_000);
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn an_inactive_space_holds_the_run_a_loader_asked_for() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.finish_with(&first, again_in(12));
+    let due = rig.now + 12_000;
+
+    rig.use_only(&[]);
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(due + 1_000);
+    assert!(rig.runs.is_empty());
+
+    rig.use_only(&[&a]);
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(due)));
+    rig.tick(due + 1_000);
+    assert_eq!(rig.take_runs().len(), 1);
+}
+
+#[test]
+fn another_selection_drops_the_time_a_loader_asked_for() {
+    const AGAIN: &str = r#"{"type":"combine/pull_request@1","records":[],"retry_secs":15}"#;
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    for connection in [A, B] {
+        assert!(s.rig.sched.connect_selection(connection));
+    }
+    let space = s.load("/work/again", &[("prs", "prs"), ("detail", "minutely")]);
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    let first = s.only_run();
+    s.finish(&first, AGAIN);
+    let asked = s.rig.now + 15_000;
+    assert_eq!(s.rig.sched.next_deadline(), Some(Millis(asked)));
+
+    // Another window's target has its own time.
+    s.rig.now += 1_000;
+    s.turn(&space, vec![(B, "picked_pr", gesture(picked_pr(2)))]);
+    let other = s.only_run();
+    s.finish(&other, "[]");
+    let other_due = s.rig.now + 60_000;
+    assert_eq!(s.rig.sched.next_deadline(), Some(Millis(asked)));
+
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(3)))]);
+    let second = s.only_run();
+    assert_eq!(s.rig.sched.next_deadline(), Some(Millis(other_due)));
+    s.rig.now += 1_000;
+    s.finish(&second, "[]");
+    s.rig.tick(asked);
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.sched.next_deadline(), Some(Millis(other_due)));
+
+    // Nor does it come back with the first selection, whose result is still in the cache.
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    let back = s.only_run();
+    s.finish(&back, "[]");
+    assert_eq!(s.rig.sched.next_deadline(), Some(Millis(other_due)));
 }
 
 #[test]

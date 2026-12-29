@@ -1850,6 +1850,43 @@ impl Rig {
 }
 
 #[test]
+fn only_a_first_page_names_the_next_run() {
+    let again = |ids: &[&str], next: &str, secs: u64| {
+        let mut envelope: Value = serde_json::from_str(&page_text(ids, Some(next), false)).unwrap();
+        envelope["retry_secs"] = json!(secs);
+        envelope.to_string()
+    };
+    let mut rig = Rig::placed(&["ticking"]);
+    let first = rig.take("ticking");
+    rig.finish_with(&first, &again(&["1"], "c1", 20));
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(T0 + 20_000)));
+    let page = rig.page("ticking", "c1");
+    rig.finish_with(&page, &again(&["2"], "c2", 12));
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(T0 + 20_000)));
+
+    // A background refresh counts the first page's time from when all its pages are there.
+    let first = rig.background("ticking");
+    rig.finish_with(&first, &again(&["1"], "d1", 15));
+    let page = rig.take("ticking");
+    assert_eq!(cursor_of(&page), Some("d1"));
+    rig.now += 4_000;
+    rig.finish_with(&page, &again(&["2"], "d2", 12));
+    let due = Millis(rig.now + 15_000);
+    assert_eq!(rig.sched.next_deadline(), Some(due));
+
+    // One that fails over a later page waits the interval.
+    let page = rig.background("ticking");
+    rig.finish_with(&page, &again(&["1"], "e1", 15));
+    let page = rig.take("ticking");
+    rig.fail(&page);
+    assert_eq!(
+        rig.last_code("ticking").as_deref(),
+        Some("later_page_failed")
+    );
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(rig.now + 30_000)));
+}
+
+#[test]
 fn a_background_refresh_restores_append_depth_in_one_announcement() {
     for panel in ["ticking", "heard"] {
         let mut rig = Rig::loaded(panel, 2);

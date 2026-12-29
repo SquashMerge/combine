@@ -112,7 +112,7 @@ Each entry under `panels.<type>` defines a panel type that users place from the 
 
 Every runnable panel loads once on startup and when approved or when its manifest changes. Omit `refresh` for manual-only refreshes after that, or set exactly one of:
 
-- **`{ "interval_secs": N }`**: periodic refresh, `N` from `10` to `86400`.
+- **`{ "interval_secs": N }`**: periodic refresh, `N` from `10` to `86400`. A loader may ask for its next run sooner with `retry_in` (see Output caps and error handling).
 - **`{ "on_event": [{ "topic": "...", "schema"?: {...} }] }`**: 1–16 triggers matching built-in topics, `agent/<name>`, `plugin/<plugin>/<name>`, or prefixes ending in `.*` or `/*`. A trigger on `agent/` topics must give `schema`, an object-rooted JSON Schema its payloads must pass; a built-in or `plugin/` trigger must not give one. Either mistake refuses the plugin. Event-triggered panels do not follow selection keys.
 
 ### Time limit
@@ -222,6 +222,7 @@ export default async function load(ctx) {
 
 - **Result envelope**: at most **960 KiB** (983,040 bytes) of JSON and 32 levels deep. Ask CLIs and APIs for one page and only the fields you show — oversized results are refused with `invalid_output`, never silently truncated.
 - **Records**: at most **8 KiB** per record (**256 KiB** for `issue_detail`, `pull_request_detail` and `diff`); at most **1,000** records per table or diff result, **1,000** points per series result, **100** records of up to 256 fields per object result, and **1** record per detail result (0 without errors is a valid empty detail).
+- **Run again**: `ok(type, records, { retry_in: 60 })` asks for the next run in 60 seconds, for example while the source is still working on the answer. It is a whole number from `1` to `86400`; anything else is refused with `invalid_output`. It only counts for a panel with `interval_secs`, and the wait is at least 10 seconds and at most that interval. It holds for one run: a newer run or another selection drops it. The result isn't marked as an error or as old. A CLI source still answers from its cache until its `ttl_ms` is over. A Combine version from before this option ignores it.
 - **Errors**: return `ok(type, [], { errors: [{ source, code, message }] })` (with `page: { next_cursor: null, truncated: false }` if paged) when a source fails; the daemon treats zero records with errors as `empty_with_errors` and keeps the last good draw on screen. Let `not_approved` propagate uncaught so the panel clearly reports the unapproved source.
 
 ### Testing loaders

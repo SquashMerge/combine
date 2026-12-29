@@ -55,7 +55,7 @@ use crate::model::{
     ContentHash, EventAncestor, EventCursor, EventEmitter, EventSource, KindRef, ManifestApproval,
     Millis, NotABase, Origin, PluginLock, PluginPanelFile, PopupApproval, Provenance,
     RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId,
-    SpaceSettings, Subject, TIME_LIMIT_DEFAULT_SECS,
+    SpaceSettings, Subject, INTERVAL_MIN_SECS, TIME_LIMIT_DEFAULT_SECS,
 };
 use crate::ports::{
     is_long_run, HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext,
@@ -350,6 +350,7 @@ impl ScheduledValidation {
                 errors: None,
                 as_of_unix_ms: None,
                 text: None,
+                retry_secs: None,
             },
             None,
         )
@@ -526,6 +527,8 @@ pub struct ScheduledResult {
     pub as_of_unix_ms: Option<u64>,
     /// The result text; set only for `Ok` and `Partial`.
     pub text: Option<Arc<str>>,
+    /// In how many seconds the loader asks to run again; it counts only for an interval panel.
+    pub retry_secs: Option<u32>,
 }
 
 /// What a result of a local changes panel is a diff of, beside its records.
@@ -6290,11 +6293,12 @@ impl Scheduler {
                 panel.failed_in = failed.map(|why| (chosen_worktree(&panel.file), why));
             }
         }
+        let retry_secs = result.retry_secs;
         if let Some(target) = self.target_mut(&slot.key) {
             target.last = Some(last_run(&slot.ran(), result));
         }
         self.note_target(&slot.key);
-        self.arm_interval(&slot.key, at);
+        self.arm_interval(&slot.key, retry_secs, at);
     }
 
     /// A later page loaded after a failed catch-up: the target's last run is again the one
@@ -6703,7 +6707,9 @@ impl Scheduler {
         (target.idle() && self.runnable_target(key)).then_some(due)
     }
 
-    fn arm_interval(&mut self, key: &TargetKey, now: Millis) {
+    /// Sets when an interval target runs next: after its interval, or sooner when the loader
+    /// asked for it (`retry_secs`), but not before the shortest interval there is.
+    fn arm_interval(&mut self, key: &TargetKey, retry_secs: Option<u32>, now: Millis) {
         if key.audience == Audience::Explicit {
             return;
         }
@@ -6718,7 +6724,8 @@ impl Scheduler {
         else {
             return;
         };
-        let due = now.0.checked_add(u64::from(*secs) * 1_000).map(Millis);
+        let wait = retry_secs.map_or(*secs, |retry| retry.max(INTERVAL_MIN_SECS).min(*secs));
+        let due = now.0.checked_add(u64::from(wait) * 1_000).map(Millis);
         if let Some(target) = self.target_mut(key).filter(|target| target.idle()) {
             target.due = due;
             if due.is_none() {
@@ -6847,6 +6854,7 @@ fn failed_completion(finished_unix_ms: u64, code: &str, message: &str) -> Schedu
         errors: None,
         as_of_unix_ms: None,
         text: None,
+        retry_secs: None,
     }
 }
 

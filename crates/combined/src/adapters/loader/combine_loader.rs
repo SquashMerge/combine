@@ -15,6 +15,7 @@ export function ok(type, records, options) {
     if (options.page !== undefined) envelope.page = options.page;
     if (options.as_of !== undefined) envelope.as_of = options.as_of;
     if (options.errors !== undefined) envelope.errors = options.errors;
+    if (options.retry_in !== undefined) envelope.retry_secs = options.retry_in;
   }
   return envelope;
 }
