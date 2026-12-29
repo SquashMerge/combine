@@ -14,6 +14,7 @@ use objc2_web_kit::{
 
 use super::super::calls::{Asked, Calls, Reply, Sent};
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::gesture::Gestures;
 use super::super::results::News;
 use super::super::sdk::{script, Answer, Feed, Saves, Way, ASK_MAX, HANDLER};
 use super::super::service::EngineReports;
@@ -37,6 +38,8 @@ pub struct Ivars {
     view: ViewId,
     reports: EngineReports,
     calls: Calls<Answered>,
+    /// The user's input in the view.
+    gestures: Gestures,
 }
 
 define_class!(
@@ -64,21 +67,22 @@ define_class!(
 );
 
 impl Sdk {
-    /// Gives the page of `view` its `window.combine`.
+    /// Gives the page whose gestures these are its `window.combine`.
     pub fn give(
-        view: ViewId,
         saves: Saves,
         theme: News,
-        (feed, news): (Feed, News),
+        (feed, news, selection): (Feed, News, News),
+        gestures: Gestures,
         content: &WKUserContentController,
         reports: EngineReports,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let source = NSString::from_str(&script(&theme.1, feed, Way::Handler));
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            view,
+            view: gestures.view(),
             reports,
-            calls: Calls::new(saves, theme, news),
+            calls: Calls::new(saves, theme, news, selection),
+            gestures,
         });
         // SAFETY: `init` of NSObject.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -105,6 +109,7 @@ impl Sdk {
             view,
             reports,
             calls,
+            gestures,
         } = self.ivars();
         let sent = || {
             // SAFETY: getters of a live message.
@@ -116,7 +121,13 @@ impl Sdk {
         };
         let event = match calls.asked(sent, to) {
             Some(Asked::Data(call, ask)) => ViewEvent::Asked { call, ask },
-            Some(Asked::Refresh) => ViewEvent::Refresh,
+            // The user's input arrives on this thread too, and before what the page makes of it.
+            Some(Asked::Act(act)) => ViewEvent::Acts {
+                act,
+                document: gestures.document(),
+                watch: reports.watch(),
+                gesture: gestures.now(),
+            },
             None => return,
         };
         reports.send(EngineEvent::View(*view, event));
@@ -135,6 +146,11 @@ impl Sdk {
     /// There is something newer to say of what the page's panel loaded.
     pub fn news(&self, news: News) {
         self.ivars().calls.news(news);
+    }
+
+    /// Something else is selected.
+    pub fn selection(&self, now: News) {
+        self.ivars().calls.selection(now);
     }
 
     /// Ends every call, since the page goes.

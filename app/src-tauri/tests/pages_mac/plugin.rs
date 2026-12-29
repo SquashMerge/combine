@@ -1,17 +1,27 @@
 //! A plugin's own page (#554), which goes the same way as any page and may reach nothing at all.
 
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use combine_app::pages::address::PageRef;
+use combine_app::pages::drive::Times;
+use combine_app::pages::engine::{Place, ViewId, GESTURE};
 use combine_app::pages::service::PageState;
+use combine_protocol::{PageAt, PageStep, PageTarget, PageTask};
+use objc2_app_kit::{NSEventModifierFlags, NSEventType};
+use objc2_web_kit::WKWebView;
 use serde_json::json;
 
-use super::app::{key, App, Rig};
+use super::app::{key, page_ref, App, Rig};
 use super::cases::js;
+use super::drives::{ask, ask_for, copy, USUAL};
 use super::net::Https;
+use super::own::wheel;
 use super::pages::net::Net;
 use super::reach::held_to;
+use super::window::{click, mouse, press_key, stand_in};
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
 
@@ -93,6 +103,9 @@ pub fn a_plugin_page_draws_its_data(app: &App, dir: &Path) {
         return combine.data;"#;
     let one = json!({"value": {"items": ["a"]}, "at": 1, "stale": false, "error": null});
     assert_eq!(js(app, &page, first), one);
+    // Nobody said yet what is selected, so it doesn't hear that nothing is.
+    let picked = "return String(combine.selection.get('picked'));";
+    assert_eq!(js(app, &page, picked), json!("undefined"));
     rig.give("items", 2, r#"{"items":["a","b"]}"#);
     let second = r#"
         while (combine.data.at !== 2) await new Promise((done) => setTimeout(done, 20));
@@ -103,7 +116,7 @@ pub fn a_plugin_page_draws_its_data(app: &App, dir: &Path) {
     assert_eq!(told, json!([2, ["a", "b"], true]));
     assert!(app.until(|| rig.saved.refreshed.load(Ordering::Relaxed) == 1));
 
-    // A result that comes while the engine still makes the view, which can't happen before this
+    // A result and a selection that come while the engine still makes the view, which can't happen before this
     // thread works on.
     rig.put_plugins("early", "one", &[("index.html", EMPTY)]);
     rig.open("early");
@@ -114,14 +127,214 @@ pub fn a_plugin_page_draws_its_data(app: &App, dir: &Path) {
         std::thread::sleep(Duration::from_millis(5));
     }
     rig.give("early", 3, r#"{"items":["c"]}"#);
+    says_selected(&rig, "5");
     std::thread::sleep(Duration::from_millis(300));
     let early = rig.loaded("early");
     let three = json!({"value": {"items": ["c"]}, "at": 3, "stale": false, "error": null});
     assert_eq!(js(app, &early, first), three);
+    let comes = |page: &WKWebView| app.until(|| app.js(page, picked) == json!("5"));
+    assert!(comes(&early) && comes(&page));
 
     // A page of the project has none of it.
     rig.put("own", &[], &[("index.html", EMPTY)]);
     let own = rig.shown("own");
     let names = js(app, &own, "return Object.keys(combine);");
     assert_eq!(names, json!(["save", "load", "theme"]));
+}
+
+/// How long an event is on its way at most. Much less than a gesture lasts.
+const SOON: Duration = Duration::from_millis(150);
+
+/// The window has this value for the key the pages follow.
+fn says_selected(rig: &Rig, value: &str) {
+    static WORDS: AtomicU64 = AtomicU64::new(1);
+    let number = WORDS.fetch_add(1, Ordering::Relaxed);
+    let PageRef { host, space, .. } = page_ref("items");
+    let values = BTreeMap::from([("picked".to_owned(), value.to_owned())]);
+    rig.service.selection(host, space, values, number);
+}
+
+/// What becomes of a selection the page asks for now: "yes" when it has the value by then, or the
+/// code it is refused with.
+fn selects(app: &App, rig: &Rig, page: &WKWebView) -> String {
+    static VALUES: AtomicU64 = AtomicU64::new(10);
+    let number = VALUES.fetch_add(1, Ordering::Relaxed);
+    app.js(
+        page,
+        &format!(
+            "window.did = null;
+             combine.selection.set('picked', {number}).then(
+               () => {{ did = combine.selection.get('picked') === {number} ? 'yes' : 'old'; }},
+               (error) => {{ did = error.code ?? error.name; }});"
+        ),
+    );
+    let mut did = json!(null);
+    assert!(app.until(|| {
+        for told in rig.told("items") {
+            if let PageState::Select {
+                by, call, value, ..
+            } = told
+            {
+                says_selected(rig, &value.expect("a value"));
+                rig.service
+                    .selected(page_ref("items"), 1, ViewId(by.view), call, Ok(()));
+            }
+        }
+        did = app.js(page, "return window.did");
+        did != json!(null)
+    }));
+    did.as_str().expect("an outcome").to_owned()
+}
+
+/// Each line of the table in SPEC.md, "The user's input in a page".
+pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let times = Times {
+        leave_alone: Duration::from_secs(1),
+        ..Times::default()
+    };
+    let copies = rig.copies(dir, times);
+    let files = [("index.html", "<!doctype html><button>Go on</button><input>")];
+    rig.put_plugins("items", "one", &files);
+    rig.put_plugins("other", "one", &files);
+    let page = rig.shown("items");
+    let other = rig.shown("other");
+    // Beside each other. The window's points are counted from its lower edge.
+    let beside = Place {
+        x: 440.0,
+        y: 30.0,
+        width: 180.0,
+        height: 300.0,
+        under: false,
+    };
+    rig.service.place(page_ref("other"), 1, beside);
+    app.wait(SOON);
+    let (here, there) = ((200.0, 250.0), (530.0, 250.0));
+    let none = NSEventModifierFlags::empty();
+    let says = |page: &WKWebView| selects(app, &rig, page);
+    let old = || app.wait(GESTURE + SOON);
+    let (yes, no) = ("yes", "no_gesture");
+
+    // Without the user, and by a press that only brings the window to the front.
+    assert_eq!(says(&page), no, "by itself");
+    click(app, here.0, here.1);
+    assert_eq!(says(&page), no, "a window behind another");
+    app.as_key(|| {
+        stand_in(app);
+        mouse(app, NSEventType::LeftMouseDown, here.0, here.1);
+        app.wait(SOON);
+        assert_eq!(says(&page), yes, "a press");
+        assert_eq!(says(&page), yes, "a selection doesn't use it up");
+        old();
+        assert_eq!(says(&page), no, "a press a while ago");
+        // The release starts the second again, also outside the page.
+        mouse(app, NSEventType::LeftMouseUp, there.0, there.1);
+        app.wait(SOON);
+        assert_eq!(says(&page), yes, "its release");
+        old();
+        mouse(app, NSEventType::LeftMouseDown, there.0, there.1);
+        mouse(app, NSEventType::LeftMouseUp, here.0, here.1);
+        app.wait(SOON);
+        assert_eq!(says(&page), no, "a press in another page");
+        click(app, here.0, here.1);
+        click(app, there.0, there.1);
+        assert_eq!(says(&page), no, "a press here, and then one elsewhere");
+        click(app, here.0, here.1);
+        assert_eq!(says(&page), yes, "a press here again");
+        old();
+        wheel(app, here.0, here.1);
+        mouse(app, NSEventType::MouseMoved, here.0, here.1);
+        app.wait(SOON);
+        assert_eq!(says(&page), no, "a scroll and a move");
+
+        // Keys, while it has the keyboard.
+        click(app, here.0, here.1);
+        old();
+        press_key(app, "a", 0, none, false);
+        app.wait(SOON);
+        assert_eq!(says(&page), yes, "a key");
+        old();
+        press_key(app, "a", 0, none, true);
+        app.wait(SOON);
+        assert_eq!(says(&page), no, "a key held down");
+        press_key(app, "k", 40, NSEventModifierFlags::Command, false);
+        app.wait(SOON);
+        assert_eq!(says(&page), no, "a shortcut of Combine's");
+        press_key(app, "a", 0, none, false);
+        app.wait(SOON);
+        assert_eq!(says(&page), no, "a key typed elsewhere");
+        click(app, here.0, here.1);
+        assert_eq!(says(&page), yes, "a click just before a shortcut");
+        // Combine uses the key, so WebKit doesn't send it again.
+        let main = app.main_view();
+        app.js(
+            &main,
+            "window.used = 0;
+             window.onkeydown = (event) => {
+               if (event.metaKey && event.key === 'k') { used += 1; event.preventDefault(); }
+             };",
+        );
+        press_key(app, "k", 40, NSEventModifierFlags::Command, false);
+        assert!(app.until(|| app.js(&main, "return used") == json!(1)));
+        assert_eq!(says(&page), no, "that click, once Combine has the keyboard");
+
+        // It has what it selected also when it asks for nothing just then, having asked too much.
+        click(app, here.0, here.1);
+        app.js(&page, "for (let n = 0; n < 40; n += 1) combine.load().catch(() => {});");
+        says_selected(&rig, "0");
+        let mut comes = String::new();
+        assert!(app.until(|| {
+            press_key(app, "a", 0, none, false);
+            comes = selects(app, &rig, &page);
+            comes != "too_many"
+        }));
+        assert_eq!(comes, yes, "between two questions");
+        old();
+
+        // The document that was clicked is gone.
+        mouse(app, NSEventType::LeftMouseDown, here.0, here.1);
+        mouse(app, NSEventType::LeftMouseUp, here.0, here.1);
+        app.js(&page, "window.old = true; location.reload();");
+        assert!(app.until(|| {
+            let anew = "return window.old === undefined && document.readyState === 'complete' && 'combine' in window";
+            app.js(&page, anew) == json!(true)
+        }));
+        assert_eq!(says(&page), no, "a click in the document before");
+        old();
+    });
+
+    // An agent's input, in the page the user has open and in a copy of its own.
+    let text = "Go on".to_owned();
+    let at = PageAt::Text { text };
+    let act = |target| PageTask::Act {
+        target,
+        steps: vec![PageStep::Click { at: at.clone() }],
+    };
+    app.js(
+        &page,
+        "document.querySelector('button').onclick = () => {
+           window.did = null;
+           combine.selection.set('picked', 1).then(() => { did = 'yes'; }, (error) => { did = error.code; });
+         };",
+    );
+    ask_for(&rig, 1, 9, "items", act(PageTarget::Shown));
+    assert_eq!(copies.report(app, 1).0.steps_done, Some(1));
+    assert_eq!(
+        app.js(&page, "return window.did"),
+        json!(no),
+        "an agent's click"
+    );
+    ask(&rig, 2, 9, "items", USUAL);
+    copies.report(app, 2);
+    let own = copy(app);
+    app.js(
+        &own,
+        "document.querySelector('button').onclick = () =>
+           combine.selection.set('picked', 1).catch((error) => { window.did = error.code; });",
+    );
+    ask_for(&rig, 3, 9, "items", act(PageTarget::Test));
+    copies.report(app, 3);
+    // It counts there, where a page still changes nothing outside.
+    assert_eq!(app.js(&own, "return window.did"), json!("copy"));
+    assert_eq!(js(app, &other, "return window.did ?? null"), json!(null));
 }

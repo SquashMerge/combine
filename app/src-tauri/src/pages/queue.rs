@@ -12,8 +12,8 @@ use super::address::PageRef;
 use super::console::{cut, ConsoleLine, Rate, LINES_MAX, PER_SECOND};
 use super::engine::{AppEvent, EngineEvent, PictureTaken, Place, ViewEvent, ViewId};
 use super::needs::Need;
-use super::sdk::Theme;
-use super::service::{Decision, FromHost};
+use super::sdk::{Act, Theme};
+use super::service::{Decision, FromHost, Unselected};
 
 const TITLE_MAX_BYTES: usize = 512;
 /// A longer link isn't offered: the user couldn't judge it.
@@ -42,6 +42,16 @@ pub(super) enum Message {
     Picture(PageRef, u32, PictureTaken),
     Decide(PageRef, u32, Decision),
     Theme(Theme),
+    /// What is selected in a space now, as JSON by key, and the number of this word of it.
+    Selection(HostId, String, BTreeMap<String, String>, u64),
+    /// What came of a selection that the page of this view asked for in the call with this number.
+    Selected {
+        page: PageRef,
+        opened: u32,
+        view: ViewId,
+        call: u64,
+        done: Result<(), Unselected>,
+    },
     Agent(Need),
     /// Combine's own page loaded, anew too: no tile of an earlier one is left.
     AppLoaded,
@@ -86,6 +96,8 @@ impl Turn {
 /// What one view may still say.
 #[derive(Default)]
 struct Gate {
+    /// The number of the document in the view, from the moment it is there.
+    document: u64,
     lines: Rate,
     said: Rate,
     loaded: bool,
@@ -135,6 +147,8 @@ struct Waiting<M> {
     texts: VecDeque<(ViewId, Option<ViewEvent>)>,
     /// The views there are.
     gates: BTreeMap<ViewId, Gate>,
+    /// The number of the window's watch of a space, from the moment it said so.
+    watch: u64,
 }
 
 struct Inner<M> {
@@ -159,6 +173,7 @@ impl<M: From<EngineEvent>> Queue<M> {
                 messages: VecDeque::new(),
                 texts: VecDeque::new(),
                 gates: BTreeMap::new(),
+                watch: 0,
             }),
             more: Condvar::new(),
             started: Instant::now(),
@@ -220,6 +235,27 @@ impl<M: From<EngineEvent>> Queue<M> {
         self.lock().gates.insert(view, Gate::default());
     }
 
+    /// The document that is in a view right now, also when the word of it still waits.
+    pub fn document_in(&self, view: ViewId) -> Option<u64> {
+        self.lock().gates.get(&view).map(|gate| gate.document)
+    }
+
+    pub fn watch(&self) -> u64 {
+        self.lock().watch
+    }
+
+    /// The window's calls may arrive in another order than it counted them in.
+    pub fn set_watch(&self, number: u64) {
+        let mut waiting = self.lock();
+        waiting.watch = waiting.watch.max(number);
+    }
+
+    /// Another document is in the window. It counts on above the one before it, unless the clock was
+    /// set back.
+    pub fn forget_watch(&self) {
+        self.lock().watch = 0;
+    }
+
     /// Hears nothing more of a view, and gives what it said last.
     pub fn dismiss(&self, view: ViewId) -> Vec<ViewEvent> {
         let mut waiting = self.lock();
@@ -274,6 +310,27 @@ impl<M: From<EngineEvent>> Queue<M> {
         }
     }
 
+    /// Takes the newest document of a view, however much else of it waits.
+    fn document(&self, view: ViewId, number: u64) {
+        let mut waiting = self.lock();
+        let Waiting { texts, gates, .. } = &mut *waiting;
+        let Some(gate) = gates.get_mut(&view) else {
+            return;
+        };
+        gate.document = number;
+        let event = ViewEvent::Document(number);
+        let waits = |(of, event): &&mut (ViewId, Option<ViewEvent>)| {
+            *of == view && matches!(event, Some(ViewEvent::Document(_)))
+        };
+        if let Some((_, waits)) = texts.iter_mut().find(waits) {
+            *waits = Some(event);
+            return;
+        }
+        gate.waiting += 1;
+        texts.push_back((view, Some(event)));
+        self.0.more.notify_one();
+    }
+
     fn text(&self, view: ViewId, event: ViewEvent) {
         let mut waiting = self.lock();
         let Some(gate) = waiting.gates.get_mut(&view) else {
@@ -310,7 +367,12 @@ impl<M: From<EngineEvent>> Queue<M> {
                 let text = "The address of the link is too long.";
                 self.line(view, || Some(ConsoleLine::refused(text)));
             }
-            ViewEvent::LinkPressed(_) | ViewEvent::Refresh => self.said(view, || event),
+            ViewEvent::LinkPressed(_)
+            | ViewEvent::Acts {
+                act: Act::Refresh, ..
+            } => self.said(view, || event),
+            // Of a page that loads itself again and again only the newest waits.
+            ViewEvent::Document(number) => self.document(view, number),
             // A page can load itself again and again; only the first time is news.
             ViewEvent::Loaded | ViewEvent::Failed(_) => {
                 let mut waiting = self.lock();
@@ -333,7 +395,8 @@ impl<M: From<EngineEvent>> Queue<M> {
             | ViewEvent::Keyboard(_)
             | ViewEvent::Used
             // The engine lets only a few of these wait for an answer.
-            | ViewEvent::Asked { .. } => {
+            | ViewEvent::Asked { .. }
+            | ViewEvent::Acts { .. } => {
                 self.send(EngineEvent::View(view, event).into());
             }
         }
@@ -382,6 +445,22 @@ mod tests {
         queue.engine(title());
         let next = queue.next(Some(Instant::now() + Duration::from_secs(5)));
         assert!(matches!(next, Some(Message::Engine(_))));
+    }
+
+    #[test]
+    fn the_newest_document_is_always_told() {
+        let queue = Queue::<Message>::new();
+        let document = |n| queue.engine(EngineEvent::View(VIEW, ViewEvent::Document(n)));
+        document(1);
+        queue.admit(VIEW);
+        for _ in 0..LINES_MAX {
+            queue.text(VIEW, ViewEvent::Title("t".to_owned()));
+        }
+        document(2);
+        document(3);
+        let texts = queue.dismiss(VIEW);
+        assert_eq!(texts.len(), LINES_MAX + 1);
+        assert_eq!(texts.last(), Some(&ViewEvent::Document(3)));
     }
 
     #[test]

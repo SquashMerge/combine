@@ -31,6 +31,12 @@ fn now() -> f64 {
 
 /// Presses a key and lets it go.
 pub fn key(app: &App, typed: &str, code: u16, flags: NSEventModifierFlags) {
+    press_key(app, typed, code, flags, false);
+    app.wait(MOMENT);
+}
+
+/// The same, at once. `held`: it was down already.
+pub fn press_key(app: &App, typed: &str, code: u16, flags: NSEventModifierFlags, held: bool) {
     let typed = NSString::from_str(typed);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event =
@@ -43,31 +49,35 @@ pub fn key(app: &App, typed: &str, code: u16, flags: NSEventModifierFlags) {
                 None,
                 &typed,
                 &typed,
-                false,
+                held && kind == NSEventType::KeyDown,
                 code,
             );
         app.send(&event.expect("a key event"));
     }
-    app.wait(MOMENT);
 }
 
 /// Clicks a point of the window, counted from its lower edge as the window does.
 pub fn click(app: &App, x: f64, y: f64) {
     for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind,
-            NSPoint::new(x, y),
-            NSEventModifierFlags::empty(),
-            now(),
-            app.window.windowNumber(),
-            None,
-            0,
-            1,
-            1.0,
-        );
-        app.send(&event.expect("a mouse event"));
+        mouse(app, kind, x, y);
     }
     app.wait(MOMENT);
+}
+
+/// One event of the mouse, without the wait.
+pub fn mouse(app: &App, kind: NSEventType, x: f64, y: f64) {
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        NSPoint::new(x, y),
+        NSEventModifierFlags::empty(),
+        now(),
+        app.window.windowNumber(),
+        None,
+        0,
+        1,
+        1.0,
+    );
+    app.send(&event.expect("a mouse event"));
 }
 
 /// Combine's own page as a tile with a terminal beside one with a page: a tab, and a terminal that

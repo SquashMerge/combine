@@ -1,6 +1,6 @@
 //! What a page may ask of Combine: `combine.save`, `combine.load` and `combine.theme`, and for a
-//! plugin's page its data, `combine.data` and `combine.refresh`, in words of neither the engine nor
-//! the platform. A page's script asks in short texts and gets a text back. It can ask by hand too,
+//! plugin's page its data, `combine.data` and `combine.refresh`, and what is selected,
+//! `combine.selection`, in words of neither the engine nor the platform. A page's script asks in short texts and gets a text back. It can ask by hand too,
 //! so nothing but a text of the right shape and size is taken, and none names a page: whose data it
 //! is follows from the view that asked.
 
@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use combine_protocol::PAGE_STORE_MAX;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// The loads and saves of a view that may wait for an answer.
 pub const WAITING_MAX: usize = 4;
@@ -16,12 +17,45 @@ pub const ASKS_PER_SECOND: u32 = 20;
 /// The most UTF-16 units of what a page asks: a save's mark, and a text of only ASCII.
 pub const ASK_MAX: usize = 1 + PAGE_STORE_MAX;
 
+/// The most bytes of JSON a selection holds, as the daemon has it.
+pub const SELECTION_MAX: usize = 4_096;
+
 /// Something about the page's own data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
     Load,
     /// The JSON text to save. The host checks that it is JSON.
     Save(String),
+}
+
+/// Something a page may do only, or may do more of, just after the user's input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Act {
+    /// To select something. The call with this number waits for its answer.
+    Select { call: u64, pick: Pick },
+    /// To have its panel's loader run again.
+    Refresh,
+}
+
+/// A value for a key of the space's selection, as JSON; None clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick {
+    pub key: String,
+    pub value: Option<String>,
+}
+
+impl Pick {
+    fn read(text: &str) -> Option<Pick> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Said {
+            key: String,
+            value: Box<RawValue>,
+        }
+        let Said { key, value } = serde_json::from_str(text).ok()?;
+        let value = Some(value.get().to_owned()).filter(|value| value != "null");
+        Some(Pick { key, value })
+    }
 }
 
 /// What a page's text asks for.
@@ -32,7 +66,10 @@ pub enum Said {
     Theme(u64),
     /// What the page's panel loaded, once it isn't the one with this number.
     News(u64),
-    /// Its panel's loader is to run again, if it is due.
+    /// What is selected, once it isn't the one with this number.
+    Selection(u64),
+    Select(Pick),
+    /// Its panel's loader is to run again.
     Refresh,
 }
 
@@ -102,6 +139,8 @@ pub fn said(mut text: String) -> Option<Said> {
         }
         't' => text[1..].parse().ok().map(Said::Theme),
         'd' => text[1..].parse().ok().map(Said::News),
+        'k' => text[1..].parse().ok().map(Said::Selection),
+        'p' => Pick::read(&text[1..]).map(Said::Select),
         'r' if text.len() == 1 => Some(Said::Refresh),
         _ => None,
     }
@@ -330,6 +369,7 @@ const BRIDGE: &str = r#"(() => {
 const SCRIPT: &str = r#"(() => {
   const post = __POST__;
   const { stringify, parse } = JSON;
+  const has = Object.hasOwn;
   const failure = (code, text) => Object.assign(new Error(text), { name: "CombineError", code });
   const ask = async (text) => {
     let reply;
@@ -432,12 +472,45 @@ const SCRIPT: &str = r#"(() => {
     let data = Object.freeze({ value: null, at: null, stale: false, error: null });
     let number = 0;
     const log = console.info.bind(console);
+    const warn = console.warn.bind(console);
     const refresh = () => {
       if (feed === "copy") log("combine.refresh() does nothing in an agent's copy of the page.");
       else post("r").catch(() => {});
     };
+    let selected = {};
+    let selectedNumber = 0;
+    const select = async (key, value) => {
+      const text = stringify({ key: String(key), value });
+      if (value === undefined || !has(parse(text), "value")) {
+        throw new TypeError("combine.selection.set takes a value that JSON can hold. null clears the key.");
+      }
+      // The answer has what is selected now, so that `get` gives it by the time this is done.
+      const reply = await ask(`p${text}`);
+      if (reply[0] === "=") hear(parse(reply.slice(1)));
+    };
+    const selection = new EventTarget();
+    const hear = ({ number: told, values }) => {
+      // What came another way meanwhile may be newer.
+      if (told <= selectedNumber) return;
+      selectedNumber = told;
+      selected = values;
+      selection.dispatchEvent(new Event("change"));
+    };
+    Object.defineProperties(selection, {
+      // Null while nothing is selected, and undefined for a key it isn't told of.
+      get: { value: (key) => (has(selected, key) ? selected[key] : undefined), enumerable: true },
+      set: {
+        value: (key, value) => {
+          const done = select(key, value);
+          done.catch(({ message }) => warn(`combine.selection.set: ${message}`));
+          return done;
+        },
+        enumerable: true,
+      },
+    });
+    follow(() => `k${selectedNumber}`, hear);
     combine = new EventTarget();
-    for (const [name, value] of Object.entries({ ...own, refresh })) {
+    for (const [name, value] of Object.entries({ ...own, refresh, selection })) {
       Object.defineProperty(combine, name, { value, enumerable: true });
     }
     Object.defineProperty(combine, "data", { get: () => data, enumerable: true });
@@ -469,8 +542,29 @@ mod tests {
         assert_eq!(of("t7"), Some(Said::Theme(7)));
         assert_eq!(of("d0"), Some(Said::News(0)));
         assert_eq!(of("r"), Some(Said::Refresh));
-        for other in ["", "l1", "t", "t-1", "tx", "x", "ü", "L", "d", "d-1", "r1"] {
+        assert_eq!(of("k3"), Some(Said::Selection(3)));
+        for other in [
+            "", "l1", "t", "t-1", "tx", "x", "ü", "L", "d", "d-1", "r1", "k", "p",
+        ] {
             assert_eq!(of(other), None, "{other}");
+        }
+        let pick = |key: &str, value: Option<&str>| {
+            let (key, value) = (key.to_owned(), value.map(str::to_owned));
+            Some(Said::Select(Pick { key, value }))
+        };
+        assert_eq!(
+            of(r#"p{"key":"file","value":{"a": 1.0}}"#),
+            pick("file", Some(r#"{"a": 1.0}"#))
+        );
+        assert_eq!(of(r#"p{"key":"file","value":null}"#), pick("file", None));
+        for odd in [
+            r#"p{"key":"file"}"#,
+            r#"p{"key":1,"value":1}"#,
+            r#"p{"key":"file","value":1,"view":2}"#,
+            r#"p{"key":"file","value":}"#,
+            "p[]",
+        ] {
+            assert_eq!(of(odd), None, "{odd}");
         }
     }
 

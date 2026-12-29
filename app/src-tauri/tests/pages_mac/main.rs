@@ -75,7 +75,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 49] = [
+    const CASES: [(&str, Case); 50] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -120,6 +120,10 @@ mod harness {
         (
             "a_plugin_page_draws_its_data",
             plugin::a_plugin_page_draws_its_data,
+        ),
+        (
+            "what_counts_as_the_users_input",
+            plugin::what_counts_as_the_users_input,
         ),
         ("in_its_place", window::in_its_place),
         ("never_takes_the_keyboard", window::never_takes_the_keyboard),

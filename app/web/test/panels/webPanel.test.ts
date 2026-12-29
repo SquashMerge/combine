@@ -1,6 +1,6 @@
 /** The one place that opens, places, hides and ends web pages (#458). */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { type PageTile, WebPages } from '../../src/panels/webPages';
+import { type PageSelection, type PageTile, WebPages } from '../../src/panels/webPages';
 import type { PageRef } from '../../src/model/webPage';
 import { HOST_A } from '../support/snapshots';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
@@ -70,6 +70,80 @@ describe('one view per page', () => {
     gone();
     expect(pages.view(page('a')).tile).toBe(first);
     expect(port.of('open')).toHaveLength(1);
+  });
+
+  it('hands on what a page selects, and knows when that view is gone', () => {
+    let view = 4;
+    const wants = (call: number, by = port.by({ view })) => port.say('a', { type: 'select', by, call, key: 'issue', valueJson: '1' });
+    const document = (number = 1) => port.say('a', { type: 'document', view, document: number });
+    pages.attach(page('a'), tile());
+    port.say('a', { type: 'loading', version: 'v1' });
+    document();
+    wants(1);
+    expect(port.answers).toEqual([{ view: 4, call: 1, problem: { why: 'refused', text: 'Nothing can be selected here.' } }]);
+    const asked: PageSelection[] = [];
+    pages.selectWith((selection) => asked.push(selection));
+    wants(2);
+    expect(asked[0]).toMatchObject({ page: page('a'), key: 'issue', valueJson: '1' });
+    // The page that loaded is the one that asked.
+    port.say('a', { type: 'loaded', version: 'v1' });
+    expect(asked[0]!.current()).toBe(true);
+    port.say('a', { type: 'unsettled', unsettled: true });
+    expect(asked[0]!.current()).toBe(false);
+    port.say('a', { type: 'unsettled', unsettled: false });
+    expect(asked[0]!.current()).toBe(true);
+    asked[0]!.done(null);
+    asked[0]!.done({ why: 'dropped', text: '' });
+    expect(port.answers.slice(1)).toEqual([{ view: 4, call: 2, problem: null }]);
+    const ends: (() => void)[] = [
+      () => pages.reload(page('a')),
+      () => port.say('a', { type: 'loading', version: 'v2' }),
+      () => port.say('a', { type: 'not_allowed' }),
+      () => port.say('a', { type: 'crashed' }),
+      () => pages.stop(page('a')),
+    ];
+    for (const end of [
+      ...ends,
+      // The page loaded itself again, or another of its files.
+      () => document(2),
+      () => pages.watch(),
+    ]) {
+      if (pages.view(page('a')).phase.type === 'idle') pages.load(page('a'));
+      view += 1;
+      document();
+      wants(3);
+      const last = asked.at(-1)!;
+      expect(last.current()).toBe(true);
+      end();
+      expect(last.current()).toBe(false);
+    }
+    expect(asked).toHaveLength(3 + ends.length);
+    // What was said before Reload arrives after it, also that the old view had yet another document.
+    view += 1;
+    document();
+    const [before, next] = [port.by({ view }), port.by({ view, document: 2 })];
+    pages.reload(page('a'));
+    wants(4, before);
+    expect(asked.at(-1)!.current()).toBe(false);
+    document(2);
+    wants(5, next);
+    expect(asked.at(-1)!.current()).toBe(false);
+    view += 1;
+    document();
+    wants(6);
+    expect(asked.at(-1)!.current()).toBe(true);
+  });
+
+  it("counts above the window's document before it, so that a late word of that one is old", () => {
+    const origin = vi.spyOn(performance, 'timeOrigin', 'get').mockReturnValue(1_000.4);
+    const before = new WebPages(port);
+    for (let n = 0; n < 5; n += 1) before.watch();
+    const last = port.watching;
+    before.dispose();
+    origin.mockReturnValue(2_000.4);
+    new WebPages(port).watch();
+    expect(port.watching).toBeGreaterThan(last);
+    origin.mockRestore();
   });
 
   it('ends a page with its panel and with its host, and no other', () => {

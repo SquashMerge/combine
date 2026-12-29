@@ -43,6 +43,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   port = new MemoryWebPagePort();
   pages = new WebPages(port);
+  pages.watch();
   await Promise.resolve();
 });
 afterEach(() => pages.dispose());
@@ -231,4 +232,103 @@ describe("its panel's last run", () => {
     fireEvent.click(button('Review sources'));
     expect(onReviewSources.mock.calls[0]?.[0]).toBe(sourceApproval);
   });
+});
+
+/** Row 48: what `combine.refresh()` does just after the user's input in the page. */
+it('a pressed refresh runs the loader', async () => {
+  const announcement = {
+    resultId: n(7), generation: n(3), descriptorHash: 'd', recordType: 'combine/page@1', bytes: 9, records: 1, errors: 0,
+    recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'current' as const, laterPages: [],
+  };
+  const { plugin } = panel();
+  const asked = () => onRetry.mock.calls.map(([run]) => run);
+  /** Why nothing was asked for, as the page's console has it. */
+  const refusals = () => pages.view(PAGE).lines.map(({ text }) => text);
+  let answer = (_outcome: 'admitted' | 'ignored'): void => {};
+  const refresh = (document = 1) => say({ type: 'refresh', by: port.by({ document }) });
+  onRetry.mockImplementation(() => new Promise((resolve) => { answer = (outcome) => resolve({ outcome }); }));
+  const view = render(tile(panel()));
+  say(LOADED);
+  say({ type: 'document', view: 4, document: 1 });
+  // There is neither a result nor a failed run.
+  refresh();
+  expect(asked()).toEqual([]);
+  expect(refusals()).toEqual(['combine.refresh: The panel has no result yet.']);
+  view.rerender(tile(panel({}, { plugin: { ...plugin!, announcement: { ...announcement, targetGeneration: n(5) } } })));
+  refresh();
+  refresh();
+  expect(asked()).toEqual([{ resultId: '7', targetGeneration: '5' }]);
+  // One that joins what runs is no refusal.
+  expect(refusals()).toHaveLength(1);
+  await act(async () => answer('admitted'));
+  view.rerender(tile(panel({}, { plugin: { ...plugin!, failedGeneration: n(4) } })));
+  onRetry.mockRejectedValue(new Error('the host is busy'));
+  await act(async () => port.say('items', { type: 'refresh', by: port.by() }));
+  expect(asked().slice(1)).toEqual([{ revision: '1', targetGeneration: '4' }]);
+  expect(screen.getByText('combine.refresh: the host is busy').dataset.level).toBe('refused');
+  view.rerender(tile(panel({}, { plugin: { ...plugin!, failedGeneration: n(4) } }), HOST, { onRetry: null }));
+  refresh();
+  expect(asked()).toHaveLength(2);
+  expect(refusals().slice(2)).toEqual(["combine.refresh: The page's host isn't connected."]);
+  say({ type: 'unsettled', unsettled: true });
+  refresh();
+  expect(refusals()).toHaveLength(4);
+  say({ type: 'unsettled', unsettled: false });
+  // What was pressed in the document before, or in an earlier watch of the space.
+  view.rerender(tile(panel({}, { plugin: { ...plugin!, failedGeneration: n(4) } })));
+  say({ type: 'document', view: 4, document: 2 });
+  refresh();
+  const before = port.by({ document: 2 });
+  pages.watch();
+  say({ type: 'refresh', by: before });
+  expect(asked()).toHaveLength(2);
+  expect(refusals()).toHaveLength(4);
+  await act(async () => port.say('items', { type: 'refresh', by: port.by({ document: 2 }) }));
+  expect(asked()).toHaveLength(3);
+  // The host has gone on from the failure this named.
+  onRetry.mockImplementation(() => new Promise((resolve) => { answer = (outcome) => resolve({ outcome }); }));
+  refresh(2);
+  await act(async () => answer('ignored'));
+  expect(refusals().slice(5)).toEqual(['combine.refresh: Nothing was run: the host has gone on from what this page was given.']);
+  // One that waits still to be sent ends with its page, and the next page's own is another.
+  refresh(2);
+  const [, , current] = onRetry.mock.calls.at(-1)!;
+  const late = answer;
+  expect(current!()).toBe(true);
+  act(() => pages.reload(PAGE));
+  expect(current!()).toBe(false);
+  say({ type: 'document', view: 5, document: 1 });
+  expect(current!()).toBe(false);
+  await act(async () => port.say('items', { type: 'refresh', by: port.by({ view: 5, document: 1 }) }));
+  expect(asked()).toHaveLength(6);
+  await act(async () => late('ignored'));
+  expect(refusals()).toHaveLength(6);
+  await act(async () => port.say('items', { type: 'refresh', by: port.by({ view: 5, document: 1 }) }));
+  expect(asked()).toHaveLength(6);
+});
+
+/** Each of these can come while the pressed refresh still waits to be sent. */
+it.each<[string, PageEvent, boolean]>([
+  ['nobody can say whether the page may run', { type: 'unsettled', unsettled: true }, false],
+  ['the page is not allowed any more', { type: 'not_allowed' }, true],
+  ['another view of the page loads', { type: 'loading', version: 'v2', view: 5 }, true],
+  ['the page crashed', { type: 'crashed' }, true],
+])('a pressed refresh that waits is not sent once %s', async (_when, event, gone) => {
+  const { plugin } = panel();
+  onRetry.mockImplementation(() => new Promise(() => {}));
+  render(tile(panel({}, { plugin: { ...plugin!, failedGeneration: n(4) } })));
+  say(LOADED);
+  say({ type: 'document', view: 4, document: 1 });
+  const by = port.by();
+  say({ type: 'refresh', by });
+  expect(onRetry).toHaveBeenCalledTimes(1);
+  const current = onRetry.mock.calls[0]![2]!;
+  expect(current()).toBe(true);
+  say(event);
+  expect(current()).toBe(false);
+  if (!gone) return;
+  // Nor does a word of the view that is gone count, which arrives late.
+  say({ type: 'document', view: 4, document: 1 });
+  say({ type: 'refresh', by });
+  expect(onRetry).toHaveBeenCalledTimes(1);
 });

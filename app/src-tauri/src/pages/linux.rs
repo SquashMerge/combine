@@ -121,6 +121,8 @@ struct Entry {
     native: Option<Native>,
     /// What came in that time of the panel's data. It is told once, so the view starts with it.
     news: Option<News>,
+    /// The same of what is selected.
+    selection: Option<News>,
 }
 
 struct Native {
@@ -210,6 +212,7 @@ impl Engine for LinuxEngine {
                 visible,
                 native: None,
                 news: None,
+                selection: None,
             };
             shared.views.borrow_mut().insert(view, entry);
             if let Some(old) = content.resume {
@@ -305,20 +308,17 @@ impl Engine for LinuxEngine {
 
     fn news(&self, view: ViewId, news: News) {
         self.run_for(view, move |shared| {
-            let calls = {
-                let mut views = shared.views.borrow_mut();
-                let Some(entry) = views.get_mut(&view) else {
-                    return;
-                };
-                match &entry.native {
-                    Some(native) => Rc::clone(&native.calls),
-                    None => {
-                        entry.news = Some(news);
-                        return;
-                    }
-                }
-            };
-            calls.news(news);
+            if let Some((calls, news)) = shared.told(view, news, |entry| &mut entry.news) {
+                calls.news(news);
+            }
+        });
+    }
+
+    fn selection(&self, view: ViewId, now: News) {
+        self.run_for(view, move |shared| {
+            if let Some((calls, now)) = shared.told(view, now, |entry| &mut entry.selection) {
+                calls.selection(now);
+            }
         });
     }
 
@@ -447,19 +447,37 @@ impl Shared {
         });
     }
 
+    /// Who tells the page of `view` some news. While there is no view yet it is kept `in_entry`.
+    fn told(
+        &self,
+        view: ViewId,
+        news: News,
+        in_entry: fn(&mut Entry) -> &mut Option<News>,
+    ) -> Option<(Rc<Calls<Answered>>, News)> {
+        let mut views = self.views.borrow_mut();
+        let entry = views.get_mut(&view)?;
+        if let Some(native) = &entry.native {
+            return Some((Rc::clone(&native.calls), news));
+        }
+        *in_entry(entry) = Some(news);
+        None
+    }
+
     /// Makes the view, and has it checked before it gets the page.
     fn opened(self: &Rc<Self>, view: ViewId, content: &PageContent, filter: Option<&Filter>) {
         // It may have been closed meanwhile.
-        let (place, visible, news) = {
+        let (place, visible, told) = {
             let mut views = self.views.borrow_mut();
             let Some(entry) = views.get_mut(&view) else {
                 return;
             };
             let news = entry.news.take();
             let news = news.unwrap_or_else(|| content.news.clone());
-            (entry.place, entry.visible, news)
+            let selection = entry.selection.take();
+            let selection = selection.unwrap_or_else(|| content.selection.clone());
+            (entry.place, entry.visible, (news, selection))
         };
-        let native = match self.build(view, content, news, filter, place, visible) {
+        let native = match self.build(view, content, told, filter, place, visible) {
             Ok(native) => native,
             Err(error) => return self.not_opened(view, error),
         };
@@ -487,7 +505,7 @@ impl Shared {
         self: &Rc<Self>,
         view: ViewId,
         content: &PageContent,
-        news: News,
+        (news, selection): (News, News),
         filter: Option<&Filter>,
         place: Place,
         visible: bool,
@@ -538,7 +556,7 @@ impl Shared {
             view,
             content.saves,
             theme,
-            (content.feed, news),
+            (content.feed, news, selection),
             &own,
             self.reports.clone(),
         );

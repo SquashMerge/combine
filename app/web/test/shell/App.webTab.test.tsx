@@ -318,3 +318,23 @@ it('tells the web pages how Combine looks', async () => {
   const { port } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [WEB_TAB])));
   expect(port!.themes).toEqual([pageTheme(DEFAULT_LOOK)]);
 });
+
+it("sends what a plugin's page selects and its pressed refresh to the host, and tells it what is selected", async () => {
+  const { port, panelPort } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [{
+    ...page('items'), renderer: 'records',
+    page: { ...page('items').page!, plugin: { withoutPages: null } },
+    plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null, failedGeneration: n(4) },
+  }]);
+  expect(port!.selections).toEqual([{ space: HERE, values: {} }]);
+  act(() => port!.say('items', { type: 'loaded', version: 'v1' }));
+  act(() => port!.say('items', { type: 'document', view: 4, document: 1 }));
+  act(() => port!.say('items', { type: 'select', by: port!.by(), call: 1, key: 'issue', valueJson: '7' }));
+  const [sent] = panelPort.selections;
+  expect(sent).toMatchObject({ space: HERE, key: 'issue', valueJson: '7', reason: 'gesture' });
+  await act(async () => panelPort.emit({ ...sent!, key: 'issue', kind: 'selection_reply', outcome: 'applied', valueJson: '7' }));
+  expect(port!.selections.at(-1)).toEqual({ space: HERE, values: { issue: '7' } });
+  expect(port!.answers).toEqual([{ view: 4, call: 1, problem: null }]);
+  act(() => port!.say('items', { type: 'refresh', by: port!.by() }));
+  expect(panelPort.refreshRequests).toHaveLength(1);
+  expect(panelPort.refreshRequests[0]).toMatchObject({ panel: 'items', revision: '1', targetGeneration: '4', provenance: 'gesture' });
+});

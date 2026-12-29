@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::console::Rate;
 use super::results::News;
 use super::sdk::{
-    reply, said, Answer, Ask, Refusal, Said, Saves, ASKS_PER_SECOND, ASK_MAX, WAITING_MAX,
+    reply, said, Act, Answer, Ask, Refusal, Said, Saves, ASKS_PER_SECOND, ASK_MAX, WAITING_MAX,
 };
 
 /// The engine's way to answer one call of a page.
@@ -30,8 +30,8 @@ pub struct Sent<F> {
 pub enum Asked {
     /// Something about what it saves. The call with this number waits for [`Calls::answer`].
     Data(u64, Ask),
-    /// Its panel's loader is to run again, if it is due.
-    Refresh,
+    /// Something that depends on the user's input. A selection waits in the same way.
+    Act(Act),
 }
 
 /// Something of which a page always waits for the next: its number and text, and who waits. There
@@ -88,6 +88,7 @@ pub struct Calls<R> {
     waiting: RefCell<BTreeMap<u64, R>>,
     theme: Next<R>,
     news: Next<R>,
+    selection: Next<R>,
 }
 
 fn end(to: &impl Reply, answer: &Answer) {
@@ -95,8 +96,8 @@ fn end(to: &impl Reply, answer: &Answer) {
 }
 
 impl<R: Reply> Calls<R> {
-    /// `news` is what the page's panel loaded, with 0 for nothing.
-    pub fn new(saves: Saves, theme: News, news: News) -> Calls<R> {
+    /// `news` is what the page's panel loaded, and `selection` what is selected, with 0 for nothing.
+    pub fn new(saves: Saves, theme: News, news: News, selection: News) -> Calls<R> {
         Calls {
             saves,
             kept: RefCell::default(),
@@ -106,6 +107,7 @@ impl<R: Reply> Calls<R> {
             waiting: RefCell::default(),
             theme: Next::new(theme),
             news: Next::new(news),
+            selection: Next::new(selection),
         }
     }
 
@@ -150,9 +152,17 @@ impl<R: Reply> Calls<R> {
                 self.news.follow(known, to);
                 None
             }
+            Some(Said::Selection(known)) => {
+                self.selection.follow(known, to);
+                None
+            }
+            Some(Said::Select(pick)) => {
+                let call = self.wait(to)?;
+                Some(Asked::Act(Act::Select { call, pick }))
+            }
             Some(Said::Refresh) => {
                 end(to, &Ok(None));
-                Some(Asked::Refresh)
+                Some(Asked::Act(Act::Refresh))
             }
             Some(Said::Data(ask)) => self.data(ask, to),
         }
@@ -174,6 +184,11 @@ impl<R: Reply> Calls<R> {
             end(to, &Ok(found));
             return None;
         }
+        Some(Asked::Data(self.wait(to)?, ask))
+    }
+
+    /// Has a call wait for its answer, unless too many do.
+    fn wait(&self, to: &R) -> Option<u64> {
         if self.waiting.borrow().len() >= WAITING_MAX {
             end(to, &Err(Refusal::too_many()));
             return None;
@@ -181,7 +196,7 @@ impl<R: Reply> Calls<R> {
         let call = self.calls.get() + 1;
         self.calls.set(call);
         self.waiting.borrow_mut().insert(call, to.clone());
-        Some(Asked::Data(call, ask))
+        Some(call)
     }
 
     /// Ends the page's call with this number.
@@ -202,6 +217,11 @@ impl<R: Reply> Calls<R> {
         self.news.is(news);
     }
 
+    /// Something else is selected.
+    pub fn selection(&self, now: News) {
+        self.selection.is(now);
+    }
+
     /// Ends every call, since the page goes.
     pub fn end(&self) {
         let waiting = self.waiting.take();
@@ -210,6 +230,7 @@ impl<R: Reply> Calls<R> {
         }
         self.theme.end();
         self.news.end();
+        self.selection.end();
     }
 }
 
@@ -237,7 +258,8 @@ mod tests {
     }
 
     fn calls(saves: Saves) -> Calls<Heard> {
-        Calls::new(saves, (1, "one".into()), (0, "".into()))
+        let none = || (0, "".into());
+        Calls::new(saves, (1, "one".into()), none(), none())
     }
 
     /// Asks in a second of its own, so that no call is one too many.
@@ -408,7 +430,30 @@ mod tests {
         assert_eq!(news.text().as_deref(), Some("=six"));
         assert_eq!(theme.text(), None);
         let (asked, refresh) = ask(&calls, "r");
-        assert_eq!(asked, Some(Asked::Refresh));
+        assert_eq!(asked, Some(Asked::Act(Act::Refresh)));
         assert_eq!(refresh.text().as_deref(), Some("-"));
+    }
+
+    #[test]
+    fn a_selection_waits_among_the_calls_and_the_news_of_it_apart() {
+        let calls = calls(Saves::Host);
+        let (_, news) = ask(&calls, "d0");
+        let (_, selection) = ask(&calls, "k0");
+        let pick = r#"p{"key":"file","value":"a"}"#;
+        let picks: Vec<_> = (0..WAITING_MAX).map(|_| ask(&calls, pick)).collect();
+        let Some(Asked::Act(Act::Select { call, .. })) = &picks[0].0 else {
+            panic!("no selection: {:?}", picks[0].0);
+        };
+        let (more, heard) = ask(&calls, pick);
+        assert!(more.is_none() && refused(&heard, "too_many"));
+        calls.selection((1, "one".into()));
+        assert_eq!(selection.text().as_deref(), Some("=one"));
+        assert_eq!(news.text(), None);
+        calls.answer(*call, &Ok(None));
+        assert_eq!(picks[0].1.text().as_deref(), Some("-"));
+        let (_, selection) = ask(&calls, "k1");
+        calls.end();
+        assert_eq!(selection.text().as_deref(), Some("-"));
+        assert!(refused(&picks[1].1, "ended"));
     }
 }

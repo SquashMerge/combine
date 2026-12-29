@@ -697,9 +697,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                       plugins: reviews?.plugins ?? null,
                       onShowInstead: onShowInstead === null || readOnly || offline !== null ? null
                         : (reference: string) => onShowInstead(node.id, reference),
-                      onRetry: !common.connected || panels?.nativeSession === undefined ? null : (retry, signal) =>
+                      onRetry: !common.connected || panels?.nativeSession === undefined ? null : (retry, signal, current) =>
                         panelPort.requestPanelRefresh(
-                          { ...page, nativeSession: panels.nativeSession!, provenance: 'gesture', ...retry }, signal, () => !signal.aborted,
+                          { ...page, nativeSession: panels.nativeSession!, provenance: 'gesture', ...retry }, signal, () => !signal.aborted && current?.() !== false,
                         ),
                       onReviewSources,
                     },

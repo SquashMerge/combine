@@ -12,6 +12,7 @@ use wry::{WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebVi
 
 use super::super::console::CONSOLE_SCRIPT;
 use super::super::engine::{AppContent, AppEngine, Go, OpenError, Place, ViewEvent, ViewId};
+use super::super::gesture::Gestures;
 use super::super::links::Home;
 use super::copy::{self, Cover};
 use super::delegates::{Navigation, Permissions};
@@ -33,6 +34,7 @@ impl AppEngine for MacEngine {
                 visible,
                 native: None,
                 news: None,
+                selection: None,
             };
             let state = shared.state.get(mtm);
             state.views.borrow_mut().insert(view, entry);
@@ -157,6 +159,7 @@ impl Shared {
             // The user's tab has the app's own name on it.
             title,
             cover,
+            gestures: Gestures::of(view),
             own: None,
         })
     }
