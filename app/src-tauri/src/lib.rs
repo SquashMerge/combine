@@ -4,6 +4,7 @@ pub mod forward;
 pub mod hosts;
 pub mod look;
 pub mod pages;
+pub mod setup;
 pub mod state;
 
 mod commands;

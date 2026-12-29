@@ -1,6 +1,6 @@
 //! Tauri commands and the event sink for host state.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -15,10 +15,27 @@ pub const HOSTS_EVENT: &str = "hosts-changed";
 
 /// Publishes each snapshot to the webview as a `hosts-changed` event, and hands the dock thread
 /// the count of what needs the user: blocked agents and tracker items that wait for them.
-/// `publish` runs under the registry lock, so it only sends.
+/// Each time a host has connected it also tells the setup of this Mac. `publish` runs under the
+/// registry lock, so it only sends.
 pub struct TauriSink {
     app: AppHandle,
     dock: mpsc::Sender<Wanted>,
+    connected: Connected,
+}
+
+struct Connected {
+    sender: mpsc::Sender<()>,
+    /// How many times the hosts have connected, all together.
+    times: AtomicU64,
+}
+
+impl Connected {
+    fn note(&self, snapshot: &HostsSnapshot) {
+        let times = snapshot.hosts.iter().map(|h| h.connection_number.0).sum();
+        if self.times.swap(times, Ordering::Relaxed) != times {
+            let _ = self.sender.send(());
+        }
+    }
 }
 
 impl SnapshotSink for TauriSink {
@@ -27,6 +44,7 @@ impl SnapshotSink for TauriSink {
             eprintln!("could not emit {HOSTS_EVENT}: {err}");
         }
         let _ = self.dock.send(badge_count(snapshot));
+        self.connected.note(snapshot);
     }
 }
 
@@ -79,8 +97,9 @@ pub fn retry_host(service: State<'_, HostsService>, name: String) -> Result<(), 
     service.retry(&name).map_err(|err| err.to_string())
 }
 
-/// The sink the hosts service publishes through: each snapshot becomes a `hosts-changed` event.
-pub fn sink(handle: AppHandle) -> Arc<dyn SnapshotSink> {
+/// The sink the hosts service publishes through: each snapshot becomes a `hosts-changed` event, and
+/// each new connection a message on `connected`.
+pub fn sink(handle: AppHandle, connected: mpsc::Sender<()>) -> Arc<dyn SnapshotSink> {
     let (dock, counts) = mpsc::channel();
     let app = handle.clone();
     if let Err(err) = std::thread::Builder::new()
@@ -89,7 +108,14 @@ pub fn sink(handle: AppHandle) -> Arc<dyn SnapshotSink> {
     {
         eprintln!("combine: could not start the dock badge thread: {err}");
     }
-    Arc::new(TauriSink { app: handle, dock })
+    Arc::new(TauriSink {
+        app: handle,
+        dock,
+        connected: Connected {
+            sender: connected,
+            times: AtomicU64::new(0),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -105,6 +131,41 @@ mod tests {
         let text = std::fs::read_to_string(path).expect("fixture is readable");
         let fixture: serde_json::Value = serde_json::from_str(&text).expect("fixture is JSON");
         assert_eq!(fixture["hostsEvent"], HOSTS_EVENT);
+    }
+
+    #[test]
+    fn each_new_connection_is_told_once() {
+        let snapshot = |times: [u64; 2]| -> HostsSnapshot {
+            let host = |times: u64| {
+                serde_json::json!({
+                    "name": "mini", "hostId": null, "connection": {"kind": "connected"},
+                    "spaces": [], "spacesLive": false, "connectionNumber": times.to_string(),
+                    "backend": null, "tracker": [], "trackerUnsent": false, "questions": [],
+                    "questionsTotal": 0,
+                })
+            };
+            let config = serde_json::json!({"path": "", "error": null});
+            let hosts = times.map(host);
+            serde_json::from_value(
+                serde_json::json!({"revision": "1", "config": config, "hosts": hosts}),
+            )
+            .unwrap()
+        };
+        let (sender, told) = mpsc::channel();
+        let connected = Connected {
+            sender,
+            times: AtomicU64::new(0),
+        };
+        for (times, expected) in [
+            ([0, 0], 0),
+            ([0, 1], 1),
+            ([0, 1], 0),
+            ([1, 1], 1),
+            ([1, 2], 1),
+        ] {
+            connected.note(&snapshot(times));
+            assert_eq!(told.try_iter().count(), expected, "{times:?}");
+        }
     }
 
     #[test]

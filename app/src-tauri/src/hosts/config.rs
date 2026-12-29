@@ -417,6 +417,15 @@ impl HostsStore {
         }))
     }
 
+    /// Whether the store could write the file now: it was valid and hasn't changed since. Writes
+    /// nothing.
+    pub fn may_write(&self) -> Result<(), StoreError> {
+        match &*self.lock() {
+            StoreState::Loaded { bytes } => self.unchanged(bytes).map(drop),
+            StoreState::Invalid => Err(StoreError::Invalid),
+        }
+    }
+
     /// Adds this Mac at the end, by its daemon's socket and host ID, unless it is there already. A
     /// missing file is made, and never in the place of one made meanwhile. `computer` is the
     /// computer's name.
