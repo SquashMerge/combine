@@ -8,7 +8,8 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 **Changes from rev 214 (a link of a page connected to its site):**
 
-- **A page's link connects to nothing.** WebKit connected to the site a link leads to as soon as it was clicked, also by a script and also when the page doesn't name the site: past the policy, the list of rules and the refused navigation. A page could send out what it knows in made-up names. That feature is switched off like WebRTC and WebTransport, and a system without the switch shows no page (Security model, Web pages).
+- **The link of a web page panel connects to nothing.** WebKit connected to the site a link leads to as soon as it was clicked, also by a script and also when the page doesn't name the site: past the policy, the list of rules and the refused navigation. A page could send out what it knows in made-up names. That feature is switched off like WebRTC and WebTransport, and a system without the switch shows no page (Security model, Web pages). A page's own `<link rel="preconnect">` does nothing either. App URLs keep the feature.
+- **Version 0.2.1** ships this fix alone, as the tag `v0.2.1`, with 0.2.0's protocol 29.
 
 **Changes from rev 213 (registering the MCP server):**
 
@@ -1665,7 +1666,7 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
 - **Version:** one integer, starting at 1.
   - Any change to the wire bumps it: a new message type, frame kind, enum value or field, or a changed or removed one.
   - The daemon accepts only its own version, with no negotiation.
-  - **No compatibility between versions yet.** 0.1.0 and 0.2.0 both keep this rule: the client and the daemon ship together, and the wire keeps nothing for an older peer's sake: an optional field is optional because a message may omit it, not so that an older peer can read it. Whether a later release starts a policy for older peers is open (Open questions); it is decided along with the decoders it allows: a layout node or op decodes through one flat struct, so a field that belongs to another kind is still type-checked, which an exact version match makes harmless.
+  - **No compatibility between versions yet.** 0.1.0, 0.2.0 and 0.2.1 all keep this rule: the client and the daemon ship together, and the wire keeps nothing for an older peer's sake: an optional field is optional because a message may omit it, not so that an older peer can read it. Whether a later release starts a policy for older peers is open (Open questions); it is decided along with the decoders it allows: a layout node or op decodes through one flat struct, so a field that belongs to another kind is still type-checked, which an exact version match makes harmless.
   - The frame header, `hello`, `welcome` and the `version_mismatch` error never change, so any two versions can tell each other they differ.
 - **Handshake:** the client's first frame is `hello { protocol_version }`. The daemon answers `welcome { protocol_version, host_id }`. If the versions differ, it instead sends `error` with code `version_mismatch` and the message `protocol version mismatch: client <c>, daemon <d>`, then closes. A version 20 client meeting a version 21 daemon, for example, reads `protocol version mismatch: client 20, daemon 21`. A client never shows the daemon's text raw. Before showing daemon text, or captured `ssh` stderr, it turns control characters and the bidirectional formatting characters U+061C, U+200E, U+200F, U+202A–U+202E and U+2066–U+2069 into spaces, collapses each run of whitespace into one space, trims both ends, and cuts the result after 256 characters, marking the cut with `…`; a panel error's message is cut at 400 characters, mark included, instead (#206). The client's own message, which says what happened and what to do, is shown whole, with that trimmed text beside it. A `version_mismatch` error is shown as `protocol version mismatch: client <c>, daemon <d>`, with both numbers taken from its message; if they can't be read, the daemon's version shows as `unknown`.
 - **Client to daemon:**
@@ -5506,7 +5507,7 @@ An M0 spike proves terminal fidelity first; M2 is where the idea is proven. Each
 
 **New in rev 115 (release prep)**
 
-- [ ] Wire compatibility after the first release: until now client and daemon ship together and the version must match exactly (Wire protocol, "No compatibility between versions yet"). 0.1.0 and 0.2.0 keep that, with the app and every daemon upgraded together. Does a later release start a policy for older peers?
+- [ ] Wire compatibility after the first release: until now client and daemon ship together and the version must match exactly (Wire protocol, "No compatibility between versions yet"). 0.1.0, 0.2.0 and 0.2.1 keep that, with the app and every daemon upgraded together. Does a later release start a policy for older peers?
 - [ ] Should the daemon use XDG directories on Linux (`$XDG_DATA_HOME`, `$XDG_STATE_HOME`) instead of `~/Library/Application Support/`? Changing it moves `host.json` and the default socket that `combine` and `hosts.json` entries name.
 - [x] Should the release ad-hoc sign the macOS bundles? Yes: `signingIdentity: "-"` (Releases and supported platforms, "Signing"). Apple signing and notarization stay out of 0.1.
 - [ ] Text paste on Linux: Ctrl+V sends `^V` and there is no Edit menu, so which key pastes text into a terminal tile? Not checked on a Linux desktop.

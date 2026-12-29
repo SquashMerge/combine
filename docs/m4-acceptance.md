@@ -30,7 +30,7 @@ unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_
   APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 "$MEDIUM" sh tools/run-each.sh \
-  cargo build --locked --release --target "$target" -p combine@0.2.0 -p combined \
+  cargo build --locked --release --target "$target" -p combine@0.2.1 -p combined \
   -- npm ci --prefix app/web --ignore-scripts \
   -- npm run build --prefix app/web
 (

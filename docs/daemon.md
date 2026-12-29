@@ -49,7 +49,7 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 From the repository root:
 
 ```sh
-cargo build --release -p combined -p combine@0.2.0
+cargo build --release -p combined -p combine@0.2.1
 install -m 0755 target/release/combined target/release/combine /opt/homebrew/bin/
 mkdir -p /opt/homebrew/share/doc/combined
 install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt /opt/homebrew/share/doc/combined/
