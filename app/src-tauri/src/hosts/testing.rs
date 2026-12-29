@@ -7,7 +7,6 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -102,16 +101,19 @@ impl Drop for ShortTempDir {
     }
 }
 
-/// Writes `#!/bin/sh` plus `body`, closes the file, then makes it executable.
+/// Writes `#!/bin/sh` plus `body` as an executable. `/usr/bin/install` creates it, as in
+/// `combined::testing::write_executable`: were this process to write it, a program that another
+/// test starts just then could still have it open, and Linux wouldn't run it.
 pub fn write_fake_ssh(dir: &Path, body: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let path = dir.join(format!("fake-ssh-{n}"));
-    {
-        let mut file = fs::File::create(&path).expect("create the fake ssh");
-        file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-            .expect("write the fake ssh");
-    }
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod the fake ssh");
+    let staged = path.with_extension("src");
+    fs::write(&staged, format!("#!/bin/sh\n{body}\n")).expect("write the fake ssh");
+    let install = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "755"])
+        .args([&staged, &path])
+        .status();
+    assert!(install.is_ok_and(|status| status.success()), "install it");
     path
 }
 

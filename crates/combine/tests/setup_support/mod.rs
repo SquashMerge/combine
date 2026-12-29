@@ -55,9 +55,6 @@ impl Mac {
             &format!("#!/bin/sh\necho '{version}'\n"),
         );
         write_executable(&release.join("combined"), "#!/bin/sh\nexit 1\n");
-        for file in ["combine.src", "combined.src"] {
-            fs::remove_file(release.join(file)).unwrap();
-        }
         for provider in ["github", "jira", "linear"] {
             let dir = release.join("combine-starters").join(provider);
             fs::create_dir_all(&dir).unwrap();
@@ -180,8 +177,7 @@ esac
             calls.display()
         );
         for path in [core.join("herdr-core"), inside.join("herdr-core")] {
-            fs::write(&path, &program).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, &program);
         }
         for name in ["LICENSE", "THIRD-PARTY-NOTICES"] {
             fs::write(core.join(name), "text\n").unwrap();
@@ -318,8 +314,7 @@ esac
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'hc {version}'; exit; fi\necho \"core $*\" >>'{}'\n",
             calls.display()
         );
-        fs::write(&path, text).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &text);
         path
     }
 

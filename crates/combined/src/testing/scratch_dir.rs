@@ -148,6 +148,7 @@ pub fn write_executable(path: &Path, text: &str) {
         "install could not create {}",
         path.display()
     );
+    fs::remove_file(&staged).unwrap();
 }
 
 #[cfg(test)]
