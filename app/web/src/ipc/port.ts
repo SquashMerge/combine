@@ -256,6 +256,30 @@ export interface QuitPort {
   answerQuit(answer: 'shown' | 'leave'): Promise<void>;
 }
 
+/** Which build of the app this is, and the license it carries. */
+export interface AboutInfo {
+  version: string;
+  /** Null in a build that wasn't made as a release is. */
+  commit: string | null;
+  protocol: number;
+  /** The system it was built for, as `macos aarch64`. */
+  system: string;
+  /** The whole text of `LICENSE`. */
+  license: string;
+  /** The user hasn't closed the notice of this license yet. */
+  noticeDue: boolean;
+}
+
+export interface AboutPort {
+  load(): Promise<AboutInfo>;
+  /** The whole text of `THIRD-PARTY-NOTICES.txt`, two megabytes. */
+  thirdPartyNotices(): Promise<string>;
+  /** Remembers that the notice was closed. Rejects when it couldn't, and the next start shows it again. */
+  closeNotice(): Promise<void>;
+  /** The app's menu asks for About Combine. */
+  onRequested(listener: () => void): Promise<Unsubscribe>;
+}
+
 export interface OpenUrlPort {
   /** Asks the shell to open the URL in the system browser. Never rejects; resolves `false` when it wasn't opened. */
   openUrl(url: string): Promise<false | void>;

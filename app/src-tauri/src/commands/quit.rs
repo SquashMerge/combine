@@ -159,16 +159,20 @@ fn ask<R: Runtime>(app: &AppHandle<R>, leave: Leave) {
     struct Requested {
         leave: Leave,
     }
+    bring_forward(app);
+    if let Err(err) = app.emit(QUIT_REQUESTED_EVENT, Requested { leave }) {
+        eprintln!("could not emit {QUIT_REQUESTED_EVENT}: {err}");
+    }
+}
+
+/// What the menu has the page show may be behind other windows, or in the Dock.
+pub fn bring_forward<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
-        // The question may be behind other windows, or in the Dock.
         for shown in [window.unminimize(), window.show(), window.set_focus()] {
             if let Err(err) = shown {
                 eprintln!("could not bring the window forward: {err}");
             }
         }
-    }
-    if let Err(err) = app.emit(QUIT_REQUESTED_EVENT, Requested { leave }) {
-        eprintln!("could not emit {QUIT_REQUESTED_EVENT}: {err}");
     }
 }
 
@@ -205,25 +209,39 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
-/// The app menu's own Quit. The standard one is AppKit's `terminate:`, which nothing can hold.
+/// The app menu's own Quit and About. The standard Quit is AppKit's `terminate:`, which nothing can
+/// hold, and the standard About is a panel that knows neither the license nor the hosts.
 #[cfg(target_os = "macos")]
 pub mod menu {
     use tauri::menu::{Menu, MenuEvent, MenuItem};
     use tauri::{AppHandle, Runtime};
 
+    use super::super::about;
     use super::{holds, Leave};
 
     const QUIT_ID: &str = "quit";
+    const ABOUT_ID: &str = "about";
 
-    /// Tauri's standard menu with its Quit, the last item of the app's submenu, replaced.
+    /// Tauri's standard menu with the first and last items of the app's submenu, About and Quit,
+    /// replaced.
     pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         let menu = Menu::default(app)?;
         let items = menu.items()?;
         if let Some(submenu) = items.first().and_then(|item| item.as_submenu()) {
-            if let Some(last) = submenu.items()?.last() {
-                submenu.remove(last)?;
+            let items = submenu.items()?;
+            for replaced in [items.first(), items.last()].into_iter().flatten() {
+                submenu.remove(replaced)?;
             }
-            let label = format!("Quit {}", app.package_info().name);
+            let name = &app.package_info().name;
+            let label = format!("About {name}");
+            submenu.prepend(&MenuItem::with_id(
+                app,
+                ABOUT_ID,
+                label,
+                true,
+                None::<&str>,
+            )?)?;
+            let label = format!("Quit {name}");
             let quit = MenuItem::with_id(app, QUIT_ID, label, true, Some("CmdOrCtrl+Q"))?;
             submenu.append(&quit)?;
         }
@@ -231,7 +249,9 @@ pub mod menu {
     }
 
     pub fn on_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
-        if event.id() == QUIT_ID && !holds(app, Leave::Quit) {
+        if event.id() == ABOUT_ID {
+            about::request(app);
+        } else if event.id() == QUIT_ID && !holds(app, Leave::Quit) {
             app.exit(0);
         }
     }

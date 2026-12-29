@@ -14,6 +14,8 @@ import './settingsDialog.css';
 interface SettingsDialogProps {
   controller: LookController;
   onClose: () => void;
+  /** Opens About Combine in place of Settings. */
+  onAbout?: (() => void) | undefined;
 }
 
 type NumberKey = keyof typeof RANGES;
@@ -68,7 +70,7 @@ function fontNote(controller: LookController, name: string, bundledName: string)
 }
 
 /** A side sheet for the look: Follow herdr, the theme, custom themes, and the terminal and interface fonts. */
-export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
+export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogProps) {
   const state = useSyncExternalStore(controller.subscribe, controller.getState);
   const look = useSyncExternalStore(controller.subscribe, controller.getLook);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -520,6 +522,11 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
           </section>
         </fieldset>
         <div className="settings-actions">
+          {onAbout !== undefined && (
+            <button type="button" onClick={onAbout}>
+              About Combine
+            </button>
+          )}
           <button type="button" onClick={onClose}>
             Close
           </button>

@@ -72,6 +72,11 @@ host=$(rustc -vV | sed -n 's/^host: //p')
 bundle_id=$(python3 -I -c 'import json, sys
 print(json.load(open(sys.argv[1]))["identifier"])' app/src-tauri/tauri.conf.json)
 
+# What About Combine names; a build that isn't of the commit as it stands says so.
+COMBINE_COMMIT=$(git rev-parse HEAD)
+git diff --quiet HEAD || COMBINE_COMMIT="$COMBINE_COMMIT (modified)"
+export COMBINE_COMMIT
+
 # lipo's name for a target's architecture.
 darwin_arch() {
   case $1 in

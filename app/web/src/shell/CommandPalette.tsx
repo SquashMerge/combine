@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, MutableRefObject } from 'react';
 import type { HostsSnapshot } from '../model/hosts';
 import type { HostId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
@@ -25,13 +25,15 @@ interface CommandPaletteProps extends PaletteHandlers {
   terminalActions?: SpaceKey | null;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
   blocked?: boolean;
+  /** Told whether the palette is open, for what must not open over it. */
+  shownRef?: MutableRefObject<boolean>;
   /** Each host's space order in the rail, so spaces are listed as the rail lists them. */
   spaceOrders?: ReadonlyMap<HostId, readonly string[]>;
 }
 
 const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
 
-interface PaletteDialogProps extends Omit<CommandPaletteProps, 'blocked'> {
+interface PaletteDialogProps extends Omit<CommandPaletteProps, 'blocked' | 'shownRef'> {
   onClose: () => void;
 }
 
@@ -61,8 +63,9 @@ function PaletteDialog({
         terminalActions,
         handlers.onOpenSettings !== undefined,
         spaceOrders,
+        handlers.onOpenAbout !== undefined,
       ),
-    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders],
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));
@@ -178,8 +181,9 @@ function PaletteDialog({
   );
 }
 
-export function CommandPalette({ blocked = false, ...props }: CommandPaletteProps) {
+export function CommandPalette({ blocked = false, shownRef, ...props }: CommandPaletteProps) {
   const [open, setOpen] = useState(false);
+  if (shownRef !== undefined) shownRef.current = open;
   const blockedRef = useRef(blocked);
   blockedRef.current = blocked;
   const toggle = useCallback(() => setOpen((on) => (on ? false : !blockedRef.current)), []);

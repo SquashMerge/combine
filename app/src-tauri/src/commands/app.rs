@@ -7,8 +7,8 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
-    app_urls, clipboard, hosts, layout, look, open_url, pages, panels, plugin_management, quit,
-    space_management, spawn, state, terminal_actions, threads,
+    about, app_urls, clipboard, hosts, layout, look, open_url, pages, panels, plugin_management,
+    quit, space_management, spawn, state, terminal_actions, threads,
 };
 use crate::forward::service::ForwardQueue;
 use crate::hosts::service::{HostsService, ServiceDeps};
@@ -16,6 +16,7 @@ use crate::look::service::LookService;
 use crate::pages::apps::{AppsQueue, AppsService};
 use crate::pages::drive::{Drives, PageHosts, COPIES_MAX};
 use crate::pages::service::{PagesQueue, PagesService};
+use crate::state::license_notice::LicenseNotice;
 use crate::state::popups::PopupBoxes;
 use crate::state::service::ClientStates;
 
@@ -108,6 +109,9 @@ macro_rules! with_commands {
             terminal_actions::end_subscription,
             terminal_actions::act_on_item,
             terminal_actions::answer_question,
+            about::about,
+            about::third_party_notices,
+            about::close_license_notice,
             quit::set_unsent_comments,
             quit::answer_quit
             $($extra)*
@@ -231,6 +235,7 @@ pub fn run() {
                 look::sink(app.handle().clone()),
             ));
             app.manage(PopupBoxes::new(data_dir.clone()));
+            app.manage(LicenseNotice::new(data_dir.clone(), about::LICENSE));
             app.manage(ClientStates::new(data_dir));
             Ok(())
         })

@@ -10,6 +10,12 @@ One machine can be both an agent host and a client. To go from nothing to a work
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
 
+## License
+
+Combine is source-available under the [Business Source License 1.1](../LICENSE) (`BUSL-1.1`), so check that your use is covered before you install it. Production use is free if you are an individual, if you use Combine for non-commercial, educational or research purposes, or if you are an organization that, together with its affiliates, has no more than 5 employees and contractors, less than US$5,000,000 in annual gross revenue and less than US$50,000,000 in total outside funding raised. Anyone may evaluate it in production for up to 30 days. None of this covers offering Combine, or a product substantially derived from it, to third parties as a commercial hosted service or embedded product. Any other production use needs a commercial license: write to support@squashmerge.ai. Each version becomes available under the Apache License 2.0 three years after it was first publicly distributed. This is a summary; the text of the [LICENSE](../LICENSE) governs.
+
+`install-cli` and the app's first start say this too, in short. `combine license` prints the text, and **About Combine** in the app shows it.
+
 ## Supported platforms
 
 | Platform | Daemon and CLI | App |

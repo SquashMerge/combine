@@ -3,6 +3,7 @@ import './shell/tokens.css';
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { withCspProbe } from './ipc/cspProbe';
+import { createTauriAboutPort } from './ipc/about';
 import { createTauriLookPort } from './ipc/look';
 import { createTauriPanelPort } from './ipc/panels';
 import { createTauriPluginManagementPort } from './ipc/pluginManagement';
@@ -62,6 +63,7 @@ void look.ready.then(() =>
           panelPort,
           openUrlPort: createTauriOpenUrlPort(),
           quitPort: createTauriQuitPort(),
+          aboutPort: createTauriAboutPort(),
           webPagePort: createTauriWebPagePort(),
           appUrlPort: createTauriAppUrlPort(),
           lookController: look,

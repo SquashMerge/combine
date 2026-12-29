@@ -78,6 +78,8 @@ trap finish 0
 trap 'exit 1' HUP INT TERM
 
 check_destination
+echo "Combine is under the Business Source License 1.1 (BUSL-1.1), which limits free production use."
+echo "Its text: $source_dir/LICENSE, or run: $prefix/combine license"
 stage=$(mktemp -d "$prefix/.combine-install.XXXXXX")
 install -m 0755 "$source_dir/combine" "$source_dir/combined" "$stage/"
 mkdir "$stage/$resources"

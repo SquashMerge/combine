@@ -38,6 +38,7 @@ export type PaletteAction =
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
   | { kind: 'open-settings' }
+  | { kind: 'open-about' }
   | { kind: 'go-to-tab'; space: SpaceKey; tab: string }
   | { kind: 'new-tab'; space: SpaceKey }
   | { kind: 'rename-tab'; space: SpaceKey; tab: string }
@@ -84,6 +85,7 @@ export interface PaletteHandlers {
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
   onStopEvents?: (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => void;
   onOpenSettings?: () => void;
+  onOpenAbout?: () => void;
   onGoToTab?: (space: SpaceKey, tab: string) => void;
   onNewTab?: (space: SpaceKey) => void;
   onRenameTab?: (space: SpaceKey, tab: string) => void;
@@ -370,7 +372,8 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
  * `terminalActions` is the space whose terminals may be ended or removed, or have their event
- * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry. Spaces,
+ * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry
+ * and `includeAbout` that of About Combine. Spaces,
  * and the terminals and blocked terminals under them, come in rail order: each host's
  * `spaceOrders` entry first, then by name.
  */
@@ -381,6 +384,7 @@ export function buildPaletteEntries(
   terminalActions: SpaceKey | null = null,
   includeSettings = false,
   spaceOrders: ReadonlyMap<HostId, readonly string[]> = NO_ORDERS,
+  includeAbout = false,
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
@@ -446,6 +450,15 @@ export function buildPaletteEntries(
       label: 'Settings…',
       detail: 'Theme and fonts',
       action: { kind: 'open-settings' },
+    });
+  }
+  if (includeAbout) {
+    entries.push({
+      id: 'about',
+      group: GROUP_APP,
+      label: 'About Combine',
+      detail: 'Version and license',
+      action: { kind: 'open-about' },
     });
   }
   return entries;
@@ -517,6 +530,9 @@ export function runPaletteAction(
       return;
     case 'open-settings':
       handlers.onOpenSettings?.();
+      return;
+    case 'open-about':
+      handlers.onOpenAbout?.();
       return;
     case 'go-to-tab':
       handlers.onGoToTab?.(action.space, action.tab);
