@@ -262,7 +262,7 @@ The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents
 
 ### Linux
 
-On Debian or Ubuntu take the Debian package, elsewhere the AppImage. The package uses your system's WebKitGTK, which gets its security fixes from your system. The AppImage carries its own WebKitGTK, which gets security fixes only with Combine's releases, and has no sandbox. Check the file against `SHA256SUMS`, and only then install it:
+On Debian or Ubuntu take the Debian package, elsewhere the AppImage. The package uses your system's WebKitGTK, which gets its security fixes from your system. The AppImage carries its own WebKitGTK, which gets security fixes only with Combine's releases. It has no AppArmor profile, so on Ubuntu 23.10 and later its web pages go without WebKit's sandbox. Check the file against `SHA256SUMS`, and only then install it:
 
 ```sh
 version=0.2.1
@@ -286,7 +286,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 )
 ```
 
-- **Debian or Ubuntu:** `apt` pulls in WebKitGTK and `xdg-utils`. It also takes `bubblewrap` and `xdg-dbus-proxy`, which the app can do without; WebKit's sandbox for web pages is made with them. On Ubuntu 23.10 and later the package installs an AppArmor profile for `/usr/bin/combine-app`, without which Ubuntu refuses that sandbox, and takes it away again when it is removed. Launch the app with `combine-app`.
+- **Debian or Ubuntu:** `apt` pulls in WebKitGTK and `xdg-utils`. It also takes `bubblewrap` and `xdg-dbus-proxy`, which the app can do without; WebKit's sandbox for web pages is made with them. On Ubuntu 23.10 and later the package installs an AppArmor profile for `/usr/bin/combine-app`, without which Ubuntu refuses that sandbox, and takes it away again when it is removed. An update replaces the profile; your own changes to it go into `/etc/apparmor.d/local/combine-app`. Launch the app with `combine-app`.
 - **AppImage:** run `~/.local/bin/Combine.AppImage`, or `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without FUSE 2, pass `--appimage-extract-and-run`. It opens links with the host's `xdg-open`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu).
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.

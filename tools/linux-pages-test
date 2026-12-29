@@ -60,6 +60,10 @@ if [ "${1-}" = --inside ]; then
     if ! mountpoint -q "$work/engine"; then rm -rf "$work"; fi
   }
   trap leave EXIT
+  # A signal alone would end some shells without that.
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   # Puts a file in the place of one of the system's.
   put() {

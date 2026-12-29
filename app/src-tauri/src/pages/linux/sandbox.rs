@@ -97,21 +97,36 @@ fn what(status: ExitStatus) -> Tried {
 /// How `trial` ended, or None when it had to be ended. Its group is gone in any case.
 fn ended(trial: &mut Child, time: Duration) -> io::Result<Option<ExitStatus>> {
     let until = Instant::now() + time;
-    let status = loop {
-        match trial.try_wait() {
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-            other => break other,
+    let in_time = loop {
+        if has_ended(trial)? {
+            break true;
         }
+        if Instant::now() >= until {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
     if let Ok(group) = i32::try_from(trial.id()) {
-        // SAFETY: a call with two numbers. The group is the one made for the trial, and has its
-        // number for as long as anything of it is there.
+        // SAFETY: a call with two numbers. The group is the one made for the trial: its number is
+        // the trial's, which nobody else gets before the trial is waited for, below.
         unsafe { libc::killpg(group, libc::SIGKILL) };
     }
-    if matches!(status, Ok(None)) {
-        trial.wait()?;
+    let status = trial.wait()?;
+    Ok(in_time.then_some(status))
+}
+
+/// Whether `trial` has ended. It is still to be waited for then.
+fn has_ended(trial: &Child) -> io::Result<bool> {
+    // SAFETY: a struct of numbers, for which zeros are good, and a call that fills it and keeps no
+    // pointer to it. It leaves the number 0 when there is nothing to tell.
+    unsafe {
+        let mut told: libc::siginfo_t = std::mem::zeroed();
+        let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, trial.id(), &raw mut told, how) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(told.si_pid() != 0)
     }
-    status
 }
 
 /// Runs the trial and ends the program, if it was started for that. To be called before anything
@@ -229,22 +244,26 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_trial_ends_with_all_it_started() {
-        let folder = combined::testing::ShortTempDir::new();
-        let file = folder.path().join("started");
-        let mut trial = shell("sleep 600 & echo $! >\"$STARTED\"; wait");
-        trial.env("STARTED", &file);
-        let began = Instant::now();
-        assert_eq!(tried(trial, Duration::from_secs(1)), Tried::Silent);
-        assert!(began.elapsed() < Duration::from_secs(30));
-        let started = std::fs::read_to_string(&file).expect("it started one");
-        let stat = format!("/proc/{}/stat", started.trim());
-        // One that ended may still be listed until it is waited for.
-        let runs = || std::fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z "));
-        let until = Instant::now() + Duration::from_secs(10);
-        while runs() {
-            assert!(Instant::now() < until, "it still runs");
-            std::thread::sleep(Duration::from_millis(20));
+    fn a_trial_ends_with_all_it_started() {
+        // One that says nothing, and one that leaves something behind.
+        for (then, tells) in [("wait", Tried::Silent), ("exit 0", Tried::Works)] {
+            let folder = combined::testing::ShortTempDir::new();
+            let file = folder.path().join("started");
+            let mut trial = shell(&format!("sleep 600 & echo $! >\"$STARTED\"; {then}"));
+            trial.env("STARTED", &file);
+            let time = Duration::from_secs(if tells == Tried::Silent { 1 } else { 60 });
+            let began = Instant::now();
+            assert_eq!(tried(trial, time), tells);
+            assert!(began.elapsed() < Duration::from_secs(30));
+            let started = std::fs::read_to_string(&file).expect("it started one");
+            let stat = format!("/proc/{}/stat", started.trim());
+            // One that ended may still be listed until it is waited for.
+            let runs = || std::fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z "));
+            let until = Instant::now() + Duration::from_secs(10);
+            while runs() {
+                assert!(Instant::now() < until, "it still runs");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }

@@ -3,7 +3,7 @@
 # show: that its dependencies come with it, that its AppArmor profile lets the app use WebKit's
 # sandbox where Ubuntu refuses it to other programs, and that removing it takes all of that away.
 #
-#   tools/release/check-linux-packages <dist dir> [<program>]
+#   tools/release/check-linux-packages <dist dir> <program>
 #
 # It installs and removes packages and changes a setting of the kernel, so it runs only on a machine
 # that is thrown away: GitHub's runner, as an ordinary user with sudo.
@@ -21,8 +21,9 @@ die() {
 say() { echo "check-linux-packages: $*"; }
 
 [ "${GITHUB_ACTIONS-}" = true ] || die "this is for a machine that is thrown away"
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then die "usage: check-linux-packages <dist dir> [<program>]"; fi
-dist=$1 stand_in=${2-}
+[ "$#" -eq 2 ] || die "usage: check-linux-packages <dist dir> <program>"
+dist=$1 stand_in=$2
+[ -x "$stand_in" ] || die "$stand_in isn't there"
 app=/usr/bin/combine-app profile=/etc/apparmor.d/combine-app
 work=$(mktemp -d)
 
@@ -65,17 +66,15 @@ trial() {
     sh -c '"$0" --try-the-sandbox-of-web-pages; echo $? >"$1"' "$app" "$work/ended" >&2 || :
   cat "$work/ended"
 }
-if [ -n "$stand_in" ]; then
-  sudo mount --bind "$stand_in" "$app"
-  ended=$(trial)
-  [ "$ended" = 0 ] || die "with the profile the sandbox doesn't work: $ended"
-  sudo apparmor_parser -R "$profile"
-  ended=$(trial)
-  [ "$ended" -gt 128 ] || die "without the profile the trial ended with $ended"
-  say "without the profile WebKit ends the program that asks: $ended"
-  sudo apparmor_parser -r "$profile"
-  sudo umount "$app"
-fi
+sudo mount --bind "$stand_in" "$app"
+ended=$(trial)
+[ "$ended" = 0 ] || die "with the profile the sandbox doesn't work: $ended"
+sudo apparmor_parser -R "$profile"
+ended=$(trial)
+[ "$ended" -gt 128 ] || die "without the profile the trial ended with $ended"
+say "without the profile WebKit ends the program that asks: $ended"
+sudo apparmor_parser -r "$profile"
+sudo umount "$app"
 
 # 7. Nothing of it is left.
 sudo apt-get remove -y "$package"
