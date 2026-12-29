@@ -238,6 +238,7 @@ impl Engine for Shown {
         let _ = self.answers.send(answer);
     }
     fn news(&self, _: ViewId, _: News) {}
+    fn selection(&self, _: ViewId, _: News) {}
     fn theme(&self, _: sdk::Theme) {}
     fn delete(&self, _: StoreId) {}
 }

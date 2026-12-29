@@ -17,6 +17,7 @@ use objc2_foundation::{NSObjectProtocol, NSPoint, NSProcessInfo, NSRange, NSStri
 use objc2_web_kit::WKWebView;
 
 use super::super::engine::{Input, Key};
+use super::super::gesture::Gestures;
 
 /// How many of the keys made last are remembered.
 const REMEMBERED: usize = 64;
@@ -206,8 +207,15 @@ fn scroll(web: &WKWebView, x: f64, y: f64, dx: i32, dy: i32) -> bool {
     true
 }
 
-/// Makes an event for a page. False when it couldn't be made.
-pub fn make(web: &WKWebView, input: &Input) -> bool {
+/// Makes an event for a page. False when it couldn't be made. In an agent's copy, whose `gestures`
+/// these are, a click and what is typed count as the user's do in theirs. In the page the user has
+/// open they never do.
+pub fn make(web: &WKWebView, input: &Input, gestures: Option<&Gestures>) -> bool {
+    if let (Some(gestures), Input::Click { .. } | Input::KeyDown(_) | Input::Text(_)) =
+        (gestures, input)
+    {
+        gestures.made();
+    }
     match input {
         Input::Move { x, y } => mouse(web, NSEventType::MouseMoved, *x, *y, 0.0),
         Input::Click { x, y } => {

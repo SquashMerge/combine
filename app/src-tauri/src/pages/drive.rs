@@ -895,7 +895,11 @@ impl Drives {
             | PageState::Left
             | PageState::Decided { .. }
             | PageState::Driven { .. }
-            | PageState::Unsettled { .. } => None,
+            | PageState::Unsettled { .. }
+            // Neither comes from a copy, whose page changes nothing outside.
+            | PageState::Select { .. }
+            | PageState::Document { .. }
+            | PageState::Refresh { .. } => None,
         }
     }
 

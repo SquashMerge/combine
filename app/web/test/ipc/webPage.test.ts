@@ -39,6 +39,11 @@ it('calls the commands of the shared ipc contract, each with the page and the ti
   await port.focus(wider);
   await port.focusApp();
   await port.theme(contract.pageThemeInvoke.args.theme);
+  await port.selection(hostId, space, { issue: '{"id":1}' }, 9);
+  await port.watch(3);
+  const problem = { why: 'refused', text: 'no' } as const;
+  await port.selected(wider, 4, 5, problem);
+  await port.selected(wider, 4, 6, null);
   await port.appUsed();
   await port.stopDrive(wider);
   for (const decision of contract.decidePageInvokes) await port.decide(wider, decision);
@@ -53,6 +58,10 @@ it('calls the commands of the shared ipc contract, each with the page and the ti
     [commands['focusPage'], page],
     [commands['focusApp']],
     [commands['pageTheme'], contract.pageThemeInvoke.args],
+    [commands['pageSelection'], { hostId, space, values: { issue: '{"id":1}' }, number: 9 }],
+    [commands['pageWatch'], { number: 3 }],
+    [commands['pageSelected'], { ...page, view: 4, call: 5, problem }],
+    [commands['pageSelected'], { ...page, view: 4, call: 6, problem: null }],
     [commands['appUsed']],
     [commands['stopPageDrive'], { hostId, space, panel }],
     ...contract.decidePageInvokes.map((decision) => [commands['decidePage'], { ...page, decision }]),
@@ -90,6 +99,8 @@ it('hands on every event of the contract, and nothing it can’t read', async ()
     { ...first, event: { type: 'decided' } },
     { ...first, event: { type: 'driven' } },
     { ...first, event: { type: 'unsettled' } },
+    { ...first, event: { type: 'select', view: 4, call: 5, key: 'issue' } },
+    { ...first, event: { type: 'select', view: 4, key: 'issue', valueJson: null } },
     { ...first, event: { type: 'failed', problem: { type: 'not_supported', why: { type: 'mood' } } } },
     { ...first, event: { type: 'console', line: { level: 'loud', text: '', source: null, line: null } } },
   ];

@@ -216,8 +216,8 @@ impl<'a, A: Turns> Rig<'a, A> {
                 plugin: page.edition.clone().map(|edition| {
                     Box::new(PagePlugin {
                         edition,
-                        selects: Vec::new(),
-                        follows: Vec::new(),
+                        selects: vec!["picked".to_owned()],
+                        follows: vec!["picked".to_owned()],
                         without_pages: None,
                     })
                 }),

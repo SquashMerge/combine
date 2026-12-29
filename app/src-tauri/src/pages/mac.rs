@@ -65,6 +65,7 @@ use super::engine::{
     Engine, EngineEvent, Input, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
     Script, ScriptAnswer, ViewEvent, ViewId,
 };
+use super::gesture::Gestures;
 use super::hold::Hold;
 use super::links::Home;
 use super::results::News;
@@ -149,8 +150,10 @@ struct Entry {
     visible: bool,
     /// None while the engine still compiles the rules.
     native: Option<Native>,
-    /// What came in that time of the panel's data. It is told once, so the view starts with it.
+    /// What came in that time of the panel's data, and of what is selected. It is told once, so the
+    /// view starts with it.
     news: Option<News>,
+    selection: Option<News>,
 }
 
 struct Native {
@@ -162,6 +165,8 @@ struct Native {
     title: Option<Title>,
     /// What hides an agent's test copy.
     cover: Option<Cover>,
+    /// The user's input in it, and in an agent's copy the agent's.
+    gestures: Gestures,
     /// Only a page of a panel has these.
     own: Option<Own>,
 }
@@ -264,6 +269,7 @@ impl Engine for MacEngine {
                 visible,
                 native: None,
                 news: None,
+                selection: None,
             };
             shared.state.get(mtm).views.borrow_mut().insert(view, entry);
             shared.open(view, content, mtm);
@@ -386,6 +392,25 @@ impl Engine for MacEngine {
         });
     }
 
+    fn selection(&self, view: ViewId, now: News) {
+        self.run_for(view, move |shared, mtm| {
+            let mut views = shared.state.get(mtm).views.borrow_mut();
+            let Some(entry) = views.get_mut(&view) else {
+                return;
+            };
+            match &entry.native {
+                Some(native) => {
+                    let sdk = native.own.as_ref().map(|own| own.sdk.clone());
+                    drop(views);
+                    if let Some(sdk) = sdk {
+                        sdk.selection(now);
+                    }
+                }
+                None => entry.selection = Some(now),
+            }
+        });
+    }
+
     fn picture(&self, view: ViewId, taken: PictureTaken) {
         self.run_for(view, move |shared, mtm| {
             let views = shared.state.get(mtm).views.borrow();
@@ -443,9 +468,10 @@ impl Engine for MacEngine {
     ) {
         self.run_for(view, move |shared, mtm| {
             // The user's own events come on this thread too, so none can be between these two.
-            let web = shared.state.get(mtm).web(view);
-            let web = web.filter(|_| hold.ended().is_none());
-            made(web.is_some_and(|web| input::make(&web, &input)));
+            let state = shared.state.get(mtm);
+            let web = state.web(view).filter(|_| hold.ended().is_none());
+            let copy = state.gestures_of_copy(view);
+            made(web.is_some_and(|web| input::make(&web, &input, copy.as_ref())));
         });
     }
 
@@ -481,6 +507,13 @@ impl State {
         let views = self.views.borrow();
         let native = views.get(&view)?.native.as_ref()?;
         Some(native.web.clone())
+    }
+
+    /// What counts as input in an agent's copy. None for a view the user has open.
+    fn gestures_of_copy(&self, view: ViewId) -> Option<Gestures> {
+        let views = self.views.borrow();
+        let native = views.get(&view)?.native.as_ref()?;
+        native.cover.as_ref().map(|_| native.gestures.clone())
     }
 
     /// Ends a view, and keeps where it was scrolled to for the one that takes its place.
@@ -674,16 +707,15 @@ impl Shared {
         enforce::compile(&self.needs.rules, view, &rules, reports, mtm, move |list| {
             // It may have been closed meanwhile.
             let state = shared.state.get(mtm);
-            let Some(news) = state
-                .views
-                .borrow_mut()
-                .get_mut(&view)
-                .map(|entry| entry.news.take())
-            else {
+            let came = |entry: &mut Entry| (entry.news.take(), entry.selection.take());
+            let Some((news, selection)) = state.views.borrow_mut().get_mut(&view).map(came) else {
                 return;
             };
             if let Some(news) = news {
                 content.news = news;
+            }
+            if let Some(selection) = selection {
+                content.selection = selection;
             }
             let built = match list {
                 Ok(list) => {
@@ -715,7 +747,7 @@ impl Shared {
             state.put(&native, entry.place);
             native.web.setHidden(!entry.visible);
             let web = Retained::into_super(native.web.clone());
-            keyboard::add(web, view, self.reports.clone());
+            keyboard::add(web, view, self.reports.clone(), native.gestures.clone());
             entry.native = Some(native);
         }
     }
@@ -760,12 +792,17 @@ impl Shared {
             ((now.0, told.into()), now.1.light)
         };
         let reports = self.reports.clone();
+        let gestures = Gestures::of(view);
         let own = Own {
             sdk: Sdk::give(
-                view,
                 content.saves,
                 theme,
-                (content.feed, content.news.clone()),
+                (
+                    content.feed,
+                    content.news.clone(),
+                    content.selection.clone(),
+                ),
+                gestures.clone(),
                 &controller,
                 reports,
                 mtm,
@@ -816,6 +853,7 @@ impl Shared {
             self.reports.clone(),
             mtm,
         );
+        navigation.forgets(gestures.clone());
         let permissions = Permissions::new(view, None, self.reports.clone(), mtm);
         let title = Title::of(view, web.clone(), self.reports.clone(), mtm);
         // SAFETY: calls on a live view on the main thread, with delegates `Native` keeps.
@@ -836,6 +874,7 @@ impl Shared {
             _permissions: permissions,
             title: Some(title),
             cover,
+            gestures,
             own: Some(own),
         })
     }

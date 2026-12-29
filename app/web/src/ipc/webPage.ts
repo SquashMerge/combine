@@ -9,7 +9,10 @@ import {
   FOCUS_APP_COMMAND,
   FOCUS_PAGE_COMMAND,
   OPEN_PAGE_COMMAND,
+  PAGE_SELECTED_COMMAND,
+  PAGE_SELECTION_COMMAND,
   PAGE_THEME_COMMAND,
+  PAGE_WATCH_COMMAND,
   PLACE_PAGE_COMMAND,
   RELOAD_PAGE_COMMAND,
   SHOW_PAGE_COMMAND,
@@ -37,6 +40,15 @@ export function createTauriWebPagePort(): WebPagePort {
     },
     async theme(theme) {
       await invoke(PAGE_THEME_COMMAND, { theme });
+    },
+    async selection(hostId, space, values, number) {
+      await invoke(PAGE_SELECTION_COMMAND, { hostId, space, values, number });
+    },
+    async watch(number) {
+      await invoke(PAGE_WATCH_COMMAND, { number });
+    },
+    async selected(page, view, call, problem) {
+      await invoke(PAGE_SELECTED_COMMAND, { ...named(page), view, call, problem });
     },
     async drop(page) {
       await invoke(DROP_PAGE_COMMAND, named(page));

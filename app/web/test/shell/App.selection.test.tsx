@@ -13,6 +13,8 @@ import { PANELS_LOADING, PanelRequestError, parseDetailEvent, type DetailView, t
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
 import { useSpaceSelection } from '../../src/shell/useSpaceSelection';
+import { WebPages } from '../../src/panels/webPages';
+import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { fakeXtermFactory } from '../support/fakeXterm';
@@ -1894,5 +1896,205 @@ describe('which held values the app sent again', () => {
       key: 'selected_issue', valueJson: VALUE,
     }));
     expect(resent()).toBe(false);
+  });
+});
+
+describe('what a page of a plugin selects', () => {
+  const at = { hostId: HOST_A, path: PATH };
+  const BOARD = { hostId: HOST_A, space: PATH, panel: 'board' };
+  const ONE = '{"id":1}';
+
+  /** The queue of all selections and one open page, with nothing saved unless given. */
+  async function open(initial: Record<string, string> = {}) {
+    const panels = new MemoryPanelPort();
+    const port = new MemoryWebPagePort();
+    const pages = new WebPages(port);
+    const states = new Map([[HOST_A, saved(initial)]]);
+    const statesRef = { current: states };
+    const tell = (space: { path: string }, values: Readonly<Record<string, string>>, number: number) => port.selection(HOST_A, space.path, values, number);
+    const watched = () => pages.watch();
+    const { result } = renderHook(() => useSpaceSelection(panels, states, statesRef, () => {}, tell, watched));
+    pages.selectWith(result.current.fromPage);
+    await Promise.resolve();
+    act(() => {
+      result.current.onWatch(at);
+      result.current.onAuthority(at, NATIVE, list());
+    });
+    pages.attach(BOARD, { hole: document.createElement('div'), onPress: () => {}, onLeave: () => {} });
+    port.say('board', { type: 'loaded', version: 'v1' });
+    let shown = { view: 4, document: 1 };
+    const loads = (now: Partial<typeof shown> = {}) => {
+      shown = { ...shown, ...now };
+      act(() => port.say('board', { type: 'document', ...shown }));
+    };
+    loads();
+    const wants = (call: number, valueJson: string | null = ONE, key = 'issue', by = port.by(shown)) =>
+      act(() => port.say('board', { type: 'select', by, call, key, valueJson }));
+    const reply = (index: number, outcome: { outcome: 'applied' | 'ignored'; valueJson: string | null } | { outcome: 'refused' | 'unavailable'; code: string; message: string }) =>
+      act(async () => {
+        const { hostId, nativeSession, space, mutation, key } = panels.selections[index]!;
+        result.current.onEvent({ kind: 'selection_reply', hostId, nativeSession, space, mutation, key, ...outcome });
+      });
+    const why = () => port.answers.map(({ call, problem }) => [call, problem?.why ?? null]);
+    return { panels, port, pages, selections: result, wants, loads, reply, why };
+  }
+
+  it('goes through the queue of all selections, and its script hears what came of it', async () => {
+    const { panels, port, selections, wants, reply, why } = await open({ team: '"a"' });
+    // The pages hear nothing before what was saved is selected again.
+    expect(port.selections).toEqual([]);
+    wants(1);
+    expect(panels.selections).toHaveLength(1);
+    await reply(0, { outcome: 'applied', valueJson: '"a"' });
+    expect(port.selections).toEqual([{ space: PATH, values: { team: '"a"' } }]);
+    expect(panels.selections[1]).toMatchObject({ key: 'issue', valueJson: ONE, reason: 'gesture' });
+    expect(why()).toEqual([]);
+    await reply(1, { outcome: 'applied', valueJson: ONE });
+    expect(port.selections.at(-1)).toEqual({ space: PATH, values: { issue: ONE, team: '"a"' } });
+    expect(why()).toEqual([[1, null]]);
+    // A value the host doesn't take is the page's own trouble.
+    wants(2, '"wrong"');
+    await reply(2, { outcome: 'refused', code: 'invalid_value', message: 'not an issue' });
+    expect(port.answers.at(-1)).toEqual({ view: 4, call: 2, problem: { why: 'refused', text: 'not an issue' } });
+    expect(selections.current.notice).toBeNull();
+    // One that has to be asked again is still waited for.
+    wants(3, null);
+    await reply(3, { outcome: 'unavailable', code: 'invalid_request', message: "the space's selection bindings are still loading; try again" });
+    expect(why()).toHaveLength(2);
+    act(() => selections.current.onAuthority(at, NATIVE, list()));
+    await reply(4, { outcome: 'applied', valueJson: null });
+    expect(port.selections.at(-1)).toEqual({ space: PATH, values: { team: '"a"' } });
+    expect(why()).toEqual([[1, null], [2, 'refused'], [3, null]]);
+    expect(port.selections).toHaveLength(3);
+  });
+
+  it('a replaced page selects nothing', async () => {
+    const { panels, port, pages, selections, wants, loads, reply, why } = await open();
+    wants(1);
+    wants(2, '{"id":2}');
+    expect(panels.selections).toHaveLength(1);
+    act(() => pages.reload(BOARD));
+    // What was sent already still lands.
+    await reply(0, { outcome: 'applied', valueJson: ONE });
+    expect(why()).toEqual([[2, 'dropped'], [1, null]]);
+    expect(panels.selections).toHaveLength(1);
+    // Nor does one whose space was left.
+    act(() => port.say('board', { type: 'loaded', version: 'v1' }));
+    loads({ view: 5 });
+    wants(3);
+    wants(4);
+    act(() => selections.current.onWatch({ hostId: HOST_A, path: '/src/beta' }));
+    expect(why().slice(2)).toEqual([[4, 'dropped']]);
+    wants(5);
+    await reply(1, { outcome: 'applied', valueJson: ONE });
+    expect(why().slice(3)).toEqual([[5, 'dropped'], [3, null]]);
+    expect(panels.selections).toHaveLength(2);
+  });
+
+  it('a document that the page loaded itself takes over nothing of the one before', async () => {
+    const { panels, wants, loads, reply, why } = await open();
+    wants(1);
+    wants(2, '{"id":2}');
+    loads({ document: 2 });
+    await reply(0, { outcome: 'applied', valueJson: ONE });
+    expect(panels.selections).toHaveLength(1);
+    expect(why()).toEqual([[2, 'dropped'], [1, null]]);
+    wants(3);
+    expect(panels.selections).toHaveLength(2);
+  });
+
+  it('counts only for the watch it was made in', async () => {
+    const { panels, port, selections, wants, reply, why } = await open();
+    const away = () => act(() => selections.current.onWatch({ hostId: HOST_A, path: '/src/beta' }));
+    const back = () => act(() => {
+      selections.current.onWatch(at);
+      selections.current.onAuthority(at, NATIVE, list());
+    });
+    const before = port.by();
+    // One is sent, and has to be asked again once the user is back.
+    wants(1);
+    away();
+    back();
+    await reply(0, { outcome: 'unavailable', code: 'invalid_request', message: "the space's selection bindings are still loading; try again" });
+    expect(why()).toEqual([[1, 'dropped']]);
+    // Another arrives only then.
+    wants(2, ONE, 'issue', before);
+    expect(why()).toEqual([[1, 'dropped'], [2, 'dropped']]);
+    expect(panels.selections).toHaveLength(1);
+    // Over another connection it is another watch too.
+    const last = port.by();
+    act(() => selections.current.onEvent({ kind: 'disconnected', hostId: HOST_A, nativeSession: NATIVE }));
+    expect(port.by()).not.toEqual(last);
+    back();
+    wants(3);
+    expect(why()).toHaveLength(3);
+  });
+
+  it('hears that it is done once the app has the value', async () => {
+    const { port, wants, reply, why } = await open();
+    let arrive = (): void => {};
+    port.hands = new Promise((resolve) => { arrive = resolve; });
+    wants(1);
+    await reply(0, { outcome: 'applied', valueJson: ONE });
+    expect(port.selections.at(-1)).toEqual({ space: PATH, values: { issue: ONE } });
+    expect(why()).toEqual([]);
+    await act(async () => arrive());
+    expect(why()).toEqual([[1, null]]);
+    const [first] = port.numbers;
+    expect(port.numbers).toEqual([first, first! + 1]);
+  });
+
+  it("hears that the app didn't get the value, which is told again with the next change", async () => {
+    const said = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { port, wants, reply, why } = await open();
+    port.hands = Promise.reject(new Error('gone'));
+    port.hands.catch(() => {});
+    wants(1);
+    await reply(0, { outcome: 'applied', valueJson: ONE });
+    expect(why()).toEqual([[1, 'unknown']]);
+    port.hands = Promise.resolve();
+    // The very same value: it isn't taken for one that the pages have.
+    wants(2);
+    await reply(1, { outcome: 'ignored', valueJson: ONE });
+    expect(port.selections.slice(-2)).toEqual([1, 2].map(() => ({ space: PATH, values: { issue: ONE } })));
+    expect(why()).toEqual([[1, 'unknown'], [2, null]]);
+    expect(said).toHaveBeenCalledOnce();
+    said.mockRestore();
+  });
+
+  it('Reload leaves a view whose document nobody told of yet', async () => {
+    const { panels, port, pages, wants, loads, why } = await open();
+    act(() => port.say('board', { type: 'loading', version: 'v2', view: 5 }));
+    act(() => pages.reload(BOARD));
+    loads({ view: 5 });
+    wants(1);
+    expect(why()).toEqual([[1, 'dropped']]);
+    act(() => port.say('board', { type: 'loading', version: 'v2', view: 6 }));
+    loads({ view: 6 });
+    wants(2);
+    expect(panels.selections).toHaveLength(1);
+  });
+
+  it('hears of a host that is gone, or silent', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { panels, selections, wants, why } = await open();
+      wants(1);
+      act(() => void vi.advanceTimersByTime(15_000));
+      expect(why()).toEqual([[1, 'unknown']]);
+      panels.selectionError = new Error('not connected');
+      wants(2);
+      await act(async () => {});
+      expect(why().slice(1)).toEqual([[2, 'offline']]);
+      panels.selectionError = null;
+      wants(3);
+      wants(4);
+      act(() => selections.current.onEvent({ kind: 'disconnected', hostId: HOST_A, nativeSession: NATIVE }));
+      expect(why().slice(2)).toEqual([[4, 'offline'], [3, 'offline']]);
+      wants(5);
+      expect(why().at(-1)).toEqual([5, 'offline']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

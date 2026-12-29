@@ -1,5 +1,5 @@
 import type { WebPagePort } from '../../src/ipc/port';
-import type { OpenedPage, PageDecision, PageEvent, PagePlace, PageRef, PageTheme, WebPageEvent } from '../../src/model/webPage';
+import type { OpenedPage, PageAsker, PageDecision, PageEvent, PagePlace, PageRef, PageTheme, Unselected, WebPageEvent } from '../../src/model/webPage';
 
 export type WebPageCall =
   | { call: 'open' | 'place'; panel: string; opened: number; place: PagePlace }
@@ -24,6 +24,25 @@ export class MemoryWebPagePort implements WebPagePort {
   async reload({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'reload', panel, opened }); }
   readonly themes: PageTheme[] = [];
   async theme(theme: PageTheme): Promise<void> { this.themes.push(theme); }
+  /** What was said to be selected, by space. */
+  readonly selections: { space: string; values: Readonly<Record<string, string>> }[] = [];
+  async selection(_hostId: string, space: string, values: Readonly<Record<string, string>>, number: number): Promise<void> {
+    this.selections.push({ space, values });
+    this.numbers.push(number);
+    await this.hands;
+  }
+  /** The numbers they came with. */
+  readonly numbers: number[] = [];
+  /** What a test holds back to have them arrive late. */
+  hands: Promise<void> = Promise.resolve();
+  /** The window's watch now. */
+  watching = 0;
+  async watch(number: number): Promise<void> { this.watching = number; }
+  /** Who asks: document 1 of view 4 in this watch, unless told otherwise. */
+  by(other: Partial<PageAsker> = {}): PageAsker { return { view: 4, document: 1, watch: this.watching, ...other }; }
+  /** The answers to `select` events, by view and call. */
+  readonly answers: { view: number; call: number; problem: Unselected | null }[] = [];
+  async selected(_page: OpenedPage, view: number, call: number, problem: Unselected | null): Promise<void> { this.answers.push({ view, call, problem }); }
   async drop({ panel, opened }: OpenedPage): Promise<void> { this.calls.push({ call: 'drop', panel, opened }); }
   /** Why the next clear fails, as Tauri rejects: with a string. */
   clearFails: string | null = null;

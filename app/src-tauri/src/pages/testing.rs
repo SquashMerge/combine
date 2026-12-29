@@ -19,7 +19,8 @@ use combined::testing::ShortTempDir;
 use super::address::{page_version, sha256_hex, PageRef, Record, StoreId};
 use super::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
 use super::engine::{
-    Engine, EngineEvent, NotSupported, PageContent, PictureTaken, Place, Rested, ViewEvent, ViewId,
+    Engine, EngineEvent, Gesture, NotSupported, PageContent, PictureTaken, Place, Rested,
+    ViewEvent, ViewId,
 };
 use super::fetch::Ask;
 use super::needs::PagesHandle;
@@ -77,6 +78,7 @@ struct FakeEngine {
     /// Where a picture that is asked for is to go.
     pictures: Sender<(ViewId, PictureTaken)>,
     news: Sender<(ViewId, News)>,
+    selections: Sender<(ViewId, News)>,
     reports: EngineReports,
     leaves: Sender<(ViewId, Option<Duration>)>,
     forgets: Sender<ViewId>,
@@ -132,6 +134,9 @@ impl Engine for FakeEngine {
     }
     fn news(&self, view: ViewId, news: News) {
         let _ = self.news.send((view, news));
+    }
+    fn selection(&self, view: ViewId, now: News) {
+        let _ = self.selections.send((view, now));
     }
     fn theme(&self, theme: sdk::Theme) {
         self.call(Call::Theme(theme));
@@ -203,10 +208,12 @@ impl Link for FakeLink {
     }
 }
 
-struct FakeSink(Sender<PageEvent>);
+/// What the pages tell, one at a time while nobody has the lock.
+struct FakeSink(Sender<PageEvent>, Arc<Mutex<()>>);
 
 impl PageSink for FakeSink {
     fn page(&self, event: PageEvent) {
+        let _held = self.1.lock().unwrap();
         let _ = self.0.send(event);
     }
 }
@@ -224,7 +231,7 @@ pub struct Rig {
     /// Which install of its plugin the page is of, for a plugin's page.
     pub edition: Option<String>,
     hosts: HostReports,
-    engine: EngineReports,
+    pub engine: EngineReports,
     calls: Receiver<(Call, Option<PageContent>)>,
     asks: Receiver<(RequestId, Ask)>,
     decisions: Receiver<(RequestId, Decision)>,
@@ -236,6 +243,8 @@ pub struct Rig {
     pub refreshes: Receiver<(RequestId, Refresh)>,
     /// What the views were told of their data, beside the other calls.
     pub news: Receiver<(ViewId, News)>,
+    /// And of what is selected.
+    pub selections: Receiver<(ViewId, News)>,
     /// The views the engine was asked to end for a new version, and for how long they must rest.
     pub leaves: Receiver<(ViewId, Option<Duration>)>,
     /// The views that no other follows.
@@ -246,6 +255,10 @@ pub struct Rig {
     /// What it was asked with last.
     pub due: Arc<Mutex<Option<Rested>>>,
     events: Receiver<PageEvent>,
+    /// While a test has this lock, the pages' thread stands still at the next thing it tells.
+    pub held: Arc<Mutex<()>>,
+    /// The page that was told last to be loading.
+    loading: RefCell<Option<PageEvent>>,
     /// The texts a list promised, by hash.
     texts: RefCell<BTreeMap<String, String>>,
     temp: ShortTempDir,
@@ -288,11 +301,13 @@ impl Rig {
         let (pull_tx, pulls) = mpsc::channel();
         let (refresh_tx, refreshes) = mpsc::channel();
         let (news_tx, news) = mpsc::channel();
+        let (selection_tx, selections) = mpsc::channel();
         let (leave_tx, leaves) = mpsc::channel();
         let (forget_tx, forgets) = mpsc::channel();
         let answers = Arc::new(Mutex::new(Some(true)));
         let due = Arc::default();
         let (event_tx, events) = mpsc::channel();
+        let held = Arc::default();
         let queue = PagesQueue::default();
         let (hosts, engine) = (queue.hosts(), queue.engine());
         let service = PagesService::start(
@@ -311,13 +326,14 @@ impl Rig {
                 refreshes: refresh_tx,
                 saves,
             }),
-            Box::new(FakeSink(event_tx)),
+            Box::new(FakeSink(event_tx, Arc::clone(&held))),
             Box::new(FakeEngine {
                 unsupported,
                 refuses,
                 calls: call_tx,
                 pictures: mpsc::channel().0,
                 news: news_tx,
+                selections: selection_tx,
                 reports: engine.clone(),
                 leaves: leave_tx,
                 forgets: forget_tx,
@@ -342,11 +358,14 @@ impl Rig {
             pulls,
             refreshes,
             news,
+            selections,
             leaves,
             forgets,
             answers,
             due,
             events,
+            held,
+            loading: RefCell::default(),
             texts: RefCell::default(),
             temp,
         }
@@ -600,7 +619,24 @@ impl Rig {
         self.calls.try_recv().is_err()
     }
 
+    /// What is told next. The view a page loads in is left out here, and so is a second word that
+    /// it loads which says no more than that.
     pub fn event(&self) -> PageEvent {
+        loop {
+            let mut event = self.any_event();
+            let PageState::Loading { view, .. } = &mut event.event else {
+                self.loading.take();
+                return event;
+            };
+            *view = None;
+            let before = self.loading.replace(Some(event.clone()));
+            if before.as_ref() != Some(&event) {
+                return event;
+            }
+        }
+    }
+
+    pub fn any_event(&self) -> PageEvent {
         self.events.recv_timeout(WAIT).expect("something is told")
     }
 
@@ -627,6 +663,20 @@ impl Rig {
 
     pub fn view(&self, view: ViewId, event: ViewEvent) {
         self.engine.send(EngineEvent::View(view, event));
+    }
+
+    /// The page's script wants this of the user's gesture, in this document of the view. It is taken
+    /// as the engine takes it.
+    pub fn acts(&self, view: ViewId, act: sdk::Act, document: u64, gesture: Option<u64>) {
+        let gesture = gesture.map(|number| Gesture { number, view });
+        let watch = self.engine.watch();
+        let acts = ViewEvent::Acts {
+            act,
+            document,
+            watch,
+            gesture,
+        };
+        self.view(view, acts);
     }
 
     pub fn delete_done(&self, store: StoreId, gone: bool) {
@@ -731,6 +781,7 @@ fn slot(
         calls: call_tx,
         pictures: picture_tx,
         news: mpsc::channel().0,
+        selections: mpsc::channel().0,
         reports: engine.clone(),
         leaves: mpsc::channel().0,
         forgets: mpsc::channel().0,

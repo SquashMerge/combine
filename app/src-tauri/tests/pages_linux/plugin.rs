@@ -1,5 +1,6 @@
 //! A plugin's own page (#554), which goes the same way as any page and may reach nothing at all.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use super::app::{App, Rig};
 use super::cases::js;
 use super::net::Net;
-use super::pages::host::key;
+use super::pages::host::{key, page_ref};
 use super::reach::held_to;
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
@@ -88,6 +89,17 @@ pub fn a_plugin_page_draws_its_data(app: &App, _: &Net, dir: &Path) {
     assert_eq!(told, json!([2, ["a", "b"], true]));
     assert!(app.until(|| rig.saved.refreshed.load(Ordering::Relaxed) == 1));
 
+    // It hears what is selected, and sets nothing: nobody notes the user's input here yet.
+    let picked = |value: &str| {
+        format!(
+            r#"while (combine.selection.get("picked") !== {value})
+                 await new Promise((done) => setTimeout(done, 20));
+               return await combine.selection.set("picked", 1).then(() => "yes", (error) => error.code);"#
+        )
+    };
+    select(&rig, "items", 1, "5");
+    assert_eq!(js(app, &page, &picked("5")), json!("no_gesture"));
+
     // A result that comes while the engine still makes the view, which can't happen before this
     // thread works on.
     rig.put_plugins("early", "one", &[("index.html", EMPTY)]);
@@ -99,14 +111,23 @@ pub fn a_plugin_page_draws_its_data(app: &App, _: &Net, dir: &Path) {
         std::thread::sleep(Duration::from_millis(5));
     }
     rig.give("early", 3, r#"{"items":["c"]}"#);
+    select(&rig, "early", 2, "6");
     std::thread::sleep(Duration::from_millis(300));
     let early = rig.loaded("early");
     let three = json!({"value": {"items": ["c"]}, "at": 3, "stale": false, "error": null});
     assert_eq!(js(app, &early, first), three);
+    assert_eq!(js(app, &early, &picked("6")), json!("no_gesture"));
 
     // A page of the project has none of it.
     rig.put("own", &[], &[("index.html", EMPTY)]);
     let own = rig.shown("own");
     let names = js(app, &own, "return Object.keys(combine);");
     assert_eq!(names, json!(["save", "load", "theme"]));
+}
+
+/// The window says that the key `picked` has this value now.
+fn select(rig: &Rig, panel: &str, number: u64, value: &str) {
+    let page = page_ref(panel);
+    let values = BTreeMap::from([("picked".to_owned(), value.to_owned())]);
+    rig.service.selection(page.host, page.space, values, number);
 }

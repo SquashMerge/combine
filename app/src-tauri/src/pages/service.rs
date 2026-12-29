@@ -22,15 +22,16 @@ use super::asks::{Caller, HostAsks, Want};
 use super::cache::FileCache;
 use super::console::{Console, ConsoleLine};
 use super::engine::{
-    Engine, EngineEvent, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
-    ViewEvent, ViewId,
+    Engine, EngineEvent, Gesture, NotSupported, OpenError, PageContent, PictureTaken, Place,
+    Rested, ViewEvent, ViewId,
 };
 use super::fetch::{Ask, Fetched, Fetches, PLUGIN_SITES};
 use super::hold::{Hold, HoldEnd};
 use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
 use super::queue::{Message, Queue, Turn};
-use super::results::{Pull, Refresh, Results};
-use super::sdk::{self, Feed, Saves};
+use super::results::{News, Pull, Refresh, Results};
+use super::sdk::{self, Act, Feed, Pick, Refusal, Saves, SELECTION_MAX};
+use super::selections::Selections;
 use super::serve::PageFolder;
 use super::stores::Stores;
 
@@ -92,6 +93,46 @@ pub enum Decision {
     Revoke,
 }
 
+/// Who wants something of the window for the user's input: which document of which view, and in
+/// which of the window's watches of a space. The window drops what another one wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Asker {
+    pub view: u64,
+    pub document: u64,
+    pub watch: u64,
+}
+
+/// Why a selection that a page asked for came to nothing in the window or on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Unselected {
+    why: WhyUnselected,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WhyUnselected {
+    /// The host didn't take the value.
+    Refused,
+    /// The page was replaced, or its space left, before it was sent.
+    Dropped,
+    Offline,
+    /// The host didn't answer.
+    Unknown,
+}
+
+impl From<Unselected> for Refusal {
+    fn from(Unselected { why, text }: Unselected) -> Refusal {
+        let code = match why {
+            WhyUnselected::Refused => "refused",
+            WhyUnselected::Dropped => "dropped",
+            WhyUnselected::Offline => "offline",
+            WhyUnselected::Unknown => "unknown",
+        };
+        Refusal::new(code, text)
+    }
+}
+
 /// Where the open pages' events go. It must not call back into the service.
 pub trait PageSink: Send {
     fn page(&self, event: PageEvent);
@@ -144,6 +185,9 @@ pub enum PageState {
         /// The sites this version may reach, once the host has named them.
         #[serde(skip_serializing_if = "Option::is_none")]
         hosts: Option<Vec<String>>,
+        /// The view it loads in, once there is one. Later views have higher numbers.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
     },
     Loaded {
         version: String,
@@ -194,6 +238,26 @@ pub enum PageState {
     Unsettled {
         unsettled: bool,
     },
+    /// The page wants to select something, just after the user's input in it. The window answers
+    /// with [`PagesService::selected`], by the view and the call.
+    Select {
+        by: Asker,
+        call: u64,
+        key: String,
+        /// The value's JSON, or null to clear the key.
+        #[serde(rename = "valueJson")]
+        value: Option<String>,
+    },
+    /// The page wants its panel's loader run, just after the user's input in it.
+    Refresh {
+        by: Asker,
+    },
+    /// Another document is in the page's view, which the page may have loaded itself. What the one
+    /// before still wants counts for nothing.
+    Document {
+        view: u64,
+        document: u64,
+    },
     /// Something only an app URL's page has (`apps.rs`).
     App {
         app: AppState,
@@ -237,6 +301,14 @@ enum Reports {
 impl EngineReports {
     pub(super) fn of_apps(queue: Queue<apps::Message>) -> EngineReports {
         EngineReports(Reports::Apps(queue))
+    }
+
+    /// The window's watch of a space right now. An app's page needs none.
+    pub fn watch(&self) -> u64 {
+        match &self.0 {
+            Reports::Pages(queue) => queue.watch(),
+            Reports::Apps(_) => 0,
+        }
     }
 
     pub fn send(&self, event: EngineEvent) {
@@ -345,6 +417,7 @@ impl PagesService {
             deciding: BTreeMap::new(),
             asks: BTreeMap::new(),
             results: Results::default(),
+            selections: Selections::default(),
             deleting: BTreeSet::new(),
             delete_round: BTreeSet::new(),
             delete_tries: 0,
@@ -457,8 +530,45 @@ impl PagesService {
         self.send(Message::Unwatched(host, next));
     }
 
+    /// What is selected in a space now, as JSON by key. The window counts `number` up, since a later
+    /// call of it may be the first to arrive.
+    pub fn selection(
+        &self,
+        host: HostId,
+        space: String,
+        values: BTreeMap<String, String>,
+        number: u64,
+    ) {
+        self.send(Message::Selection(host, space, values, number));
+    }
+
+    /// The window watches another space from now on, or the same one anew. It counts these up.
+    pub fn watch(&self, number: u64) {
+        self.queue.set_watch(number);
+    }
+
+    /// Answers a [`PageState::Select`].
+    pub fn selected(
+        &self,
+        page: PageRef,
+        opened: u32,
+        view: ViewId,
+        call: u64,
+        done: Result<(), Unselected>,
+    ) {
+        self.send(Message::Selected {
+            page,
+            opened,
+            view,
+            call,
+            done,
+        });
+    }
+
     /// Combine's own page loaded. Called for each load, before that page's tiles open anything.
     pub fn app_loaded(&self) {
+        // Its numbers are higher, unless the clock was set back.
+        self.queue.forget_watch();
         self.send(Message::AppLoaded);
     }
 
@@ -486,6 +596,9 @@ struct Known {
     key: Option<String>,
     /// Of a plugin's page only: which approved install it is.
     edition: Option<String>,
+    /// The keys of the selection that a plugin's page may set, and those it is told of.
+    selects: Vec<String>,
+    follows: Vec<String>,
     /// The sites it may reach. None until the host names those of the version.
     hosts: Option<PageHosts>,
     /// The files on the host aren't the version now, so asking for it is of no use.
@@ -587,6 +700,10 @@ enum Leaving {
 struct View {
     id: ViewId,
     whole: Whole,
+    /// The newest document in it that is known.
+    document: u64,
+    /// The number of the gesture that ran the loader last.
+    refreshed: u64,
 }
 
 /// One version of a page, ready to be shown.
@@ -622,6 +739,7 @@ struct Worker {
     asks: BTreeMap<HostId, HostAsks>,
     /// What the panels of plugins' pages loaded. Test copies have none yet.
     results: Results,
+    selections: Selections,
     /// The stores the engine was asked to delete and hasn't answered for.
     deleting: BTreeSet<StoreId>,
     /// The stores of the present round of tries, and how many were made.
@@ -718,6 +836,35 @@ impl Worker {
                 }
             }
             Message::Theme(theme) => self.engine.theme(theme),
+            Message::Selection(host, space, values, number) => {
+                self.selections
+                    .set(host.clone(), space.clone(), values, number);
+                for page in self.tiles_of(&host) {
+                    if page.space == space {
+                        self.tell_selection(&page);
+                    }
+                }
+            }
+            Message::Selected {
+                page,
+                opened,
+                view,
+                call,
+                done,
+            } => {
+                let shown = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
+                if shown.is_some_and(|shown| shown.id == view) {
+                    // The window said what is selected before this. The page hears it with the
+                    // answer too, whether it asks for the next word just now or not.
+                    self.tell_selection(&page);
+                    let now = self
+                        .selections
+                        .told(&page)
+                        .map(|(_, text)| text.to_string());
+                    let answer = done.map(|()| now).map_err(Refusal::from);
+                    self.engine.answer(view, call, answer);
+                }
+            }
             Message::Reload(page, opened) => {
                 if let Some(tile) = self.tile(&page, opened) {
                     tile.gave_up = None;
@@ -777,6 +924,7 @@ impl Worker {
                 }
                 // Combine's page counts its openings anew.
                 self.deciding.clear();
+                self.selections.clear();
                 self.app_loaded = true;
                 self.delete_soon();
             }
@@ -916,7 +1064,7 @@ impl Worker {
             return;
         }
         let Some((tile, may, view)) = tile.and_then(|tile| {
-            let View { id, whole } = tile.view.as_ref()?;
+            let View { id, whole, .. } = tile.view.as_ref()?;
             let may = match &approved {
                 Approved::Page { key, hosts } => {
                     whole.key == PageKey::new(&page, key) && hosts.covers(&whole.hosts)
@@ -1058,6 +1206,7 @@ impl Worker {
         self.blank(page);
         self.tiles.remove(page);
         self.results.closed(page);
+        self.selections.closed(page);
     }
 
     fn fail(&mut self, page: &PageRef, version: String, problem: Problem) {
@@ -1081,6 +1230,7 @@ impl Worker {
         self.tell_unsettled(page);
         self.renew(page);
         self.feed(page);
+        self.tell_selection(page);
     }
 
     /// Fetches what a plugin's page is to show, and tells it what is new.
@@ -1102,7 +1252,146 @@ impl Worker {
         }
     }
 
-    /// The script of a plugin's page wants newer data.
+    /// The keys that a plugin's page follows, once its host named them for that very install.
+    fn follows(&self, page: &PageRef, record: &Record) -> &[String] {
+        let known = self.known.get(page).filter(|known| !known.is_other(record));
+        known.map_or(&[], |known| &known.follows)
+    }
+
+    /// Tells a plugin's page what is selected now, if that is new to it.
+    fn tell_selection(&mut self, page: &PageRef) {
+        let view = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
+        let of = |view: &View| (view.id, view.whole.record.clone());
+        let Some((id, record)) = view.map(of).filter(|(_, record)| record.edition.is_some()) else {
+            return;
+        };
+        if self.stores.is_none() {
+            return;
+        }
+        let follows = self.follows(page, &record).to_vec();
+        if let Some(now) = self.selections.news(page, &follows) {
+            self.engine.selection(id, now);
+        }
+    }
+
+    /// A page's script wants what depends on the user's input. Its window does it.
+    fn acts(
+        &mut self,
+        page: &PageRef,
+        view: ViewId,
+        act: Act,
+        (document, watch): (u64, u64),
+        gesture: Option<Gesture>,
+    ) {
+        // Another one may be there whose word still waits behind this.
+        if self.queue.document_in(view) != Some(document) || !self.is_in(page, document) {
+            // Nobody hears it, but the call takes a place until it ends.
+            if let Act::Select { call, .. } = act {
+                let gone = Refusal::new("dropped", "The page loaded another document.");
+                self.engine.answer(view, call, Err(gone));
+            }
+            return;
+        }
+        let by = Asker {
+            view: view.0,
+            document,
+            watch,
+        };
+        match act {
+            Act::Refresh => {
+                let shown = self.tiles.get_mut(page).and_then(|tile| tile.view.as_mut());
+                // One for each gesture. After that it is as one the page makes by itself.
+                let first = shown.zip(gesture).is_some_and(|(shown, gesture)| {
+                    std::mem::replace(&mut shown.refreshed, gesture.number) != gesture.number
+                });
+                if !first {
+                    return self.refresh(page);
+                }
+                match self.may_act(page) {
+                    Ok(_) => self.tell(page, PageState::Refresh { by }),
+                    Err(why) => {
+                        let line = ConsoleLine::refused(format!("combine.refresh: {}", why.text));
+                        self.view_said(view, ViewEvent::Console(line));
+                    }
+                }
+            }
+            Act::Select { call, pick } => match self.may_select(page, &pick, gesture) {
+                Ok(()) => {
+                    let Pick { key, value } = pick;
+                    self.tell(
+                        page,
+                        PageState::Select {
+                            by,
+                            call,
+                            key,
+                            value,
+                        },
+                    );
+                }
+                Err(why) => self.engine.answer(view, call, Err(why)),
+            },
+        }
+    }
+
+    /// Whether this is the newest document in the page's view. It may be the first word of a new one,
+    /// which is passed on.
+    fn is_in(&mut self, page: &PageRef, document: u64) -> bool {
+        let shown = self.tiles.get_mut(page).and_then(|tile| tile.view.as_mut());
+        let Some(shown) = shown.filter(|shown| shown.document <= document) else {
+            return false;
+        };
+        if std::mem::replace(&mut shown.document, document) != document {
+            let view = shown.id.0;
+            self.tell(page, PageState::Document { view, document });
+        }
+        true
+    }
+
+    /// Whether what a page does may reach further than the page now: its host is there and said that
+    /// it may run.
+    fn may_act(&self, page: &PageRef) -> Result<&Known, Refusal> {
+        if self.stores.is_none() {
+            let text = "An agent's copy of the page changes nothing outside.";
+            return Err(Refusal::new("copy", text));
+        }
+        if !self.is_live(&page.host) {
+            return Err(Refusal::offline());
+        }
+        let shown = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
+        let settled = |known: &&Known| {
+            let same = shown.is_some_and(|view| !known.is_other(&view.whole.record));
+            known.fresh && known.allowed && !known.unsettled && same
+        };
+        self.known.get(page).filter(settled).ok_or_else(|| {
+            let text = "The host can't tell just now whether this page may run.";
+            Refusal::new("unsettled", text)
+        })
+    }
+
+    fn may_select(
+        &self,
+        page: &PageRef,
+        pick: &Pick,
+        gesture: Option<Gesture>,
+    ) -> Result<(), Refusal> {
+        if gesture.is_none() {
+            let text = "A page selects something only just after the user's click or key in it.";
+            return Err(Refusal::new("no_gesture", text));
+        }
+        let known = self.may_act(page)?;
+        if !known.selects.contains(&pick.key) {
+            let text = "The plugin doesn't name this key under \"selects\".";
+            return Err(Refusal::new("not_declared", text));
+        }
+        let size = pick.value.as_ref().map_or(0, String::len);
+        if size > SELECTION_MAX {
+            let text = format!("A selection holds at most {SELECTION_MAX} bytes of JSON.");
+            return Err(Refusal::new("too_large", text));
+        }
+        Ok(())
+    }
+
+    /// The script of a plugin's page wants newer data, by itself.
     fn refresh(&mut self, page: &PageRef) {
         if let Some(refresh) = self.results.refresh(page) {
             if let Some(request) = self.link.refresh(page, &refresh) {
@@ -1263,7 +1552,14 @@ impl Worker {
         }
         if !shows {
             let hosts = known.hosts.as_ref().map(PageHosts::to_list);
-            self.state(page, PageState::Loading { version, hosts });
+            self.state(
+                page,
+                PageState::Loading {
+                    version,
+                    hosts,
+                    view: None,
+                },
+            );
         }
         self.ask(&page.host);
     }
@@ -1479,6 +1775,9 @@ impl Worker {
                 ..
             } = *summary;
             let refused = plugin.is_some() && !hosts.is_empty();
+            let (edition, selects, follows) = plugin.map_or_else(Default::default, |plugin| {
+                (Some(plugin.edition), plugin.selects, plugin.follows)
+            });
             // Sites that can't be read are none.
             let hosts = Some(PageHosts::parse(&hosts).unwrap_or_default());
             pages.push(page.clone());
@@ -1486,7 +1785,7 @@ impl Worker {
                 // The daemon hasn't looked at the page yet: only the sites are a word on it.
                 let known = self.known.entry(page.clone()).or_default();
                 (known.hosts, known.refused) = (hosts, refused);
-                if plugin.is_some() {
+                if edition.is_some() {
                     unsettled.insert(page);
                 } else {
                     unread.insert(page);
@@ -1497,7 +1796,9 @@ impl Worker {
                 allowed: ask.is_none() && key.is_some() && !refused,
                 version,
                 key,
-                edition: plugin.map(|plugin| plugin.edition),
+                edition,
+                selects,
+                follows,
                 hosts,
                 problem: problem.is_some(),
                 unsettled: false,
@@ -1596,8 +1897,9 @@ impl Worker {
             return;
         }
         if known.edition != change.edition {
-            // What was wrong with the one before.
+            // What was wrong with the one before, and its keys: the next list names its own.
             known.refused = false;
+            (known.selects, known.follows) = (Vec::new(), Vec::new());
         }
         if known.key != change.key || known.edition != change.edition {
             // Another page is at the panel now: what is on its way isn't of this one.
@@ -1920,9 +2222,9 @@ impl Worker {
         self.blank(page);
         self.next_view += 1;
         let id = ViewId(self.next_view);
-        let Some(tile) = self.tiles.get_mut(page) else {
+        if !self.tiles.contains_key(page) {
             return;
-        };
+        }
         let saves = if store.is_some() {
             Saves::Host
         } else {
@@ -1938,6 +2240,14 @@ impl Worker {
             self.results.is_of(page, &whole.record);
             self.results.now(page)
         });
+        let none = || -> News { (0, "".into()) };
+        let selection = (feed == Feed::Panel).then(|| {
+            let follows = self.follows(page, &whole.record).to_vec();
+            self.selections.now(page, &follows)
+        });
+        let Some(tile) = self.tiles.get_mut(page) else {
+            return;
+        };
         let content = PageContent {
             key: whole.key.clone(),
             store,
@@ -1945,7 +2255,8 @@ impl Worker {
             files: whole.files.clone(),
             saves,
             feed,
-            news: news.flatten().unwrap_or_else(|| (0, "".into())),
+            news: news.flatten().unwrap_or_else(none),
+            selection: selection.flatten().unwrap_or_else(none),
             resume,
             scheme: self.scheme,
         };
@@ -1953,10 +2264,22 @@ impl Worker {
         tile.console = Console::default();
         let version = whole.version.clone();
         let hosts = Some(whole.hosts.to_list());
-        tile.view = Some(View { id, whole });
+        tile.view = Some(View {
+            id,
+            whole,
+            document: 0,
+            refreshed: 0,
+        });
         self.queue.admit(id);
         self.engine.open(id, content, tile.place, tile.visible);
-        self.state(page, PageState::Loading { version, hosts });
+        self.state(
+            page,
+            PageState::Loading {
+                version,
+                hosts,
+                view: Some(id.0),
+            },
+        );
         // It may have taken the place of another page's.
         self.delete_soon();
     }
@@ -2118,7 +2441,15 @@ impl Worker {
                 }
             }
             ViewEvent::Asked { call, ask } => self.asked(&page, id, call, ask),
-            ViewEvent::Refresh => self.refresh(&page),
+            ViewEvent::Document(document) => {
+                self.is_in(&page, document);
+            }
+            ViewEvent::Acts {
+                act,
+                document,
+                watch,
+                gesture,
+            } => self.acts(&page, id, act, (document, watch), gesture),
             ViewEvent::Gone(true) => {
                 let by_itself = matches!(tile.leaving, Some(Leaving::Rested(_)));
                 let undue = by_itself && !self.may_renew(&page);
@@ -2250,6 +2581,7 @@ mod tests {
         PageState::Loading {
             version: version.to_owned(),
             hosts: Some(hosts.iter().map(|&host| host.to_owned()).collect()),
+            view: None,
         }
     }
 
@@ -2258,6 +2590,7 @@ mod tests {
         PageState::Loading {
             version: version.to_owned(),
             hosts: None,
+            view: None,
         }
     }
 
@@ -2568,6 +2901,7 @@ mod tests {
                     assert_eq!(rig.call(), Call::Close(view));
                     (view, _) = rig.opened();
                     if act == "clear" {
+                        assert_eq!(rig.state(), loading(&v1, &[]));
                         assert!(matches!(rig.call(), Call::Delete(_)));
                     }
                 }
@@ -2768,7 +3102,15 @@ mod tests {
                 assert_eq!(rig.call(), Call::Close(view));
                 // Over this connection nobody has named its sites.
                 let (version, hosts) = (v1, None);
-                assert_eq!(rig.state(), PageState::Loading { version, hosts });
+                let view = None;
+                assert_eq!(
+                    rig.state(),
+                    PageState::Loading {
+                        version,
+                        hosts,
+                        view
+                    }
+                );
             }
         }
     }
@@ -3567,6 +3909,289 @@ mod tests {
             },
         );
         assert_eq!(rig.data().1, "p key e1");
+    }
+
+    /// Lists the page as one that may select these keys.
+    fn selects(rig: &Rig, keys: &[&str]) {
+        rig.list_with(&[("p", &version("one", &[]), &[], "key")], |panel| {
+            let page = panel.page.as_mut().unwrap().plugin.as_mut().unwrap();
+            page.selects = keys.iter().map(|key| (*key).to_owned()).collect();
+        });
+    }
+
+    #[test]
+    fn a_document_that_was_replaced_does_nothing_more() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        let acts = |rig: &Rig, act, document, number| rig.acts(view, act, document, Some(number));
+        let pick = |call| {
+            let (key, value) = ("issue".to_owned(), None);
+            let pick = Pick { key, value };
+            Act::Select { call, pick }
+        };
+        let view = view.0;
+        let is = |document| PageState::Document { view, document };
+        selects(&rig, &["issue"]);
+        rig.view(ViewId(view), ViewEvent::Document(1));
+        assert_eq!(rig.state(), is(1));
+        rig.view(ViewId(view), ViewEvent::Document(2));
+        assert_eq!(rig.state(), is(2));
+        acts(&rig, pick(1), 1, 1);
+        acts(&rig, Act::Refresh, 1, 2);
+        let Call::Answer(_, 1, Err(why)) = rig.call() else {
+            panic!("no refusal");
+        };
+        assert_eq!(why.code, "dropped");
+        // The word of a new document may wait behind what it asks, and is then no news.
+        let waits = rig.held.lock().unwrap();
+        let title = "waits".to_owned();
+        rig.view(ViewId(view), ViewEvent::Pressed);
+        rig.view(ViewId(view), ViewEvent::Document(3));
+        acts(&rig, pick(2), 3, 3);
+        rig.view(ViewId(view), ViewEvent::Title(title.clone()));
+        drop(waits);
+        let by = |document| Asker {
+            view,
+            document,
+            watch: 0,
+        };
+        assert_eq!(rig.state(), PageState::Pressed);
+        assert_eq!(rig.state(), is(3));
+        let (key, value) = ("issue".to_owned(), None);
+        let (by, call) = (by(3), 2);
+        let select = PageState::Select {
+            by,
+            call,
+            key,
+            value,
+        };
+        assert_eq!(rig.state(), select);
+        assert_eq!(rig.state(), PageState::Title { title });
+    }
+
+    /// The word of a document waits behind what the user's input asks for, and that mustn't pass it.
+    #[test]
+    fn what_waits_as_another_document_comes_is_dropped() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        selects(&rig, &["issue"]);
+        rig.view(view, ViewEvent::Document(1));
+        assert!(matches!(rig.state(), PageState::Document { .. }));
+        let waits = rig.held.lock().unwrap();
+        rig.view(view, ViewEvent::Pressed);
+        let (key, value) = ("issue".to_owned(), None);
+        let pick = Pick { key, value };
+        rig.acts(view, Act::Select { call: 1, pick }, 1, Some(1));
+        rig.acts(view, Act::Refresh, 1, Some(2));
+        rig.view(view, ViewEvent::Document(2));
+        drop(waits);
+        assert_eq!(rig.state(), PageState::Pressed);
+        let next = PageState::Document {
+            view: view.0,
+            document: 2,
+        };
+        assert_eq!(rig.state(), next);
+        let Call::Answer(_, 1, Err(why)) = rig.call() else {
+            panic!("no refusal");
+        };
+        assert_eq!(why.code, "dropped");
+        rig.view(view, ViewEvent::Pressed);
+        assert_eq!(rig.state(), PageState::Pressed);
+    }
+
+    /// The window goes from space A to B and back to A, while what the page wanted in the first
+    /// watch waits.
+    #[test]
+    fn what_waits_keeps_the_watch_it_was_asked_in() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        selects(&rig, &["issue"]);
+        rig.service.watch(1);
+        let waits = rig.held.lock().unwrap();
+        rig.view(view, ViewEvent::Pressed);
+        rig.acts(view, Act::Refresh, 0, Some(1));
+        let (key, value) = ("issue".to_owned(), None);
+        let pick = Pick { key, value };
+        rig.acts(view, Act::Select { call: 1, pick }, 0, Some(1));
+        rig.service.watch(2);
+        rig.service.watch(3);
+        drop(waits);
+        assert_eq!(rig.state(), PageState::Pressed);
+        let watch = |state| match state {
+            PageState::Refresh { by } | PageState::Select { by, .. } => by.watch,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((watch(rig.state()), watch(rig.state())), (1, 1));
+        rig.acts(view, Act::Refresh, 0, Some(2));
+        assert_eq!(watch(rig.state()), 3);
+        // One that arrives late changes nothing.
+        rig.service.watch(2);
+        assert_eq!(rig.engine.watch(), 3);
+        // Combine's own page counts from the start again.
+        rig.service.app_loaded();
+        assert_eq!(rig.engine.watch(), 0);
+        rig.service.watch(1);
+        assert_eq!(rig.engine.watch(), 1);
+    }
+
+    #[test]
+    fn the_window_hears_which_view_a_page_loads_in() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.service.reload(page("p"), 1);
+        assert_eq!(rig.call(), Call::Close(view));
+        let Call::Open(next) = rig.call() else {
+            panic!("not opened");
+        };
+        let loads = rig.any_event().event;
+        assert!(
+            next > view && matches!(loads, PageState::Loading { view, .. } if view == Some(next.0)),
+            "{loads:?}"
+        );
+    }
+
+    #[test]
+    fn a_pressed_refresh_runs_once_and_says_why_it_cant() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        let press = |rig: &Rig, number| {
+            rig.acts(view, Act::Refresh, 0, Some(number));
+        };
+        let by = Asker {
+            view: view.0,
+            document: 0,
+            watch: 0,
+        };
+        let title = |rig: &Rig, title: &str| {
+            let title = title.to_owned();
+            rig.view(view, ViewEvent::Title(title.clone()));
+            assert_eq!(rig.state(), PageState::Title { title });
+        };
+        press(&rig, 1);
+        assert_eq!(rig.state(), PageState::Refresh { by });
+        // Again after the same press, it is as one that the page makes by itself.
+        press(&rig, 1);
+        title(&rig, "nothing");
+        press(&rig, 2);
+        assert_eq!(rig.state(), PageState::Refresh { by });
+        rig.disconnect();
+        press(&rig, 3);
+        let PageState::Console { line } = rig.state() else {
+            panic!("no line");
+        };
+        assert!(line.text.starts_with("combine.refresh: "), "{}", line.text);
+        press(&rig, 3);
+        title(&rig, "one line");
+    }
+
+    #[test]
+    fn a_page_sets_only_its_keys() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        let v1 = version("one", &[]);
+        let list = |rig: &Rig, selects: &[&str], follows: &[&str]| {
+            let owned = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect();
+            rig.list_with(&[("p", &v1, &[], "key")], |panel| {
+                let page = panel.page.as_mut().unwrap().plugin.as_mut().unwrap();
+                (page.selects, page.follows) = (owned(selects), owned(follows));
+            });
+        };
+        let gesture = Some(1);
+        let ask = |rig: &Rig, call, key: &str, value: Option<&str>, gesture| {
+            let (key, value) = (key.to_owned(), value.map(str::to_owned));
+            let pick = Pick { key, value };
+            let act = Act::Select { call, pick };
+            rig.acts(view, act, 1, gesture);
+        };
+        let refused = |rig: &Rig, call: u64, code: &str| match rig.call() {
+            Call::Answer(to, of, Err(why)) => {
+                assert_eq!((to, of, why.code), (view, call, code));
+            }
+            other => panic!("{code}: {other:?}"),
+        };
+        list(&rig, &["issue", "file"], &["file"]);
+        rig.service.watch(3);
+        rig.view(view, ViewEvent::Document(1));
+        ask(&rig, 1, "issue", Some(r#"{"id":1.0}"#), gesture);
+        let select = |call, value: Option<&str>| PageState::Select {
+            by: Asker {
+                view: view.0,
+                document: 1,
+                watch: 3,
+            },
+            call,
+            key: "issue".to_owned(),
+            value: value.map(str::to_owned),
+        };
+        // Its document is new to the window.
+        let document = PageState::Document {
+            view: view.0,
+            document: 1,
+        };
+        assert_eq!(rig.state(), document);
+        assert_eq!(rig.state(), select(1, Some(r#"{"id":1.0}"#)));
+        assert!(rig.calls_nothing());
+        ask(&rig, 2, "issue", None, gesture);
+        assert_eq!(rig.state(), select(2, None));
+        // What came of it, for that very view alone.
+        let tell = |view, call, done| rig.service.selected(page("p"), 1, view, call, done);
+        tell(ViewId(view.0 + 1), 1, Ok(()));
+        tell(view, 1, Ok(()));
+        assert_eq!(rig.call(), Call::Answer(view, 1, Ok(None)));
+        let (why, text) = (WhyUnselected::Refused, "not an issue".to_owned());
+        tell(view, 2, Err(Unselected { why, text }));
+        refused(&rig, 2, "refused");
+
+        // Another key, no input of the user's, and too much.
+        ask(&rig, 3, "team", Some("1"), gesture);
+        refused(&rig, 3, "not_declared");
+        ask(&rig, 4, "issue", Some("1"), None);
+        refused(&rig, 4, "no_gesture");
+        let long = format!("\"{}\"", "x".repeat(SELECTION_MAX - 1));
+        ask(&rig, 5, "issue", Some(&long), gesture);
+        refused(&rig, 5, "too_large");
+
+        // It is told of the keys it follows, and of no other.
+        let mut number = 0;
+        let mut select = |values: &[(&str, &str)]| {
+            number += 1;
+            let values = values
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            let PageRef { host, space, .. } = page("p");
+            rig.service.selection(host, space, values.collect(), number);
+        };
+        let told = |rig: &Rig| {
+            let (to, (_, text)) = rig
+                .selections
+                .recv_timeout(CLEAR_WAIT)
+                .expect("a selection");
+            assert_eq!(to, view);
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["values"].take()
+        };
+        while rig.selections.try_recv().is_ok() {}
+        select(&[("issue", "1"), ("file", r#""a""#)]);
+        assert_eq!(told(&rig), serde_json::json!({"file": "a"}));
+        select(&[("issue", "2"), ("file", r#""a""#)]);
+        select(&[("issue", "2")]);
+        assert_eq!(told(&rig), serde_json::json!({"file": null}));
+        // What it selected comes with the answer: what the window said before that.
+        select(&[("file", "1")]);
+        tell(view, 1, Ok(()));
+        let Call::Answer(to, 1, Ok(Some(now))) = rig.call() else {
+            panic!("no answer with what is selected");
+        };
+        assert_eq!(to, view);
+        assert!(now.ends_with(r#""values":{"file":1}}"#), "{now}");
+        assert_eq!(told(&rig), serde_json::json!({"file": 1}));
+
+        // The host can't tell whether it may run, or is away.
+        rig.unsettled("e1");
+        ask(&rig, 6, "issue", Some("1"), gesture);
+        refused(&rig, 6, "unsettled");
+        rig.disconnect();
+        ask(&rig, 7, "issue", Some("1"), gesture);
+        refused(&rig, 7, "offline");
     }
 
     /// What the host says is wrong with the copy it keeps reaches the tile.

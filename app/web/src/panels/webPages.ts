@@ -6,7 +6,7 @@
 import type { WebPagePort } from '../ipc/port';
 import { type AppPlace, isAppPanel } from '../model/appUrls';
 import type { HostId } from '../model/ids';
-import type { OpenedPage, PageConsoleLine, PageDecision, PageEvent, PageRef, PagePlace, WebPageEvent } from '../model/webPage';
+import type { OpenedPage, PageConsoleLine, PageAsker, PageDecision, PageEvent, PageRef, PagePlace, Unselected, WebPageEvent } from '../model/webPage';
 import { PAGES_LOADED_MAX, type PagePhase } from '../model/webPanel';
 import { cutHoles, isCovered, type Rect, watchCover } from './webCover';
 
@@ -20,6 +20,12 @@ const SHOW_AT_LATEST_MS = 1_500;
 /** How long the line about an agent stays after it is done, so that it can be read and stopped. */
 export const AGENT_STAYS_MS = 1_500;
 
+/**
+ * Where a document of Combine's own starts to count what it tells the app: above all that one before
+ * it counted. A call of that one which arrives late, after a reload of the window, is then old.
+ */
+export const countsFrom = (): number => Math.ceil(performance.timeOrigin);
+
 /** One tile's wish to show a page. */
 export interface PageTile {
   /** Where the page goes. */
@@ -28,6 +34,19 @@ export interface PageTile {
   onPress(): void;
   /** The user left the page by the keyboard. */
   onLeave(): void;
+  /** The user pressed something in the page that refreshes its data. */
+  onRefresh?(current: () => boolean): void;
+}
+
+/** What a page wants to select, by the user's input in it. */
+export interface PageSelection {
+  page: PageRef;
+  key: string;
+  valueJson: string | null;
+  /** Whether that very view of the page is still open and may run. */
+  current(): boolean;
+  /** Told once: null when the host took it. */
+  done(problem: Unselected | null): void;
 }
 
 export interface PageView {
@@ -67,6 +86,14 @@ export const NO_PAGE: PageView = {
 interface Page {
   ref: PageRef;
   opened: number;
+  /** Goes up with each view the page had, and when it has none any more. */
+  turn: number;
+  /** The document in its view, the newest that was told. Null once the user asked for another view. */
+  document: { view: number; document: number } | null;
+  /** The newest view it loads in or has. */
+  loadsIn: number;
+  /** The newest view that is gone, or that the user asked to have replaced. What it still says is old. */
+  left: number;
   view: PageView;
   /** The tiles that want it, the one it is drawn in last. */
   tiles: PageTile[];
@@ -103,6 +130,9 @@ export class WebPages {
   private clock = 0;
   private stopEvents: (() => void) | null = null;
   private disposed = false;
+  /** Counts the window's watches of a space. */
+  private watching = countsFrom();
+  private select: ((selection: PageSelection) => void) | null = null;
 
   constructor(
     private readonly port: WebPagePort,
@@ -127,6 +157,24 @@ export class WebPages {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  /** Who puts what the pages select in the queue of all selections. */
+  selectWith(select: ((selection: PageSelection) => void) | null): void {
+    this.select = select;
+    // It may have watched before these pages were there to hear of it.
+    this.watch();
+  }
+
+  /** The window watches another space, or the same one anew. What a page wanted before that is void. */
+  watch(): void {
+    this.watching += 1;
+    this.send(this.port.watch(this.watching));
+  }
+
+  /** Says in the page's console what Combine didn't do for it. */
+  refused(ref: PageRef, text: string): void {
+    this.withPage(ref, (page) => this.take(page, { type: 'console', line: { level: 'refused', text, source: null, line: null } }));
+  }
 
   view(ref: PageRef): PageView {
     return this.pages.get(pageKey(ref))?.view ?? NO_PAGE;
@@ -169,6 +217,8 @@ export class WebPages {
   }
 
   private again(page: Page): void {
+    page.turn += 1;
+    this.leaves(page);
     this.set(page, { link: null, newer: false, hangs: false, problem: null, cleared: false, notCleared: null });
     this.send(this.port.reload(this.named(page)));
   }
@@ -300,7 +350,7 @@ export class WebPages {
     let page = this.pages.get(key);
     if (page === undefined) {
       page = {
-        ref: { hostId: ref.hostId, space: ref.space, panel: ref.panel }, opened: 0, view: NO_PAGE, tiles: [], grant: undefined, open: false, wanted: false, asked: null,
+        ref: { hostId: ref.hostId, space: ref.space, panel: ref.panel }, opened: 0, turn: 0, document: null, loadsIn: -1, left: -1, view: NO_PAGE, tiles: [], grant: undefined, open: false, wanted: false, asked: null,
         used: 0, crashedAt: null, slow: null, agentGoes: null, told: { place: '', visible: false },
       };
       this.pages.set(key, page);
@@ -362,6 +412,8 @@ export class WebPages {
 
   private open(page: Page): void {
     page.opened = ++this.serial;
+    page.turn += 1;
+    page.document = null;
     page.open = true;
     page.wanted = false;
     page.grant = this.grants.get(pageKey(page.ref));
@@ -374,6 +426,7 @@ export class WebPages {
   private close(page: Page, why: 'unloaded' | 'stopped' | 'full'): void {
     if (page.open) this.send(this.port.drop(this.named(page)));
     page.open = false;
+    page.turn += 1;
     this.notSlow(page);
     this.driven(page, null, 0);
     this.set(page, { phase: { type: 'idle', why }, drawn: false, newer: false, hangs: false, unsettled: false, link: null, lines: [], at: null, sites: null, agent: null });
@@ -400,8 +453,19 @@ export class WebPages {
     page.slow = null;
   }
 
+  /** Every view it had until now is gone, with what is in it, or will be replaced. */
+  private leaves(page: Page): void {
+    page.left = page.loadsIn;
+    page.document = null;
+  }
+
   private phase(page: Page, phase: PagePhase, more: Partial<PageView> = {}): void {
     this.notSlow(page);
+    // The view that loaded is the one that was loading.
+    if (phase.type !== 'loaded') {
+      page.turn += 1;
+      this.leaves(page);
+    }
     // An app's page isn't in its view before it is loaded.
     if (phase.type === 'loading' && !isAppPanel(page.ref.panel)) {
       page.slow = setTimeout(() => {
@@ -432,6 +496,8 @@ export class WebPages {
         if (!this.admit(page)) return;
         // A new view, whose console starts empty.
         this.phase(page, { type: 'loading' }, { newer: false, link: null, lines: [], sites: event.hosts ?? null });
+        // Also before the first word of its document: Reload must know what it leaves.
+        page.loadsIn = event.view ?? page.loadsIn;
         return;
       case 'loaded':
         if (!this.admit(page)) return;
@@ -474,6 +540,16 @@ export class WebPages {
       case 'driven':
         this.driven(page, event.agent);
         return;
+      case 'select':
+        this.selects(page, event);
+        return;
+      case 'refresh':
+        this.refreshes(page, event.by);
+        return;
+      case 'document':
+        page.loadsIn = Math.max(page.loadsIn, event.view);
+        if (event.view > page.left) page.document = { view: event.view, document: event.document };
+        return;
       case 'pressed':
         page.used = ++this.clock;
         // A press on a page of its own view reaches no listener of this window.
@@ -491,6 +567,40 @@ export class WebPages {
         // The page's own word, which could pass for Combine's: the panel's title names it.
         return;
     }
+  }
+
+  /** Whether that document still is the one the user has before them and may run, in the same watch. */
+  private asker(page: Page, by: PageAsker): () => boolean {
+    const { turn } = page;
+    return () => page.turn === turn && !page.view.unsettled && this.isBefore(page, by);
+  }
+
+  /** The same, also while nobody can say whether the page may run. */
+  private isBefore(page: Page, by: PageAsker): boolean {
+    return page.open && by.watch === this.watching && page.document?.view === by.view && page.document.document === by.document;
+  }
+
+  /** A pressed refresh of the page the user has before them runs, or its console says why not. */
+  private refreshes(page: Page, by: PageAsker): void {
+    if (!this.isBefore(page, by)) return;
+    const { unsettled, tile } = page.view;
+    if (unsettled) this.refused(page.ref, "combine.refresh: It can't be told just now whether this page may run.");
+    else if (tile?.onRefresh === undefined) this.refused(page.ref, "combine.refresh: The page isn't shown in a tile.");
+    // It may wait before it is sent, and the page be another one by then, or not be allowed any more.
+    else tile.onRefresh(this.asker(page, by));
+  }
+
+  private selects(page: Page, { by, call, key, valueJson }: Extract<PageEvent, { type: 'select' }>): void {
+    const named = this.named(page);
+    let told = false;
+    const done = (problem: Unselected | null): void => {
+      if (told) return;
+      told = true;
+      this.send(this.port.selected(named, by.view, call, problem));
+    };
+    const current = this.asker(page, by);
+    if (this.select === null) done({ why: 'refused', text: 'Nothing can be selected here.' });
+    else this.select({ page: page.ref, key, valueJson, current, done });
   }
 
   /**

@@ -489,7 +489,7 @@ mod tests {
 
     use super::super::console::ConsoleLine;
     use super::super::engine::{ViewEvent, ViewId};
-    use super::super::sdk::Feed;
+    use super::super::sdk::{Act, Feed};
     use super::super::service::{FromHost, PageState};
     use super::super::testing::{page, version, Call, Rig};
     use super::*;
@@ -499,6 +499,16 @@ mod tests {
         let mut rig = Rig::new();
         let view = rig.shown_plugins("one", "e1");
         (rig, view)
+    }
+
+    /// The page asks for newer data without the user.
+    fn by_itself() -> ViewEvent {
+        ViewEvent::Acts {
+            act: Act::Refresh,
+            document: 0,
+            watch: 0,
+            gesture: None,
+        }
     }
 
     fn offer(result: u64) -> ResultAnnouncement {
@@ -1035,7 +1045,7 @@ mod tests {
         let mut last = 0;
         let refresh = || {
             // What a page says keeps its order.
-            rig.view(view, ViewEvent::Refresh);
+            rig.view(view, by_itself());
             rig.view(view, ViewEvent::Console(ConsoleLine::refused("done")));
             while !matches!(rig.state(), PageState::Console { .. }) {}
             rig.refreshes.try_recv().ok()
