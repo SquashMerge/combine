@@ -46,4 +46,4 @@ restrictions then end.
 The licensor is squashmerge.ai; for commercial licensing, contact support@squashmerge.ai. The [LICENSE](LICENSE) text governs; this
 summary does not.
 
-Third-party material is not part of the Licensed Work and keeps its own license; [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists what the app and the daemon ship, with each license text.
+Third-party material is not part of the Licensed Work and keeps its own license; [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists what the app and the daemon ship, with each license text. **About Combine** in the app shows both files, and `combine license` prints the license.

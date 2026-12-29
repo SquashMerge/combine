@@ -273,10 +273,10 @@ const tabStops = (dialog: HTMLElement): HTMLElement[] => [...dialog.querySelecto
 )].filter((item) => item.tabIndex >= 0 && !item.matches(':disabled') && viewElementIsLive(item));
 
 /**
- * Tab in the sheet, every step of it. WebKit's own Tab passes over buttons unless macOS's keyboard
- * navigation is on, so it would leave the sheet from a control before them.
+ * Tab in a dialog, every step of it. WebKit's own Tab passes over buttons unless macOS's keyboard
+ * navigation is on, so it would leave the dialog from a control before them.
  */
-function moveTab(
+export function moveTab(
   event: Pick<globalThis.KeyboardEvent, 'key' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'preventDefault'>,
   dialog: HTMLElement | null,
 ): void {

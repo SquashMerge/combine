@@ -1,6 +1,7 @@
 //! The command line: argument parsing and the `main` that runs it.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -26,6 +27,7 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine trust revoke <panel> [--project <path>] [--config <path>]
+       combine license
        combine --version";
 
 /// What the command line asks for.
@@ -65,6 +67,7 @@ pub enum Invocation {
         socket: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    License,
     Version,
     Help,
 }
@@ -78,6 +81,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
     match first.to_str() {
         Some("--version") => no_more(args, Invocation::Version),
         Some("help" | "--help") => no_more(args, Invocation::Help),
+        Some("license") => no_more(args, Invocation::License),
         Some("mcp") => parse_mcp(args),
         Some("approvals") => parse_approvals(args),
         Some("plugin") => parse_plugin(args),
@@ -456,6 +460,25 @@ fn parse_trust(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, S
     })
 }
 
+/// The `LICENSE` of every release archive, which `install-cli` doesn't install, and where the
+/// notices are, which at 2 MB aren't worth compiling in.
+const LICENSE: &str = concat!(
+    include_str!("../../../LICENSE"),
+    "\nThird-party notices: THIRD-PARTY-NOTICES.txt in the release archive, or About Combine in the app.\n"
+);
+
+/// Prints the whole text. A reader that has seen enough (`head`, a pager) is no failure.
+fn print_text(text: &str) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("combine: could not print it: {error}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
 fn usage_error(reason: &str) -> ExitCode {
     eprintln!("combine: {reason}");
     eprintln!("{USAGE}");
@@ -482,6 +505,7 @@ pub fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Invocation::License => print_text(LICENSE),
         Invocation::Help => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -695,6 +719,11 @@ mod tests {
                 mcp(Some("/a"), Some("/c")),
             ),
             (vec!["--version"], Ok(Invocation::Version)),
+            (vec!["license"], Ok(Invocation::License)),
+            (
+                vec!["license", "--all"],
+                Err("unexpected argument --all".into()),
+            ),
             (vec!["help"], Ok(Invocation::Help)),
             (vec!["--help"], Ok(Invocation::Help)),
             (vec![], Err("no subcommand".into())),
@@ -986,11 +1015,12 @@ mod tests {
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust revoke <panel> [--project <path>] [--config <path>]",
+            "combine license",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 17);
+        assert_eq!(USAGE.lines().count(), 18);
     }
 
     #[test]

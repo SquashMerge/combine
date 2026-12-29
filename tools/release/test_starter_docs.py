@@ -82,7 +82,11 @@ class StarterDocsTest(unittest.TestCase):
             root = Path(scratch)
             extracted, prefix, env = installer_fixture(root)
             command = re.search(r"&& (sh \./install-cli)\)", cli_install)[1].split()
-            subprocess.run(command, cwd=extracted, env=env, check=True, capture_output=True, timeout=10)
+            done = subprocess.run(command, cwd=extracted, env=env, check=True, capture_output=True, text=True, timeout=10)
+            lines = done.stdout.splitlines()
+            self.assertIn("Business Source License 1.1 (BUSL-1.1), which limits free production use", lines[0])
+            self.assertIn("/LICENSE, or run: ", lines[1])
+            self.assertTrue(lines[1].endswith("/.local/bin/combine license"), lines[1])
             for exe in ("combine", "combined"):
                 self.assertEqual((prefix / exe).read_bytes(), (extracted / exe).read_bytes())
             outside = root / "outside"
@@ -95,6 +99,31 @@ class StarterDocsTest(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"do not touch")
             self.assertEqual((prefix / "combine").readlink(), outside)
             self.assertEqual({p.name for p in prefix.iterdir()}, {"combine", "combined", "combine-starters"})
+
+    def test_the_build_names_its_commit(self):
+        build = text("tools/release/build")
+        block = re.search(r"\nCOMBINE_COMMIT=.*?\nexport COMBINE_COMMIT\n", build, re.S)
+        self.assertLess(block.end(), min(build.index("cargo build --release"), build.index("tauri build --target")))
+        self.assertIn('option_env!("COMBINE_COMMIT")', text("app/src-tauri/src/commands/about.rs"))
+        with tempfile.TemporaryDirectory(prefix="combine-commit-") as scratch:
+            env = isolated_env(scratch)
+
+            def run(*command):
+                return subprocess.run(
+                    command, cwd=scratch, env=env, check=True, capture_output=True, text=True, timeout=10,
+                ).stdout.strip()
+
+            run("git", "init", "-q")
+            file = Path(scratch) / "file"
+            file.write_text("one")
+            run("git", "add", "file")
+            run("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                "-c", "maintenance.auto=false", "commit", "-qm", "one")
+            head = run("git", "rev-parse", "HEAD")
+            named = ("/bin/sh", "-euc", block[0] + "printenv COMBINE_COMMIT")
+            self.assertEqual(run(*named), head)
+            file.write_text("two")
+            self.assertEqual(run(*named), f"{head} (modified)")
 
     def test_install_refuses_held_prefix_lock(self):
         with tempfile.TemporaryDirectory(prefix="combine-install-locked-") as scratch:

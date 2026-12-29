@@ -1,0 +1,133 @@
+.about-dialog {
+  width: min(640px, 100%);
+}
+
+.about-title,
+.about-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.about-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  padding-right: 12px;
+  overflow-y: auto;
+}
+
+.about-body > * {
+  flex: none;
+}
+
+.about-body section > :first-child {
+  margin-top: 0;
+}
+
+.about-body h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.about-body p,
+.about-body ul {
+  margin: 8px 0 0;
+}
+
+.about-body ul {
+  padding-left: 20px;
+}
+
+.about-body code {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.about-body dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 0;
+}
+
+.about-body dl > div {
+  display: contents;
+}
+
+.about-body dt {
+  max-width: 200px;
+  overflow-wrap: anywhere;
+}
+
+.about-body dt,
+.about-note {
+  color: var(--text-muted);
+}
+
+.about-body dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.about-body dl + .about-row {
+  margin-top: 8px;
+}
+
+.about-text {
+  min-height: 0;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: var(--ink);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* Empty it takes no room in the rail, but stays in the page: a live region is heard only then. */
+.license-notice:empty {
+  position: absolute;
+}
+
+.license-notice section {
+  padding: 12px;
+  background: var(--raised);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.license-notice h2 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.license-notice p {
+  padding: 0;
+  color: var(--text);
+}
+
+.license-notice p + p {
+  margin-top: 8px;
+}
+
+.license-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.about-note code {
+  white-space: nowrap;
+}

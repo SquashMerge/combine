@@ -206,6 +206,9 @@ jobs:
           cat >"$RUNNER_TEMP/notes.md" <<EOF
           Combine $VERSION. Install: https://github.com/$GH_REPO/blob/$TAG/docs/install.md
 
+          Combine is under the Business Source License 1.1, which limits free production use:
+          https://github.com/$GH_REPO/blob/$TAG/LICENSE
+
           The macOS app is signed ad hoc and not notarized: the first launch of a browser download
           asks you to allow it once (System Settings, Privacy & Security, Open Anyway); docs/install.md
           has the details.

@@ -544,6 +544,16 @@ A terminal with a subscription has a mark in the rail that says which way events
 
 On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it deletes to the end of the line), so open the palette from outside the terminal.
 
+## About Combine
+
+**About Combine** shows the version, commit and protocol version of the app, how each host is connected, and what the license allows. Open it from the **Combine** menu on macOS, from the command palette, or from the end of **Settings**.
+
+- **Copy for a bug report** copies the version, commit, protocol and system, and nothing about your hosts.
+- **Read the LICENSE** and **Third-party notices** show the whole texts, also offline. On an agent host, `combine license` prints the LICENSE and says where the notices are.
+- Hosts don't tell the app their versions yet. Run `combined --version` and `herdr-core --version` on the host.
+
+At its first start, and again when the license changes, Combine shows a short notice of the license at the top of the rail. It never takes the keyboard. **OK** closes it.
+
 ## Where settings and files live
 
 ### Client machine (desktop app)
@@ -557,6 +567,7 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | `settings.json` | App-wide theme and font settings, including **Follow herdr** (enabled by default; reads `$HERDR_APP_HOME` or `~/.config/herdr-app/`) |
 | `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state, table view state, and the shown layout tab with each tab's focused tile |
 | `popups.json` | Where you left the detail popup and the records popup, and their sizes |
+| `license-notice.json` | Which license's notice you closed |
 
 ### Agent host (daemon and CLI)
 
