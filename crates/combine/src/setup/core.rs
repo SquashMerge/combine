@@ -59,10 +59,19 @@ fn version(text: &str) -> Option<([u32; 3], bool)> {
     ))
 }
 
-fn minimum() -> &'static str {
+fn pin(name: &str) -> &'static str {
     PIN.lines()
-        .find_map(|line| line.strip_prefix("minimum "))
-        .expect("herdr-core.pin names a minimum (tools/release/herdr_core.py checks it)")
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .expect("herdr-core.pin names it (tools/release/herdr_core.py checks it)")
+}
+
+fn minimum() -> &'static str {
+    pin("minimum")
+}
+
+/// The version of the archive's herdr-core.
+pub fn bundled_version() -> &'static str {
+    pin("version")
 }
 
 /// Whether `text` is a version Combine can use.

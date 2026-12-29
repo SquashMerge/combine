@@ -44,9 +44,20 @@ fn a_fresh_mac_gets_every_step() {
     assert_eq!(with_core.herdr_core, Some(installed));
     assert_ne!(with_core.id, plan.id);
 
-    // A marker of another version and nothing else is no obstacle: nothing was installed.
-    mac.write(MARKER, r#"{"version":"0.0.0","target":"x"}"#);
+    // Our own marker and nothing else: nothing was installed yet.
+    mac.marker();
     assert_eq!(mac.plan().plan, Kind::SetUp);
+    // Another version's, or something else in its place, is not ours to replace.
+    for text in [r#"{"version":"0.0.0","target":"x"}"#, "theirs"] {
+        mac.write(MARKER, text);
+        let plan = mac.stops(&["setup_marker"]);
+        let command = plan.found[0].command.as_deref().unwrap();
+        assert!(command.starts_with("rm '"), "{command}");
+    }
+    fs::remove_file(mac.home(MARKER)).unwrap();
+    fs::create_dir(mac.home(MARKER)).unwrap();
+    let plan = mac.stops(&["setup_marker"]);
+    assert_eq!(plan.found[0].command, None);
 }
 
 #[test]

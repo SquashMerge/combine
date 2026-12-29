@@ -28,6 +28,7 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine trust revoke <panel> [--project <path>] [--config <path>]
        combine setup plan
+       combine setup run <plan ID> [--delete-archive]
        combine license
        combine --version";
 
@@ -69,6 +70,10 @@ pub enum Invocation {
         config: Option<PathBuf>,
     },
     SetupPlan,
+    SetupRun {
+        id: String,
+        delete_archive: bool,
+    },
     License,
     Version,
     Help,
@@ -86,7 +91,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("license") => no_more(args, Invocation::License),
         Some("setup") => match args.next() {
             Some(action) if action == "plan" => no_more(args, Invocation::SetupPlan),
-            _ => Err("setup needs plan".to_string()),
+            Some(action) if action == "run" => parse_setup_run(args),
+            _ => Err("setup needs plan, or run <plan ID>".to_string()),
         },
         Some("mcp") => parse_mcp(args),
         Some("approvals") => parse_approvals(args),
@@ -102,6 +108,28 @@ fn no_more(
 ) -> Result<Invocation, String> {
     match rest.next() {
         None => Ok(invocation),
+        Some(extra) => Err(format!("unexpected argument {}", extra.to_string_lossy())),
+    }
+}
+
+fn parse_setup_run(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let id = args
+        .next()
+        .and_then(|id| id.into_string().ok())
+        .filter(|id| trust::valid_hash(id))
+        .ok_or("setup run needs the ID that setup plan gave")?;
+    match args.next() {
+        None => Ok(Invocation::SetupRun {
+            id,
+            delete_archive: false,
+        }),
+        Some(flag) if flag == "--delete-archive" => no_more(
+            args,
+            Invocation::SetupRun {
+                id,
+                delete_archive: true,
+            },
+        ),
         Some(extra) => Err(format!("unexpected argument {}", extra.to_string_lossy())),
     }
 }
@@ -515,6 +543,12 @@ pub fn main() -> ExitCode {
             setup::Places::of_this_mac(),
             &mut std::io::stdout().lock(),
         )),
+        Invocation::SetupRun { id, delete_archive } => ExitCode::from(setup::run::run(
+            setup::Places::of_this_mac(),
+            &id,
+            delete_archive,
+            &mut std::io::stdout().lock(),
+        )),
         Invocation::License => print_text(LICENSE),
         Invocation::Help => {
             println!("{USAGE}");
@@ -924,8 +958,36 @@ mod tests {
                 Err("--config needs a value".into()),
             ),
             (vec!["setup", "plan"], Ok(Invocation::SetupPlan)),
-            (vec!["setup"], Err("setup needs plan".into())),
-            (vec!["setup", "run"], Err("setup needs plan".into())),
+            (
+                vec!["setup"],
+                Err("setup needs plan, or run <plan ID>".into()),
+            ),
+            (
+                vec!["setup", "run", hash.as_str()],
+                Ok(Invocation::SetupRun {
+                    id: hash.clone(),
+                    delete_archive: false,
+                }),
+            ),
+            (
+                vec!["setup", "run", hash.as_str(), "--delete-archive"],
+                Ok(Invocation::SetupRun {
+                    id: hash.clone(),
+                    delete_archive: true,
+                }),
+            ),
+            (
+                vec!["setup", "run"],
+                Err("setup run needs the ID that setup plan gave".into()),
+            ),
+            (
+                vec!["setup", "run", "--delete-archive"],
+                Err("setup run needs the ID that setup plan gave".into()),
+            ),
+            (
+                vec!["setup", "run", hash.as_str(), "--force"],
+                Err("unexpected argument --force".into()),
+            ),
             (
                 vec!["setup", "plan", "x"],
                 Err("unexpected argument x".into()),
@@ -1033,12 +1095,13 @@ mod tests {
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust revoke <panel> [--project <path>] [--config <path>]",
             "combine setup plan",
+            "combine setup run <plan ID> [--delete-archive]",
             "combine license",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 19);
+        assert_eq!(USAGE.lines().count(), 20);
     }
 
     #[test]

@@ -3,6 +3,13 @@
 #
 # It installs the bundled herdr-core, as herdr-core's own installer would, only when this machine
 # has none. One that is there is never changed. No core is started, stopped or restarted.
+#
+# `combine setup` runs it with two options, which are for nobody else:
+#   --setup bundled | --setup <herdr-core>   Replaces nothing of Combine's: what is there must be
+#                    this release's and stays, and what is missing is added. The caller decided
+#                    which herdr-core is used, the bundled one or the installed one at this path:
+#                    if that can't be kept, it stops.
+#   --lock-held      The caller holds the lock and releases it.
 set -eu
 umask 077
 
@@ -11,7 +18,21 @@ die() {
   exit 1
 }
 
-[ "$#" -eq 0 ] || die "usage: sh ./install-cli (from the extracted release)"
+setup=
+lock_held=
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --lock-held) lock_held=1 ;;
+    --setup)
+      [ "$#" -ge 2 ] && [ -z "$setup" ] || die "--setup needs one herdr-core"
+      setup=$2
+      case $setup in bundled | /*) ;; *) die "--setup needs bundled or an absolute path" ;; esac
+      shift
+      ;;
+    *) die "usage: sh ./install-cli (from the extracted release)" ;;
+  esac
+  shift
+done
 case ${HOME:-} in
   /*) ;;
   *) die "HOME must be an absolute path" ;;
@@ -64,10 +85,18 @@ older() {
 
 # Sets `core` to the installed herdr-core, and `found` to its version: on PATH, in ~/.local/bin,
 # or Homebrew's. The daemon looks in the same places (crates/combined/src/wiring/backend.rs), and
-# like it this takes the first that is new enough; with none, the first there is.
+# like it this takes the first that is new enough; with none, the first there is. A setup's caller
+# chose already.
 find_core() {
   core=
   found=
+  case $setup in
+    /*)
+      core=$setup
+      [ ! -f "$core" ] || [ ! -x "$core" ] || found=$(version_of "$core")
+      return
+      ;;
+  esac
   set -f
   old_ifs=$IFS
   IFS=:
@@ -119,10 +148,13 @@ signed_by_herdr() {
 }
 
 # Stops when something of a herdr-core is there that isn't an installed program: it is left as it
-# is. Returns 1 when a whole one has appeared, which is used then.
+# is. Returns 1 when a whole one has appeared, which is used then, but not by a setup.
 nothing_there() {
   find_core
-  [ -z "$core" ] || return 1
+  if [ -n "$core" ]; then
+    [ -z "$setup" ] || core_problem "$core appeared meanwhile; look again"
+    return 1
+  fi
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     core_problem "$dest is there but isn't a program; remove it first"
   fi
@@ -187,6 +219,10 @@ install_core() {
 }
 
 find_core
+case $setup in
+  bundled) [ -z "$core" ] || die "$core is there by now; look again" ;;
+  /*) [ -n "$found" ] && ! older "$found" "$core_minimum" || die "$core can't be used any more; look again" ;;
+esac
 if [ -z "$core" ]; then
   for file in herdr-core LICENSE THIRD-PARTY-NOTICES; do
     [ ! -L "$bundled/$file" ] && [ -f "$bundled/$file" ] ||
@@ -212,6 +248,28 @@ check_destination() {
   fi
 }
 
+# Whether the starter tree at $1 is this release's: the same files, and no link.
+same_starters() {
+  [ ! -L "$1" ] && [ -d "$1" ] && diff -r "$tree" "$1" >/dev/null 2>&1 &&
+    [ -z "$(find "$1" ! -type f ! -type d)" ]
+}
+
+# Whether the program $1 of the folder is this release's.
+same_program() {
+  [ ! -L "$prefix/$1" ] && [ -f "$prefix/$1" ] && [ -x "$prefix/$1" ] && cmp -s "$source_dir/$1" "$prefix/$1"
+}
+
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# For a setup: whatever is there of Combine must be this release's.
+check_same() {
+  for exe in combine combined; do
+    ! there "$prefix/$exe" || same_program "$exe" || die "$prefix/$exe isn't this release's; it was left as it is"
+  done
+  ! there "$prefix/$resources" || same_starters "$prefix/$resources" ||
+    die "$prefix/$resources isn't this release's; it was left as it is"
+}
+
 check_destination
 mkdir -p "$prefix"
 prefix=$(cd "$prefix" && pwd -P)
@@ -220,13 +278,17 @@ prefix=$(cd "$prefix" && pwd -P)
 # A lock directory is acquired atomically on both platforms. Never break an
 # existing lock, including one left behind by an interrupted installer.
 lock="$prefix/.combine-install.lock"
-mkdir "$lock" || die "cannot acquire $lock; another install may be running"
+if [ -n "$lock_held" ]; then
+  [ -d "$lock" ] || die "nobody holds $lock"
+else
+  mkdir "$lock" || die "cannot acquire $lock; another install may be running"
+fi
 stage=
 finish() {
   code=$?
   trap - 0
   trap '' HUP INT TERM
-  if ! rmdir "$lock"; then
+  if [ -z "$lock_held" ] && ! rmdir "$lock"; then
     echo "install-cli: could not release $lock" >&2
     code=1
   fi
@@ -240,6 +302,7 @@ trap finish 0
 trap 'exit 1' HUP INT TERM
 
 check_destination
+[ -z "$setup" ] || check_same
 echo "Combine is under the Business Source License 1.1 (BUSL-1.1), which limits free production use."
 echo "Its text: $source_dir/LICENSE, or run: $prefix/combine license"
 stage=$(mktemp -d "$prefix/.combine-install.XXXXXX")
@@ -262,22 +325,52 @@ for provider in github jira linear; do
   done
 done
 
-# Give mv the parent and let the basename select the leaf. An occupied leaf
-# must not be interpreted as a second directory to move into.
-check_destination
-if [ -d "$prefix/$resources" ]; then
-  mkdir "$stage/previous"
-  mv "$prefix/$resources" "$stage/previous/"
-  [ ! -L "$stage/previous/$resources" ] && [ -d "$stage/previous/$resources" ] ||
-    die "the previous starter directory changed during installation"
-fi
-[ ! -e "$prefix/$resources" ] && [ ! -L "$prefix/$resources" ] ||
-  die "$prefix/$resources appeared during installation"
-mv "$stage/$resources" "$prefix/"
-for binary in combined combine; do
+# Puts the staged files in place, over what is there.
+replace_files() {
+  # Give mv the parent and let the basename select the leaf. An occupied leaf
+  # must not be interpreted as a second directory to move into.
   check_destination
-  mv -f "$stage/$binary" "$prefix/"
-done
+  if [ -d "$prefix/$resources" ]; then
+    mkdir "$stage/previous"
+    mv "$prefix/$resources" "$stage/previous/"
+    [ ! -L "$stage/previous/$resources" ] && [ -d "$stage/previous/$resources" ] ||
+      die "the previous starter directory changed during installation"
+  fi
+  [ ! -e "$prefix/$resources" ] && [ ! -L "$prefix/$resources" ] ||
+    die "$prefix/$resources appeared during installation"
+  mv "$stage/$resources" "$prefix/"
+  for binary in combined combine; do
+    check_destination
+    mv -f "$stage/$binary" "$prefix/"
+  done
+}
+
+# Renames the folder $1 to $2 only if nothing is there: 4 is RENAME_EXCL. `mv -n` looks first and
+# renames then, and a rename replaces an empty folder that came in between. A setup is only on
+# macOS, where this is the one way without a program of our own.
+rename_new() {
+  said=$(/usr/bin/osascript -l JavaScript -e 'function run(argv) {
+    ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "unsigned int"]]);
+    return $.renamex_np(argv[0], argv[1], 4);
+  }' "$1" "$2" 2>/dev/null) && [ "$said" = 0 ]
+}
+
+# Puts what is missing in place, for a setup. Neither a hard link nor rename_new replaces anything.
+add_files() {
+  check_same
+  if ! there "$prefix/$resources"; then
+    rename_new "$stage/$resources" "$prefix/$resources" ||
+      die "$prefix/$resources appeared during installation, or can't be written; what is there was left as it is"
+  fi
+  for binary in combined combine; do
+    if ! there "$prefix/$binary"; then
+      ln "$stage/$binary" "$prefix/" || die "$prefix/$binary appeared during installation, or can't be written"
+    fi
+  done
+  check_same
+}
+
+if [ -n "$setup" ]; then add_files; else replace_files; fi
 
 check_destination
 for exe in combine combined; do
@@ -307,6 +400,8 @@ elif older "$found" "$core_minimum"; then
 else
   echo "Using the installed herdr-core $found ($core); it was left as it is"
 fi
+# A setup's caller knows where the daemon looks.
+[ -z "$setup" ] || exit 0
 # A service's PATH is short, so the daemon finds only these.
 case ${core%/*} in
   "$HOME/.local/bin" | "$prefix" | /opt/homebrew/bin | /usr/local/bin | /home/linuxbrew/.linuxbrew/bin | /usr/bin | /bin) ;;

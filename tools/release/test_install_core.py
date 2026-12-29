@@ -59,6 +59,15 @@ class Machine:
             script = script.replace(real, fake)
         assert script.count("/usr/bin/codesign") == 1
         script = script.replace("/usr/bin/codesign", str(codesign))
+        # The rename that replaces nothing is macOS's own; elsewhere this stands in for it.
+        assert script.count("/usr/bin/osascript") == 1
+        self.rename = Path("/usr/bin/osascript")
+        if sys.platform != "darwin":
+            self.rename = executable(
+                root / "rename", '#!/bin/sh\n[ ! -e "$6" ] && [ ! -L "$6" ] && mv "$5" "$6" && echo 0\n',
+            )
+        osascript = executable(root / "osascript", f'#!/bin/sh\nexec "{self.rename}" "$@"\n')
+        script = script.replace("/usr/bin/osascript", str(osascript))
         executable(self.release / "install-cli", script.encode("utf-8"))
         for exe in ("combine", "combined"):
             executable(self.release / exe, "#!/bin/sh\nexit 42\n")
@@ -72,10 +81,10 @@ class Machine:
             path.write_bytes(data)
             path.chmod(mode)
 
-    def install(self, path=()):
+    def install(self, *options, path=()):
         folders = [str(self.tools), *map(str, path), "/usr/bin", "/bin"]
         return subprocess.run(
-            ["/bin/sh", "./install-cli"], cwd=self.release, capture_output=True, text=True, timeout=30,
+            ["/bin/sh", "./install-cli", *options], cwd=self.release, capture_output=True, text=True, timeout=30,
             env={"HOME": str(self.home), "PATH": os.pathsep.join(folders), "LC_ALL": "C"},
         )
 
@@ -95,7 +104,7 @@ class Machine:
         return found
 
 
-class InstallCoreTest(unittest.TestCase):
+class MachineTest(unittest.TestCase):
     def machine(self, system="Linux", **options):
         scratch = tempfile.TemporaryDirectory(prefix="combine-core-")
         self.addCleanup(scratch.cleanup)
@@ -110,6 +119,8 @@ class InstallCoreTest(unittest.TestCase):
         for call in machine.calls():
             self.assertTrue(call == "--version" or call.startswith("--hc-install-bundle "), call)
 
+
+class InstallCoreTest(MachineTest):
     def test_none_on_linux(self):
         machine = self.machine()
         result = machine.install()
@@ -350,6 +361,155 @@ class InstallCoreTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
         self.assertIn("isn't signed by Herdr", result.stderr)
         self.assertEqual(machine.calls(), [])
+
+
+class SetupModeTest(MachineTest):
+    """`combine setup`'s own way to run it. The tests above are for the way by hand."""
+
+    def ours(self, machine):
+        """What is there of Combine, by its inode."""
+        return {name: value for name, value in machine.state().items() if "bin/combine" in name}
+
+    def test_what_is_missing_is_added_and_the_rest_stays(self):
+        parts = ("combine", "combined", "combine-starters")
+        for gone in (parts, ("combine",), ("combined", "combine-starters"), ("combine-starters",), ()):
+            with self.subTest(gone=gone):
+                machine = self.machine("Darwin")
+                self.assert_installed(machine.install("--setup", "bundled"))
+                core = str(machine.bin / "herdr-core")
+                for name in gone:
+                    path = machine.bin / name
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+                before = machine.state()
+                result = machine.install("--setup", core)
+                self.assert_installed(result)
+                self.assertIn(f"Using the installed herdr-core {PINNED}", result.stdout)
+                after = machine.state()
+                self.assertEqual({k: v for k, v in after.items() if k in before}, before)
+                for name in ("combine", "combined"):
+                    self.assertEqual((machine.bin / name).read_bytes(), (machine.release / name).read_bytes())
+                self.assertEqual(len(list((machine.bin / "combine-starters").iterdir())), 3)
+                self.assertFalse(list(machine.bin.glob(".combine-install*")))
+
+    def test_what_differs_stops_it_before_anything_is_written(self):
+        def foreign(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("foreign", encoding="ascii")
+
+        for name, change in (
+            ("combined", foreign),
+            ("combine", lambda path: (path.parent.mkdir(parents=True), path.symlink_to("nowhere"))),
+            ("combine-starters", lambda path: path.mkdir(parents=True)),
+            ("combine-starters", foreign),
+        ):
+            with self.subTest(name=name):
+                machine = self.machine("Darwin")
+                change(machine.bin / name)
+                before = machine.state()
+                result = machine.install("--setup", "bundled")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertRegex(result.stderr, "isn't this release's|is not a re")
+                self.assertEqual(machine.state(), before)
+        # In a tree of ours: a file that differs, one more, one less, a link.
+        for change in (
+            lambda tree: (tree / "jira/plugin.json").write_text("x", encoding="ascii"),
+            lambda tree: (tree / "jira/more").write_text("x", encoding="ascii"),
+            lambda tree: (tree / "jira/plugin.json").unlink(),
+            lambda tree: (
+                (tree / "jira/plugin.json").rename(tree.parent / "moved"),
+                (tree / "jira/plugin.json").symlink_to(tree.parent / "moved"),
+            ),
+        ):
+            machine = self.machine("Darwin")
+            self.assert_installed(machine.install("--setup", "bundled"))
+            change(machine.bin / "combine-starters")
+            before = machine.state()
+            result = machine.install("--setup", str(machine.bin / "herdr-core"))
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("combine-starters isn't this release's", result.stderr)
+            self.assertEqual(machine.state(), before)
+
+    def test_what_appears_after_the_staging_is_never_replaced(self):
+        for name, make in (
+            ("combined", 'echo theirs >"$HOME/.local/bin/combined"'),
+            ("combine", 'mkdir "$HOME/.local/bin/combine"'),
+            ("combine-starters", 'mkdir "$HOME/.local/bin/combine-starters"; echo x >"$HOME/.local/bin/combine-starters/theirs"'),
+            # A plain rename would replace an empty folder.
+            ("combine-starters", 'mkdir "$HOME/.local/bin/combine-starters"'),
+        ):
+            # `ln` and the rename stand in for a program that comes at the last moment.
+            for late in ("ln", "osascript"):
+                with self.subTest(name=name, late=late):
+                    machine = self.machine("Darwin")
+                    folder, real = (machine.tools, "/bin/ln") if late == "ln" else (machine.root, machine.rename)
+                    executable(
+                        folder / late,
+                        f'#!/bin/sh\n[ -e "$HOME/.local/bin/{name}" ] || {{ {make}; }}\nexec "{real}" "$@"\n',
+                    )
+                    result = machine.install("--setup", "bundled")
+                    path = machine.bin / name
+                    if name == "combine-starters" and late == "ln":
+                        # The tree was in place already.
+                        self.assert_installed(result)
+                        continue
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertRegex(result.stderr, "appeared during installation|isn't this release's")
+                    if name == "combined":
+                        self.assertEqual(path.read_text(encoding="ascii"), "theirs\n")
+                    else:
+                        self.assertTrue(set(os.listdir(path)) <= {"theirs"}, os.listdir(path))
+
+    def test_the_callers_herdr_core_is_kept_or_nothing_happens(self):
+        # The bundled one was decided, and one is there by now.
+        machine = self.machine("Darwin")
+        executable(machine.brew[0] / "herdr-core", program(NEW))
+        result = machine.install("--setup", "bundled")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("is there by now", result.stderr)
+        self.assertFalse(machine.bin.exists())
+        # An installed one was decided, and it is gone, too old or something else.
+        for content in (None, program(OLD), b"#!/bin/sh\necho what\n"):
+            machine = self.machine("Darwin")
+            core = machine.root / "own/herdr-core"
+            if content:
+                executable(core, content)
+            result = machine.install("--setup", str(core))
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("can't be used any more", result.stderr)
+            self.assertFalse(machine.bin.exists())
+        # One that appears while the bundled one is checked is left alone, and not used.
+        machine = self.machine("Darwin")
+        theirs = machine.root / "theirs"
+        executable(theirs, program(NEW))
+        executable(machine.root / "codesign", f'#!/bin/sh\ncp "{theirs}" "$HOME/.local/bin/herdr-core"\n')
+        result = machine.install("--setup", "bundled")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("appeared meanwhile", result.stderr)
+        self.assertEqual((machine.bin / "herdr-core").read_bytes(), program(NEW))
+
+    def test_lock_held_flag(self):
+        lock = ".combine-install.lock"
+        machine = self.machine("Darwin")
+        result = machine.install("--lock-held", "--setup", "bundled")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("nobody holds", result.stderr)
+        (machine.bin / lock).mkdir()
+        self.assert_installed(machine.install("--lock-held", "--setup", "bundled"))
+        self.assertTrue((machine.bin / lock).is_dir(), "the caller's lock is gone")
+        # Without the option a lock that is held refuses, in both ways.
+        for options in ((), ("--setup", str(machine.bin / "herdr-core"))):
+            result = machine.install(*options)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("another install may be running", result.stderr)
+        self.assertTrue((machine.bin / lock).is_dir())
+
+    def test_other_options_are_refused(self):
+        for options in (("--setup",), ("--setup", "relative"), ("--setup", ""), ("--force",), ("x",),
+                        ("--setup", "bundled", "--setup", "bundled")):
+            machine = self.machine("Darwin")
+            result = machine.install(*options)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertFalse(machine.bin.exists())
 
 
 class InstallGuideTest(unittest.TestCase):
