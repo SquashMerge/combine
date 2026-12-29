@@ -1,0 +1,12 @@
+# AppArmor profile of the installed app, of the kind Ubuntu ships for GNOME Web. Ubuntu 23.10 and
+# later let only a program with a profile make a user namespace, which WebKit's sandbox for web
+# pages is made with (bwrap, started by the app). It restricts nothing else and is for no other
+# program. The package's scripts put it into /etc/apparmor.d and take it out again.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile combine-app /usr/bin/combine-app flags=(unconfined) {
+  userns,
+
+  include if exists <local/combine-app>
+}

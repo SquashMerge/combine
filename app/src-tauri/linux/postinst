@@ -1,0 +1,11 @@
+#!/bin/sh
+# Lets the app use WebKit's sandbox where AppArmor keeps programs without a profile from it.
+set -e
+if [ "$1" = configure ] && [ -e /etc/apparmor.d/abi/4.0 ]; then
+  install -m 0644 /usr/share/combine-app/apparmor /etc/apparmor.d/combine-app
+  if aa-enabled --quiet 2>/dev/null; then
+    # Without it web pages open all the same, and say that they have no sandbox.
+    apparmor_parser -r -T -W /etc/apparmor.d/combine-app ||
+      echo "combine: the AppArmor profile couldn't be loaded" >&2
+  fi
+fi
