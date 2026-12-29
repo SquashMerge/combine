@@ -1,6 +1,6 @@
 //! The `combine` command line: the `combine mcp` shim that relays an agent's stdio JSON-RPC to
 //! the Combine daemon's MCP channel, `combine approvals`, `combine plugin install`, `setup` and
-//! `uninstall`, and `combine trust`.
+//! `uninstall`, `combine trust`, and `combine setup`, which sets up a Mac from the app.
 #![forbid(unsafe_code)]
 
 pub mod ancestry;
@@ -17,6 +17,7 @@ pub mod plugins;
 pub mod relay;
 pub mod schema_subset;
 pub mod settings;
+pub mod setup;
 pub mod socket;
 pub mod strict_json;
 pub mod trust;

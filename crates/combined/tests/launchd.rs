@@ -85,8 +85,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The daemon and the app have no business there. `combine setup` looks whether the agent is there.
 #[test]
-fn no_source_writes_launch_agents() {
+fn only_setup_names_launch_agents() {
     let root = manifest_dir().parent().unwrap().parent().unwrap();
     let mut sources = Vec::new();
     for member in fs::read_dir(root.join("crates")).unwrap() {
@@ -105,12 +106,13 @@ fn no_source_writes_launch_agents() {
             .any(|path| path.starts_with(root.join("app/src-tauri/src"))),
         "the scan found no app/src-tauri sources: {sources:?}"
     );
-    let offenders: Vec<&PathBuf> = sources
+    let named: Vec<&PathBuf> = sources
         .iter()
         .filter(|path| fs::read_to_string(path).unwrap().contains("LaunchAgents"))
         .collect();
-    assert!(
-        offenders.is_empty(),
-        "sources mention LaunchAgents: {offenders:?}"
+    assert_eq!(
+        named,
+        [&root.join("crates/combine/src/setup.rs")],
+        "the sources that mention LaunchAgents"
     );
 }

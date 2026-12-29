@@ -1,10 +1,16 @@
-# Combine — Spec (rev 224)
+# Combine — Spec (rev 226)
 
 Updated 2026-12-29
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 225 (#562, step 1: what setting up a Mac would do):**
+
+- **`combine setup plan`** says what setting up this Mac from the app would do, and does nothing (Setting up a Mac from the app). It sets up a Mac with nothing of Combine, finishes a setup of its own, or names a daemon that already works. It has no plan for anything else, and says what it found.
+- **Nothing uses it yet:** the run, the archive in the app and the page come in later steps. Until then a Mac is set up by hand, as before.
+- **The rules about another herdr-core** are in two programs now, `combined` and `combine`, tested with the same cases.
 
 **Changes from rev 223 (a web page has no WebSocket):**
 
@@ -5488,7 +5494,7 @@ crates/
     launchd/                        the launchd agent plist (installed by hand)
     systemd/                        the systemd user unit for Linux (installed by hand)
   combine/
-    src/                            the `combine mcp` shim, `combine approvals`, `combine plugin install`, `uninstall` and the private `plugin helper`, and `combine trust` (layer cli)
+    src/                            the `combine mcp` shim, `combine approvals`, `combine plugin install`, `uninstall` and the private `plugin helper`, `combine trust`, and `combine setup` in setup/, which looks at this Mac's launchd, Login Items, herdr-core and folders (layer cli)
     tests/                          the real shim against in-process daemons (hidden layer cli-tests)
 app/
   src-tauri/                        Tauri backend
@@ -5587,6 +5593,57 @@ The app names in `rules.toml` (`combined`, `combine`, `combine-app`, `combine-we
 - **Release workflow.** `.github/workflows/release.yml` runs on a push of a `v*` tag and by hand. A `version` job checks that `app/web/package.json` matches the workspace version, that a tag is exactly `v<version>`, and that the tagged commit is on `main` (an ancestor of `origin/main`). A macOS job (arm64 runner, x86_64 cross-compiled) and a Linux job per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`) run `tools/release/build` and keep the files as workflow artifacts. Only on a tag push, a last job with `contents: write`, the only job with more than `contents: read`, collects them, writes one `SHA256SUMS` and creates a draft GitHub Release; someone publishes the draft. A manual run is a dry run that stops before the release, even when it is started on a tag.
 - **Signing.** Nothing is signed with a key, and the workflow uses no signing secret; nothing is notarized. The macOS app is signed ad hoc (`bundle.macOS.signingIdentity: "-"` in `tauri.conf.json`), so the whole bundle carries a sealed signature that `codesign --verify --deep --strict` accepts; without it only the arm64 executable has the linker's ad-hoc signature, the bundle doesn't verify, and a quarantined arm64 copy is reported as damaged with no way past it. `tools/release/build` and the workflow's macOS job check the seal (`Signature=adhoc`, sealed resources, a bound `Info.plist`) on the app unpacked from each zip. A browser download is still quarantined and Gatekeeper still rejects the first launch, as it does any app without a Developer ID; `docs/install.md` tells the user to allow it once with Open Anyway in System Settings, Privacy & Security, and to clear the flag (`xattr -dr com.apple.quarantine`) only if that isn't offered. The Linux apps and the daemon tarballs aren't signed.
 - **Services.** Combine installs no service itself. The tarball carries the launchd plist on macOS (`crates/combined/launchd/`, as before) and a systemd user unit on Linux (`crates/combined/systemd/combined.service`): `ExecStart=%h/.local/bin/combined serve`, `Restart=always`, `RestartSec=10` and no start limit, matching launchd's `KeepAlive` and `ThrottleInterval`, since the daemon exits 3 while it can't reach or start herdr-core. A user service has `XDG_RUNTIME_DIR`, which is where herdr-core puts its socket on Linux (Finding herdr-core). `docs/install.md` is the install guide (what it says about 0.2.1, whose archive has no herdr-core, goes when it names 0.3.0; `test_install_core.py` fails when it's still there then): the tarball (with herdr-core), `daemon.json`, the service, the app, `hosts.json` and a first-run check.
+
+### Setting up a Mac from the app
+
+Being built (#562); so far there is the plan. The app will carry the daemon archive of its version, unpack it, and run the archive's own `combine setup`. It replaces, updates, repairs and removes nothing. **A check without a clear answer counts as "no":** the plan stops and says what was found.
+
+**`combine setup plan`** prints one line of JSON with `"type":"plan"`: which plan it is, its steps, what was found (a code for the page, a text for the user, and a command if one helps), and an ID, a SHA-256 of what decides the steps. It exits 0 for every plan, also one that stops. It asks each program at most 5 s. The plan runs the login shell once to read its `PATH`; it writes, starts and stops nothing itself. A program that fails, or that left something running which may still write to its answer, gave none. The first row that fits decides; before all of them the app itself knows whether it is connected to this Mac's daemon.
+
+| Found | `plan` | Steps |
+|---|---|---|
+| A daemon answers `welcome` in this protocol at the socket `combine mcp` would use, `daemon.json` included, whoever installed it | `connect`, with its socket and host ID, and an installed `combine` of this protocol if there is one | The host only. Nothing else is looked at |
+| `install-cli`'s lock | `locked`, with the `rmdir` command | None |
+| A daemon answers with another protocol | `other_protocol` | None |
+| The marker of a setup of this version, all of Combine's files this archive's, and our own job loaded, but no daemon answers. The service isn't switched off or disabled, and every question about it had an answer | `silent`, with the last 20 lines of the log: launchd tries again by itself | None |
+| That marker, each of Combine's files this archive's or missing, and no job loaded | `finish` | What is missing, then the start and the host |
+| Nothing of Combine | `set_up` | All: the programs, the archive's herdr-core unless one is used, the service file, the start, the host |
+| Anything else | `stop`, with everything that was found | None |
+
+- **Nothing of Combine:** no `combined`, `combine` or `combine-starters` in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or a folder of the login shell's `PATH`, no service file, and no loaded job of its label. Data and approvals of an earlier installation don't count.
+- **No daemon** is a socket file that is missing or refuses. One that accepts and doesn't answer in this protocol's handshake, a file that isn't a socket, a path that is too long and a folder the daemon would refuse stop the plan.
+- **The marker** is `setup-unfinished.json` (`version`, `target`) in the app's data folder. A file is this archive's when it is byte for byte the same, and a program is executable too. The service file is the archive's with its two paths replaced, as the install guide does.
+- **Our own job:** `launchctl print` names our service file and `~/.local/bin/combined`, and that service file is the expected one.
+- **`finish` and `set_up` also need:** no `daemon.json`; real folders of the user's own, not links, for everything that gets written; an archive for this Mac's architecture (an Intel one stops on Apple silicon); a herdr-core that can be used, or none; and a service that may be started.
+
+**May the service be started?** `launchctl print-disabled` must be readable, every line of its list, and not list it as disabled. For a service file that is there, `SMAppService.statusForLegacyURL`, asked through `osascript`, must give an answer of this table. The answers are of macOS 15.8 and 26.7 on GitHub's Macs, and their `launchctl` outputs are test fixtures, since those have no stable format.
+
+| The service file | Answer | May start |
+|---|---|---|
+| New, never loaded | `notFound`, and `enabled` some seconds later | Yes |
+| Its service was loaded before, also when the file was deleted and written again | `enabled` | Yes |
+| Switched off in Login Items & Extensions, also when the file was deleted and written again | `requiresApproval` | No |
+| macOS 12 or older | No such question | Yes |
+| | Any other answer, a failure, no answer in time | No |
+
+`launchctl` doesn't know about that switch: it lists a switched-off service as enabled, and would start it. Without a file macOS doesn't say whether it was switched off, so the run asks after it wrote the file.
+
+**herdr-core.** The login shell is asked once for its environment (`-l -c`, as herdr-core does), and `launchctl getenv` for what a service gets.
+
+| Found | |
+|---|---|
+| One of at least the pin's `minimum` where the daemon looks: the service's `PATH`, `~/.local/bin`, Homebrew's folders | Used, and left as it is |
+| No program, nothing at `~/.local/bin/herdr-core`, no `~/.local/state/herdr-core`, no folder of it in `~/.local/share` or either environment's `XDG_DATA_HOME`, and nothing answers at its default socket | The archive's is installed |
+| No program, but one of those | Stops |
+| Only an older one, or only one on the shell's `PATH` | Stops, with the command that updates or links it |
+| A setting, in either environment, with which `combined` starts no core (Starting herdr-core) | Stops |
+| `XDG_RUNTIME_DIR` puts the default socket at different places for the shell and for services: the daemon would use another core than the user's terminals | Stops, and says so |
+| A socket path for services that `combined` refuses (relative, or over 103 bytes), or a `HOME` for services that isn't the user's | Stops |
+| The shell or launchd doesn't answer | Stops |
+
+`combined` and `combine setup` have these rules each in their own code; `crates/combined/tests/fixtures/herdr_core_rules.json` holds the cases of `config.toml` and of versions that both are tested with.
+
+**Tests** give every folder and program explicitly: a scratch home, and scripts in place of `launchctl`, `osascript`, the shell and herdr-core. A `test-support` build of `combine` refuses the real ones, the login shell and links to them included, and stops before it runs a herdr-core or `combine`, or connects to a socket, outside the scratch folder.
 
 ## Milestones
 

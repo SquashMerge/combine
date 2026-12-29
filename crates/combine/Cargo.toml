@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "combine"
 path = "src/main.rs"
 
+[features]
+# For tests: `combine setup` looks at no real home folder, launchd or herdr-core.
+test-support = []
+
 [dependencies]
 combine-protocol = { path = "../combine-protocol" }
 jsonc-parser = { version = "=0.34.2", default-features = false, features = ["serde"] }
