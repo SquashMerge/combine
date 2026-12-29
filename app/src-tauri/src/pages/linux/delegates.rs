@@ -2,12 +2,10 @@
 //! windows, downloads, devices, dialogs, files. Each refusal is a line in the page's console. A
 //! link to a site is handed on for the user to open.
 
-use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use gtk::gdk;
-use gtk::glib::{self, Propagation};
+use gtk::glib;
 use gtk::prelude::*;
 use gtk::DestDefaults;
 use webkit2gtk::{
@@ -246,25 +244,4 @@ pub fn no_files(view: &WebView, voice: &Voice) {
     });
     let own = voice.clone();
     view.connect_drag_end(move |view, _| own.answer((), || view.drag_dest_unset()));
-}
-
-/// When the user last pressed, typed or scrolled in the view.
-pub fn watch_use(view: &WebView) -> Rc<Cell<Option<Instant>>> {
-    let used: Rc<Cell<Option<Instant>>> = Rc::default();
-    let now = Rc::clone(&used);
-    view.connect_button_press_event(move |_, _| {
-        now.set(Some(Instant::now()));
-        Propagation::Proceed
-    });
-    let now = Rc::clone(&used);
-    view.connect_key_press_event(move |_, _| {
-        now.set(Some(Instant::now()));
-        Propagation::Proceed
-    });
-    let now = Rc::clone(&used);
-    view.connect_scroll_event(move |_, _| {
-        now.set(Some(Instant::now()));
-        Propagation::Proceed
-    });
-    used
 }

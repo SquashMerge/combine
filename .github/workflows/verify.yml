@@ -244,9 +244,10 @@ jobs:
       - name: "rust: tests"
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
-      # Real WebKitGTK views, in a network and on a screen of their own. Every case has to run.
+      # Real WebKitGTK views, in a network and on a screen of their own. Every case has to run, and
+      # those that the script names also under Wayland.
       - name: "web pages: tools/linux-pages-test"
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: tools/linux-pages-test
 
       - name: "rust: shipped daemon and app, without test-support, csp-probe or linux-pages"

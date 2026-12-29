@@ -9,12 +9,14 @@
 # user who called. There they have
 # - nothing but the loopback interface, with the test as its only name server;
 # - two made-up authorities for certificates, only one of which the system trusts;
-# - a virtual screen with a window manager, and a D-Bus session;
+# - a virtual screen with a window manager, and a D-Bus session. Without a NAME the cases of
+#   `on_wayland` run again under a Wayland compositor, whose screen is a window on the virtual one;
 # - small scripts that start the engine's programs, so that a test can hold a start back.
 #
-# Needs: xvfb openbox xdotool dbus iproute2 util-linux openssl.
+# Needs: xvfb openbox sway xdotool dbus iproute2 util-linux openssl.
 #
 # COMBINE_PAGES_RUNS=20       runs them that many times.
+# COMBINE_PAGES_DISPLAY=x11   runs them there only, or, as `wayland`, there only, also with a NAME.
 # COMBINE_PAGES_PROGRAM=path  takes this program instead of building it.
 # COMBINE_PAGES_ALONE=1       changes this system itself, and has no namespaces: for root in a
 #                             container that is made for these tests and thrown away, with no
@@ -26,10 +28,15 @@ die() {
   exit 1
 }
 
+# What differs with the way to the screen, and nothing else: a page's place, its keyboard, and what
+# is refused with a press.
+on_wayland='in_its_place never_takes_the_keyboard a_held_key_ends_with_its_page crash_and_hang
+  nothing_by_default'
+
 # --- Second part: as root, in the namespaces.
 if [ "${1-}" = --inside ]; then
-  program=$2 uid=$3 gid=$4 runs=$5
-  shift 5
+  program=$2 uid=$3 gid=$4 runs=$5 only=$6
+  shift 6
   alone=${COMBINE_PAGES_ALONE-}
   work=$(mktemp -d /tmp/linux-pages.XXXXXX)
   screen='' manager=''
@@ -100,15 +107,18 @@ END
   mkdir -m 700 "$work/runtime" "$work/temp"
   chmod 755 "$work"
   chown -R "$uid:$gid" "$work/runtime" "$work/temp" "$work/hold" "$work/sites"
-  as_user() {
-    setpriv --reuid="$uid" --regid="$gid" --clear-groups env -u DBUS_SESSION_BUS_ADDRESS \
+  # In the background as itself, so that its number is the program's.
+  become_user() {
+    exec setpriv --reuid="$uid" --regid="$gid" --clear-groups env -u DBUS_SESSION_BUS_ADDRESS \
       -u WAYLAND_DISPLAY -u XAUTHORITY HOME="$work/temp" TMPDIR="$work/temp" \
       XDG_RUNTIME_DIR="$work/runtime" DISPLAY="${DISPLAY-}" NO_AT_BRIDGE=1 \
-      LIBGL_ALWAYS_SOFTWARE=1 COMBINE_PAGES_DISPLAY=x11 COMBINE_PAGES_SITES="$work/sites" \
+      LIBGL_ALWAYS_SOFTWARE=1 COMBINE_PAGES_DISPLAY="$display" COMBINE_PAGES_SITES="$work/sites" \
       COMBINE_PAGES_HOLD="$work/hold" "$@"
   }
+  as_user() { (become_user "$@"); }
+  display=x11
   mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
-  as_user Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$work/runtime/screen" \
+  become_user Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$work/runtime/screen" \
     2>"$work/temp/screen.log" &
   screen=$!
   tries=100
@@ -118,20 +128,62 @@ END
     sleep 0.1
   done
   DISPLAY=:$(cat "$work/runtime/screen")
-  as_user openbox --sm-disable >/dev/null 2>&1 &
-  manager=$!
 
-  cases=$(as_user "$program" --list "$@" | grep -c ': test$') || die "no case is called $*"
-  run=1
-  while [ "$run" -le "$runs" ]; do
-    rm -f "$work/passed"
-    { as_user dbus-run-session -- "$program" "$@" && : >"$work/passed"; } 2>&1 | tee "$work/said"
-    [ -e "$work/passed" ] || die "run $run of $runs failed"
-    grep -q "^test result: ok\. $cases passed; 0 failed; 0 ignored;" "$work/said" ||
-      die "run $run of $runs left out some of the $cases cases"
-    run=$((run + 1))
+  # Every case that is asked for has to pass, as often as was said.
+  all_pass() {
+    cases=$(as_user "$program" --list "$@" | grep -c ': test$') || die "no case is called $*"
+    run=1
+    while [ "$run" -le "$runs" ]; do
+      rm -f "$work/passed"
+      { as_user dbus-run-session -- env ${wayland:+"WAYLAND_DISPLAY=$wayland"} "$program" "$@" &&
+        : >"$work/passed"; } 2>&1 | tee "$work/said"
+      [ -e "$work/passed" ] || die "run $run of $runs failed on $display"
+      grep -q "^test result: ok\. $cases passed; 0 failed; 0 ignored;" "$work/said" ||
+        die "run $run of $runs left out some of the $cases cases on $display"
+      run=$((run + 1))
+    done
+    echo "linux-pages-test: $cases cases passed on $display, $runs times"
+  }
+
+  wayland=''
+  if [ "$only" != wayland ]; then
+    become_user openbox --sm-disable >/dev/null 2>&1 &
+    manager=$!
+    all_pass "$@"
+    kill "$manager" 2>/dev/null || :
+    wait "$manager" 2>/dev/null || :
+    manager=''
+  fi
+  if [ "$only" = x11 ] || { [ -z "$only" ] && [ "$#" -gt 0 ]; }; then exit 0; fi
+
+  # Its screen is a window on the virtual one, so xdotool's mouse and keyboard are its real ones. The
+  # test's window lies in the corner, since nobody is told where a window is.
+  cat >"$work/sway" <<END
+default_border none
+focus_follows_mouse no
+output X11-1 mode 1024x768
+for_window [title=".*"] floating enable, move position 0 0
+for_window [app_id=".*"] floating enable, move position 0 0
+END
+  chmod 644 "$work/sway"
+  become_user env WLR_BACKENDS=x11 WLR_RENDERER=pixman sway -c "$work/sway" >"$work/temp/sway.log" 2>&1 &
+  manager=$!
+  tries=100
+  while :; do
+    for one in "$work"/runtime/wayland-*; do
+      if [ -S "$one" ]; then wayland=${one##*/}; fi
+    done
+    [ -z "$wayland" ] || break
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || die "no Wayland: $(cat "$work/temp/sway.log")"
+    sleep 0.1
   done
-  echo "linux-pages-test: $cases cases passed, $runs times"
+  display=wayland
+  if [ "$#" -gt 0 ]; then all_pass "$@"; exit 0; fi
+  # shellcheck disable=SC2086
+  all_pass $on_wayland
+  wanted=$(echo "$on_wayland" | wc -w)
+  [ "$cases" -eq "$wanted" ] || die "$cases of the $wanted cases for Wayland are there"
   exit 0
 fi
 
@@ -139,6 +191,8 @@ fi
 [ "$(uname -s)" = Linux ] || die "these views are Linux's"
 cd "$(dirname "$0")/.."
 runs=${COMBINE_PAGES_RUNS:-1}
+only=${COMBINE_PAGES_DISPLAY-}
+case $only in '' | x11 | wayland) ;; *) die "COMBINE_PAGES_DISPLAY is x11 or wayland" ;; esac
 program=${COMBINE_PAGES_PROGRAM-}
 if [ -z "$program" ]; then
   program=$(cargo test --locked -p combine-app --features linux-pages --test pages_linux --no-run \
@@ -152,7 +206,7 @@ fi
 if [ -n "${COMBINE_PAGES_ALONE-}" ]; then
   [ "$(id -u)" = 0 ] || die "COMBINE_PAGES_ALONE is for root in a container"
   # Not root's own: the engine and the tests are the ones of a user.
-  exec sh tools/linux-pages-test --inside "$program" 65534 65534 "$runs" "$@"
+  exec sh tools/linux-pages-test --inside "$program" 65534 65534 "$runs" "$only" "$@"
 fi
 exec sudo unshare --net --mount sh "$PWD/tools/linux-pages-test" --inside "$program" "$(id -u)" \
-  "$(id -g)" "$runs" "$@"
+  "$(id -g)" "$runs" "$only" "$@"

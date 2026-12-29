@@ -30,6 +30,8 @@ mod pages;
 mod plugin;
 #[cfg(target_os = "linux")]
 mod reach;
+#[cfg(target_os = "linux")]
+mod window;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -46,13 +48,17 @@ mod harness {
     use super::app::App;
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
-    use super::{cases, ending, own, plugin, reach};
+    use super::{cases, ending, own, plugin, reach, window};
 
     const HOME: &str = "PAGES_LINUX_HOME";
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 28] = [
+    const CASES: [(&str, Case); 33] = [
+        (
+            "keys_count_by_any_name_of_their_source",
+            window::keys_count_by_any_name_of_their_source,
+        ),
         ("only_named_sites", reach::only_named_sites),
         ("a_socket_isnt_sent_on", reach::a_socket_isnt_sent_on),
         ("nothing_is_sent_on", reach::nothing_is_sent_on),
@@ -102,6 +108,13 @@ mod harness {
             own::a_new_version_starts_where_the_old_one_was,
         ),
         ("data_lifetime", own::data_lifetime),
+        ("in_its_place", window::in_its_place),
+        ("never_takes_the_keyboard", window::never_takes_the_keyboard),
+        (
+            "a_held_key_ends_with_its_page",
+            window::a_held_key_ends_with_its_page,
+        ),
+        ("crash_and_hang", window::crash_and_hang),
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),
         ("revoked_means_gone", cases::revoked_means_gone),
