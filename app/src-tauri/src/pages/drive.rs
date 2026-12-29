@@ -1171,6 +1171,17 @@ mod tests {
             view,
             ViewEvent::LinkPressed("https://example.com/".to_owned()),
         );
+        // That it loaded goes before the texts that wait, and here nothing settles after it.
+        let written = || {
+            let state = rig.hosts.drives.state();
+            let copy = state.copies[0].as_ref().unwrap();
+            copy.console.lines().count() == 2
+        };
+        let until = Instant::now() + LONG_TIMES.load;
+        while !written() {
+            assert!(Instant::now() < until, "the lines never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         rig.view(0, view, ViewEvent::Loaded);
         rig.wants_picture(0)(picture(40_000));
         let (outcome, jpeg) = rig.answer(1);
