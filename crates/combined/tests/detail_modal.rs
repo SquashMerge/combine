@@ -5689,8 +5689,12 @@ struct Spaces {
 
 impl Spaces {
     fn start() -> Spaces {
+        Spaces::start_with(|_| {})
+    }
+
+    fn start_with(edit: impl FnOnce(&mut Value)) -> Spaces {
         let trust = Arc::new(FixedHostTrust::new());
-        install_inspector(&trust, Scope::Host, |_| {});
+        install_inspector(&trust, Scope::Host, edit);
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
             host_trust: Some(trust.clone()),
@@ -5913,6 +5917,22 @@ fn one_approval_of_a_popup_view_counts_in_every_space_and_for_no_placed_panel() 
         let placed = window.placed();
         assert!(!placed.approved && !placed.every_space, "{}", window.space);
     }
+}
+
+#[test]
+fn a_popups_loader_keeps_the_usual_time_limit() {
+    let spaces = Spaces::start_with(|manifest| {
+        for panel in ["list", "detail"] {
+            manifest["panels"][panel]["time_limit_secs"] = json!(30);
+        }
+    });
+    let mut window = spaces.window("a", json!({}));
+    assert_eq!(spaces.engine.run(0).request.time_limit_secs, 30);
+    let shown = window.open();
+    let slot = spaces.engine.runs();
+    window.approve(&shown);
+    assert!(spaces.engine.wait_for_runs(slot + 1));
+    assert_eq!(spaces.engine.run(slot).request.time_limit_secs, 10);
 }
 
 #[test]

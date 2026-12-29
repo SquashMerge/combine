@@ -45,6 +45,7 @@ Rules:
 - A plugin has 0 to 16 panel types and 0 to 16 kinds (`kinds/<name>.json`), at least one of either, and at most 64 CLI and MCP capabilities combined.
 - A plugin has at most 64 files of at most 204,800 bytes each, 1 MiB in all. Paths are 1 to 512 bytes, at most 8 segments deep, of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, and none starts with a dot.
 - For a direct `produces` panel type, `produces` is a shipped record type and `min_minor` is optional (only 0 is accepted).
+- A panel type's `time_limit_secs` is optional, 10 to 30 (default 10): how many seconds one run of its loader may take, and 2 more when it is over 10. Set it only for a slow source: a source with a longer `timeout_ms` needs it too, or the run's 10 seconds cut the call short. A host makes one such run at a time, and other panels' long runs wait. In a detail popup the loader gets 10 seconds.
 - A repeated key in an object is refused, and nesting is at most 32 levels.
 
 ## Kinds and Views

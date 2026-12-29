@@ -64,6 +64,7 @@ async fn the_default_scheduled_reply_has_no_view_receipt() {
                     mcp_access: McpAccess::Denied,
                     events: Default::default(),
                     may_stream: false,
+                    time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
                     record_schema: None,
                 },
                 view: Some(view),

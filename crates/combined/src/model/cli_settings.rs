@@ -30,8 +30,12 @@ pub const CLI_ENV_NAME_MAX_BYTES: usize = 256;
 pub const CLI_PATTERN_MAX_BYTES: usize = 1_024;
 /// The most values a `one_of` slot lists.
 pub const CLI_ONE_OF_MAX: usize = 64;
-/// The longest an entry's command may run, and its default, in milliseconds.
-pub const CLI_TIMEOUT_MAX_MS: u64 = 8_000;
+/// The longest an entry's command may run, in milliseconds.
+pub const CLI_TIMEOUT_MAX_MS: u64 = 30_000;
+/// How long an entry's command may run when the entry sets no `timeout_ms`.
+pub const CLI_TIMEOUT_DEFAULT_MS: u64 = 8_000;
+/// The longest a call of an MCP server may take, and its default, in milliseconds.
+pub const MCP_TIMEOUT_MAX_MS: u64 = 8_000;
 /// How long a fetch stays fresh when the entry sets no `ttl_ms`.
 pub const CLI_TTL_DEFAULT_MS: u64 = 10_000;
 /// The longest `ttl_ms` an entry may set.
@@ -219,7 +223,7 @@ struct Canonical<'a> {
 impl CliEntry {
     /// The timeout the entry runs under.
     pub fn timeout_ms_or_default(&self) -> u64 {
-        self.timeout_ms.unwrap_or(CLI_TIMEOUT_MAX_MS)
+        self.timeout_ms.unwrap_or(CLI_TIMEOUT_DEFAULT_MS)
     }
 
     /// How long a fetch stays fresh.
@@ -814,7 +818,7 @@ fn check_entry(i: usize, raw: RawEntry, before: &[CliEntry]) -> Result<CliEntry,
         .timeout_ms
         .is_some_and(|ms| !(1..=CLI_TIMEOUT_MAX_MS).contains(&ms))
     {
-        return Err(format!("cli[{i}].timeout_ms must be from 1 to 8000"));
+        return Err(format!("cli[{i}].timeout_ms must be from 1 to 30000"));
     }
     if raw.ttl_ms.is_some_and(|ms| ms > CLI_TTL_MAX_MS) {
         return Err(format!("cli[{i}].ttl_ms must be from 0 to 3600000"));
@@ -1092,7 +1096,7 @@ enum RawMcpServer {
 }
 
 fn mcp_timeout_default() -> u64 {
-    CLI_TIMEOUT_MAX_MS
+    MCP_TIMEOUT_MAX_MS
 }
 
 fn mcp_ttl_default() -> u64 {
@@ -1226,7 +1230,7 @@ fn check_mcp_server(i: usize, raw: RawMcpServer) -> Result<McpServer, String> {
     if !valid_label(&label) {
         return Err(format!("mcp.servers[{i}].label must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"));
     }
-    if !(1..=CLI_TIMEOUT_MAX_MS).contains(&timeout_ms) {
+    if !(1..=MCP_TIMEOUT_MAX_MS).contains(&timeout_ms) {
         return Err(format!(
             "mcp.servers[{i}].timeout_ms must be from 1 to 8000"
         ));

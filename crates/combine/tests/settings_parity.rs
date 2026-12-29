@@ -177,8 +177,9 @@ fn fixtures() -> Vec<Fixture> {
         refused("an env name with NUL", file(with(json!({"env": {"A\u{0}": "v"}}))), "entry", "cli[0].env has a name that is empty, over 256 bytes, or holds = or NUL"),
         refused("an env value over 4096 bytes", file(with(json!({"env": {"A": word_over}}))), "entry", "cli[0].env has a value over 4096 bytes or with NUL"),
         refused("an env value with NUL", file(with(json!({"env": {"A": "v\u{0}"}}))), "entry", "cli[0].env has a value over 4096 bytes or with NUL"),
-        refused("a zero timeout", file(with(json!({"timeout_ms": 0}))), "entry", "cli[0].timeout_ms must be from 1 to 8000"),
-        refused("a timeout over 8000", file(with(json!({"timeout_ms": 8001}))), "entry", "cli[0].timeout_ms must be from 1 to 8000"),
+        refused("a zero timeout", file(with(json!({"timeout_ms": 0}))), "entry", "cli[0].timeout_ms must be from 1 to 30000"),
+        ok("the longest timeout", file(with(json!({"timeout_ms": 30_000}))), 1),
+        refused("a timeout over 30000", file(with(json!({"timeout_ms": 30_001}))), "entry", "cli[0].timeout_ms must be from 1 to 30000"),
         refused("a ttl over an hour", file(with(json!({"ttl_ms": 3_600_001}))), "entry", "cli[0].ttl_ms must be from 0 to 3600000"),
         refused("a stream entry with output", file(with(json!({"mode": "stream", "output": "text"}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
         refused("a stream entry with a timeout", file(with(json!({"mode": "stream", "timeout_ms": 5000}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
@@ -291,6 +292,13 @@ fn the_fixtures_cover_each_state() {
     assert_eq!(parsed.state(&parsed.entries()[0]).as_str(), "approved");
 }
 
+fn hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[test]
 fn both_write_the_same_canonical_json() {
     let canonical = concat!(
@@ -301,12 +309,6 @@ fn both_write_the_same_canonical_json() {
         r#""timeout_ms":5000,"ttl_ms":0}"#
     );
     let bare = r#"{"args":[],"env":{},"label":"a","program":"/bin/date","slots":{}}"#;
-    let hex = |text: &str| {
-        Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
     for (text, pinned) in [(file(full_entry()), canonical), (file(entry("a")), bare)] {
         let daemon = model::parse_host_settings(&text).unwrap();
         let cli = settings::parse(&text).unwrap();
@@ -314,6 +316,43 @@ fn both_write_the_same_canonical_json() {
         assert_eq!(cli.entries()[0].canonical_json(), pinned);
         assert_eq!(daemon.entries()[0].definition_hash, hex(pinned));
         assert_eq!(cli.entries()[0].definition_hash, hex(pinned));
+    }
+}
+
+/// Longer CLI timeouts change no definition of before: one that names none keeps its bytes, its
+/// hash and its 8 seconds, and an MCP server's stay at 8 seconds.
+#[test]
+fn timeouts_keep_their_approvals() {
+    let without = r#"{"args":[],"env":{},"label":"a","program":"/bin/date","slots":{}}"#;
+    let with_eight =
+        r#"{"args":[],"env":{},"label":"a","program":"/bin/date","slots":{},"timeout_ms":8000}"#;
+    for (value, canonical, timeout) in [
+        (with(json!({})), without, 8_000),
+        (with(json!({"timeout_ms": 8000})), with_eight, 8_000),
+    ] {
+        let hash = hex(canonical);
+        let text = json!({"version": 1, "cli": [value], "approvals": {"a": hash}}).to_string();
+        let ours = settings::parse(&text).unwrap();
+        let theirs = model::parse_host_settings(&text).unwrap();
+        assert_eq!(ours.entries()[0].definition_hash, hash);
+        assert_eq!(ours.entries()[0].timeout_ms_or_default(), timeout);
+        assert_eq!(
+            ours.state(&ours.entries()[0]).as_str(),
+            theirs.state(&theirs.entries()[0]).as_str()
+        );
+        assert_eq!(theirs.state(&theirs.entries()[0]).as_str(), "approved");
+        assert_eq!(theirs.entries()[0].timeout_ms_or_default(), timeout);
+    }
+    for mut server in [mcp_stdio("sample"), mcp_http()] {
+        assert_mcp_parity(&mcp_file(server.clone()).to_string());
+        server["timeout_ms"] = json!(8001);
+        let text = mcp_file(server).to_string();
+        let error = model::parse_host_settings(&text).unwrap_err();
+        assert_eq!(
+            error.detail,
+            "mcp.servers[0].timeout_ms must be from 1 to 8000"
+        );
+        assert_mcp_refused(&text, "entry");
     }
 }
 

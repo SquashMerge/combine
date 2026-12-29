@@ -19,8 +19,9 @@ use combined::adapters::sources::McpBroker;
 use combined::core::{SourceBroker, SourceParts};
 use combined::model::{parse_host_settings, Scope, SpaceId};
 use combined::ports::{
-    ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, McpAccess,
-    McpExecution, McpFailure, McpResult, McpRunner, McpSources, McpTool,
+    ApprovedMcp, CliAnswer, CliCall, CliSources, LoaderEngine, LoaderEngineError, LoaderRequest,
+    LoaderRun, McpAccess, McpExecution, McpFailure, McpResult, McpRunner, McpSources, McpTool,
+    RunFence, SourceCatalog,
 };
 use combined::testing::{
     FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedHostTrust, FixedSettings,
@@ -90,6 +91,94 @@ fn a_loader_over_its_time_cap_fails_and_the_next_runs(era: Era) {
 }
 
 both_eras!(a_loader_over_its_time_cap_fails_and_the_next_runs);
+
+/// A `CliSources` whose calls block until something is sent or the sender is gone.
+struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl CliSources for Held {
+    fn run(&self, _: CliCall) -> CliAnswer {
+        let _ = self.0.lock().unwrap().recv();
+        CliAnswer::denied()
+    }
+
+    fn list_sources(&self) -> SourceCatalog {
+        SourceCatalog::default()
+    }
+}
+
+fn a_long_time_limit_is_for_one_run_at_a_time(era: Era) {
+    use futures::FutureExt;
+
+    let (release, held) = std::sync::mpsc::channel();
+    let engine = Arc::new(QuickJsLoaderEngine::start_with_sources(
+        LoaderLimits {
+            time_limit: Duration::from_millis(300),
+            ..LoaderLimits::default()
+        },
+        Arc::new(FakeWallClock::new(1_700_000_000_000)),
+        Arc::new(Held(Mutex::new(held))),
+    ));
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: wire_options(),
+        loader_engine: Some(engine.clone()),
+        ..PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
+    wire.wait_loaded();
+
+    // A panel's run holds the long place, in a source's call.
+    let request = LoaderRequest {
+        checkout: None,
+        page: None,
+        source: r#"export default async function load(ctx) {
+            try { await ctx.cli.run("held"); } catch (e) {} return []; }"#
+            .to_owned(),
+        params: "{}".to_owned(),
+        selection: None,
+        allowed_cli: None,
+        mcp_access: McpAccess::Denied,
+        events: Default::default(),
+        may_stream: false,
+        time_limit_secs: 30,
+        record_schema: None,
+    };
+    let mut panels = Box::pin(engine.run_scheduled(
+        SpaceId("/work".to_owned()),
+        request.into(),
+        RunFence::new(),
+    ));
+    assert!((&mut panels).now_or_never().is_none());
+
+    let with_limit = |secs: u64, source: &str| {
+        let mut arguments = log_arguments(source);
+        arguments["time_limit_secs"] = json!(secs);
+        arguments
+    };
+    let refused = wire.tool("run_loader", with_limit(11, LOG_LOADER));
+    assert!(refused.is_error);
+    assert_eq!(refused.body["error"]["code"], "busy");
+    assert_eq!(
+        refused.body["error"]["message"],
+        "the loader engine is busy: a host makes one run with a time limit over 10 s at a time, and one hasn't ended; try again later"
+    );
+    let normal = wire.tool("run_loader", with_limit(10, LOG_LOADER));
+    assert_eq!(normal.body["outcome"], "ok", "{:?}", normal.body);
+
+    drop(release);
+    assert!(futures::executor::block_on(panels).is_ok());
+    // It gets more than the 300 ms of the others here.
+    let slow = r#"import { ok } from "@combine/loader";
+export default async function load(ctx) {
+  const start = Date.now();
+  while (Date.now() - start < 600) {}
+  return ok("combine/log@1", []);
+}"#;
+    let long = wire.tool("run_loader", with_limit(11, slow));
+    assert_eq!(long.body["outcome"], "ok", "{:?}", long.body);
+}
+
+both_eras!(a_long_time_limit_is_for_one_run_at_a_time);
 
 fn ctx_cli_with_an_empty_allowlist_is_not_approved(era: Era) {
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);

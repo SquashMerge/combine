@@ -57,14 +57,14 @@ pub use host_trust::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, PageWrite, TrustState, TrustWriteError,
 };
 pub use loader_engine::{
-    LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
-    LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey,
-    LoaderViewReceipt, LoaderViewVerdict, McpAccess, PageContext, RecentEvent, RecordRefusal,
-    RecordSchema, RunErrorCode, RunFence, ScheduledLoaderRequest, ScheduledLoaderRun,
-    ScheduledViewOutcome, StreamRequest, Trace, TraceEntry, TraceKind, TraceOutcome,
-    TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES, LINES_RECORDS_MAX, LINES_TIME_LIMIT_MS,
-    LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
-    LOADER_WORKERS, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
+    is_long_run, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents,
+    LoaderFailure, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, McpAccess, PageContext, RecentEvent,
+    RecordRefusal, RecordSchema, RunErrorCode, RunFence, ScheduledLoaderRequest,
+    ScheduledLoaderRun, ScheduledViewOutcome, StreamRequest, Trace, TraceEntry, TraceKind,
+    TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES, LINES_RECORDS_MAX,
+    LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
 #[cfg(feature = "test-support")]
 pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};

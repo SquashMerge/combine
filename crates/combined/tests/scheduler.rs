@@ -5841,6 +5841,304 @@ fn an_engine_busy_answer_requeues_after_a_second() {
     assert_ne!(again[0].ticket, first.ticket);
 }
 
+const DEEP: &str = r#"{"version":1,"name":"deep","release":"1.0.0","panels":{
+ "slow":{"title":"Slow","produces":"combine/issue@1","loader":"l.js","time_limit_secs":30},
+ "slow-tick":{"title":"Slow tick","produces":"combine/issue@1","loader":"l.js","time_limit_secs":30,
+  "refresh":{"interval_secs":30}}}}"#;
+
+/// A rig that also has `deep@1/slow`, whose runs are long ones.
+fn deep_rig(settings: SchedulerSettings) -> Rig {
+    let mut rig = Rig::new(settings);
+    rig.trust
+        .install(Scope::Host, &[("plugin.json", DEEP), ("l.js", LOADER)]);
+    rig.sync_trust();
+    rig
+}
+
+/// The one long run among `runs`, taken out of them.
+fn take_long(runs: &mut Vec<RunOrder>) -> RunOrder {
+    let at = runs
+        .iter()
+        .position(|run| run.time_limit_secs == 30)
+        .expect("a long run");
+    let long = runs.remove(at);
+    assert!(runs.iter().all(|run| run.time_limit_secs == 10));
+    long
+}
+
+#[test]
+fn one_long_run_goes_beside_the_hosts_permits_and_counts_in_its_space() {
+    let mut rig = deep_rig(limits(2, 2, 64));
+    let (a, b, c) = (
+        rig.open("/work/a"),
+        rig.open("/work/b"),
+        rig.open("/work/c"),
+    );
+    rig.panels(&a, &[("x", "deep@1/slow", NONE)]);
+    rig.panels(&b, &[("y", "deep@1/slow", NONE)]);
+    rig.panels(
+        &c,
+        &[
+            ("1", "jira@1/list", NONE),
+            ("2", "jira@1/list", NONE),
+            ("3", "jira@1/list", NONE),
+        ],
+    );
+    rig.approve_all();
+    let mut runs = rig.take_runs();
+    let long = take_long(&mut runs);
+    assert_eq!(runs.len(), 2, "the long run takes none of the two permits");
+    // A normal permit that frees takes a normal run, and the long one's the next long run.
+    rig.finish(&runs.remove(0));
+    assert_eq!(ids(&rig.take_runs()), ["3"]);
+    rig.finish(&long);
+    let next = rig.take_runs();
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].panel, long.panel);
+    assert_eq!(next[0].time_limit_secs, 30);
+
+    let mut rig = deep_rig(limits(4, 1, 64));
+    let a = rig.open("/work/a");
+    rig.panels(
+        &a,
+        &[("x", "deep@1/slow", NONE), ("1", "jira@1/list", NONE)],
+    );
+    rig.approve_all();
+    let first = rig.take_runs();
+    assert_eq!(first.len(), 1, "its space has one permit for both");
+    rig.finish(&first[0]);
+    assert_eq!(rig.take_runs().len(), 1);
+}
+
+/// How many normal runs go before the panel `w` does, while two others are refreshed all the
+/// time, one normal run ends a second, and a long run is refused each second. `w` waits for its
+/// first load, or with `interval` for its refresh, as the long run does.
+fn normal_runs_before_a_waiting_one(interval: bool) -> usize {
+    let mut rig = deep_rig(limits(1, 2, 64));
+    let (a, l) = (rig.open("/work/a"), rig.open("/work/l"));
+    let (waiting, slow) = if interval {
+        ("jira@1/tick", "deep@1/slow-tick")
+    } else {
+        ("jira@1/list", "deep@1/slow")
+    };
+    let refreshed = [("j", "jira@1/list", NONE), ("k", "jira@1/list", NONE)];
+    let all = [refreshed[0], refreshed[1], ("w", waiting, NONE)];
+    if interval {
+        rig.panels(&a, &all);
+        rig.panels(&l, &[("x", slow, NONE)]);
+    } else {
+        rig.panels(&a, &refreshed);
+    }
+    rig.approve_all();
+    rig.drain_runs();
+    rig.refresh(&a, "j").unwrap();
+    if interval {
+        rig.tick(rig.now + 31_000);
+    } else {
+        rig.panels(&a, &all);
+        rig.panels(&l, &[("x", slow, NONE)]);
+        rig.approve_all();
+    }
+    let mut refused = 0;
+    let mut running = None;
+    for round in 0..12 {
+        for run in rig.take_runs() {
+            if run.time_limit_secs == 30 {
+                rig.busy(&run);
+                refused += 1;
+            } else {
+                assert!(running.replace(run).is_none(), "one permit");
+            }
+        }
+        let run = running.take().expect("a normal run");
+        if run.panel == "w" {
+            assert_eq!(refused, round + 1, "a long run was refused each second");
+            return round;
+        }
+        rig.refresh(&a, "j").unwrap();
+        rig.refresh(&a, "k").unwrap();
+        rig.finish(&run);
+        rig.tick(rig.now + 1_000);
+    }
+    panic!("the waiting run got no turn");
+}
+
+#[test]
+fn a_refused_long_run_takes_no_turn_of_a_first_load() {
+    assert!(normal_runs_before_a_waiting_one(false) <= JUMP_STREAK_MAX as usize + 1);
+}
+
+#[test]
+fn a_refused_long_run_takes_no_turn_of_an_interval_refresh() {
+    assert!(normal_runs_before_a_waiting_one(true) <= JUMP_STREAK_MAX as usize + 1);
+}
+
+#[test]
+fn long_runs_take_turns_among_themselves() {
+    let mut rig = deep_rig(limits(1, 2, 64));
+    let (a, l) = (rig.open("/work/a"), rig.open("/work/l"));
+    let refreshed = [("j", "deep@1/slow", NONE), ("k", "deep@1/slow", NONE)];
+    rig.panels(&l, &refreshed);
+    rig.approve_all();
+    rig.drain_runs();
+    rig.refresh(&l, "j").unwrap();
+    // A normal first load goes between any two long runs, and gives the long one no turn.
+    let names: Vec<String> = (0..12).map(|n| format!("n{n:02}")).collect();
+    let normal: Vec<(&str, &str, Params<'_>)> = names
+        .iter()
+        .map(|name| (name.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &normal);
+    rig.panels(
+        &l,
+        &[refreshed[0], refreshed[1], ("w", "deep@1/slow", NONE)],
+    );
+    rig.approve_all();
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let mut runs = rig.take_runs();
+        let long = take_long(&mut runs);
+        order.push(long.panel.clone());
+        for run in &runs {
+            rig.finish(run);
+        }
+        rig.refresh(&l, "j").unwrap();
+        rig.refresh(&l, "k").unwrap();
+        rig.finish(&long);
+    }
+    let at = order.iter().position(|panel| panel == "w");
+    assert!(at.is_some_and(|at| at <= 4), "{order:?}");
+}
+
+#[test]
+fn a_normal_run_moves_no_space_ahead_of_another_for_the_long_place() {
+    let mut rig = deep_rig(spec());
+    let (a, b) = (rig.open("/work/a"), rig.open("/work/b"));
+    rig.panels(&a, &[("x", "deep@1/slow", NONE)]);
+    rig.panels(
+        &b,
+        &[("y", "deep@1/slow", NONE), ("n", "jira@1/list", NONE)],
+    );
+    rig.approve_all();
+    rig.drain_runs();
+    rig.refresh(&a, "x").unwrap();
+    let mut long = rig.take_runs().remove(0);
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        order.push(long.panel.clone());
+        let (own, other, other_panel) = if long.panel == "x" {
+            (&a, &b, "y")
+        } else {
+            (&b, &a, "x")
+        };
+        rig.refresh(other, other_panel).unwrap();
+        rig.refresh(own, &long.panel).unwrap();
+        rig.refresh(&b, "n").unwrap();
+        let normal = rig.take_runs();
+        assert_eq!(ids(&normal), ["n"]);
+        rig.finish(&normal[0]);
+        rig.finish(&long);
+        long = rig.take_runs().remove(0);
+    }
+    assert_eq!(order, ["x", "y", "x", "y"]);
+}
+
+#[test]
+fn a_busy_answer_pauses_only_runs_of_its_kind() {
+    let world = || {
+        let mut rig = deep_rig(limits(2, 2, 64));
+        let (a, b, c) = (
+            rig.open("/work/a"),
+            rig.open("/work/b"),
+            rig.open("/work/c"),
+        );
+        rig.panels(&a, &[("x", "deep@1/slow", NONE)]);
+        rig.panels(&b, &[("y", "deep@1/slow", NONE)]);
+        rig.panels(
+            &c,
+            &[
+                ("1", "jira@1/list", NONE),
+                ("2", "jira@1/list", NONE),
+                ("3", "jira@1/list", NONE),
+            ],
+        );
+        rig.approve_all();
+        let mut runs = rig.take_runs();
+        let long = take_long(&mut runs);
+        (rig, long, runs)
+    };
+    let (mut rig, long, normal) = world();
+    rig.busy(&long);
+    assert!(rig.runs.is_empty(), "both long runs wait");
+    rig.finish(&normal[0]);
+    assert_eq!(ids(&rig.take_runs()), ["3"]);
+    let until = rig.now + 1_000;
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(until)));
+    rig.tick(until);
+    let again = rig.take_runs();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].time_limit_secs, 30);
+
+    let (mut rig, long, normal) = world();
+    rig.busy(&normal[0]);
+    assert!(rig.runs.is_empty(), "the normal runs wait");
+    rig.finish(&long);
+    let next = rig.take_runs();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].time_limit_secs, 30);
+}
+
+#[test]
+fn a_long_pause_wakes_by_itself() {
+    let mut rig = deep_rig(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("x", "deep@1/slow", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.now = 5_000;
+    // Refused, and refused again after a newer request replaced it.
+    let mut run = first;
+    for superseded in [false, true] {
+        let mut generation = run.generation;
+        if superseded {
+            generation = rig.refresh(&a, "x").unwrap();
+            assert!(rig.runs.is_empty(), "its place isn't free yet");
+        }
+        rig.busy(&run);
+        assert!(rig.runs.is_empty());
+        let until = rig.now + 1_000;
+        assert_eq!(rig.sched.next_deadline(), Some(Millis(until)));
+        rig.tick(until - 1);
+        assert!(rig.runs.is_empty());
+        rig.tick(until);
+        run = rig.take_runs().remove(0);
+        assert_eq!(run.generation, generation);
+    }
+
+    // The same for a window's own run, replaced by its next selection.
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let manifest = SELECTION_PLUGIN.replace(
+        r#""primary":{"title":"Detail","#,
+        r#""primary":{"title":"Detail","time_limit_secs":30,"#,
+    );
+    install_focus_manifest(&s.rig.trust, &manifest, LOADER, DETAIL);
+    s.rig.sync_trust();
+    s.rig.sched.connect_selection(A);
+    let space = s.load("/work/a", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    let old = s.only_run();
+    assert_eq!(old.time_limit_secs, 30);
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(2)))]);
+    assert!(s.rig.runs.is_empty());
+    s.rig.busy(&old);
+    assert!(s.rig.runs.is_empty(), "the place is still taken");
+    let until = s.rig.now + 1_000;
+    assert_eq!(s.rig.sched.next_deadline(), Some(Millis(until)));
+    s.rig.tick(until);
+    assert_eq!(run_state(&s.only_run()).0, &pr_state(2));
+}
+
 #[test]
 fn engine_busy_for_a_stale_or_requeued_run_requeues_nothing() {
     let mut rig = Rig::new(limits(1, 1, 64));

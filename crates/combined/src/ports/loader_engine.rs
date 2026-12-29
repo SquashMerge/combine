@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::model::{json_len, Checkout, EventCursor, SelectionContext, SpaceId};
+use crate::model::{
+    json_len, Checkout, EventCursor, SelectionContext, SpaceId, TIME_LIMIT_DEFAULT_SECS,
+};
 use crate::ports::cli_sources::{SourceCatalog, StreamSpec};
 
 /// The most bytes of loader source a run takes.
@@ -30,6 +32,14 @@ pub const ENGINE_CONCURRENCY: usize = LOADER_WORKERS;
 
 /// How many loaders the engine runs at once, each on a worker with a runtime of its own.
 pub const LOADER_WORKERS: usize = 4;
+
+/// Whether a `load` run with this time limit is a long one. A host makes one long run at a time,
+/// on a worker of its own beside the [`LOADER_WORKERS`], for the scheduler and `run_loader`
+/// alike. None waits for it: while its place is taken, another is answered
+/// [`LoaderEngineError::LongBusy`] at once.
+pub fn is_long_run(time_limit_secs: u32) -> bool {
+    time_limit_secs > TIME_LIMIT_DEFAULT_SECS
+}
 
 /// How many `run_lines` mappings run at once on a stream lane.
 pub const LINES_WORKERS: usize = 4;
@@ -157,6 +167,9 @@ pub struct LoaderRequest {
     pub events: LoaderEvents,
     /// The loader may ask to stream: a `stream` in its result is honoured.
     pub may_stream: bool,
+    /// How long a `load` run may take; past [`TIME_LIMIT_DEFAULT_SECS`] it is a long run
+    /// ([`is_long_run`]). An `onLines` run ignores it.
+    pub time_limit_secs: u32,
     /// The schema the host validator checks a `load` run's records against; `None` checks
     /// nothing in the isolate; an `onLines` run (`run_lines`, `run_loader_lines`) ignores it.
     pub record_schema: Option<RecordSchema>,
@@ -709,6 +722,9 @@ pub enum LoaderEngineError {
     /// Every place for this kind of run is taken; for `run_loader`, every worker is running a
     /// loader and at least `queued` more runs are waiting.
     Busy { queued: usize },
+    /// The one place for a long run ([`is_long_run`]) is taken, perhaps by a run that was given
+    /// up and hasn't ended.
+    LongBusy,
     /// The engine can't run loaders at all.
     Unavailable(String),
     /// A scheduled run's [`RunFence`] was cancelled before a worker started it.
@@ -725,6 +741,10 @@ impl fmt::Display for LoaderEngineError {
                 f,
                 "the loader engine is busy: every worker is running a loader and at least {queued} more are waiting; try again later"
             ),
+            LoaderEngineError::LongBusy => write!(
+                f,
+                "the loader engine is busy: a host makes one run with a time limit over {TIME_LIMIT_DEFAULT_SECS} s at a time, and one hasn't ended; try again later"
+            ),
             LoaderEngineError::Unavailable(reason) => {
                 write!(f, "the loader engine is unavailable: {reason}")
             }
@@ -738,7 +758,8 @@ impl fmt::Display for LoaderEngineError {
 impl std::error::Error for LoaderEngineError {}
 
 /// Runs one loader to its end. Up to [`LOADER_WORKERS`] runs are in flight at once and a
-/// bounded number wait; past that it answers Busy at once. The calling thread is never blocked by the run: the engine
+/// bounded number wait; past that it answers Busy at once. One long run ([`is_long_run`]) may
+/// be in flight beside them. The calling thread is never blocked by the run: the engine
 /// runs elsewhere and the future waits for it.
 #[async_trait]
 pub trait LoaderEngine: Send + Sync {

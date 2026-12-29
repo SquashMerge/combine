@@ -115,6 +115,10 @@ Every runnable panel loads once on startup and when approved or when its manifes
 - **`{ "interval_secs": N }`**: periodic refresh, `N` from `10` to `86400`.
 - **`{ "on_event": [{ "topic": "...", "schema"?: {...} }] }`**: 1–16 triggers matching built-in topics, `agent/<name>`, `plugin/<plugin>/<name>`, or prefixes ending in `.*` or `/*`. A trigger on `agent/` topics must give `schema`, an object-rooted JSON Schema its payloads must pass; a built-in or `plugin/` trigger must not give one. Either mistake refuses the plugin. Event-triggered panels do not follow selection keys.
 
+### Time limit
+
+A loader's run gets 10 seconds. For a slow source, set `"time_limit_secs"` on the panel type, from `10` to `30`; over 10, the run gets that and 2 seconds more. A source with a longer `timeout_ms` needs the panel type's `time_limit_secs` too, or the run's 10 seconds cut its call short. A host makes one run over 10 seconds at a time, whichever plugin or agent asked for it. Meanwhile another panel's long run waits, and a long `run_loader` call is refused with `busy` at once; runs with the usual limit don't wait for it. In a detail popup the loader still gets 10 seconds. A Combine version from before this field refuses the plugin.
+
 ### Parameters and space settings
 
 `params` is a closed JSON Schema object (`"type": "object"`, `"additionalProperties": false`, `"properties": { ... }`, optional `"required"`). Each property is a scalar (`string`, `integer`, `number` or `boolean`) and may add `"x-combine-setting": "<namespace>.<name>"` (lower-case, never `combine.*`).
@@ -180,7 +184,7 @@ Rules for `kinds/<name>.json`:
 
 ## Loaders
 
-A loader is an ES module whose default export is a function `load(ctx)`, `async` or not. It runs in a QuickJS isolate inside `combined` with **no filesystem, network, process or timer APIs**, capped at **10 seconds** and a **16 MiB heap**. Its only allowed import is `@combine/loader`:
+A loader is an ES module whose default export is a function `load(ctx)`, `async` or not. It runs in a QuickJS isolate inside `combined` with **no filesystem, network, process or timer APIs**, capped at **10 seconds** (or the panel type's [`time_limit_secs`](#time-limit) plus 2) and a **16 MiB heap**. Its only allowed import is `@combine/loader`:
 
 ```js
 import { ok, ref, link, issueKeys } from "@combine/loader";
@@ -206,7 +210,7 @@ export default async function load(ctx) {
 ### What `ctx` provides
 
 - **`ctx.params`**: deep-frozen object of resolved scalar parameters.
-- **`ctx.cli.run(label, args?)`**: runs an approved `run`-mode CLI allowlist entry declared in `capabilities.cli`, in the space's folder. Returns `{ text }` for `text` sources or the parsed value for `json` sources (2 MB stdout cap; up to 8 s `timeout_ms`). Throws `SourceError` with `code`: `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`.
+- **`ctx.cli.run(label, args?)`**: runs an approved `run`-mode CLI allowlist entry declared in `capabilities.cli`, in the space's folder. Returns `{ text }` for `text` sources or the parsed value for `json` sources (2 MB stdout cap; stopped after the entry's `timeout_ms`, 8 s by default and at most 30 s, or shortly before the run's own time limit). Throws `SourceError` with `code`: `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`.
 - **`ctx.cli.stream(label, args?)`**: for `combine/log@1` panels only; requests a `stream`-mode CLI entry once per `load`. Export `onLines(ctx, lines)`, `async` or not (100 ms cap, up to 100 `{ at, text }` lines per batch) to map incoming lines to `combine/log@1` records, or omit `onLines` to keep raw `{ at, text }` records.
 - **`ctx.mcp.call(server, tool, args)`**: scheduled `load` only. Calls an approved MCP server and tool declared in `capabilities.mcp`. `args` must be an explicit JSON object (even `{}`). Returns `{ content, structuredContent }`. Throws `SourceError` (`not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout`, `rate_limited`).
 - **`ctx.check(result)`**: what the daemon would refuse in the text or the records of `result`, as one line, or `null`. Nothing is returned or kept. Use it when a second source only adds to the records: one bad value fails the whole result, so if the check finds something, return the records without the addition. `null` also when `run_loader` is called without a record type.

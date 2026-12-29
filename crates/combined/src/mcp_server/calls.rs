@@ -39,7 +39,8 @@ use crate::core::{
 use crate::model::{
     base64, valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus,
     KindRef, LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
-    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TRACKER_TAB, WEB_TAB,
+    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TIME_LIMIT_DEFAULT_SECS,
+    TIME_LIMIT_MAX_SECS, TRACKER_TAB, WEB_TAB,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -69,7 +70,7 @@ const NOT_A_PLUGIN_PANEL: &str =
 const SPACE_LOADING: &str =
     "the space's settings and plugin lockfile are still being read; try again";
 const UNTRUSTED: &str = "the execution manifest isn't approved on this host";
-const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, lines an array of strings, and no other field";
+const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, time_limit_secs an integer, lines an array of strings, and no other field";
 /// How many sample lines `run_loader` maps through `onLines`: one stream batch.
 const RUN_LOADER_LINES_MAX: usize = 100;
 /// The most bytes of the `run_loader` tool result in the request's era, MCP text wrapper included.
@@ -420,6 +421,9 @@ struct RunLoaderArgs<'a> {
     columns: Option<Vec<ColumnArgs>>,
     x_axis: Option<String>,
     plugin: Option<String>,
+    /// `Some(None)` for an explicit `null`, as for `lines`.
+    #[serde(default, deserialize_with = "present")]
+    time_limit_secs: Option<Option<u32>>,
     /// `None` when omitted, `Some(None)` for an explicit `null`, which is refused.
     #[serde(default, deserialize_with = "present")]
     lines: Option<Option<Vec<String>>>,
@@ -2961,6 +2965,20 @@ impl McpServer {
                 Some(lines)
             }
         };
+        let time_limit_secs = args
+            .time_limit_secs
+            .unwrap_or(Some(TIME_LIMIT_DEFAULT_SECS))
+            .filter(|secs| (TIME_LIMIT_DEFAULT_SECS..=TIME_LIMIT_MAX_SECS).contains(secs))
+            .ok_or_else(|| {
+                ToolError::invalid(format!(
+                    "time_limit_secs must be from {TIME_LIMIT_DEFAULT_SECS} to {TIME_LIMIT_MAX_SECS}"
+                ))
+            })?;
+        if lines.is_some() && args.time_limit_secs.is_some() {
+            return Err(ToolError::invalid(
+                "time_limit_secs can't go with lines: onLines has a limit of its own",
+            ));
+        }
         let columns = args.columns.as_ref().map(|columns| {
             columns
                 .iter()
@@ -2999,6 +3017,7 @@ impl McpServer {
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
+            time_limit_secs,
             record_schema: Some(descriptor.record_type.record_schema()),
         };
         let (run, report) = match &lines {
@@ -3782,7 +3801,9 @@ fn check_sample_lines(lines: &[String], record_type: &str) -> Result<(), ToolErr
 
 fn loader_engine_error(error: &LoaderEngineError) -> ToolError {
     match error {
-        LoaderEngineError::Busy { .. } => ToolError::new("busy", error.to_string()),
+        LoaderEngineError::Busy { .. } | LoaderEngineError::LongBusy => {
+            ToolError::new("busy", error.to_string())
+        }
         // run_loader's runs have no fence, so this never comes; it isn't busy.
         LoaderEngineError::Unavailable(_) | LoaderEngineError::Cancelled => {
             ToolError::new("loader_unavailable", error.to_string())

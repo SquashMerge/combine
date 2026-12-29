@@ -8,7 +8,7 @@ description: Write and test a Combine loader, an ES module whose load(ctx) retur
 
 A loader is an ES module whose default export is `async function load(ctx)`. It returns records of one type and may import only `@combine/loader`.
 
-It runs in an isolate with no filesystem, network, process or timers. A run gets 10 seconds and a 16 MiB heap.
+It runs in an isolate with no filesystem, network, process or timers. A run gets 16 MiB of heap and 10 seconds, or the panel type's `time_limit_secs` (at most 30) plus 2.
 
 Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/plugins/SKILL.md`. A direct `produces` loader returns shipped records for the registry records renderer, when one is available. A scheduled kind loader returns records for its kind's authored View, matching the kind's `record`: an eligible shipped registry type (not `combine/row@1` or `combine/series@1`) or the kind's own object-rooted schema. Exact `{}` means no View and falls back only if the record type has a default renderer.
 
@@ -29,7 +29,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 - A command's output over 2 MB (2,000,000 bytes) is refused: the call throws `source_failed`.
 - A result is cached for the source's `ttl_ms`, and a source that failed backs off.
 - It throws a `SourceError` whose code is `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`. An uncaught `not_approved` fails the run with `not_approved`.
-- A command is stopped after its `timeout_ms`, at most 8 seconds. No command starts in the run's last 500 ms.
+- A command is stopped after its `timeout_ms` (8 seconds by default, at most 30), or 500 ms before the run's limit if sooner.
 
 `await ctx.mcp.call(server, tool, args)` calls one tool from a scheduled plugin panel's `load`. The approved execution manifest must declare the exact `server/tool` in `capabilities.mcp`, and separate user approvals for the current server definition and the case-sensitive tool name must still be in effect. `args` must be an explicit JSON object, even when empty, at most 983,040 bytes as compact JSON and 32 levels deep. The result is `{content, structuredContent}`; `structuredContent` is `null` when the tool omitted it. Treat both as untrusted data.
 
@@ -116,7 +116,7 @@ Here `issues` is a `json` source. Test it with one column: id `title`, label "Ti
 
 ## Test with `run_loader`
 
-`run_loader` runs a loader once. It makes no panel, but it is not a dry run: a `ctx.cli.run` call runs the approved CLI source for real, in this space's folder, side effects included. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis` and `plugin` that a panel type's manifest would declare.
+`run_loader` runs a loader once. It makes no panel, but is not a dry run: `ctx.cli.run` runs the approved source for real, side effects included. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis`, `plugin` and `time_limit_secs` that a panel type would declare.
 
 Standalone `run_loader` tests only shipped registry record types. It doesn't accept a kind-defined record type or validate or bind a kind View; test those through a scheduled panel.
 
@@ -124,10 +124,10 @@ It returns `outcome`, `type`, `error`, `counts`, `page`, `as_of`, `trace`, `show
 
 - `outcome` is `ok`, `partial` (records, with source errors) or `failed`. Zero records with source errors fails the run with `empty_with_errors`.
 - A failed run's `error` has a code: `loader_error`, `time_limit`, `memory_limit`, `invalid_output` (with the record index and a JSON pointer to the problem), `not_approved` or `empty_with_errors`. It also holds the daemon's message and the loader's own message, at most 1 KiB.
-- `counts` describes the validated result, not the sample. `records` and `errors` show at most the first 20 whole records and five errors, and `shown` counts the sample. The encoded reply has a separate 64 KiB budget: whole records are dropped before errors to fit.
+- `counts` describes the validated result, not the sample. `records` and `errors` show at most the first 20 whole records and five errors, and `shown` counts the sample. The encoded reply has a separate 64 KiB budget: whole records are dropped first.
 - `trace` lists source calls with checked labels and outcomes. A refused `ctx.mcp.call` is traced as `mcp` with label `not approved`.
 - `as_of` defaults to the oldest fetch time of the CLI results the run used.
-- Up to 4 loaders run at once on a host, and up to 8 `run_loader` calls may be running or waiting. Past that the call fails with `busy`.
+- Up to 4 loaders run at once per host, beside them one with a limit over 10 s. `run_loader` is `busy` while that is taken, or when 8 calls run or wait.
 
 To show records to the user without a plugin, `create_panel` with `renderer` "records" takes a result envelope of the same types and caps: see `skill://combine/panels/SKILL.md`.
 
@@ -135,9 +135,9 @@ To show records to the user without a plugin, `create_panel` with `renderer` "re
 
 `list_sources` lists the CLI sources a loader may call: this host's `settings.json` allowlist. Each has its label, program, argument template, slots, `state`, the names of its environment variables (never their values), `mode`, output type, `timeout_ms`, `ttl_ms` and cache. `mode` is `run` for `ctx.cli.run` or `stream` for `ctx.cli.stream`; a stream source shows its output type, `timeout_ms` and `ttl_ms` as `null`.
 
-- `approved`: it runs, through `ctx.cli.run` for a `run` source or `ctx.cli.stream` for a `stream` source. Each refuses the other mode's sources with `not_approved`.
+- `approved`: it runs, through `ctx.cli.run` or `ctx.cli.stream`, by its `mode`. Each refuses the other mode's sources with `not_approved`.
 - `pending`: not approved yet.
-- `changed`: its definition changed since it was approved, so it doesn't run until approved again.
+- `changed`: its definition changed, so it doesn't run until approved again.
 
 A `pending` or `changed` source answers `not_approved`. Only the user approves a source, in the app or with `combine approvals approve <label>`. No tool can.
 

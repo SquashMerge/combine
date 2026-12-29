@@ -39,6 +39,7 @@ fn request(source: &str, record_schema: Option<RecordSchema>) -> LoaderRequest {
         mcp_access: combined::ports::McpAccess::Denied,
         events: LoaderEvents::default(),
         may_stream: false,
+        time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
         record_schema,
     }
 }
