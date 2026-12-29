@@ -72,6 +72,9 @@ export interface SpaceView {
 export interface BackendView {
   id: string;
   instance: string | null;
+  /** Its version, and that of the daemon that named it. For the user to read, and null when not told. */
+  version?: string | null;
+  daemonVersion?: string | null;
 }
 
 const ITEM_STATUSES = ['todo', 'in_progress', 'waiting_on_operator', 'blocked', 'done'] as const;
@@ -316,6 +319,8 @@ function parseBackend(value: unknown, what: string): BackendView | null {
   return {
     id: str(r['id'], `${what}.id`),
     instance: nullableStr(r['instance'], `${what}.instance`),
+    version: nullableStr(r['version'], `${what}.version`),
+    daemonVersion: nullableStr(r['daemonVersion'], `${what}.daemonVersion`),
   };
 }
 

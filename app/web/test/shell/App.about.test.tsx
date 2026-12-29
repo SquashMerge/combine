@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../../src/shell/App';
 import type { ConnectionState } from '../../src/model/hosts';
+import { parseDecimalU64 } from '../../src/model/ids';
 import { MemoryAboutPort } from '../support/memoryAboutPort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -118,7 +119,7 @@ it('shows the build, copies it without the hosts, and says of a host only what i
   await mount(about, { kind: 'failed', message: 'protocol version mismatch: client 29, daemon 23', detail: null });
   act(() => about.request());
   const text = dialog()!.textContent!;
-  for (const part of ['9.8.7', 'Commitc0ffee00c0ffProtocol', 'macConnected, protocol 29, terminals from herdr-core', 'boxProtocol version mismatch: client 29, daemon 23',
+  for (const part of ['9.8.7', 'Commitc0ffee00c0ffProtocol', 'macConnected, protocol 29', 'boxProtocol version mismatch: client 29, daemon 23',
     '© 2030 Example Works, Inc', 'Licensor: licensor.example', 'help@licensor.example', 'The text of the LICENSE governs.']) expect(text).toContain(part);
   expect(text).not.toContain('core-instance-4711');
   expect(text).not.toContain('2017');
@@ -128,6 +129,38 @@ it('shows the build, copies it without the hosts, and says of a host only what i
   writeText.mockRejectedValueOnce(new Error('denied'));
   await act(async () => press('Copy for a bug report'));
   expect(screen.getByText("Couldn't copy: denied")).toBeTruthy();
+});
+
+it('shows the versions each connected host tells, as they are now', async () => {
+  const about = new MemoryAboutPort();
+  const herdrCore = (daemonVersion: string | null, version: string | null) =>
+    ({ id: 'herdr-core', instance: 'core-1', version, daemonVersion });
+  const mac = (daemonVersion: string | null, version: string | null, spacesLive = true) =>
+    ({ ...host('mac', HOST_A, NO_FAILURE, []), spacesLive, backend: herdrCore(daemonVersion, version) });
+  const box = { ...host('box', HOST_B, { kind: 'dropped', reason: 'connection closed', detail: null, retryInMs: 4000 }, []),
+    backend: herdrCore('0.2.9', '0.9.0') };
+  const port = new MemoryHostsPort(snapshot([mac('0.3.0', '0.9.4'), box]));
+  render(<App port={port} clientStatePort={new MemoryClientStatePort()} layoutPort={new MemoryLayoutPort()}
+    terminalPort={new MemoryTerminalPort()} aboutPort={about} />);
+  await screen.findByRole('navigation', { name: 'Spaces' });
+  await act(async () => {});
+  act(() => about.request());
+  const lines = () => [...within(dialog()!).getByRole('region', { name: 'Hosts' }).querySelectorAll('dl > div')].map((row) => row.textContent);
+  const boxLine = 'boxDropped: connection closed. Retrying in 4 s.';
+  expect(lines()).toEqual(['macConnected, protocol 29Daemon 0.3.0herdr-core 0.9.4', boxLine]);
+
+  let revision = 10;
+  const push = (...hosts: Parameters<typeof snapshot>[0]) =>
+    act(() => port.push({ ...snapshot(hosts), revision: parseDecimalU64(String((revision += 1))) }));
+  // The core restarted as another release, and the daemon is one that doesn't say.
+  push(mac(null, '0.9.5'), box);
+  expect(lines()).toEqual(['macConnected, protocol 29Daemon version unknownherdr-core 0.9.5', boxLine]);
+  push(mac('0.3.1', null), { ...box, connection: NO_FAILURE, spacesLive: true });
+  expect(lines()).toEqual(['macConnected, protocol 29Daemon 0.3.1herdr-core version unknown', 'boxConnected, protocol 29Daemon 0.2.9herdr-core 0.9.0']);
+  // Connected again, and nothing said yet: the versions of before may be old.
+  push(mac('0.3.1', '0.9.5', false), box);
+  expect(lines()).toEqual(['macConnected, protocol 29', boxLine]);
+  expect(within(dialog()!).queryByRole('alert')).toBeNull();
 });
 
 it('says when the build has no commit and when it can’t be read', async () => {

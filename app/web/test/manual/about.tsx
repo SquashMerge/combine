@@ -29,7 +29,7 @@ applyLookToRoot(document.documentElement, resolveLook({
 
 const port = new MemoryAboutPort({ version: '0.2.1', system: 'macos aarch64', license, noticeDue: true });
 port.notices = async () => notices;
-const backend = { id: 'herdr-core', instance: 'core-1' };
+const backend = { id: 'herdr-core', instance: 'core-1', version: '0.9.4', daemonVersion: '0.2.1' };
 const hosts = query.has('none') ? [] : [
   { ...host('laptop', HOST_A, { kind: 'connected' }, [
     space(HOST_A, '/work/ledger', [terminal('t1', 'import', 'claude'), terminal('t2', 'shell', 'zsh')]),
