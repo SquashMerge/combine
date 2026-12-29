@@ -76,6 +76,7 @@ class Fixture:
         self.art = self.base / "art"
         self.art.mkdir()
         self.deb_version = b"2.0\n"
+        self.daemon = None
 
     def app(self, name="Combine.app", license_bytes=LICENSE, notices=NOTICES, symlink=False):
         app = self.art / name
@@ -99,6 +100,11 @@ class Fixture:
             path = app / "Contents" / "Resources" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        self.daemon = self.base / f"{TOP}.tar.gz"
+        self.daemon.write_bytes(b"the daemon archive")
+        inside = app / "Contents" / "Resources" / "daemon"
+        inside.mkdir()
+        (inside / self.daemon.name).write_bytes(self.daemon.read_bytes())
         return app
 
     def tarball(self, top=TOP, license_bytes=LICENSE, notices=NOTICES, binary=True, extra=(), starters=None, core=None):
@@ -155,6 +161,7 @@ class Fixture:
     def run(self, *artifacts, timeout=60):
         return subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT), "--ref", str(self.ref)]
+            + (["--daemon", str(self.daemon)] if self.daemon else [])
             + [str(a) for a in artifacts],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -229,6 +236,26 @@ class CheckDistTest(unittest.TestCase):
         app = self.fx.app()
         (app / "Contents" / "Info.plist").unlink()
         self.assert_fails(app, "Info.plist is missing")
+
+    def test_app_carries_the_release_s_daemon_archive_and_nothing_beside_it(self):
+        app = self.fx.app()
+        inside = app / "Contents/Resources/daemon"
+        archive = inside / self.fx.daemon.name
+        (inside / "more").write_bytes(b"")
+        self.assert_fails(app, "unexpected entries in daemon")
+        (inside / "more").unlink()
+        archive.write_bytes(b"the daemon archivE")
+        self.assert_fails(app, "isn't the release's archive")
+        archive.unlink()
+        self.assert_fails(app, "is missing")
+        archive.symlink_to(self.fx.daemon)
+        self.assert_fails(app, "is not a regular file")
+        shutil.rmtree(inside)
+        self.assert_fails(app, "daemon is missing")
+        self.fx.daemon = None
+        result = self.fx.run(app)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("--daemon must name", result.stderr)
 
     def test_tarball_fails_when_top_does_not_match_the_file_name(self):
         self.assert_fails(self.fx.tarball(top="other"), "unexpected archive member: other/")
@@ -533,6 +560,12 @@ class CheckDistTest(unittest.TestCase):
         self.assertEqual(overlay, {"bundle": {"resources": resources | {
             str(stage.resolve() / name): f"{RESOURCE_DIR}/{name}" for name in starters
         }}})
+        # On macOS the daemon archive joins them, unchanged and under its own name.
+        archive = self.fx.base / f"{TOP}.tar.gz"
+        archive.write_bytes(b"the daemon archive")
+        with_daemon = json.loads(subprocess.check_output([*command, "--daemon", archive], timeout=10))
+        overlay["bundle"]["resources"][str(archive.resolve())] = f"daemon/{archive.name}"
+        self.assertEqual(with_daemon, overlay)
         # Keep the path/destination mapping for the real release, not the repo plugin folders.
         for name, data in starters.items():
             self.assertEqual((stage / name).read_bytes(), data)
