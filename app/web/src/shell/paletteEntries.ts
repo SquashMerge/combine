@@ -39,6 +39,7 @@ export type PaletteAction =
   | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
   | { kind: 'open-settings' }
   | { kind: 'open-about' }
+  | { kind: 'open-setup' }
   | { kind: 'go-to-tab'; space: SpaceKey; tab: string }
   | { kind: 'new-tab'; space: SpaceKey }
   | { kind: 'rename-tab'; space: SpaceKey; tab: string }
@@ -86,6 +87,7 @@ export interface PaletteHandlers {
   onStopEvents?: (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => void;
   onOpenSettings?: () => void;
   onOpenAbout?: () => void;
+  onOpenSetup?: () => void;
   onGoToTab?: (space: SpaceKey, tab: string) => void;
   onNewTab?: (space: SpaceKey) => void;
   onRenameTab?: (space: SpaceKey, tab: string) => void;
@@ -372,8 +374,8 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
  * `terminalActions` is the space whose terminals may be ended or removed, or have their event
- * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry
- * and `includeAbout` that of About Combine. Spaces,
+ * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry,
+ * `includeAbout` that of About Combine and `includeSetup` that of Set up this Mac. Spaces,
  * and the terminals and blocked terminals under them, come in rail order: each host's
  * `spaceOrders` entry first, then by name.
  */
@@ -385,6 +387,7 @@ export function buildPaletteEntries(
   includeSettings = false,
   spaceOrders: ReadonlyMap<HostId, readonly string[]> = NO_ORDERS,
   includeAbout = false,
+  includeSetup = false,
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
@@ -450,6 +453,15 @@ export function buildPaletteEntries(
       label: 'Settings…',
       detail: 'Theme and fonts',
       action: { kind: 'open-settings' },
+    });
+  }
+  if (includeSetup) {
+    entries.push({
+      id: 'setup',
+      group: GROUP_APP,
+      label: 'Set up this Mac',
+      detail: 'Install Combine on this Mac and connect it',
+      action: { kind: 'open-setup' },
     });
   }
   if (includeAbout) {
@@ -531,6 +543,9 @@ export function runPaletteAction(
     case 'open-settings':
       handlers.onOpenSettings?.();
       return;
+    case 'open-setup':
+      handlers.onOpenSetup?.();
+      break;
     case 'open-about':
       handlers.onOpenAbout?.();
       return;

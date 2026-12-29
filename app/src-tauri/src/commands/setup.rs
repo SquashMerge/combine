@@ -20,6 +20,19 @@ use crate::state::license_notice::LicenseNotice;
 /// The event the webview listens on for every new state of the setup.
 pub const SETUP_EVENT: &str = "setup-changed";
 
+/// The app menu's **Set up this Mac** was chosen. Only macOS has that menu.
+#[cfg(any(target_os = "macos", test))]
+pub const SETUP_REQUESTED_EVENT: &str = "setup-requested";
+
+/// Has the page open Set up this Mac, in front of other windows.
+#[cfg(target_os = "macos")]
+pub fn request<R: Runtime>(app: &AppHandle<R>) {
+    super::quit::bring_forward(app);
+    if let Err(err) = app.emit(SETUP_REQUESTED_EVENT, ()) {
+        eprintln!("could not emit {SETUP_REQUESTED_EVENT}: {err}");
+    }
+}
+
 struct TauriSink<R: Runtime>(AppHandle<R>);
 
 impl<R: Runtime> SetupSink for TauriSink<R> {
@@ -106,6 +119,14 @@ fn archive(resources: &Path) -> Option<Archive> {
     })
 }
 
+/// The daemon archive in this app, if it carries one. The menu asks too, and is built before Tauri
+/// has the state that `app.path().resource_dir()` reads, so this finds the folder without it.
+pub fn own_archive<R: Runtime>(app: &AppHandle<R>) -> Option<Archive> {
+    let env = tauri::Env::default();
+    let resources = tauri::utils::platform::resource_dir(app.package_info(), &env).ok()?;
+    archive(&resources)
+}
+
 /// Starts the setup's service, once the app manages its [`HostsService`]. `connections` comes from
 /// the hosts' sink.
 pub fn start<R: Runtime>(
@@ -115,7 +136,7 @@ pub fn start<R: Runtime>(
     connections: Receiver<()>,
 ) -> SetupService {
     let places = Places {
-        archive: (app.path().resource_dir().ok()).and_then(|resources| archive(&resources)),
+        archive: own_archive(app),
         cache: cache_dir.join("setup"),
         data: data_dir.to_owned(),
         tar: "/usr/bin/tar".into(),
@@ -164,12 +185,28 @@ mod tests {
     use super::*;
     use crate::setup::model::{During, Finding, Line, Now, Plan, Progress, Step, StepState};
 
+    /// Tauri builds the menu before most of its own state is there, and asking for that ends the app.
+    /// A real menu needs the main thread (tests/starts_mac), so this one stops once it has asked.
+    #[test]
+    fn the_menu_can_ask_for_the_archive() {
+        let (asked, answer) = std::sync::mpsc::channel();
+        let built = tauri::test::mock_builder()
+            .menu(move |app| {
+                asked.send(own_archive(app).is_some()).unwrap();
+                Err(tauri::Error::UnknownPath)
+            })
+            .build(tauri::test::mock_context(tauri::test::noop_assets()));
+        assert!(built.is_err());
+        assert_eq!(answer.recv(), Ok(false), "a test's program carries none");
+    }
+
     #[test]
     fn event_and_states_match_the_ipc_contract() {
         let contract: Value =
             serde_json::from_str(include_str!("../../../web/test/fixtures/ipc-contract.json"))
                 .unwrap();
         assert_eq!(contract["setupEvent"], SETUP_EVENT);
+        assert_eq!(contract["setupRequestedEvent"], SETUP_REQUESTED_EVENT);
         let line = json!({
             "type": "plan", "id": "p1", "plan": "set_up", "version": "0.3.0",
             "target": "aarch64-apple-darwin", "steps": ["programs", "host"], "found": [],

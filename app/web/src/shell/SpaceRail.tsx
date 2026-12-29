@@ -40,6 +40,10 @@ interface SpaceRailProps {
   selected: SpaceKey | null;
   port: HostsPort;
   readOnlySpaces?: ReadonlySet<string>;
+  /** Without hosts: opens Set up this Mac, where the app can do that. */
+  onSetUp?: (() => void) | undefined;
+  /** Without hosts: opens the guide, where the app can't. */
+  onGuide?: (() => void) | undefined;
   onSelect: (key: SpaceKey) => void;
   /** Each space's active terminal, keyed by space ID. */
   active?: ActiveTerminals;
@@ -406,6 +410,8 @@ export function SpaceRail({
   selected,
   port,
   readOnlySpaces = NO_SPACES,
+  onSetUp,
+  onGuide,
   onSelect,
   active = NO_ACTIVE,
   onSelectTerminal,
@@ -465,7 +471,18 @@ export function SpaceRail({
           </p>
         </>
       ) : hosts.length === 0 ? (
-        <p className="config-hint">No hosts yet. Add them to <code>{config.path}</code>.</p>
+        <div className="rail-start">
+          <p className="config-hint">Combine isn’t connected to a machine yet.</p>
+          {onSetUp !== undefined && (
+            <button type="button" onClick={onSetUp}>Set up this Mac</button>
+          )}
+          <p className="config-hint">
+            {onSetUp !== undefined ? 'Or add another machine to ' : 'Add your machines to '}<code>{config.path}</code>.
+          </p>
+          {onSetUp === undefined && onGuide !== undefined && (
+            <button type="button" onClick={onGuide}>Open the guide</button>
+          )}
+        </div>
       ) : (
         hosts.map((host) => (
           <HostSection

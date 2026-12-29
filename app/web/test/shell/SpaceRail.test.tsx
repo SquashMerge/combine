@@ -100,9 +100,10 @@ describe('SpaceRail', () => {
 
   it('shows where to add hosts when there are none', async () => {
     await mount(new MemoryHostsPort(snapshot([])));
-    const hint = document.querySelector('.config-hint');
-    expect(hint?.textContent).toBe('No hosts yet. Add them to /cfg/hosts.json.');
-    expect(hint?.querySelector('code')?.textContent).toBe('/cfg/hosts.json');
+    const hints = [...document.querySelectorAll('.config-hint')].map((hint) => hint.textContent);
+    expect(hints).toEqual(['Combine isn’t connected to a machine yet.', 'Add your machines to /cfg/hosts.json.']);
+    expect(document.querySelector('.config-hint code')?.textContent).toBe('/cfg/hosts.json');
+    expect(screen.queryByRole('button', { name: 'Set up this Mac' })).toBeNull();
   });
 
   it("shows a failed host's version mismatch message with Retry", async () => {

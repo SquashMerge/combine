@@ -56,6 +56,7 @@
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"unsettled","unsettled":true}}
   ],
   "setupEvent": "setup-changed",
+  "setupRequestedEvent": "setup-requested",
   "setupStates": [
     {"revision":1,"now":{"kind":"unavailable"}},
     {"revision":2,"now":{"kind":"idle"}},

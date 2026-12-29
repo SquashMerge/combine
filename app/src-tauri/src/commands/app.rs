@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tauri::webview::PageLoadEvent;
-use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
+use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent, Wry};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
@@ -140,9 +140,17 @@ fn close_streams(app: &AppHandle) {
 
 /// Runs the Combine window until it is closed.
 pub fn run() {
+    build(tauri::Builder::default(), tauri::generate_context!())
+        .expect("Combine failed to start")
+        .run(on_event);
+}
+
+/// The whole app, not yet running. The test that starts it gives another builder and context, which
+/// keep it out of sight and away from the user's data.
+pub fn build(builder: tauri::Builder<Wry>, context: tauri::Context) -> tauri::Result<tauri::App> {
     // Built apart from the builder, so the runtime is named here rather than inferred.
     type Handler = fn(tauri::ipc::Invoke) -> bool;
-    let builder = tauri::Builder::default()
+    let builder = builder
         .manage(quit::QuitGuard::default())
         .plugin(quit::plugin());
     #[cfg(target_os = "macos")]
@@ -274,27 +282,28 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(handler)
-        .build(tauri::generate_context!())
-        .expect("Combine failed to start")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
-                if let Some(drives) = app.try_state::<Drives>() {
-                    drives.stop();
-                }
-                if let Some(pages) = app.try_state::<PagesService>() {
-                    pages.stop();
-                }
-                if let Some(apps) = app.try_state::<AppsService>() {
-                    apps.stop();
-                }
-                if let Some(service) = app.try_state::<HostsService>() {
-                    service.stop();
-                }
-                if let Some(service) = app.try_state::<LookService>() {
-                    service.stop();
-                }
-            }
-        });
+        .build(context)
+}
+
+/// What the running app does at its end.
+pub fn on_event(app: &AppHandle, event: RunEvent) {
+    if let RunEvent::Exit = event {
+        if let Some(drives) = app.try_state::<Drives>() {
+            drives.stop();
+        }
+        if let Some(pages) = app.try_state::<PagesService>() {
+            pages.stop();
+        }
+        if let Some(apps) = app.try_state::<AppsService>() {
+            apps.stop();
+        }
+        if let Some(service) = app.try_state::<HostsService>() {
+            service.stop();
+        }
+        if let Some(service) = app.try_state::<LookService>() {
+            service.stop();
+        }
+    }
 }
 
 #[cfg(test)]
