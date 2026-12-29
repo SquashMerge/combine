@@ -6,9 +6,10 @@
 //! GTK's objects live on the main thread. The [`Engine`] calls come from any thread and are carried
 //! out there, in order.
 //!
-//! What a page asks of Combine, its keyboard, agents and app URLs are still to come.
+//! A page's keyboard, agents and app URLs are still to come.
 
 mod border;
+mod calls;
 pub mod check;
 mod delegates;
 pub mod ending;
@@ -26,7 +27,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use combine_protocol::PageHosts;
+use combine_protocol::{PageHosts, PageScheme};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use webkit2gtk::{
@@ -36,12 +37,14 @@ use webkit2gtk::{
 };
 
 use self::border::{answer, caught};
+use self::calls::Answered;
 use self::check::Check;
 use self::delegates::Voice;
 use self::ending::Followed;
 use self::enforce::Filter;
 use self::overlay::Stage;
 use super::address::{PageKey, StoreId, SCHEME};
+use super::calls::Calls;
 use super::engine::{
     AppContent, AppEngine, Engine, EngineEvent, Go, NotSupported, OpenError, PageContent, Place,
     Rested, ViewEvent, ViewId,
@@ -99,6 +102,8 @@ struct Shared {
     /// The views that are closed and not known to be gone, and whether [`Engine::close`] waits to
     /// hear of it.
     ending: RefCell<BTreeMap<ViewId, bool>>,
+    /// How Combine looks, and the number of that look.
+    theme: RefCell<(u64, Theme)>,
 }
 
 struct Entry {
@@ -106,12 +111,16 @@ struct Entry {
     visible: bool,
     /// None while the engine still compiles the rules.
     native: Option<Native>,
+    /// What came in that time of the panel's data. It is told once, so the view starts with it.
+    news: Option<News>,
 }
 
 struct Native {
     view: WebView,
     check: Rc<Check>,
     key: PageKey,
+    /// What the page asked and waits for.
+    calls: Rc<Calls<Answered>>,
     /// None when it can't be told which processes there are. Then it is never known to be gone.
     followed: Option<Followed>,
     used: Rc<Cell<Option<Instant>>>,
@@ -152,6 +161,7 @@ impl LinuxEngine {
             stage: Stage::of(app)?,
             views: RefCell::default(),
             ending: RefCell::default(),
+            theme: RefCell::default(),
         };
         ENGINES.with_borrow_mut(|all| all.insert(number, Rc::new(shared)));
         eprintln!("web pages on Linux are being tried ({MARK})");
@@ -187,6 +197,7 @@ impl Engine for LinuxEngine {
                 place,
                 visible,
                 native: None,
+                news: None,
             };
             shared.views.borrow_mut().insert(view, entry);
             shared.open(view, content);
@@ -257,11 +268,49 @@ impl Engine for LinuxEngine {
         });
     }
 
-    fn answer(&self, _: ViewId, _: u64, _: Answer) {}
+    fn answer(&self, view: ViewId, call: u64, answer: Answer) {
+        self.run_for(view, move |shared| {
+            if let Some(calls) = shared.calls(view) {
+                calls.answer(call, &answer);
+            }
+        });
+    }
 
-    fn news(&self, _: ViewId, _: News) {}
+    fn news(&self, view: ViewId, news: News) {
+        self.run_for(view, move |shared| {
+            let calls = {
+                let mut views = shared.views.borrow_mut();
+                let Some(entry) = views.get_mut(&view) else {
+                    return;
+                };
+                match &entry.native {
+                    Some(native) => Rc::clone(&native.calls),
+                    None => {
+                        entry.news = Some(news);
+                        return;
+                    }
+                }
+            };
+            calls.news(news);
+        });
+    }
 
-    fn theme(&self, _: Theme) {}
+    fn theme(&self, theme: Theme) {
+        self.run(None, move |shared| {
+            let rev = shared.theme.borrow().0 + 1;
+            let told = theme.told(rev);
+            shared.theme.replace((rev, theme));
+            let views = shared.views.borrow();
+            let natives = views.values().filter_map(|entry| entry.native.as_ref());
+            // A test copy stays as it was checked.
+            let shown = natives.filter(|native| native.copy.is_none());
+            let calls: Vec<_> = shown.map(|native| Rc::clone(&native.calls)).collect();
+            drop(views);
+            for calls in calls {
+                calls.theme((rev, told.as_str().into()));
+            }
+        });
+    }
 
     fn delete(&self, store: StoreId) {
         // It is tried again, and is still in the list when Combine starts anew.
@@ -333,6 +382,11 @@ impl Shared {
         Some(views.get(&view)?.native.as_ref()?.view.clone())
     }
 
+    fn calls(&self, view: ViewId) -> Option<Rc<Calls<Answered>>> {
+        let views = self.views.borrow();
+        Some(Rc::clone(&views.get(&view)?.native.as_ref()?.calls))
+    }
+
     fn is_used(&self, view: ViewId, long: Duration) -> bool {
         let views = self.views.borrow();
         let native = views.get(&view).and_then(|entry| entry.native.as_ref());
@@ -361,15 +415,16 @@ impl Shared {
     /// Makes the view, and has it checked before it gets the page.
     fn opened(self: &Rc<Self>, view: ViewId, content: &PageContent, filter: Option<&Filter>) {
         // It may have been closed meanwhile.
-        let place = self
-            .views
-            .borrow()
-            .get(&view)
-            .map(|entry| (entry.place, entry.visible));
-        let Some((place, visible)) = place else {
-            return;
+        let (place, visible, news) = {
+            let mut views = self.views.borrow_mut();
+            let Some(entry) = views.get_mut(&view) else {
+                return;
+            };
+            let news = entry.news.take();
+            let news = news.unwrap_or_else(|| content.news.clone());
+            (entry.place, entry.visible, news)
         };
-        let native = match self.build(view, content, filter, place, visible) {
+        let native = match self.build(view, content, news, filter, place, visible) {
             Ok(native) => native,
             Err(error) => return self.not_opened(view, error),
         };
@@ -397,6 +452,7 @@ impl Shared {
         self: &Rc<Self>,
         view: ViewId,
         content: &PageContent,
+        news: News,
         filter: Option<&Filter>,
         place: Place,
         visible: bool,
@@ -432,6 +488,25 @@ impl Shared {
             filter.add_to(&own);
         }
         messages::listen(&own, view, self.reports.clone());
+        let theme = {
+            let (rev, theme) = &*self.theme.borrow();
+            let told = if content.is_copy() {
+                theme
+                    .in_mode(content.scheme == PageScheme::Light)
+                    .told(*rev)
+            } else {
+                theme.told(*rev)
+            };
+            (*rev, told.into())
+        };
+        let calls = calls::give(
+            view,
+            content.saves,
+            theme,
+            (content.feed, news),
+            &own,
+            self.reports.clone(),
+        );
         let web = WebView::builder()
             .web_context(&context)
             .user_content_manager(&own)
@@ -469,6 +544,7 @@ impl Shared {
             view: web,
             check,
             key: content.key.clone(),
+            calls,
             followed,
             used,
             copy,
@@ -617,10 +693,12 @@ impl Shared {
         self.ending.borrow_mut().insert(view, false);
         let Native {
             view: web,
+            calls,
             followed,
             copy,
             ..
         } = native;
+        calls.end();
         if let Some(followed) = &followed {
             followed.look();
         }

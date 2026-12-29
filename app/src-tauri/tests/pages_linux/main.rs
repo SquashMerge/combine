@@ -20,6 +20,8 @@ mod ending;
 #[cfg(target_os = "linux")]
 mod net;
 #[cfg(target_os = "linux")]
+mod own;
+#[cfg(target_os = "linux")]
 // What only macOS's tests use of it is of no use here.
 #[allow(dead_code)]
 #[path = "../support/pages/mod.rs"]
@@ -44,19 +46,23 @@ mod harness {
     use super::app::App;
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
-    use super::{cases, ending, plugin, reach};
+    use super::{cases, ending, own, plugin, reach};
 
     const HOME: &str = "PAGES_LINUX_HOME";
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 19] = [
+    const CASES: [(&str, Case); 22] = [
         ("only_named_sites", reach::only_named_sites),
         ("a_socket_isnt_sent_on", reach::a_socket_isnt_sent_on),
         ("nothing_is_sent_on", reach::nothing_is_sent_on),
         (
             "a_plugin_page_reaches_nothing",
             plugin::a_plugin_page_reaches_nothing,
+        ),
+        (
+            "a_plugin_page_draws_its_data",
+            plugin::a_plugin_page_draws_its_data,
         ),
         (
             "the_checks_rule_is_for_one_address",
@@ -78,6 +84,11 @@ mod harness {
         (
             "a_dropped_file_isnt_taken",
             cases::a_dropped_file_isnt_taken,
+        ),
+        ("a_frame_finds_no_handler", own::a_frame_finds_no_handler),
+        (
+            "a_page_asks_before_its_bridge_is_there",
+            own::a_page_asks_before_its_bridge_is_there,
         ),
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),

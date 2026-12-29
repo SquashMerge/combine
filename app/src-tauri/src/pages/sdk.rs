@@ -236,7 +236,8 @@ pub fn script(theme: &str, feed: Feed, way: Way) -> String {
 const HANDLER_POST: &str =
     "((bridge) => bridge.postMessage.bind(bridge))(window.webkit.messageHandlers.__HANDLER__)";
 
-/// The events between a page's side and the bridge, on the window of its main document. What they
+/// The events between a page's side and the bridge, on the main document itself. Its window would by
+/// then be the next document's, for an answer that comes after this one was replaced. What they
 /// carry is a text: the call's number, always this many digits, and the ask or the answer.
 #[cfg(any(target_os = "linux", test))]
 const ASK_EVENT: &str = "combine-ask";
@@ -256,11 +257,17 @@ fn with_events(script: &str) -> String {
 /// The page's side. It is among the page's own scripts, so the page can spoil it, for itself alone.
 #[cfg(any(target_os = "linux", test))]
 const BRIDGE_POST: &str = r#"(() => {
-    const send = window.dispatchEvent.bind(window);
+    const send = document.dispatchEvent.bind(document);
     const calls = new Map();
     let last = 0;
-    window.addEventListener("__TOLD__", ({ detail }) => {
+    const tell = (number, text) => send(new CustomEvent("__ASK__", { detail: number + text }));
+    document.addEventListener("__TOLD__", ({ detail }) => {
       if (typeof detail !== "string") return;
+      if (detail === "") {
+        // The bridge is there only now, and heard nothing so far.
+        for (const [number, { text }] of calls) tell(number, text);
+        return;
+      }
       const number = detail.slice(0, __DIGITS__);
       const call = calls.get(number);
       if (call === undefined) return;
@@ -271,15 +278,17 @@ const BRIDGE_POST: &str = r#"(() => {
     return (text) => new Promise((resolve, reject) => {
       last += 1;
       const number = String(last).padStart(__DIGITS__, "0");
-      calls.set(number, { resolve, reject });
-      send(new CustomEvent("__ASK__", { detail: number + text }));
+      calls.set(number, { text, resolve, reject });
+      tell(number, text);
     });
   })()"#;
 
 /// The other side, for the main document alone and in a world of its own. Only there is the
 /// handler, so no frame, worker or script of the page's gets at it. The page can send the events by
-/// hand, and then asks what it may ask anyway. This has to run before [`script`], which asks at
-/// once.
+/// hand, and then asks what it may ask anyway.
+///
+/// The engine runs the scripts of different worlds in any order, and [`script`] asks at once. So the
+/// bridge says with an empty text that it is there, and the page asks again what it asked before.
 ///
 /// A text that is too long goes no further. An ask the handler doesn't answer is told with the
 /// number alone.
@@ -298,7 +307,8 @@ pub fn bridge() -> String {
 #[cfg(any(target_os = "linux", test))]
 const BRIDGE: &str = r#"(() => {
   const handler = window.webkit.messageHandlers.__HANDLER__;
-  window.addEventListener("__ASK__", async ({ detail }) => {
+  const here = document;
+  here.addEventListener("__ASK__", async ({ detail }) => {
     if (typeof detail !== "string") return;
     const number = detail.slice(0, __DIGITS__);
     if (!/^[0-9]{__DIGITS__}$/.test(number)) return;
@@ -312,8 +322,9 @@ const BRIDGE: &str = r#"(() => {
         reply = "";
       }
     }
-    window.dispatchEvent(new CustomEvent("__TOLD__", { detail: number + reply }));
+    here.dispatchEvent(new CustomEvent("__TOLD__", { detail: number + reply }));
   });
+  here.dispatchEvent(new CustomEvent("__TOLD__", { detail: "" }));
 })();"#;
 
 const SCRIPT: &str = r#"(() => {
@@ -523,8 +534,10 @@ mod tests {
         let (page, bridge) = (Way::Bridge.post(), bridge());
         for script in [&page, &bridge] {
             assert!(!script.contains("__"), "{script}");
+            // The window outlives the document.
+            assert!(!script.contains("window.addE") && !script.contains("window.dispatch"));
         }
-        let hears = |event: &str| format!(r#"window.addEventListener("{event}", "#);
+        let hears = |event: &str| format!(r#".addEventListener("{event}", "#);
         let sends = |event: &str| format!(r#"new CustomEvent("{event}", {{ detail: number + "#);
         for (from, to, event) in [(&page, &bridge, ASK_EVENT), (&bridge, &page, TOLD_EVENT)] {
             assert_eq!(from.matches(&sends(event)).count(), 1, "{event}");
