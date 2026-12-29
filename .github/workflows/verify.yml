@@ -2,13 +2,14 @@
 # architecture rules"). The `verify` job runs on the repository's self-hosted runner
 # (combine-local-mac: an arm64 Mac, a non-admin user, one job at a time) under the shared heavy-run
 # lease, for pushes to main and runs dispatched from main only. No pull request reaches that
-# runner: pull requests get only the `linux` job, which runs on every pull request and every push
-# to main, and merges run ./tools/verify locally on the exact head. The feature factory's repository verify stays the local mirror
+# runner: pull requests get only the `linux` and `linux-pages` jobs, which run on every pull request
+# and every push to main, and merges run ./tools/verify locally on the exact head. The feature factory's repository verify stays the local mirror
 # (tools/ci_verify.sh). The herdr-core run (sh tools/verify-herdr-core) needs hc and a real core,
 # so it stays a local run and is not here.
 #
 # x86_64 macOS is built only by the release workflow (release.yml). The `linux` job builds and
-# tests the workspace on Ubuntu; it isn't a required check, and `verify` keeps its meaning.
+# tests the workspace on Ubuntu, and `linux-pages` the web pages in real views there; neither is a
+# required check, and `verify` keeps its meaning.
 name: verify
 
 on:
@@ -54,7 +55,7 @@ jobs:
     # request's workflow is the pull request's own file, which a fork can rewrite (this condition
     # included), so no pull request runs here. The runner also enforces this itself: a root-owned
     # job-started hook on the host admits only this workflow at refs/heads/main on a push or
-    # dispatch, and kills the job's worker before any step runs otherwise. Pull requests get the `linux` job, and merges run ./tools/verify locally on
+    # dispatch, and kills the job's worker before any step runs otherwise. Pull requests get the two Linux jobs, and merges run ./tools/verify locally on
     # the exact head. This workflow never uses pull_request_target.
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, macOS, ARM64, combine-local]
@@ -199,11 +200,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential file libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
-          # For the tests of web pages: a screen of their own, a user's hands, and what WebKit draws
-          # and plays with.
-          sudo apt-get install -y --no-install-recommends bubblewrap dbus dbus-user-session \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good iproute2 libegl1 libgl1-mesa-dri \
-            openbox openssl sway wl-clipboard xclip xdg-dbus-proxy xdotool xvfb
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
@@ -243,12 +239,6 @@ jobs:
 
       - name: "rust: tests"
         run: cargo test --workspace --all-features --locked --no-fail-fast
-
-      # Real WebKitGTK views, in a network and on a screen of their own. Every case has to run, and
-      # those that the script names also under Wayland.
-      - name: "web pages: tools/linux-pages-test"
-        timeout-minutes: 30
-        run: tools/linux-pages-test
 
       - name: "rust: shipped daemon and app, without test-support, csp-probe or linux-pages"
         run: |
@@ -291,3 +281,64 @@ jobs:
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: ${{ steps.cargo-target.outputs.cache-primary-key }}
+
+  # The web pages in real WebKitGTK views, on X11 and then on Wayland: one after the other, since the
+  # cases go by what the system shows of every process, and by times. It takes the caches that
+  # `linux` saves, and saves none.
+  linux-pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set the build directory
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/combine-target" >>"$GITHUB_ENV"
+
+      # Tauri's Linux build packages (WebKitGTK and friends).
+      - name: Install the system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential file libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
+          # For the tests of web pages: a screen of their own, a user's hands, and what WebKit draws
+          # and plays with.
+          sudo apt-get install -y --no-install-recommends bubblewrap dbus dbus-user-session \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good iproute2 libegl1 libgl1-mesa-dri \
+            openbox openssl sway wl-clipboard xclip xdg-dbus-proxy xdotool xvfb
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      - name: Restore the cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+
+      - name: Restore the build directory
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          # A dependency update rebuilds much of this tree. Keeping the old artifacts
+          # alongside their replacements can exhaust the hosted runner's disk.
+          key: cargo-target-nodebug-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+
+      # Real WebKitGTK views, in a network and on a screen of their own. Every case has to run, and
+      # those that the script names also under Wayland.
+      - name: "web pages: tools/linux-pages-test"
+        timeout-minutes: 60
+        run: tools/linux-pages-test

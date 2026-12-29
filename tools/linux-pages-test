@@ -16,6 +16,8 @@
 # Needs: xvfb openbox sway wl-clipboard xclip xdotool dbus iproute2 util-linux openssl.
 #
 # COMBINE_PAGES_RUNS=20       runs them that many times.
+# COMBINE_PAGES_PASTES=20     has the case of the first paste do it so often in each kind of frame; 3
+#                             without it.
 # COMBINE_PAGES_DISPLAY=x11   runs them there only, or, as `wayland`, there only, also with a NAME.
 # COMBINE_PAGES_PROGRAM=path  takes this program instead of building it.
 # COMBINE_PAGES_ALONE=1       changes this system itself, and has no namespaces: for root in a
@@ -210,5 +212,5 @@ if [ -n "${COMBINE_PAGES_ALONE-}" ]; then
   # Not root's own: the engine and the tests are the ones of a user.
   exec sh tools/linux-pages-test --inside "$program" 65534 65534 "$runs" "$only" "$@"
 fi
-exec sudo unshare --net --mount sh "$PWD/tools/linux-pages-test" --inside "$program" "$(id -u)" \
+exec sudo env COMBINE_PAGES_PASTES="${COMBINE_PAGES_PASTES:-3}" unshare --net --mount sh "$PWD/tools/linux-pages-test" --inside "$program" "$(id -u)" \
   "$(id -g)" "$runs" "$only" "$@"
