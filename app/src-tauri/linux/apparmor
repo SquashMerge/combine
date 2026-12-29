@@ -1,3 +1,5 @@
+# An update of Combine replaces this file. Your own changes go into /etc/apparmor.d/local/combine-app.
+#
 # AppArmor profile of the installed app, of the kind Ubuntu ships for GNOME Web. Ubuntu 23.10 and
 # later let only a program with a profile make a user namespace, which WebKit's sandbox for web
 # pages is made with (bwrap, started by the app). It restricts nothing else and is for no other

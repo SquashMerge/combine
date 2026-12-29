@@ -2,8 +2,10 @@
 # Takes away what postinst put there. An update leaves it for the next postinst.
 set -e
 if [ "$1" = remove ] && [ -e /etc/apparmor.d/combine-app ]; then
-  if aa-enabled --quiet 2>/dev/null; then
-    apparmor_parser -R /etc/apparmor.d/combine-app || :
+  # What stays loaded only allows something to a program that is gone, so removing goes on.
+  if grep -q '^combine-app ' /sys/kernel/security/apparmor/profiles 2>/dev/null &&
+    ! apparmor_parser -R /etc/apparmor.d/combine-app 2>/dev/null; then
+    echo "combine: the AppArmor profile is still loaded; to unload it: printf combine-app | sudo tee /sys/kernel/security/apparmor/.remove" >&2
   fi
   rm -f /etc/apparmor.d/combine-app /var/cache/apparmor/*/combine-app
 fi
