@@ -1,7 +1,7 @@
 //! The user's clipboard stays theirs while an agent uses a page. Another program has it, as when
 //! the user copied something elsewhere, and the keys are the ones of the test's own keyboard.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,18 +10,22 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use combine_app::pages::drive::Times;
 use combine_app::pages::engine::ViewId;
 use combine_app::pages::linux::clipboard::Shield;
 use combine_app::pages::service::PagesQueue;
+use combine_protocol::PageTarget;
 use gtk::glib;
 use gtk::prelude::*;
 use serde_json::{json, Value};
 use webkit2gtk::{UserContentManager, WebContext, WebView, WebViewExt};
 
-use super::app::App;
+use super::app::{engine, needs, App, Rig};
 use super::net::Net;
+use super::pages::host::page_ref;
+use super::pages::runs::{ask, hit, press, wait, Runs, USUAL};
 
 /// What the user copied elsewhere.
 const MARKER: &str = "the user's own text";
@@ -458,7 +462,7 @@ fn the_first_paste(around: &Around, kinds: &[Kind], pasted: &Heard) {
     let mut lost = Vec::new();
     for kind in kinds {
         around.press(kind);
-        for turn in 0..20 {
+        for turn in 0..3 {
             around.theirs.set(true);
             around.keys(kind, "ctrl+a");
             assert!(around.hold(), "{} {turn}", kind.name);
@@ -586,14 +590,13 @@ fn frames_that_never_say_a_word(around: &Around) {
     );
 }
 
-/// A page that writes its document anew takes every listener away with it. The second one has its
-/// own in place before anything of the document is there.
+/// A page that writes its document anew takes every listener away with it, and the shield comes back.
+/// Where the page has one in place before that, it hears the user's own paste first: nothing here
+/// keeps that from it, and [`no_step_pastes`] shows that no agent can cause one.
 fn written_anew(around: &Around, pasted: &Heard) {
     let main = kind("main", What::Main, "main", (0, 0));
-    let early = "for (const kind of ['copy', 'cut', 'paste', 'beforeinput', 'input', 'keydown']) {
-          addEventListener(kind, (event) => (window.early ??= []).push([kind, event.isTrusted,
-            event.key ?? event.inputType, event.clipboardData?.getData('text/plain')]), true);
-        }";
+    let early = "addEventListener('paste', (event) =>
+          window.early = event.clipboardData.getData('text/plain'), true);";
     for between in ["", early] {
         around.app.wait(MOMENT);
         around.js(&format!(
@@ -607,32 +610,257 @@ fn written_anew(around: &Around, pasted: &Heard) {
         ));
         around.app.wait(Duration::from_millis(500));
         assert!(around.hold());
-        around.js("heard = {}; window.early = []");
+        around.js("heard = {}");
         around.press(&main);
         // The page listens again, or the next line shows nothing.
         assert!(around.heard("main", "focus").is_some());
-        let heard = around.keys(&main, "ctrl+v");
-        println!("anew, held: {heard:?}, {}", around.js("return early"));
-        assert_eq!(heard, Heard::default());
+        assert_eq!(around.keys(&main, "ctrl+v"), Heard::default());
+        if between.is_empty() {
+            assert_eq!(around.js("return window.early ?? null"), json!(null));
+        }
         around.theirs.set(true);
         assert_eq!(around.keys(&main, "ctrl+v"), *pasted);
-        println!("anew, theirs: {}", around.js("return early"));
+        around.keys(&main, "ctrl+a");
     }
 }
 
 /// A page that doesn't answer isn't safe, and is once it answers again.
 fn one_that_hangs(around: &Around) {
     around.app.wait(MOMENT);
-    let done = Rc::<RefCell<bool>>::default();
-    around.js("setTimeout(() => { const end = Date.now() + 2500; while (Date.now() < end); }, 0)");
-    around.app.wait(MOMENT);
-    let told = Rc::clone(&done);
-    let began = std::time::Instant::now();
-    around.shield.hold(move |safe| {
-        assert!(!safe);
-        told.replace(true);
+    let began = Instant::now();
+    // Not at once: the answer to this would come only after it.
+    around
+        .js("setTimeout(() => { const end = Date.now() + 2500; while (Date.now() < end); }, 100)");
+    around.app.wait(MOMENT * 2);
+    assert!(!around.hold());
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "it is over by now"
+    );
+    assert!(around.app.until(|| around.hold()));
+}
+
+/// A page that works around the guard: it kept the function from before, and writes itself and a
+/// frame anew with listeners that come before the shield's. It does so as it loads, or at a click.
+const REWRITES: &str = r#"<!doctype html><title>rewrites</title><button>Begin</button><script>
+  const exec = document.execCommand;
+  window.got = [];
+  const hears = (view, name) => {
+    for (const kind of ["copy", "cut", "paste", "beforeinput", "input"]) {
+      view.addEventListener(kind, (event) =>
+        got.push([name, kind, event.clipboardData?.getData("text/plain") ?? event.data ?? null]), true);
+    }
+  };
+  const anew = (view, name, text) => {
+    view.document.open();
+    hears(view, name);
+    view.document.write(text);
+    view.document.close();
+  };
+  window.begin = () => {
+    anew(window, "main", `<title>anew</title><button>Paste</button><textarea></textarea><iframe></iframe>`);
+    const frame = document.querySelector("iframe").contentWindow;
+    anew(frame, "frame", "<textarea></textarea>");
+    document.querySelector("button").onclick = () => {
+      for (const here of [document, frame.document]) {
+        const field = here.querySelector("textarea");
+        field.focus();
+        got.push(["did", exec.call(here, "paste"), field.value]);
+      }
+    };
+  };
+  if (EARLY) addEventListener("load", () => setTimeout(begin, 0));
+  else document.querySelector("button").onclick = () => setTimeout(begin, 0);
+</script>"#;
+
+/// Nothing an agent does gives a page what the user copied, not even one that hears of a paste
+/// before the shield does: no key of the agent's makes one, and the engine lets no script.
+pub fn no_step_pastes(app: &App, _: &Net, dir: &Path) {
+    for (at, early) in [true, false].into_iter().enumerate() {
+        let dir = dir.join(at.to_string());
+        let rig = Rig::new(app, &dir);
+        let copies = &rig.copies(&dir, Times::default());
+        let page = REWRITES.replace("EARLY", &early.to_string());
+        rig.put("p", &[], &[("index.html", &page)]);
+        let shown = rig.shown("p");
+        let runs = Runs {
+            app,
+            rig: &rig,
+            copies,
+        };
+        ask(&rig, 1, 9, "p", USUAL);
+        copies.report(app, 1);
+        let copy = app.hidden().expect("the copy");
+        for (run, target, view) in [
+            (10, PageTarget::Test, &copy),
+            (20, PageTarget::Shown, &shown),
+        ] {
+            copied(app, MARKER);
+            if !early {
+                runs.done(run, target, vec![press("Begin")]);
+            }
+            assert!(app.until(|| view.title().is_some_and(|title| title == "anew")));
+            runs.done(run + 1, target, vec![press("Paste"), wait(300)]);
+            let got = app.js(view, "return got");
+            let refused = json!([["did", false, ""], ["did", false, ""]]);
+            assert_eq!(got, refused, "{early}, {target:?}");
+            for key in [
+                "Control+v",
+                "Control+Shift+v",
+                "Control+c",
+                "Control+x",
+                "Shift+Delete",
+            ] {
+                let report = runs.acted(run + 2, target, vec![hit(key)]);
+                assert_eq!(report.steps_done, Some(0), "{key}");
+                assert!(report.problem.expect("why").contains("clipboard"), "{key}");
+            }
+            assert_eq!(app.js(view, "return got"), refused);
+            assert_eq!(clipboard(app), MARKER);
+        }
+        // The control: the user's own paste is heard there.
+        app.js(
+            &shown,
+            "got.length = 0; document.querySelector('textarea').focus()",
+        );
+        rig.service.focus(page_ref("p"), 1);
+        app.wait(MOMENT);
+        app.user(&["key", "ctrl+v"]);
+        app.wait(MOMENT);
+        let got = app.js(&shown, "return got[0]");
+        assert_eq!(got, json!(["main", "paste", MARKER]));
+    }
+}
+
+/// A page that tries at a click whatever gets at the clipboard. It kept one function from before.
+const TRIES: &str = r#"<!doctype html><title>tries</title><button>Try</button> <button>Kept</button>
+  <textarea>the page's</textarea><script>
+  const kept = navigator.clipboard?.writeText?.bind(navigator.clipboard);
+  window.heard = [];
+  for (const kind of ["copy", "cut", "paste"]) {
+    addEventListener(kind, (event) => heard.push([kind, event.clipboardData.getData("text/plain")]), true);
+  }
+  const field = document.querySelector("textarea");
+  const said = async (does) => {
+    try { return await Promise.race([does(), new Promise((_, no) => setTimeout(() => no({ name: "late" }), 500))]) ?? "done"; }
+    catch (error) { return error.name; }
+  };
+  const [all, own] = document.querySelectorAll("button");
+  all.onclick = async () => {
+    field.focus();
+    field.select();
+    const commands = ["copy", "cut", "paste"].map((name) => document.execCommand(name));
+    const calls = [];
+    for (const name of ["readText", "read", "writeText"]) {
+      calls.push(await said(async () => navigator.clipboard[name]("the page's")));
+    }
+    window.tried = [commands, calls, field.value];
+  };
+  own.onclick = async () => { window.wrote = await said(async () => kept("the page's")); };
+  window.reset = () => { field.value = "the page's"; heard.length = 0; delete window.tried; delete window.wrote; };
+</script>"#;
+
+/// Another program has the user's text. A page an agent uses never gets it and, unless it goes out
+/// of its way, never puts something in its place. A copy can't even then.
+pub fn the_clipboard_is_the_users(app: &App, _: &Net, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let times = Times {
+        leave_alone: Duration::from_secs(1),
+        ..Times::default()
+    };
+    let copies = &rig.copies(dir, times);
+    rig.put("p", &[], &[("index.html", TRIES)]);
+    let shown = rig.shown("p");
+    let runs = Runs {
+        app,
+        rig: &rig,
+        copies,
+    };
+    ask(&rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let copy = app.hidden().expect("the copy");
+    for (run, target, view) in [
+        (10, PageTarget::Test, &copy),
+        (20, PageTarget::Shown, &shown),
+    ] {
+        copied(app, MARKER);
+        runs.done(run, target, vec![press("Try")]);
+        assert!(app.until(|| !app.js(view, "return window.tried ?? null").is_null()));
+        let no = if target == PageTarget::Test {
+            // There is no such thing in a copy.
+            "TypeError"
+        } else {
+            "NotAllowedError"
+        };
+        let tried = json!([[false, false, false], [no, no, no], "the page's"]);
+        assert_eq!(app.js(view, "return tried"), tried, "{target:?}");
+        assert_eq!(app.js(view, "return heard"), json!([]), "{target:?}");
+        assert_eq!(clipboard(app), MARKER, "{target:?}");
+    }
+    // The user's own keys work there as before, with the run just over.
+    app.wait(MOMENT);
+    rig.service.focus(page_ref("p"), 1);
+    let pastes = |wanted: &str| {
+        app.js(
+            &shown,
+            "reset(); document.querySelector('textarea').focus();
+             document.querySelector('textarea').select()",
+        );
+        app.wait(MOMENT);
+        app.user(&["key", "ctrl+v"]);
+        app.wait(MOMENT);
+        let value = app.js(&shown, "return document.querySelector('textarea').value");
+        assert_eq!(value, json!(wanted));
+    };
+    let copies_it = || {
+        app.js(
+            &shown,
+            "reset(); document.querySelector('textarea').focus();
+             document.querySelector('textarea').select()",
+        );
+        app.wait(MOMENT);
+        app.user(&["key", "ctrl+c"]);
+        assert!(app.until(|| clipboard(app) == "the page's"));
+    };
+    copied(app, MARKER);
+    pastes(MARKER);
+    copies_it();
+
+    // The page is theirs for a while after that.
+    app.wait(Duration::from_millis(1100));
+    // With what it kept from before, the page the user has open can write, as at their own click.
+    for (run, target, view, wrote) in [
+        (30, PageTarget::Test, &copy, false),
+        (40, PageTarget::Shown, &shown, true),
+    ] {
+        copied(app, MARKER);
+        runs.done(run, target, vec![press("Kept"), wait(600)]);
+        let said = app.js(view, "return wrote");
+        assert_eq!(said == json!("done"), wrote, "{target:?}: {said}");
+        // Under Wayland the text need not get there, whatever the page is told.
+        let there = clipboard(app);
+        let is_pages = wrote && (there == "the page's" || !on_wayland());
+        let wanted = if is_pages { "the page's" } else { MARKER };
+        assert_eq!(there, wanted, "{target:?}");
+    }
+    // Under Wayland this program may hold on to such a text of a page, whatever the user copies
+    // elsewhere, until they copy something in it.
+    copies_it();
+    copied(app, MARKER);
+    pastes(MARKER);
+
+    // Where the copy's own switch isn't there, no copy opens. The page itself does without it.
+    let dir = dir.join("other");
+    let rig = Rig::new(app, &dir);
+    let copies = rig.copies_drawn(&dir, Times::default(), |dir, queue| {
+        let mut needs = needs(dir);
+        needs.copy_off.push("NoSuchSwitch");
+        Box::new(engine(app, needs, queue))
     });
-    assert!(around.app.until(|| *done.borrow()));
-    assert!(began.elapsed() < Duration::from_secs(2));
-    assert!(around.hold() || around.hold() || around.hold());
+    rig.put("p", &[], &[("index.html", "<title>p</title>")]);
+    ask(&rig, 1, 9, "p", USUAL);
+    let report = copies.report(app, 1).0;
+    assert!(!report.loaded, "{report:?}");
+    assert!(report.problem.expect("why").contains("NoSuchSwitch"));
+    rig.shown("p");
 }

@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use super::address::PageRef;
 use super::engine::{Input, Key, Script, ViewId};
 use super::hold::{Hold, HoldEnd};
+#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+use super::linux::input::refused;
 use super::needs::PagesHandle;
 
 /// The script that finds things in a page, and the one that keeps the page from the clipboard and
@@ -40,6 +42,12 @@ pub fn guards(call: &str) -> bool {
 /// An engine's answer to a [`Script::Guard`] it can't do.
 pub fn unguarded() -> String {
     json!({ "error": UNGUARDED }).to_string()
+}
+
+/// Why no page gets this key from an agent, if so. On macOS the clipboard's keys are Command's.
+#[cfg(not(all(target_os = "linux", feature = "linux-pages")))]
+fn refused(_: &Key) -> Option<String> {
+    None
 }
 
 /// How long a page may take to answer a question of ours.
@@ -200,10 +208,10 @@ impl Held {
         self.pages.input(self.view, input, hold, made);
         if !self.answer(&answered)? {
             // It ended between the question above and the event, or this system takes no such one.
-            return Err(self.hold.ended().map_or_else(
-                || step("this version of macOS takes no such event"),
-                Trouble::Ended,
-            ));
+            return Err(self
+                .hold
+                .ended()
+                .map_or_else(|| step("this system takes no such event"), Trouble::Ended));
         }
         self.hold.wait(BETWEEN)?;
         Ok(())
@@ -256,6 +264,9 @@ impl Held {
             }
             PageStep::Key { key } => {
                 let key = parse_key(key).map_err(Trouble::Step)?;
+                if let Some(why) = refused(&key) {
+                    return Err(Trouble::Step(why));
+                }
                 self.ask("key", json!({ "opens": key.opens() }))?;
                 self.key(&key)?;
             }
@@ -341,7 +352,7 @@ impl Held {
 }
 
 /// A key by the name a page's `KeyboardEvent.key` has: its character, and its place on the keyboard.
-const NAMED: [(&str, &str, u16); 14] = [
+pub(super) const NAMED: [(&str, &str, u16); 14] = [
     ("Enter", "\r", 36),
     ("Tab", "\t", 48),
     ("Space", " ", 49),
@@ -359,7 +370,7 @@ const NAMED: [(&str, &str, u16); 14] = [
 ];
 
 /// The places of the keys that write a character, plain and with Shift.
-const WRITTEN: [(char, char, u16); 47] = [
+pub(super) const WRITTEN: [(char, char, u16); 47] = [
     ('a', 'A', 0),
     ('s', 'S', 1),
     ('d', 'D', 2),

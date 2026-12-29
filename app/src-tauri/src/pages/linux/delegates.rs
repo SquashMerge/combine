@@ -12,11 +12,11 @@ use webkit2gtk::{
     AuthenticationRequestExt, ColorChooserRequestExt, DownloadExt, FileChooserRequestExt,
     GeolocationPermissionRequest, NavigationAction, NavigationPolicyDecision,
     NavigationPolicyDecisionExt, NavigationType, NetworkError, NotificationPermissionRequest,
-    PermissionRequest, PermissionRequestExt, PointerLockPermissionRequest, PolicyDecision,
-    PolicyDecisionExt, PolicyDecisionType, PolicyError, ResponsePolicyDecision,
-    ResponsePolicyDecisionExt, ScriptDialog, ScriptDialogType, URIRequestExt,
-    UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebContext, WebContextExt, WebView,
-    WebViewExt,
+    OptionMenu, OptionMenuExt, PermissionRequest, PermissionRequestExt,
+    PointerLockPermissionRequest, PolicyDecision, PolicyDecisionExt, PolicyDecisionType,
+    PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt, ScriptDialog, ScriptDialogType,
+    URIRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebContext,
+    WebContextExt, WebView, WebViewExt,
 };
 
 use super::super::console::cut;
@@ -227,6 +227,23 @@ pub fn refuse(view: &WebView, context: &WebContext, home: Home, check: Rc<Check>
     });
     // It could save a file or open a window, and has nothing else that the keyboard hasn't.
     view.connect_context_menu(|_, _, _, _| true);
+}
+
+/// A list's menu is the system's, over everything. It doesn't open while `is_agents` says that an
+/// agent uses the page, which chooses without it.
+pub fn no_lists(view: &WebView, voice: &Voice, is_agents: impl Fn(&WebView) -> bool + 'static) {
+    let own = voice.clone();
+    view.connect_local("show-option-menu", false, move |values| {
+        let stays = own.answer(true, || {
+            let view = values[0].get::<WebView>().ok();
+            let stays = view.is_none_or(|view| is_agents(&view));
+            if let Some(menu) = values[1].get::<OptionMenu>().ok().filter(|_| stays) {
+                menu.close();
+            }
+            stays
+        });
+        Some(stays.to_value())
+    });
 }
 
 /// Files are never dropped on a page: its view takes nothing that is dragged, but for what it drags

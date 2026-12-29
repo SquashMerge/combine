@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AppUrl, DrivePage, DrivenPage, HostId, PageChanged, PageDriven, PageHosts as Sites, PageLine,
-    PageOutcome, PagePart, PagePicture, PageRefusal, PageReport, PageTarget, PageTask,
+    PageOutcome, PagePart, PagePicture, PageRefusal, PageReport, PageScheme, PageTarget, PageTask,
     PAGE_ADDRESS_MAX_BYTES, PAGE_LINES_MAX, PAGE_LINE_MAX_BYTES, PAGE_TITLE_MAX_BYTES,
 };
 
@@ -22,6 +22,8 @@ use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
 use super::console::{cut, Console, ConsoleLine, Level};
 use super::engine::{Picture, Place};
 use super::hold::{Hold, HoldEnd};
+#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+use super::linux::scheme::desktop_is_light;
 use super::needs::{Approved, PagesHandle};
 use super::sdk::Theme;
 use super::service::{
@@ -163,6 +165,8 @@ struct Copy {
     session: u64,
     agent: u64,
     page: PageRef,
+    /// Whether it was asked for in dark colours.
+    dark: bool,
     /// The app it is a hidden page of, if it isn't a panel's.
     app: Option<AppUrl>,
     /// Where in the app it is.
@@ -530,6 +534,7 @@ impl Drives {
             session,
             agent,
             page,
+            dark: scheme == PageScheme::Dark,
             app,
             address: None,
             opened,
@@ -1026,9 +1031,31 @@ fn hidden_page(
     Ok(app)
 }
 
+/// On macOS a page's media query has the scheme it was asked for in.
+#[cfg(not(all(target_os = "linux", feature = "linux-pages")))]
+fn desktop_is_light() -> bool {
+    false
+}
+
+/// Adds to what went wrong with a page asked for in dark colours that the desktop, which its media
+/// query follows, is light.
+fn but_light(problem: Option<String>, is_app: bool) -> String {
+    let mut said = problem.map_or_else(String::new, |problem| format!("{problem}. "));
+    said.push_str("On Linux the media query follows the desktop, which is light here.");
+    if !is_app {
+        said.push_str(" combine.theme is dark, as you asked.");
+    }
+    said
+}
+
 /// The answer to the run at `copy`, if there is one.
 fn answer(copy: &mut Copy, problem: Option<String>, picture: Option<Picture>) -> Option<Out> {
     let run = copy.run.take()?;
+    let problem = if copy.dark && desktop_is_light() {
+        Some(but_light(problem, copy.app.is_some()))
+    } else {
+        problem
+    };
     let kept: Vec<ConsoleLine> = copy.console.lines().cloned().collect();
     let (console, console_more) = wire_console(&kept, copy.console.left_out());
     let report = PageReport {
@@ -1120,7 +1147,6 @@ impl PageHosts {
 #[cfg(test)]
 mod tests {
     use combine_protocol::PageRefusal::{Busy, NotApproved, NotSupported as Unsupported};
-    use combine_protocol::PageScheme;
 
     use super::super::console::ConsoleLine;
     use super::super::engine::{NotSupported, ViewEvent};
@@ -1161,7 +1187,7 @@ mod tests {
         rig.ask(1, 9, TEXT, &["api.example.com"]);
         let (view, content) = rig.fetched(0, TEXT, &["api.example.com"]);
         assert!(content.is_copy());
-        assert_eq!(content.scheme, combine_protocol::PageScheme::Dark);
+        assert_eq!(content.scheme, PageScheme::Dark);
         assert_eq!(content.hosts.to_list(), ["api.example.com"]);
         rig.view(0, view, ViewEvent::Title("One".to_owned()));
         let line = line(Level::Error, "x is not defined");
@@ -1198,6 +1224,16 @@ mod tests {
         assert_eq!(levels, ["error", "refused"]);
         assert_eq!(report.console[0].source.as_deref(), Some("app.js"));
         assert!(report.console[1].text.contains("https://example.com/"));
+    }
+
+    #[test]
+    fn the_desktops_colours_are_told_after_what_went_wrong() {
+        let light = "On Linux the media query follows the desktop, which is light here.";
+        let theme = "combine.theme is dark, as you asked.";
+        assert_eq!(but_light(None, false), format!("{light} {theme}"));
+        assert_eq!(but_light(None, true), light);
+        let crashed = but_light(Some("the page crashed".to_owned()), false);
+        assert_eq!(crashed, format!("the page crashed. {light} {theme}"));
     }
 
     #[test]
@@ -1295,7 +1331,7 @@ mod tests {
         let check = PageTask::Check {
             width: 400,
             height: 300,
-            scheme: combine_protocol::PageScheme::Dark,
+            scheme: PageScheme::Dark,
         };
         let (target, steps) = (PageTarget::Shown, Vec::new());
         let shown = PageTask::Act { target, steps };
@@ -1445,6 +1481,7 @@ mod tests {
                 session: 1,
                 agent: 9,
                 page: page("p"),
+                dark: false,
                 app,
                 address: None,
                 opened: 1,

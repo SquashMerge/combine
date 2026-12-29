@@ -18,6 +18,8 @@ mod cases;
 #[cfg(target_os = "linux")]
 mod clipboard;
 #[cfg(target_os = "linux")]
+mod drives;
+#[cfg(target_os = "linux")]
 mod ending;
 #[cfg(target_os = "linux")]
 mod net;
@@ -32,6 +34,13 @@ mod pages;
 mod plugin;
 #[cfg(target_os = "linux")]
 mod reach;
+#[cfg(target_os = "linux")]
+mod steps;
+#[cfg(target_os = "linux")]
+#[path = "../support/mod.rs"]
+mod support;
+#[cfg(target_os = "linux")]
+mod whole_way;
 #[cfg(target_os = "linux")]
 mod window;
 
@@ -50,13 +59,13 @@ mod harness {
     use super::app::App;
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
-    use super::{cases, clipboard, ending, own, plugin, reach, window};
+    use super::{cases, clipboard, drives, ending, own, plugin, reach, steps, whole_way, window};
 
     const HOME: &str = "PAGES_LINUX_HOME";
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 35] = [
+    const CASES: [(&str, Case); 58] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
@@ -122,6 +131,74 @@ mod harness {
             clipboard::the_shield_is_in_every_frame,
         ),
         ("the_shield_comes_back", clipboard::the_shield_comes_back),
+        ("no_step_pastes", clipboard::no_step_pastes),
+        (
+            "a_copy_has_the_colours_of_its_scheme",
+            own::a_copy_has_the_colours_of_its_scheme,
+        ),
+        (
+            "the_clipboard_is_the_users",
+            clipboard::the_clipboard_is_the_users,
+        ),
+        ("every_named_key", steps::every_named_key),
+        (
+            "from_the_agents_call_to_the_page_and_back",
+            whole_way::from_the_agents_call_to_the_page_and_back,
+        ),
+        ("a_test_copy_is_apart", drives::a_test_copy_is_apart),
+        (
+            "a_copys_picture_is_its_page",
+            drives::a_copys_picture_is_its_page,
+        ),
+        (
+            "a_copy_never_takes_the_keyboard",
+            drives::a_copy_never_takes_the_keyboard,
+        ),
+        ("a_copy_ends", drives::a_copy_ends),
+        ("an_agent_uses_its_copy", steps::an_agent_uses_its_copy),
+        (
+            "a_number_names_one_control_for_good",
+            steps::a_number_names_one_control_for_good,
+        ),
+        (
+            "steps_that_cant_be_done_say_so",
+            steps::steps_that_cant_be_done_say_so,
+        ),
+        (
+            "what_is_in_sight_goes_first",
+            steps::what_is_in_sight_goes_first,
+        ),
+        (
+            "what_a_scaled_frame_or_a_dialog_shows",
+            steps::what_a_scaled_frame_or_a_dialog_shows,
+        ),
+        (
+            "choose_leaves_what_a_clip_hides",
+            steps::choose_leaves_what_a_clip_hides,
+        ),
+        (
+            "choose_finds_one_among_very_many_fields",
+            steps::choose_finds_one_among_very_many_fields,
+        ),
+        ("choose_goes_by_a_name", steps::choose_goes_by_a_name),
+        (
+            "an_agents_keys_reach_that_page_alone",
+            steps::an_agents_keys_reach_that_page_alone,
+        ),
+        (
+            "a_click_as_an_agent_takes_the_page_counts",
+            steps::a_click_as_an_agent_takes_the_page_counts,
+        ),
+        (
+            "a_page_that_cant_be_guarded_gets_no_step",
+            steps::a_page_that_cant_be_guarded_gets_no_step,
+        ),
+        ("user_takes_over", steps::user_takes_over),
+        (
+            "a_page_an_agent_uses_waits",
+            steps::a_page_an_agent_uses_waits,
+        ),
+        ("a_run_of_steps_ends", steps::a_run_of_steps_ends),
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),
         ("revoked_means_gone", cases::revoked_means_gone),
