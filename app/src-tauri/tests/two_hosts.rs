@@ -17,6 +17,7 @@ use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
 use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_app::hosts::supervisor::{Clock, StopSignal, SystemClock, Wake};
+use combine_app::hosts::this_mac::ThisMac;
 use combine_protocol::{ErrorCode, HostId, LayoutSnapshot, RequestId, TermId};
 use combined::adapters::fs::data_dir::DataDir;
 use combined::model::SpawnSpec;
@@ -351,6 +352,32 @@ fn host_starts_live() {
     service.stop();
     alpha.stop();
     beta.stop();
+}
+
+/// This Mac, added to an app without a `hosts.json`: it connects now, and again at the next start.
+#[test]
+fn add_this_mac_connects_now_and_at_the_next_start() {
+    let scratch = ScratchDir::new();
+    let mut alpha = Daemon::new(&scratch, "alpha", HOST_A);
+    let client_dir = scratch.path.join("client");
+    let service = start_service(&client_dir);
+    assert!(service.snapshot().hosts.is_empty());
+
+    let socket = alpha.checked_socket().to_str().expect("UTF-8");
+    let added = service.add_this_mac("alpha", socket, &alpha.host_id);
+    assert!(matches!(added, Ok(ThisMac::Added(_))), "{added:?}");
+    wait_for(&service, "alpha connected", |s| {
+        shows_space(s, "alpha", &alpha)
+    });
+    assert!(service.is_local()(&alpha.host_id));
+    service.stop();
+
+    let service = start_service(&client_dir);
+    wait_for(&service, "alpha connected again", |s| {
+        shows_space(s, "alpha", &alpha)
+    });
+    service.stop();
+    alpha.stop();
 }
 
 #[test]
