@@ -5,7 +5,7 @@
 //! A page is there only while its way is (`forward/`): were it left when the way closes, its next
 //! request to `localhost` could reach another program on this Mac.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -60,10 +60,11 @@ pub fn is_app(page: &PageRef) -> bool {
 /// A way to the URL's program, by the number it was opened with.
 pub trait Ways: Send {
     fn open(&self, page: &PageRef, app: &AppUrl) -> u64;
-    /// Nothing of the page is left, and the way is wanted no more.
+    /// The way is wanted no more, and nothing goes through it from now on. Something of its page
+    /// may still be there, so its ports stay with its host until [`Ways::left`].
     fn close(&self, way: u64);
-    /// The way ended, and by now nothing of the page that used it is left: until then its ports
-    /// are given to nobody else, since that page would reach them as its own.
+    /// The way ended, closed or by itself, and by now nothing of the page that used it is left:
+    /// until then its ports are given to nobody else, since that page would reach them as its own.
     fn left(&self, way: u64);
 }
 
@@ -242,6 +243,7 @@ impl AppsService {
             tabs: BTreeMap::new(),
             next_view: 0,
             closing: BTreeMap::new(),
+            leaving: BTreeSet::new(),
             steps: 0,
             app_loaded: false,
             delete_at: None,
@@ -417,13 +419,6 @@ impl Tab {
     }
 }
 
-/// What a way hears once the last view that used it is gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Then {
-    Left,
-    Close,
-}
-
 struct Worker {
     queue: Queue<Message>,
     /// None for hidden pages.
@@ -433,8 +428,10 @@ struct Worker {
     engine: Box<dyn AppEngine>,
     tabs: BTreeMap<PageRef, Tab>,
     next_view: u64,
-    /// The views the engine still has to close, with the way each used and what that then hears.
-    closing: BTreeMap<ViewId, (u64, Option<Then>)>,
+    /// The views the engine still has to close, with the way each used.
+    closing: BTreeMap<ViewId, u64>,
+    /// The ways that ended, and hear [`Ways::left`] once no closing view used them.
+    leaving: BTreeSet<u64>,
     steps: u64,
     app_loaded: bool,
     delete_at: Option<Instant>,
@@ -463,12 +460,8 @@ impl Worker {
         for page in &pages {
             self.end(page);
         }
-        // The app ends: nobody waits for its views.
-        for (way, then) in std::mem::take(&mut self.closing).into_values() {
-            if let Some(then) = then {
-                self.tell_way(way, then);
-            }
-        }
+        // A view that is still closing may use its ports, so they aren't let go of here: the
+        // forward service frees them at its own end.
     }
 
     fn due(&mut self) {
@@ -581,8 +574,10 @@ impl Worker {
             }
             Message::Engine(EngineEvent::Deleted(store, gone)) => self.deleted(store, gone),
             Message::Engine(EngineEvent::Closed(view)) => {
-                if let Some((way, Some(then))) = self.closing.remove(&view) {
-                    self.tell_way(way, then);
+                if let Some(way) = self.closing.remove(&view) {
+                    if self.leaving.remove(&way) {
+                        self.let_go(way);
+                    }
                 }
             }
             Message::Engine(EngineEvent::View(view, event)) => {
@@ -776,7 +771,7 @@ impl Worker {
             }
             if let Some(view) = tab.view.take() {
                 self.queue.dismiss(view);
-                self.closing.insert(view, (tab.way, None));
+                self.closing.insert(view, tab.way);
                 self.engine.close(view);
             }
         }
@@ -785,31 +780,23 @@ impl Worker {
     fn end(&mut self, page: &PageRef) {
         self.close_view(page);
         if let Some(tab) = self.tabs.remove(page) {
-            self.let_go(tab.way, Then::Close);
+            self.close_way(tab.way);
         }
     }
 
-    /// Lets go of a way, once no view that used it is left: it can't reach what comes to the port
-    /// next. The views are closed in their order, so the last one tells it.
-    fn let_go(&mut self, way: u64, then: Then) {
-        let owed = self.keep_way(way);
-        let last = self.closing.values_mut().rev().find(|(of, _)| *of == way);
-        match last {
-            Some((_, tells)) => *tells = owed.max(Some(then)),
-            None => self.tell_way(way, then),
-        }
+    /// Ends a way at once. Its ports are let go of when nothing of its page is left.
+    fn close_way(&mut self, way: u64) {
+        self.ways.close(way);
+        self.let_go(way);
     }
 
-    /// The way is used after all, or another view tells what it is owed.
-    fn keep_way(&mut self, way: u64) -> Option<Then> {
-        let of = self.closing.values_mut().filter(|(of, _)| *of == way);
-        of.filter_map(|(_, owed)| owed.take()).max()
-    }
-
-    fn tell_way(&self, way: u64, then: Then) {
-        match then {
-            Then::Left => self.ways.left(way),
-            Then::Close => self.ways.close(way),
+    /// Lets go of the ports of a way that ended, once no view that used it is left: it can't reach
+    /// what comes to them next. The views may be gone in any order, or be gone already.
+    fn let_go(&mut self, way: u64) {
+        if self.closing.values().any(|of| *of == way) {
+            self.leaving.insert(way);
+        } else {
+            self.ways.left(way);
         }
     }
 
@@ -832,7 +819,7 @@ impl Worker {
                 let (quiet, way) = (std::mem::take(&mut tab.quiet), tab.way);
                 self.close_view(page);
                 if was_open {
-                    self.let_go(way, Then::Left);
+                    self.let_go(way);
                 }
                 if !quiet {
                     self.state(page, PageState::Waiting);
@@ -844,7 +831,7 @@ impl Worker {
                 let way = tab.way;
                 self.close_view(page);
                 if was_open {
-                    self.let_go(way, Then::Left);
+                    self.let_go(way);
                 }
                 let (app, again) = match why {
                     Blocked::Taken(app) => (app, true),
@@ -904,7 +891,8 @@ impl Worker {
         let visible = content.is_copy();
         self.queue.admit(view);
         self.engine.open_app(view, content, tab.place, visible);
-        self.keep_way(way);
+        // The way is used after all.
+        self.leaving.remove(&way);
         self.loading(page);
     }
 
@@ -948,7 +936,7 @@ impl Worker {
             tab.way_open = false;
             tab.way = self.ways.open(page, &tab.app);
         }
-        self.let_go(before, Then::Close);
+        self.close_way(before);
     }
 
     fn go(&mut self, page: &PageRef, to: Go) {
@@ -1435,6 +1423,12 @@ mod tests {
             self.engine.send(EngineEvent::App(view, event));
         }
 
+        /// The way is closed, and nothing of its page is left.
+        fn closed_and_left(&self, way: u64) {
+            assert_eq!(self.call(), Call::WayClose(way));
+            assert_eq!(self.call(), Call::WayLeft(way));
+        }
+
         /// Nothing more was done or said by now.
         fn quiet(&self) {
             // Answered by the same thread, so whatever came before is done.
@@ -1466,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_opens_once_its_way_does_and_ends_before_it() {
+    fn a_page_opens_once_its_way_does_and_ends_with_it() {
         let rig = Rig::new();
         let (view, _) = rig.shown();
         // What the tile that had it before still says is of no use.
@@ -1474,7 +1468,7 @@ mod tests {
         rig.quiet();
         rig.service.drop_page(page(), 1);
         assert_eq!(rig.call(), Call::Close(view));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        rig.closed_and_left(1);
         // Nor is what its view or its way still says.
         rig.app(view, at(URL, true));
         rig.ways.send(1, WayNews::Open);
@@ -1489,13 +1483,15 @@ mod tests {
             (rig, view)
         };
         let gone = |rig: &Rig, view| rig.engine.send(EngineEvent::Closed(view));
-        // The user closes it.
+        // The user closes it: the way ends at once, and only its ports wait.
         let (rig, view) = waits();
         rig.service.drop_page(page(), 1);
         assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.call(), Call::WayClose(1));
         rig.quiet();
         gone(&rig, view);
-        assert_eq!(rig.call(), Call::WayClose(1));
+        assert_eq!(rig.call(), Call::WayLeft(1));
+        rig.quiet();
 
         // The way ends first, for a while and for good; then the tab is closed too.
         let news = [
@@ -1511,16 +1507,17 @@ mod tests {
                 rig.quiet();
                 if closed_meanwhile {
                     rig.service.drop_page(page(), 1);
+                    assert_eq!(rig.call(), Call::WayClose(1), "{news:?}");
                     rig.quiet();
                 }
                 gone(&rig, view);
-                let then = if closed_meanwhile {
-                    Call::WayClose(1)
-                } else {
-                    Call::WayLeft(1)
-                };
-                assert_eq!(rig.call(), then, "{news:?}");
+                assert_eq!(rig.call(), Call::WayLeft(1), "{news:?}");
                 rig.quiet();
+                if !closed_meanwhile {
+                    // Nothing is left to wait for.
+                    rig.service.drop_page(page(), 1);
+                    rig.closed_and_left(1);
+                }
             }
         }
 
@@ -1537,8 +1534,70 @@ mod tests {
         rig.quiet();
         rig.service.drop_page(page(), 1);
         assert_eq!(rig.call(), Call::Close(next));
-        gone(&rig, next);
         assert_eq!(rig.call(), Call::WayClose(1));
+        rig.quiet();
+        gone(&rig, next);
+        assert_eq!(rig.call(), Call::WayLeft(1));
+    }
+
+    #[test]
+    fn a_way_with_two_closing_views_is_closed_once_and_left_after_both_in_any_order() {
+        let two_closing = || {
+            let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true);
+            let (first, _) = rig.shown();
+            let crashed = EngineEvent::View(first, ViewEvent::Crashed);
+            rig.engine.send(crashed);
+            assert_eq!(rig.call(), Call::Close(first));
+            rig.service.go(page(), 1, Go::Reload);
+            let Call::Open(second, ..) = rig.call() else {
+                panic!("no page");
+            };
+            while rig.state() != loading() {}
+            rig.service.drop_page(page(), 1);
+            assert_eq!(rig.call(), Call::Close(second));
+            assert_eq!(rig.call(), Call::WayClose(1));
+            rig.quiet();
+            (rig, first, second)
+        };
+        let gone = |rig: &Rig, view| rig.engine.send(EngineEvent::Closed(view));
+        for later_first in [false, true] {
+            let (rig, first, second) = two_closing();
+            let (one, other) = if later_first {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            // Without the other's end it would never be left.
+            gone(&rig, one);
+            rig.quiet();
+            gone(&rig, other);
+            assert_eq!(rig.call(), Call::WayLeft(1));
+            rig.quiet();
+        }
+        // The end of the app waits for none of them, and says of none that it is gone.
+        let (rig, ..) = two_closing();
+        rig.service.stop();
+        assert_eq!(rig.calls.try_recv().ok(), None);
+    }
+
+    #[test]
+    fn a_way_asked_for_anew_ends_the_one_before_at_once() {
+        let rig = Rig::with(Arc::new(ShortTempDir::new()), Ok(()), false, true);
+        let (view, _) = rig.shown();
+        let blocked = Blocked::For(AppState::NotApproved);
+        rig.ways.send(1, WayNews::Blocked(blocked));
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.service.go(page(), 1, Go::Reload);
+        assert_eq!(rig.call(), Call::WayOpen(2, vec![3000]));
+        assert_eq!(rig.call(), Call::WayClose(1));
+        // The new page may be there before the old one is gone.
+        rig.ways.send(2, WayNews::Open);
+        assert!(matches!(rig.call(), Call::Open(..)));
+        while rig.state() != loading() {}
+        rig.quiet();
+        rig.engine.send(EngineEvent::Closed(view));
+        assert_eq!(rig.call(), Call::WayLeft(1));
+        rig.quiet();
     }
 
     #[test]
@@ -1607,12 +1666,12 @@ mod tests {
         assert_eq!(rig.state(), state(taken));
         // By itself, and without a word while the port is still taken.
         assert_eq!(rig.call(), Call::WayOpen(2, vec![3000, 4000]));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        rig.closed_and_left(1);
         rig.ways.send(2, WayNews::Waiting);
         rig.ways.send(2, blocked);
         assert_eq!(rig.call(), Call::WayOpen(3, vec![3000, 4000]));
         assert_eq!(rig.events.try_recv().ok(), None);
-        assert_eq!(rig.call(), Call::WayClose(2));
+        rig.closed_and_left(2);
         rig.ways.send(3, WayNews::Open);
         assert!(matches!(rig.call(), Call::Open(..)));
         assert_eq!(rig.state(), loading());
@@ -1627,7 +1686,7 @@ mod tests {
         rig.service.go(page(), 1, Go::Reload);
         assert_eq!(rig.state(), PageState::Waiting);
         assert!(matches!(rig.call(), Call::WayOpen(4, _)));
-        assert_eq!(rig.call(), Call::WayClose(3));
+        rig.closed_and_left(3);
     }
 
     #[test]
@@ -1728,9 +1787,10 @@ mod tests {
         assert_eq!(rig.state(), said_at(URL));
         rig.open(3, &[4000]);
         assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.call(), Call::WayClose(1));
         // The old page's ports are free once nothing of it is left.
         assert_eq!(rig.call(), Call::WayOpen(2, vec![3000, 4000]));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        assert_eq!(rig.call(), Call::WayLeft(1));
         assert_eq!(rig.state(), PageState::Waiting);
     }
 
@@ -1754,7 +1814,7 @@ mod tests {
         rig.engine.send(EngineEvent::Deleted(store, true));
         rig.service.drop_page(page(), 1);
         assert_eq!(rig.call(), Call::Close(second));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        rig.closed_and_left(1);
         // Another start has the same store for it, until the URL is removed.
         drop(rig);
         let rig = Rig::at(temp, Ok(()));
@@ -1762,7 +1822,7 @@ mod tests {
         assert_eq!(same, fresh);
         rig.service.forget(page());
         assert_eq!(rig.call(), Call::Close(view));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        rig.closed_and_left(1);
         assert_eq!(rig.call(), Call::Delete(fresh));
     }
 
@@ -1787,11 +1847,11 @@ mod tests {
         let (view, _) = rig.shown();
         rig.service.app_loaded();
         assert_eq!(rig.call(), Call::Close(view));
-        assert_eq!(rig.call(), Call::WayClose(1));
+        rig.closed_and_left(1);
         rig.open(2, &[]);
         assert_eq!(rig.call(), Call::WayOpen(2, vec![3000]));
         rig.service.stop();
-        assert_eq!(rig.call(), Call::WayClose(2));
+        rig.closed_and_left(2);
     }
 
     #[test]

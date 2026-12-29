@@ -1,10 +1,15 @@
-# Combine — Spec (rev 219)
+# Combine — Spec (rev 222)
 
 Updated 2026-12-28
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 221 (#555: getting ready for web pages on Linux):**
+
+- **What needs no view left `src/pages/mac/`,** so that a second engine can use it: the scripts, the limits and the reading of what a page says, the calls of `window.combine`, where a page may go, the headers of its files and the size of its picture. macOS's pages do what they did (Repository layout).
+- **An app's page ends in two steps:** its way at once, so that the host has one forward less, and its port when nothing of the page is left. A page of an app of this Mac keeps its port from other hosts in the same way (App URLs, "On the Mac you look from" and "On another host").
 
 **Changes from rev 220 (#559: herdr-core comes along):**
 
@@ -34,10 +39,6 @@ One Tauri window shows one herdr space at a time: its agent terminals plus the p
 - **A CLI source's `timeout_ms` may be up to 30,000.** The default stays 8,000, so no definition's hash or approval changes. An MCP server's stays 8,000 at most.
 - **`run_loader` takes `time_limit_secs`** with the same bounds, but not with `lines`.
 - No wire change. An older Combine refuses a plugin that names `time_limit_secs`, and a settings file with a longer timeout.
-
-**Changes from rev 218 (#555: getting ready for web pages on Linux):**
-
-- **What needs no view left `src/pages/mac/`,** so that a second engine can use it: the scripts, the limits and the reading of what a page says, the calls of `window.combine`, where a page may go, the headers of its files and the size of its picture. macOS's pages do what they did (Repository layout).
 
 **Changes from rev 216 (Done closes the popup):**
 
@@ -3498,8 +3499,8 @@ A panel is a loader (optional JS, run in the daemon) that produces data, plus a 
 - **The tabs** come first in the Web tab's strip, in the settings' order, with no ×. They name their host when the window has more than one. **Add app URL…** is beside them. The tab's menu has Edit…, Move left, Move right, Stop the page, Clear page data… and Remove…; the last two ask first.
 - **The page** is an ordinary web page: it may load any address, and has cookies, storage, service workers and WebSockets, in a data store of its own for each host, space and address. Back, Forward, Reload and the address stand over it. The address is always the app's own: at an empty page (`about:blank`) the last one stays, and Reload leads back to it. A page that moves more than 10 times in a second is said to be where it is once the second is over. It stays at its origin: a link or a redirect to another is a line with **Open in browser**. Towards Combine and the system it has the walls of any web page (Security model, Web pages): what shows something of the system, such as sharing, passkeys, speech and the screen's wake lock, is off. WebRTC and WebTransport stay on, since they are the network, which isn't limited here. The app's own page is drawn, placed, hidden and given the keyboard as web pages are.
 - **How long it is open.** From the first time its tab is chosen until one of: Stop, its URL is removed, not allowed any more or gets other ports, the Web tab leaves the space's layout, the host is lost, or Combine quits. A page whose tab is hidden stays loaded. After a crash of the page its tab is still open, and so are its ports, until one of these. An agent's hidden page (Web pages, An agent tries an app) is open on its own account, with or without the tab, until it ends: with its agent, or after 2 minutes without use when it holds ports of this Mac, else after 10.
-- **On the Mac you look from** the page goes to the address itself; nothing listens.
-- **On another host** the app opens the URL's ports on `127.0.0.1` and `[::1]` of this Mac and carries each connection to the daemon, so that the page has its true address. All ports in both families are opened, or none and the page doesn't open; never another port instead. Several URLs of one host, in one space or more, may have a port in common: it is open while any of their pages is, an agent's hidden one included, and so are its connections, since whose page made one isn't known. When nothing answers there, each whose own address has the port is told; one that names it as a further port isn't. A port is given to another host only once nothing of the page that used it is left, as WebKit tells it: until then that page would reach the other host's app as its own. A tab ends the hidden pages of other hosts at its ports when it is opened, and gets them at its next try, and no hidden page gets them back while the tab is open or waits; the user's own tab of another host keeps them. A host that is back before the page from before has gone gets the port as it is: it isn't closed in between, so no program of this Mac can take it while that page may still ask there.
+- **On the Mac you look from** the page goes to the address itself; nothing listens. Its ports are kept from the apps of other hosts all the same, as below: while the app's program is down such an app could have them, and the page would reach it as its own.
+- **On another host** the app opens the URL's ports on `127.0.0.1` and `[::1]` of this Mac and carries each connection to the daemon, so that the page has its true address. All ports in both families are opened, or none and the page doesn't open; never another port instead. Several URLs of one host, in one space or more, may have a port in common: it is open while any of their pages is, an agent's hidden one included, and so are its connections, since whose page made one isn't known. When nothing answers there, each whose own address has the port is told; one that names it as a further port isn't. A page ends in two steps. Its way ends at once: the host is told, and nothing goes through it any more. The port stays with its host until nothing of the pages that used it is left, as WebKit tells it: until then such a page would reach another host's app as its own. An app of the same host may have the port meanwhile. A tab ends the hidden pages of other hosts at its ports when it is opened, and gets them at its next try, and no hidden page gets them back while the tab is open or waits; the user's own tab of another host keeps them. A host that is back before the page from before has gone gets the port as it is: it isn't closed in between, so no program of this Mac can take it while that page may still ask there.
 - **States.** Each has a sentence, and a button where one helps:
 
   | State | What the tile does |
