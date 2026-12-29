@@ -251,6 +251,16 @@ describe('a press on the line of a row', () => {
     expect(within(tileOf('t1')).getByRole('tab').textContent).toBe('Active: claude');
   });
 
+  it('as does Go to terminal in the popup of a row', async () => {
+    const { mutations } = await mountApp(BESIDE, 't2', [FROM_BUILD]);
+    await click(list().querySelector('[title^="From build"]')!);
+    await click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Go to terminal' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mutations()).toEqual([]);
+    expect(focusedTile()).toBe('t1');
+    expect(within(tileOf('t1')).getByRole('tab').textContent).toBe('Active: build');
+  });
+
   it('but a press in the rail goes by the focused tile, the tracker or not', async () => {
     const { mutations } = await mountApp(BESIDE, 't2', [FROM_BUILD]);
     await click(railTerminal(BUILD.id));

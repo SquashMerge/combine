@@ -51,6 +51,8 @@ const says = () => within(popup()).getByRole('status').textContent;
 const settle = () => act(async () => {});
 
 afterEach(() => {
+  // A press in a tile is followed on the window until the next one.
+  fireEvent.mouseDown(document.body, { detail: 1 });
   vi.restoreAllMocks();
 });
 
@@ -392,6 +394,15 @@ describe('it follows the item', () => {
     expect(document.activeElement).toBe(heading());
   });
 
+  it('and when another of its buttons is pressed', () => {
+    mount([item(1)]);
+    open('Item 1');
+    click(button('Postpone'));
+    expect(within(popup()).queryByRole('group', { name: /^Postpone/ })).not.toBeNull();
+    click(button('Done'));
+    expect(within(popup()).queryByRole('group', { name: /^Postpone/ })).toBeNull();
+  });
+
   it('is opened by nothing but a press, and what arrives does not touch it', async () => {
     const { push } = mount([]);
     push([item(1)]);
@@ -420,6 +431,16 @@ describe('it closes', () => {
       expect(closed()).toBe(true);
       expect(document.activeElement).toBe(row('Item 1'));
     }
+  });
+
+  it.each(['rail', 'tile'] as const)('gives the focus to the row in the %s that moved to another group', (where) => {
+    const { push } = mount([item(1), item(2)], {}, where);
+    open('Item 1');
+    const pressed = row('Item 1');
+    push([item(1, { status: 'todo' }), item(2)]);
+    expect(pressed.isConnected).toBe(false);
+    click(button('Close'));
+    expect(document.activeElement).toBe(row('Item 1'));
   });
 
   it('gives the focus to the header when the row has gone', () => {

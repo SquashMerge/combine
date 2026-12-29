@@ -4,7 +4,7 @@
  */
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { type SpaceKey, spaceKeyId } from '../model/space';
-import { type GroupKey, type TrackerEntry, type TrackerView, elsewhereText, emptyText, filterTracker, waitingText } from '../model/tracker';
+import { type GroupKey, type TrackerEntry, type TrackerView, elsewhereText, emptyText, filterTracker, listedWaiting, waitingText } from '../model/tracker';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { type ListSection, TrackerList } from './TrackerList';
 import { type SectionBefore, freeHeight, keepHeight, release, sectionBefore } from './trackerHold';
@@ -133,7 +133,7 @@ export const TrackerSection = memo(function TrackerSection({
     ownPress.current = true;
     onState((current) => ({ ...current, filter: next }));
   };
-  const elsewhere = shown.groups.length === 0 && filter === 'space' ? view.waiting : 0;
+  const elsewhere = shown.groups.length === 0 && filter === 'space' ? listedWaiting(view) : 0;
 
   return (
     <>

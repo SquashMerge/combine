@@ -455,14 +455,17 @@ mod tests {
     // other does, so an old number is refused and names nothing else.
     #[test]
     fn each_app_starts_its_numbers_at_a_place_of_its_own() {
-        let mut starts: Vec<u32> = (0..8).map(|_| first_number()).collect();
-        starts.sort_unstable();
-        for start in &starts {
-            assert_eq!(start % CONTROLS_MAX, 1);
-            assert!(start.checked_add(1_000_000 * CONTROLS_MAX).is_some());
-        }
-        let nearest = starts.windows(2).map(|two| two[1] - two[0]).min();
-        assert!(nearest.unwrap() > CONTROLS_MAX, "{starts:?}");
+        // Two of eight are side by side once in 120,000 times, and never three times in a row.
+        let apart = || {
+            let mut starts: Vec<u32> = (0..8).map(|_| first_number()).collect();
+            starts.sort_unstable();
+            for start in &starts {
+                assert_eq!(start % CONTROLS_MAX, 1);
+                assert!(start.checked_add(1_000_000 * CONTROLS_MAX).is_some());
+            }
+            starts.windows(2).all(|two| two[1] - two[0] > CONTROLS_MAX)
+        };
+        assert!((0..3).any(|_| apart()));
 
         let read = numbers();
         assert!(numbers() >= read + CONTROLS_MAX);

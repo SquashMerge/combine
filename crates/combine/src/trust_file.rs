@@ -237,6 +237,36 @@ fn install_key(install: &PluginInstall) -> (u8, &str, &str) {
     }
 }
 
+/// The record just added, which the caps don't drop.
+#[derive(Clone, Copy)]
+enum Kept<'a> {
+    Nothing,
+    Approval(&'a str),
+    Value(&'a ValueApproval),
+    Page(&'a PageRecord),
+}
+
+/// Drops the oldest of the `records` that `may_go`. False when none may.
+fn evict_oldest<T>(
+    records: &mut Vec<T>,
+    at_ms: impl Fn(&T) -> u64,
+    may_go: impl Fn(&T) -> bool,
+) -> bool {
+    let oldest = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| may_go(record))
+        .min_by_key(|(_, record)| at_ms(record))
+        .map(|(at, _)| at);
+    match oldest {
+        Some(at) => {
+            records.remove(at);
+            true
+        }
+        None => false,
+    }
+}
+
 impl TrustFile {
     /// A file with no installs and no approvals.
     pub fn empty() -> TrustFile {
@@ -329,12 +359,15 @@ impl TrustFile {
     /// [`APPROVALS_PER_ORIGIN_MAX`] records of the origin, the oldest of that origin goes; past
     /// [`TRUST_MAX_BYTES`] of encoding, the oldest agent approval goes, then the oldest value
     /// approval, then the oldest page record, then the oldest popup approval, and the oldest
-    /// user approval only once none of them is left.
+    /// user approval only once none of them is left. The new record stays, however old its `at_ms`
+    /// is, but for an agent's that only a user's record could make room for.
     pub fn with_approval(&self, approval: ManifestApproval) -> TrustFile {
         if self.approval(&approval.hash).is_some() {
             return self.clone();
         }
         let origin = approval.origin;
+        let hash = approval.hash.clone();
+        let kept = Kept::Approval(&hash);
         let mut next = self.clone();
         next.manifests.push(approval);
         next = next.sorted();
@@ -342,9 +375,9 @@ impl TrustFile {
             file.manifests.iter().filter(|r| r.origin == origin).count()
         };
         while count(&next, origin) > APPROVALS_PER_ORIGIN_MAX {
-            next.evict_oldest(Some(origin));
+            next.evict_approval(origin, kept);
         }
-        next.shrink();
+        next.shrink(kept, origin);
         next
     }
 
@@ -360,13 +393,14 @@ impl TrustFile {
         };
         match next.values.iter().position(same) {
             Some(at) => next.values[at].at_ms = next.values[at].at_ms.max(approval.at_ms),
-            None => next.values.push(approval),
+            None => next.values.push(approval.clone()),
         }
+        let kept = Kept::Value(&approval);
         next = next.sorted();
         while next.values.len() > VALUE_APPROVALS_MAX {
-            next.evict_oldest_value();
+            next.evict_value(kept);
         }
-        next.shrink();
+        next.shrink(kept, Origin::User);
         next
     }
 
@@ -375,12 +409,13 @@ impl TrustFile {
     /// records go as [`TrustFile::with_approval`] says.
     pub fn with_page(&self, record: PageRecord) -> TrustFile {
         let mut next = self.without_page(&record.space, &record.panel);
-        next.pages.push(record);
+        next.pages.push(record.clone());
         next = next.sorted();
+        let kept = Kept::Page(&record);
         while next.pages.len() > PAGE_RECORDS_MAX {
-            next.evict_oldest_page();
+            next.evict_page(kept);
         }
-        next.shrink();
+        next.shrink(kept, record.origin);
         next
     }
 
@@ -394,73 +429,57 @@ impl TrustFile {
 
     /// The shared shrink rule: while the encoding passes [`TRUST_MAX_BYTES`], the oldest agent
     /// approval goes, then the oldest value approval, then the oldest page record, then the
-    /// oldest popup approval, then the oldest user approval.
-    fn shrink(&mut self) {
+    /// oldest popup approval, then the oldest user approval. `kept` was just added by `origin`:
+    /// a user's stays, and an agent's goes only once no other of its kind is left.
+    fn shrink(&mut self, kept: Kept, origin: Origin) {
+        let last = match origin {
+            Origin::User => kept,
+            Origin::Agent => Kept::Nothing,
+        };
         while self.encoded_len_over_max() {
-            let has = |origin: Origin| self.manifests.iter().any(|r| r.origin == origin);
-            let evicted = if has(Origin::Agent) {
-                self.evict_oldest(Some(Origin::Agent))
-            } else if !self.values.is_empty() {
-                self.evict_oldest_value()
-            } else if !self.pages.is_empty() {
-                self.evict_oldest_page()
-            } else if !self.popups.is_empty() {
-                self.evict_oldest_popup()
-            } else {
-                self.evict_oldest(Some(Origin::User))
-            };
+            let evicted = self.evict_approval(Origin::Agent, kept)
+                || self.evict_approval(Origin::Agent, last)
+                || self.evict_value(kept)
+                || self.evict_page(kept)
+                || self.evict_page(last)
+                || self.evict_popup()
+                || self.evict_approval(Origin::User, kept);
             if !evicted {
                 break;
             }
         }
     }
 
-    fn evict_oldest_popup(&mut self) -> bool {
-        let oldest = self
-            .popups
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, record)| record.at_ms)
-            .map(|(at, _)| at);
-        match oldest {
-            Some(at) => {
-                self.popups.remove(at);
-                true
-            }
-            None => false,
-        }
+    fn evict_approval(&mut self, origin: Origin, kept: Kept) -> bool {
+        let is_kept = |hash: &str| matches!(kept, Kept::Approval(kept) if kept == hash);
+        evict_oldest(
+            &mut self.manifests,
+            |record| record.at_ms,
+            |record| record.origin == origin && !is_kept(&record.hash),
+        )
     }
 
-    fn evict_oldest_page(&mut self) -> bool {
-        let oldest = self
-            .pages
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, record)| record.at_ms)
-            .map(|(at, _)| at);
-        match oldest {
-            Some(at) => {
-                self.pages.remove(at);
-                true
-            }
-            None => false,
-        }
+    fn evict_popup(&mut self) -> bool {
+        evict_oldest(&mut self.popups, |record| record.at_ms, |_| true)
     }
 
-    fn evict_oldest_value(&mut self) -> bool {
-        let oldest = self
-            .values
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, record)| record.at_ms)
-            .map(|(at, _)| at);
-        match oldest {
-            Some(at) => {
-                self.values.remove(at);
-                true
-            }
-            None => false,
-        }
+    fn evict_page(&mut self, kept: Kept) -> bool {
+        evict_oldest(
+            &mut self.pages,
+            |record| record.at_ms,
+            |record| !matches!(kept, Kept::Page(kept) if kept == record),
+        )
+    }
+
+    fn evict_value(&mut self, kept: Kept) -> bool {
+        let same = |a: &ValueApproval, b: &ValueApproval| {
+            a.space == b.space && a.key == b.key && a.value == b.value
+        };
+        evict_oldest(
+            &mut self.values,
+            |record| record.at_ms,
+            |record| !matches!(kept, Kept::Value(kept) if same(kept, record)),
+        )
     }
 
     /// Whether the encoding passes [`TRUST_MAX_BYTES`]. A cheap upper bound answers when it can,
@@ -524,23 +543,6 @@ impl TrustFile {
             .sum();
         installs + approvals + popups + values + pages > TRUST_MAX_BYTES
             && self.encode().len() > TRUST_MAX_BYTES
-    }
-
-    fn evict_oldest(&mut self, origin: Option<Origin>) -> bool {
-        let oldest = self
-            .manifests
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| origin.is_none_or(|o| record.origin == o))
-            .min_by_key(|(_, record)| record.at_ms)
-            .map(|(at, _)| at);
-        match oldest {
-            Some(at) => {
-                self.manifests.remove(at);
-                true
-            }
-            None => false,
-        }
     }
 
     /// The file's one encoding: pretty JSON and a newline, keys in the order the format shows,

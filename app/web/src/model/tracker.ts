@@ -609,6 +609,10 @@ export function emptyText(filter: TrackerFilter, agent: TerminalSummary | null):
   return `Nothing from ${agent.name}.`;
 }
 
+/** What waits and says its space: a question that its host had no room to list may be of any. */
+export const listedWaiting = ({ waitingIn }: TrackerView): number =>
+  [...waitingIn.values()].reduce((sum, count) => sum + count, 0);
+
 /** What the rail says when nothing is of the selected space and something waits in others. */
 export const elsewhereText = (waiting: number): string => `Nothing here. ${waiting} waiting in others`;
 

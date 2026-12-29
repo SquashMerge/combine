@@ -128,6 +128,9 @@ const FORM: &str = r#"<!doctype html><title>form</title>
       const tried = [document.execCommand("copy")];
       try { await navigator.clipboard.writeText("x"); tried.push("wrote"); } catch (error) { tried.push(error.name); }
       try { document.getElementById("day").showPicker(); tried.push("shown"); } catch (error) { tried.push(error.name); }
+      // A list has one in newer versions of WebKit only.
+      const list = document.getElementById("size");
+      try { list.showPicker?.(); tried.push(list.showPicker ? "shown" : "NotAllowedError"); } catch (error) { tried.push(error.name); }
       said(tried.join(), event);
     };
     window.values = () => [...document.querySelectorAll("input,textarea,select")].map((el) => el.value).join("|")
@@ -202,7 +205,7 @@ pub fn an_agent_uses_its_copy(app: &App, dir: &Path) {
             press("Far away"),
         ],
     );
-    let tried = "false,NotAllowedError,NotAllowedError";
+    let tried = "false,NotAllowedError,NotAllowedError,NotAllowedError";
     assert_eq!(
         app.js(&copy, "return got"),
         json!([
@@ -255,6 +258,8 @@ pub fn a_number_names_one_control_for_good(app: &App, dir: &Path) {
     let page = r#"<title>numbers</title><button>One</button><button>Two</button>
       <label><!--v-if-->Size <span style="display:none">secret hint</span><b style="opacity:0">unseen</b>
         <i style="display:contents">in cm</i> <select><option>a</option><option>b</option></select></label>
+      <p id="weight">Weight <span style="display:none">secret hint</span> in kg</p><input aria-labelledby="weight">
+      <span id="depth" hidden>Depth</span><input aria-labelledby="depth">
       <iframe srcdoc="<select aria-label='Framed'><option>a</option><option>b</option></select>"></iframe>"#;
     rig.put("p", &[], &[("index.html", page)]);
     let shown = rig.shown("p");
@@ -278,6 +283,9 @@ pub fn a_number_names_one_control_for_good(app: &App, dir: &Path) {
     let read = runs.says(1, SHOWN);
     let [one, two, size, framed] =
         ["One", "Two", "Size in cm", "Framed"].map(|name| control(&read, name).control);
+    for labelled in ["Weight in kg", "Depth"] {
+        control(&read, labelled);
+    }
     runs.done(2, SHOWN, vec![press(one), choose(size), choose(framed)]);
 
     // One that left the page has no number until it is back, and then the one it had.

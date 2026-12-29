@@ -824,8 +824,9 @@ impl Needs {
 /// What the sources `manifest` declares still need. `shipped` is the starter this copy is, or
 /// can be updated to, and `same` says it is this copy: then approving its sources also adds them.
 /// Neither adds anything while a program it needs is missing, and [`source_grants`] then refuses
-/// the stored sources of the shipped copy too. So `needs` names those only once it would not,
-/// and none while settings.json has no room for them (`full`).
+/// the stored sources of the shipped copy too. So `needs` names those only once it would not.
+/// While settings.json has no room for them (`full`), the review only says so: the row leads to
+/// it by the sources that aren't set up, or, without any, by the stored ones that wait.
 fn needs(
     manifest: &PluginManifest,
     settings: &Settings,
@@ -835,6 +836,7 @@ fn needs(
     program_dirs: &[&str],
 ) -> Needs {
     let mut needs = Needs::default();
+    let mut without_room = Vec::new();
     let mut named = BTreeSet::new();
     let mut waits = |needs: &mut Needs, label: String| {
         // A CLI and an MCP source of one label are one name here.
@@ -915,8 +917,14 @@ fn needs(
             SourceState::Approved => {}
             SourceState::Missing if !absent.is_empty() && added(&source) => {}
             SourceState::Missing if !same || full => needs.not_set_up += 1,
-            _ if refused || moved || full => {}
+            _ if refused || moved => {}
+            _ if full => without_room.push(source.label),
             _ => waits(&mut needs, source.label),
+        }
+    }
+    if needs.not_set_up == 0 {
+        for label in without_room {
+            waits(&mut needs, label);
         }
     }
     needs

@@ -467,8 +467,13 @@ fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut spaced = false;
     for c in text.chars() {
-        // The blank braille pattern and the Hangul filler are as wide as a letter.
-        let blank = c.is_whitespace() || matches!(c, '\u{2800}' | '\u{3164}');
+        // The blank braille pattern, the Hangul fillers and the Mongolian vowel separator are drawn
+        // as a gap.
+        let blank = c.is_whitespace()
+            || matches!(
+                c,
+                '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+            );
         let space = !needs_escape(c) && (blank || (spaced && draws_nothing(c)));
         if !space {
             out.push(c);
