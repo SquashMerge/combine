@@ -286,7 +286,8 @@ impl Rested {
 pub trait Engine: Send {
     /// Whether this app can show pages at all. Asked before anything else.
     fn supported(&self) -> Result<(), NotSupported>;
-    /// Why this Combine may not touch what the pages keep, if so. Another one that runs has it.
+    /// Why this Combine may not touch what the pages keep, if so. Another one that runs has it, or
+    /// may have it.
     fn refuses(&self) -> Option<String> {
         None
     }
@@ -300,6 +301,8 @@ pub trait Engine: Send {
     fn focus(&self, view: Option<ViewId>);
     /// Drops a view with everything that runs in it. An [`EngineEvent::Closed`] says when it is done.
     fn close(&self, view: ViewId);
+    /// No view follows this one, which is closed. So nobody needs to know how far it was scrolled.
+    fn forget(&self, _: ViewId) {}
     /// Ends a view that another version of its page takes the place of, and says so with
     /// [`ViewEvent::Gone`]. With `rested` only if that is still due, and the user doesn't have the
     /// keyboard in it and hasn't used it for that long. This is asked where their input arrives, so
@@ -349,6 +352,11 @@ pub struct NoEngine;
 impl Engine for NoEngine {
     fn supported(&self) -> Result<(), NotSupported> {
         Err(NotSupported::Platform)
+    }
+    fn refuses(&self) -> Option<String> {
+        // One built with `linux-pages` may run beside this one, and the files are the same.
+        let is_theirs = cfg!(all(target_os = "linux", not(feature = "linux-pages")));
+        is_theirs.then(|| "Web pages are shown on a Mac only.".to_owned())
     }
     fn open(&self, _: ViewId, _: PageContent, _: Place, _: bool) {}
     fn place(&self, _: ViewId, _: Place) {}

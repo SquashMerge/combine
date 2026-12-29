@@ -92,6 +92,13 @@ impl App {
         views.filter(|view| *view != self.main).collect()
     }
 
+    /// The view of a test copy, which is in no window that can be seen.
+    pub fn hidden(&self) -> Option<WebView> {
+        let all = gtk::Window::list_toplevels().into_iter();
+        let mut copies = all.filter_map(|one| one.downcast::<gtk::OffscreenWindow>().ok());
+        copies.find_map(|copy| copy.child()?.downcast().ok())
+    }
+
     /// Ends what a case that failed left behind.
     pub fn clear(&self) {
         for view in self.views() {

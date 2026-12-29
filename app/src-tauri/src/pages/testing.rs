@@ -79,6 +79,7 @@ struct FakeEngine {
     news: Sender<(ViewId, News)>,
     reports: EngineReports,
     leaves: Sender<(ViewId, Option<Duration>)>,
+    forgets: Sender<ViewId>,
     answers: Arc<Mutex<Option<bool>>>,
     due: Arc<Mutex<Option<Rested>>>,
 }
@@ -110,6 +111,9 @@ impl Engine for FakeEngine {
     }
     fn close(&self, view: ViewId) {
         self.call(Call::Close(view));
+    }
+    fn forget(&self, view: ViewId) {
+        let _ = self.forgets.send(view);
     }
     fn leave(&self, view: ViewId, rested: Option<Rested>) {
         let by_user = rested.is_none();
@@ -234,6 +238,8 @@ pub struct Rig {
     pub news: Receiver<(ViewId, News)>,
     /// The views the engine was asked to end for a new version, and for how long they must rest.
     pub leaves: Receiver<(ViewId, Option<Duration>)>,
+    /// The views that no other follows.
+    pub forgets: Receiver<ViewId>,
     /// What the engine says to that: that the view is gone, that the user uses it, or nothing. One
     /// the user reloads is gone in any case.
     pub answers: Arc<Mutex<Option<bool>>>,
@@ -283,6 +289,7 @@ impl Rig {
         let (refresh_tx, refreshes) = mpsc::channel();
         let (news_tx, news) = mpsc::channel();
         let (leave_tx, leaves) = mpsc::channel();
+        let (forget_tx, forgets) = mpsc::channel();
         let answers = Arc::new(Mutex::new(Some(true)));
         let due = Arc::default();
         let (event_tx, events) = mpsc::channel();
@@ -313,6 +320,7 @@ impl Rig {
                 news: news_tx,
                 reports: engine.clone(),
                 leaves: leave_tx,
+                forgets: forget_tx,
                 answers: Arc::clone(&answers),
                 due: Arc::clone(&due),
             }),
@@ -335,6 +343,7 @@ impl Rig {
             refreshes,
             news,
             leaves,
+            forgets,
             answers,
             due,
             events,
@@ -724,6 +733,7 @@ fn slot(
         news: mpsc::channel().0,
         reports: engine.clone(),
         leaves: mpsc::channel().0,
+        forgets: mpsc::channel().0,
         answers: Arc::new(Mutex::new(Some(true))),
         due: Arc::default(),
     };

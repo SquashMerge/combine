@@ -999,20 +999,26 @@ impl Worker {
         }
     }
 
-    /// Ends the view of a page.
+    /// Ends the view of a page. No other follows it.
     fn close(&mut self, page: &PageRef) {
-        if let Some(tile) = self.tiles.get_mut(page) {
-            tile.title = None;
-            tile.leaving = None;
-            (tile.keyboard, tile.used) = (false, None);
-            if let Some((hold, _)) = &tile.held {
-                hold.end(HoldEnd::PageGone);
-            }
-            if let Some(view) = tile.view.take() {
-                self.engine.close(view.id);
-                self.queue.dismiss(view.id);
-            }
+        if let Some(view) = self.end_view(page) {
+            self.engine.forget(view);
         }
+    }
+
+    /// Ends the view of a page, if it has one. The engine still knows how far it was scrolled.
+    fn end_view(&mut self, page: &PageRef) -> Option<ViewId> {
+        let tile = self.tiles.get_mut(page)?;
+        tile.title = None;
+        tile.leaving = None;
+        (tile.keyboard, tile.used) = (false, None);
+        if let Some((hold, _)) = &tile.held {
+            hold.end(HoldEnd::PageGone);
+        }
+        let view = tile.view.take()?.id;
+        self.engine.close(view);
+        self.queue.dismiss(view);
+        Some(view)
     }
 
     /// Ends the view of a page and everything on its way to it.
@@ -1898,7 +1904,6 @@ impl Worker {
 
     /// Shows a version in a new view, in place of the one there is, and scrolled as `resume` was.
     fn show_whole(&mut self, page: &PageRef, whole: Whole, resume: Option<ViewId>) {
-        self.blank(page);
         let stores = self.stores.as_mut();
         let plugin = whole.record.edition.is_some();
         let store = stores.map(|stores| stores.of(page, &whole.key, plugin));
@@ -1909,6 +1914,10 @@ impl Worker {
                 return self.fail(page, whole.version, problem);
             }
         };
+        if resume.is_some() {
+            self.end_view(page);
+        }
+        self.blank(page);
         self.next_view += 1;
         let id = ViewId(self.next_view);
         let Some(tile) = self.tiles.get_mut(page) else {

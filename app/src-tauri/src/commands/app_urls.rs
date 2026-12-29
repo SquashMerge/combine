@@ -11,7 +11,7 @@ use combine_protocol::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
-use super::pages::{engine, PagesFolder, TauriPageSink};
+use super::pages::{engine, PagesFolder, TauriPageSink, APP_STORES};
 use crate::forward::service::{
     Blocked as NoWay, ForwardQueue, ForwardService, FromHost, HostReports, Hosts, Way, WayId,
 };
@@ -276,7 +276,7 @@ pub fn start(
     );
     AppsService::start(
         pages,
-        folder.list("app-stores.json").as_deref(),
+        folder.list(APP_STORES).as_deref(),
         Box::new(TabWays { ways, drives }),
         Box::new(TauriPageSink(app.clone())),
         engine,
