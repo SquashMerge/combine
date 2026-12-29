@@ -292,7 +292,7 @@ Create the file by hand, then restart the app. The order of `hosts` is the order
 ```
 
 - **`socket`**: the daemon on this machine. Use the absolute path of its socket, `combined.sock` in the daemon's data directory (or the `socket` of its `daemon.json`), never herdr-core's socket.
-- **`ssh`**: a daemon on another machine, as an SSH destination: a host name, `user@host`, or a `Host` alias from `~/.ssh/config`. The app runs `ssh -T -o BatchMode=yes <ssh> <combined_path> connect`.
+- **`ssh`**: a daemon on another machine, as an SSH destination: a host name, `user@host`, or a `Host` alias from `~/.ssh/config`. The app runs `ssh -T -o BatchMode=yes -o ClearAllForwardings=yes <ssh> <combined_path> connect`, so ports that your `~/.ssh/config` forwards for that host stay free.
 - **`combined_path`**: the absolute path of `combined` on that host. SSH sessions without a terminal don't read your shell's `PATH`, so a bare name doesn't work. The default is `/opt/homebrew/bin/combined`; set it whenever you installed elsewhere, as this page does.
 
 `BatchMode=yes` means the app cannot answer interactive prompts. Before adding an SSH host, log in once in a terminal (`ssh homebox`) to verify its fingerprint and accept its host key, and keep your key loaded in `ssh-agent` (`ssh-add`). See [daemon.md](daemon.md), "Which ssh to use for the bridge", for SSH setups that keep typing latency low.

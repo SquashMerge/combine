@@ -30,6 +30,9 @@ pub fn ssh_argv(destination: &str, combined_path: &str) -> Vec<String> {
         "-T".to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        // A `LocalForward` for this host in the user's ssh config is for their own sessions.
+        "-o".to_string(),
+        "ClearAllForwardings=yes".to_string(),
         destination.to_string(),
         combined_path.to_string(),
         "connect".to_string(),
@@ -207,6 +210,8 @@ mod tests {
                 "-T",
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "ClearAllForwardings=yes",
                 "example@mini",
                 "/opt/homebrew/bin/combined",
                 "connect"
@@ -217,7 +222,7 @@ mod tests {
     #[test]
     fn argv_never_disables_host_key_checking() {
         let argv = ssh_argv("example@mini", "/opt/homebrew/bin/combined");
-        assert_eq!(argv.len(), 6);
+        assert_eq!(argv.len(), 8);
         for arg in &argv {
             assert!(!arg.contains("StrictHostKeyChecking"), "{arg}");
             assert!(!arg.contains("UserKnownHostsFile"), "{arg}");
@@ -257,6 +262,8 @@ mod tests {
                 "-T",
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "ClearAllForwardings=yes",
                 "example@mini",
                 "/opt/combined",
                 "connect"
