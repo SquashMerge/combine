@@ -39,6 +39,10 @@ fn renewed(rig: &mut Rig, old: ViewId, text: &str) -> ViewId {
     let (view, content) = rig.opened();
     assert_eq!(&*content.files.0["index.html"], text.as_bytes());
     assert_eq!(content.resume, Some(old));
+    assert!(
+        rig.forgets.try_recv().is_err(),
+        "it is needed for the new one"
+    );
     assert_eq!(content.saves, Saves::Host);
     assert!(matches!(rig.state(), PageState::Loading { .. }));
     rig.view(view, ViewEvent::Loaded);
@@ -526,9 +530,19 @@ fn a_page_whose_files_are_no_page_stays() {
 fn cleared_data_starts_the_page_from_the_top() {
     let mut rig = Rig::new();
     let view = rig.shown("one", &[]);
+    let before = rig.store;
     rig.service.clear(page("p")).unwrap();
     assert_eq!(rig.call(), Call::Close(view));
-    assert_eq!(rig.opened().1.resume, None);
+    let (new, content) = rig.opened();
+    assert_eq!(content.resume, None);
+    assert_eq!(rig.forgets.try_recv(), Ok(view));
+    assert_eq!(rig.call(), Call::Delete(before));
+    rig.delete_done(before, true);
+    // Nor does any view follow that of a panel that is gone.
+    rig.list(&[]);
+    assert_eq!(rig.call(), Call::Close(new));
+    let end = Duration::from_secs(5);
+    assert_eq!(rig.forgets.recv_timeout(end), Ok(new));
 }
 
 fn asks(rig: &Rig, view: ViewId, call: u64, ask: Ask) {

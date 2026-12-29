@@ -115,6 +115,15 @@ pub fn a_new_version_starts_where_the_old_one_was(app: &App, dir: &Path) {
     let page = rig.loaded("p");
     at(app, &page, &places);
     drop(page);
+    // Also when it is asked for again before the page has built itself, and is still too short.
+    for _ in 0..3 {
+        rig.service.reload(page_ref("p"), 1);
+        drop(rig.loaded("p"));
+    }
+    rig.service.reload(page_ref("p"), 1);
+    let page = rig.loaded("p");
+    at(app, &page, &places);
+    drop(page);
     let short = "<!doctype html><title>short</title><body><p style='height: 500px'>";
     rig.put("p", &[], &[("index.html", short)]);
     let page = rig.loaded("p");

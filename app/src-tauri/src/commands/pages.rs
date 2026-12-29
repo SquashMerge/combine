@@ -277,6 +277,10 @@ pub fn report(pages: &PageHosts, host_id: &HostId, native_session: u64, traffic:
     pages.send(host_id, native_session, said);
 }
 
+/// The lists of the pages' stores and of the app URLs', in the pages' folder.
+const PAGE_STORES: &str = "stores.json";
+pub(super) const APP_STORES: &str = "app-stores.json";
+
 /// The folder of the app's data that says which store each page has, and on Linux has the stores.
 pub struct PagesFolder {
     path: PathBuf,
@@ -292,6 +296,7 @@ impl PagesFolder {
         PagesFolder {
             #[cfg(all(target_os = "linux", feature = "linux-pages"))]
             owned: crate::pages::linux::owner::own(&path, std::time::Duration::from_secs(3))
+                .inspect(|owned| owned.tidy(&[PAGE_STORES, APP_STORES]))
                 .inspect_err(|why| eprintln!("web pages don't work: {why}")),
             path,
         }
@@ -300,10 +305,11 @@ impl PagesFolder {
     /// Where a list of stores is. None when it isn't this Combine's to read.
     pub(super) fn list(&self, name: &str) -> Option<PathBuf> {
         #[cfg(all(target_os = "linux", feature = "linux-pages"))]
-        if self.owned.is_err() {
-            return None;
-        }
-        Some(self.path.join(name))
+        let is_ours = self.owned.is_ok();
+        // A build for Linux that draws no page may run beside one that does.
+        #[cfg(not(all(target_os = "linux", feature = "linux-pages")))]
+        let is_ours = cfg!(target_os = "macos");
+        is_ours.then(|| self.path.join(name))
     }
 
     /// The engine of a Combine that hasn't got the folder.
@@ -433,7 +439,7 @@ fn start_drawn(
 ) -> PagesService {
     let dirs = PagesDirs {
         cache: cache.join("files"),
-        stores: folder.list("stores.json"),
+        stores: folder.list(PAGE_STORES),
     };
     PagesService::start(queue, &dirs, Box::new(HostsLink(outbound)), sink, engine)
 }
@@ -639,17 +645,16 @@ mod tests {
         assert_eq!(engine.supported(), Err(NotSupported::Platform));
     }
 
-    /// Started as the app starts them: the pages the user has open, and the agents' copies.
-    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
-    #[test]
-    fn a_combine_without_the_pages_leaves_the_files_of_the_one_that_has_them() {
+    /// The pages the user has open and the agents' copies, started as the app starts them.
+    #[cfg(target_os = "linux")]
+    mod started {
+        use super::*;
         use crate::commands::terminals::TauriTerminalSink;
         use crate::hosts::model::HostsSnapshot;
         use crate::hosts::service::{ServiceDeps, SnapshotSink};
         use crate::hosts::session::LayoutSink;
         use crate::hosts::spawn::{SpawnReply, SpawnSink};
         use combine_protocol::{AppUrl, ErrorCode, LayoutSnapshot};
-        use combined::testing::ShortTempDir;
         use std::fs;
 
         struct Ignore;
@@ -677,37 +682,108 @@ mod tests {
             fn left(&self, _: u64) {}
         }
 
-        let data = ShortTempDir::new();
-        let cache = data.path().join("cache");
-        let unfinished = format!("{}.new", "a".repeat(64));
-        let shown = cache.join("pages/files").join(&unfinished);
-        let copies = cache.join("page-copies/0/files").join(&unfinished);
-        for file in [&shown, &copies] {
-            fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
-            fs::write(file, "half").expect("a file");
+        pub struct Started {
+            pub pages: PagesService,
+            _drives: Drives,
+            _hosts: HostsService,
         }
-        let start = |folder: &PagesFolder| {
+
+        type Draws<'a> = &'a dyn Fn(EngineReports, PathBuf) -> Box<dyn AppEngine>;
+
+        pub fn start(data: &Path, folder: &PagesFolder, engine: Draws) -> Started {
             let deps = ServiceDeps::system(
                 Arc::new(Ignore),
                 Arc::new(Ignore),
                 Arc::new(TauriTerminalSink::default()),
             );
-            let hosts = HostsService::start(data.path(), deps, Arc::new(Ignore));
-            // One that has the folder draws nothing here, which is no matter to the files.
-            let engine = |reports: EngineReports, _: PathBuf| {
-                let refusing = folder.refusing(&reports);
-                refusing.unwrap_or_else(|| Box::new(NoEngine))
-            };
+            let hosts = HostsService::start(data, deps, Arc::new(Ignore));
+            let cache = data.join("cache");
             let queue = PagesQueue::default();
             let drawn = engine(queue.engine(), PathBuf::new());
-            let pages = cache.join("pages");
+            let shown = cache.join("pages");
             let sink = Box::new(Ignore);
-            let service = start_drawn(queue, hosts.outbound(), folder, &pages, sink, drawn);
+            let pages = start_drawn(queue, hosts.outbound(), folder, &shown, sink, drawn);
             let drives = Drives::default();
             let apps = vec![AppsQueue::default()];
-            let handle = service.handle();
-            start_drives(&engine, &drives, handle, &hosts, apps, &NoWays, &cache);
-            (service, drives, hosts)
+            let handle = pages.handle();
+            start_drives(engine, &drives, handle, &hosts, apps, &NoWays, &cache);
+            Started {
+                pages,
+                _drives: drives,
+                _hosts: hosts,
+            }
+        }
+
+        /// Files that a Combine that runs is writing: of a page the user has open, and of a copy.
+        pub fn unfinished(data: &Path) -> [PathBuf; 2] {
+            let name = format!("{}.new", "a".repeat(64));
+            ["pages/files", "page-copies/0/files"].map(|folder| {
+                let folder = data.join("cache").join(folder);
+                fs::create_dir_all(&folder).expect("a folder");
+                let file = folder.join(&name);
+                fs::write(&file, "half").expect("a file");
+                file
+            })
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "linux-pages")))]
+    #[test]
+    fn a_build_without_the_pages_leaves_the_files_of_one_that_has_them() {
+        use crate::pages::address::PageKey;
+        use crate::pages::stores::Stores;
+        use std::fs;
+
+        let data = combined::testing::ShortTempDir::new();
+        let pages = data.path().join("pages");
+        fs::create_dir_all(&pages).expect("a folder");
+        let lock = fs::File::create(pages.join("lock")).expect("a file");
+        lock.try_lock().expect("it is free");
+        let page = page("h".to_owned(), "/s".to_owned(), "p".to_owned());
+        let mut files = started::unfinished(data.path()).to_vec();
+        for list in [PAGE_STORES, APP_STORES] {
+            let list = pages.join(list);
+            let mut stores = Stores::load(&list);
+            let key = PageKey::new(&page, "record");
+            stores.of(&page, &key, false).expect("a store");
+            // One is to be deleted.
+            stores.renew(&page).expect("a new one");
+            files.push(list);
+        }
+        let read = || {
+            files
+                .iter()
+                .map(|file| fs::read(file).expect("it is there"))
+        };
+        let before: Vec<Vec<u8>> = read().collect();
+
+        let folder = PagesFolder::take(data.path());
+        assert!(folder.list(PAGE_STORES).is_none() && folder.list(APP_STORES).is_none());
+        let app = tauri::test::mock_app();
+        let draws =
+            |reports: EngineReports, rules: PathBuf| engine(app.handle(), reports, rules, &folder);
+        let runs = started::start(data.path(), &folder, &draws);
+        // Its answer comes after all it does at its start.
+        let why = runs.pages.clear(page).expect_err("it says why");
+        assert_eq!(why, "Web pages are shown on a Mac only.");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(read().eq(before));
+        let there = fs::read_dir(&pages).expect("a folder").count();
+        assert_eq!(there, 3, "the lock and the two lists");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[test]
+    fn a_combine_without_the_pages_leaves_the_files_of_the_one_that_has_them() {
+        let data = combined::testing::ShortTempDir::new();
+        let [shown, copies] = started::unfinished(data.path());
+        let start = |folder: &PagesFolder| {
+            // One that has the folder draws nothing here, which is no matter to the files.
+            let draws = |reports: EngineReports, _: PathBuf| {
+                let refusing = folder.refusing(&reports);
+                refusing.unwrap_or_else(|| Box::new(NoEngine) as Box<dyn AppEngine>)
+            };
+            started::start(data.path(), folder, &draws)
         };
         let page = page("h".to_owned(), "/s".to_owned(), "p".to_owned());
 
@@ -716,7 +792,7 @@ mod tests {
         assert!(first.owned.is_ok() && second.owned.is_err());
         let refused = start(&second);
         // Its answer comes after all it does at its start.
-        let why = refused.0.clear(page.clone()).expect_err("it says why");
+        let why = refused.pages.clear(page).expect_err("it says why");
         assert!(why.starts_with("Another Combine is running"), "{why}");
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(shown.exists() && copies.exists());
@@ -729,6 +805,48 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         drop(has);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[test]
+    fn a_start_deletes_what_was_left_unless_another_combine_runs() {
+        use crate::pages::address::PageKey;
+        use crate::pages::linux::owner::{copies, folder_of};
+        use crate::pages::stores::Stores;
+
+        let temp = combined::testing::ShortTempDir::new();
+        let pages = temp.path().join("pages");
+        // Each list has a store that is used and one that is to go.
+        let leave = |round: u32| {
+            let mut stays = Vec::new();
+            let mut goes = vec![copies(&pages).join("0")];
+            for list in [PAGE_STORES, APP_STORES] {
+                let mut stores = Stores::load(&pages.join(list));
+                let page = page("host".to_owned(), "/space".to_owned(), list.to_owned());
+                let key = PageKey::new(&page, &format!("record {round}"));
+                let old = stores.of(&page, &key, false).expect("a store");
+                stores.renew(&page).expect("a new one");
+                let new = stores.of(&page, &key, false).expect("a store");
+                goes.push(folder_of(&pages, old));
+                stays.push(folder_of(&pages, new));
+            }
+            for folder in goes.iter().chain(&stays) {
+                std::fs::create_dir_all(folder.join("data")).expect("a folder");
+            }
+            (goes, stays)
+        };
+        let there = |folders: &[PathBuf]| folders.iter().filter(|one| one.exists()).count();
+        let (goes, stays) = leave(1);
+        let first = PagesFolder::take(temp.path());
+        assert_eq!((there(&goes), there(&stays)), (0, 2));
+
+        let (goes, stays) = leave(2);
+        let second = PagesFolder::take(temp.path());
+        assert!(second.list(PAGE_STORES).is_none());
+        assert_eq!((there(&goes), there(&stays)), (3, 2));
+        drop((first, second));
+        PagesFolder::take(temp.path());
+        assert_eq!((there(&goes), there(&stays)), (0, 2));
     }
 
     #[test]

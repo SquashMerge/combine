@@ -23,7 +23,7 @@ use super::pages::ways::WAYS;
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
 /// Time in which something that shouldn't happen would.
-const MOMENT: Duration = Duration::from_millis(700);
+pub const MOMENT: Duration = Duration::from_millis(700);
 
 #[track_caller]
 pub fn js(app: &App, view: &WebView, body: &str) -> Value {
@@ -478,6 +478,11 @@ pub fn survives_odd_input(app: &App, _: &Net, dir: &Path) {
     for dialog in ["alert(\"a ", "confirm(\"b ", "prompt(\"c "] {
         refused(&rig, "p", dialog);
     }
+    run(r#"document.title = "half \ud800 title";"#);
+    rig.event(
+        "p",
+        |state| matches!(state, PageState::Title { title } if title.starts_with("half ")),
+    );
     run(
         r#"document.title = "\udc00"; document.title = ""; document.title = "y".repeat(5000000);
            document.querySelector("title").remove(); location.hash = "\ud800";

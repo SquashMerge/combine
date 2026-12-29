@@ -52,7 +52,7 @@ mod harness {
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 22] = [
+    const CASES: [(&str, Case); 28] = [
         ("only_named_sites", reach::only_named_sites),
         ("a_socket_isnt_sent_on", reach::a_socket_isnt_sent_on),
         ("nothing_is_sent_on", reach::nothing_is_sent_on),
@@ -90,6 +90,18 @@ mod harness {
             "a_page_asks_before_its_bridge_is_there",
             own::a_page_asks_before_its_bridge_is_there,
         ),
+        ("a_page_saves_and_loads", own::a_page_saves_and_loads),
+        ("a_copy_saves_nowhere", own::a_copy_saves_nowhere),
+        ("a_page_follows_the_theme", own::a_page_follows_the_theme),
+        (
+            "the_media_query_is_the_apps",
+            own::the_media_query_is_the_apps,
+        ),
+        (
+            "a_new_version_starts_where_the_old_one_was",
+            own::a_new_version_starts_where_the_old_one_was,
+        ),
+        ("data_lifetime", own::data_lifetime),
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),
         ("revoked_means_gone", cases::revoked_means_gone),
@@ -107,6 +119,9 @@ mod harness {
         }
         if std::env::var_os(cases::DRAGGED).is_some() {
             return cases::dragged();
+        }
+        if let Some(folder) = std::env::var_os(own::STORED) {
+            return own::print_stored(&App::new(), Path::new(&folder));
         }
         let asked = asked();
         let wanted: Vec<_> = CASES.iter().filter(|(name, _)| asked.takes(name)).collect();
