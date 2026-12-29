@@ -481,7 +481,7 @@ Register `combine mcp` once per host, or per project, as shown in [install.md](i
 
 Modern MCP clients (protocol `2026-07-28`) also receive:
 
-- **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md`, `skill://combine/web-pages/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
+- **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md`, `skill://combine/web-pages/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md`, `references/pages.md` and the record JSON schemas).
 - **Events extension:** `events/list`, `events/poll` and `events/stream` for polling or streaming space events without typing prompts into the terminal.
 
 A shared OpenCode or Codex service runs the agents of many terminals, so `combine mcp` doesn't trust the terminal ID it inherits from one, and matches that agent by its folder instead. An MCP server inside a Claude Code, Antigravity or `opencode --standalone` terminal is matched to the terminal.

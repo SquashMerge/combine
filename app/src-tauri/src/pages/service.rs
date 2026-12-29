@@ -20,14 +20,16 @@ use super::address::{PageKey, PageRef, Record, StoreId};
 use super::apps::{self, AppState};
 use super::asks::{Caller, HostAsks, Want};
 use super::cache::FileCache;
-use super::console::{Console, ConsoleLine};
+use super::console::{cut, Console, ConsoleLine, Level};
 use super::engine::{
     Engine, EngineEvent, Gesture, NotSupported, OpenError, PageContent, PictureTaken, Place,
     Rested, ViewEvent, ViewId,
 };
 use super::fetch::{Ask, Fetched, Fetches, PLUGIN_SITES};
 use super::hold::{Hold, HoldEnd};
-use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
+use super::needs::{
+    ask_engine, Approved, Lines, Loan, LoanTaken, Need, NoUse, PagesHandle, Use, Used, LEND_WITHIN,
+};
 use super::queue::{Message, Queue, Turn};
 use super::results::{News, Pull, Refresh, Results};
 use super::sdk::{self, About, Act, Feed, Pick, Refusal, Saves, SELECTION_MAX};
@@ -428,6 +430,8 @@ impl PagesService {
             deciding: BTreeMap::new(),
             asks: BTreeMap::new(),
             results: Results::default(),
+            lent: None,
+            lends: Vec::new(),
             selections: Selections::default(),
             deleting: BTreeSet::new(),
             delete_round: BTreeSet::new(),
@@ -561,6 +565,11 @@ impl PagesService {
     /// The window watches another space from now on, or the same one anew. It counts these up.
     pub fn watch(&self, number: u64) {
         self.queue.set_watch(number);
+    }
+
+    /// Hands a service of test copies what the page it opens next has where the user has it.
+    pub(super) fn borrow(&self, page: PageRef, loan: Loan) {
+        self.send(Message::Loan(page, loan));
     }
 
     /// Answers a [`PageState::Select`] or a [`PageState::Ask`].
@@ -755,9 +764,12 @@ struct Worker {
     deciding: BTreeMap<(HostId, u64), (PageRef, u32)>,
     /// What pages load and save on each host.
     asks: BTreeMap<HostId, HostAsks>,
-    /// What the panels of plugins' pages loaded. Test copies have none yet.
+    /// What the panels of plugins' pages loaded. A test copy has what it was lent.
     results: Results,
+    lent: Option<News>,
     selections: Selections,
+    /// The copies that wait for what a page of this service has, and until when.
+    lends: Vec<(PageRef, Record, Instant, LoanTaken)>,
     /// The stores the engine was asked to delete and hasn't answered for.
     deleting: BTreeSet<StoreId>,
     /// The stores of the present round of tries, and how many were made.
@@ -804,7 +816,9 @@ impl Worker {
                 }
                 continue;
             }
-            let timers = [unsure, renew, left, asks, self.delete_at];
+            self.lend(now);
+            let lends = self.lends.iter().map(|(_, _, until, _)| *until).min();
+            let timers = [unsure, renew, left, asks, lends, self.delete_at];
             let until = timers.into_iter().flatten().min();
             match self.queue.next(until) {
                 Some(Message::Stop) => break,
@@ -854,6 +868,7 @@ impl Worker {
                 }
             }
             Message::Theme(theme) => self.engine.theme(theme),
+            Message::Loan(page, loan) => self.borrow(&page, loan),
             Message::Selection(host, space, values, number) => {
                 self.selections
                     .set(host.clone(), space.clone(), values, number);
@@ -918,6 +933,11 @@ impl Worker {
             }
             Message::Agent(need) => match ask_engine(&*self.engine, need) {
                 Some(Need::Use(wish)) => self.use_page(wish),
+                Some(Need::Lend(page, record, taken)) => {
+                    self.results.lend(&page);
+                    let until = Instant::now() + LEND_WITHIN;
+                    self.lends.push((page, record, until, taken));
+                }
                 Some(Need::Unuse(page, hold)) => self.unuse(&page, &hold),
                 Some(Need::Lines(page, view, said, answer)) => {
                     let _ = answer.send(self.lines(&page, view, said));
@@ -959,6 +979,45 @@ impl Worker {
             // Of app URLs, which have a service of their own.
             Message::Engine(EngineEvent::App(..) | EngineEvent::Closed(_)) => {}
             Message::Stop => {}
+        }
+    }
+
+    /// Hands out what the pages have that copies wait for. An open page fetches its result itself;
+    /// one that isn't has it fetched here.
+    fn lend(&mut self, now: Instant) {
+        for (page, record, until, taken) in std::mem::take(&mut self.lends) {
+            self.pull(&page);
+            let known = self.known.get(&page);
+            let known = known.filter(|known| known.fresh && !known.is_other(&record));
+            let late = until <= now;
+            let data = known.and_then(|_| self.results.loan(&page, &record, late));
+            let loan = match (known, data) {
+                (Some(known), Some(data)) => Loan {
+                    selects: known.selects.clone(),
+                    follows: known.follows.clone(),
+                    data,
+                    selected: self.selections.of(&page, &known.follows),
+                },
+                _ if late => Loan::default(),
+                _ => {
+                    self.lends.push((page, record, until, taken));
+                    continue;
+                }
+            };
+            self.results.lent(&page);
+            taken(loan);
+        }
+    }
+
+    /// A test copy gets what its page has. From here on it has its own.
+    fn borrow(&mut self, page: &PageRef, loan: Loan) {
+        let known = self.known.entry(page.clone()).or_default();
+        (known.selects, known.follows) = (loan.selects, loan.follows);
+        self.lent = loan.data.news;
+        self.selections.clear();
+        if let Some(selected) = loan.selected {
+            let (host, space) = (page.host.clone(), page.space.clone());
+            self.selections.set(host, space, selected, 1);
         }
     }
 
@@ -1090,8 +1149,8 @@ impl Worker {
         let Some((tile, may, view)) = tile.and_then(|tile| {
             let View { id, whole, .. } = tile.view.as_ref()?;
             let may = match &approved {
-                Approved::Page { key, hosts } => {
-                    whole.key == PageKey::new(&page, key) && hosts.covers(&whole.hosts)
+                Approved::Page { record, hosts } => {
+                    whole.record == *record && hosts.covers(&whole.hosts)
                 }
                 Approved::App(_) => false,
             };
@@ -1262,16 +1321,20 @@ impl Worker {
         if self.stores.is_none() {
             return;
         }
-        if let Some(pull) = self.results.pull(page) {
-            // Without a request the end of the session is on its way here.
-            if let Some(request) = self.link.result(page, &pull) {
-                self.results.asked(page, request);
-            }
-        }
+        self.pull(page);
         let view = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
         if let Some(view) = view.filter(|view| view.whole.record.edition.is_some()) {
             if let Some(news) = self.results.news(page) {
                 self.engine.news(view.id, news);
+            }
+        }
+    }
+
+    fn pull(&mut self, page: &PageRef) {
+        if let Some(pull) = self.results.pull(page) {
+            // Without a request the end of the session is on its way here.
+            if let Some(request) = self.link.result(page, &pull) {
+                self.results.asked(page, request);
             }
         }
     }
@@ -1289,9 +1352,6 @@ impl Worker {
         let Some((id, record)) = view.map(of).filter(|(_, record)| record.edition.is_some()) else {
             return;
         };
-        if self.stores.is_none() {
-            return;
-        }
         let follows = self.follows(page, &record).to_vec();
         if let Some(now) = self.selections.news(page, &follows) {
             self.engine.selection(id, now);
@@ -1362,6 +1422,7 @@ impl Worker {
                 }
             }
             Act::Select { call, pick } => match self.may_select(page, &pick, gesture) {
+                Ok(()) if self.stores.is_none() => self.pick(page, view, call, pick),
                 Ok(()) => {
                     let Pick { key, value } = pick;
                     self.tell(
@@ -1377,6 +1438,18 @@ impl Worker {
                 Err(why) => self.engine.answer(view, call, Err(why)),
             },
         }
+    }
+
+    /// A test copy selects something for itself: nobody else hears of it.
+    fn pick(&mut self, page: &PageRef, view: ViewId, call: u64, Pick { key, value }: Pick) {
+        let what = cut(value.clone().unwrap_or_else(|| "null".to_owned()), 200);
+        let text = format!("Combine: {key} is now {what}, in this copy only. For the user's page the host checks the value, and may refuse it.");
+        self.selections.pick(page, key, value);
+        self.tell_selection(page);
+        let line = ConsoleLine::new(Level::Info, text, None, None);
+        self.view_said(view, ViewEvent::Console(line));
+        let now = self.selections.told(page).map(|(_, text)| text.to_string());
+        self.engine.answer(view, call, Ok(now));
     }
 
     /// Whether this is the newest document in the page's view. It may be the first word of a new one,
@@ -1424,8 +1497,13 @@ impl Worker {
             let text = "A page selects something only just after the user's click or key in it.";
             return Err(Refusal::new("no_gesture", text));
         }
-        let known = self.may_act(page)?;
-        if !known.selects.contains(&pick.key) {
+        let selects = if self.stores.is_none() {
+            // It selects for itself, which needs no host.
+            self.known.get(page).map_or(&[][..], |known| &known.selects)
+        } else {
+            &self.may_act(page)?.selects
+        };
+        if !selects.contains(&pick.key) {
             let text = "The plugin doesn't name this key under \"selects\".";
             return Err(Refusal::new("not_declared", text));
         }
@@ -2310,12 +2388,16 @@ impl Worker {
             (true, true) => Feed::Panel,
             (true, false) => Feed::Copy,
         };
-        let news = (feed == Feed::Panel).then(|| {
-            self.results.is_of(page, &whole.record);
-            self.results.now(page)
-        });
+        let news = match feed {
+            Feed::None => None,
+            Feed::Panel => {
+                self.results.is_of(page, &whole.record);
+                self.results.now(page)
+            }
+            Feed::Copy => self.lent.clone(),
+        };
         let none = || -> News { (0, "".into()) };
-        let selection = (feed == Feed::Panel).then(|| {
+        let selection = plugins.then(|| {
             let follows = self.follows(page, &whole.record).to_vec();
             self.selections.now(page, &follows)
         });
@@ -2329,7 +2411,7 @@ impl Worker {
             files: whole.files.clone(),
             saves,
             feed,
-            news: news.flatten().unwrap_or_else(none),
+            news: news.unwrap_or_else(none),
             selection: selection.flatten().unwrap_or_else(none),
             resume,
             scheme: self.scheme,

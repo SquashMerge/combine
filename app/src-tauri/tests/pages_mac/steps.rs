@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use combine_app::pages::address::{PageKey, StoreId};
+use combine_app::pages::address::{PageKey, Record, StoreId};
 use combine_app::pages::drive::Times;
 use combine_app::pages::engine::{Engine, PageContent, Place, Script, ViewId};
 use combine_app::pages::hold::{Hold, HoldEnd};
@@ -1027,8 +1027,9 @@ pub fn user_takes_over(app: &App, dir: &Path) {
 
     // Our own scripts do nothing for a hold that has ended either.
     let (pages, hold) = (rig.service.handle(), Arc::new(Hold::default()));
+    let key = rig.host_page("p").key;
     let approved = Approved::Page {
-        key: rig.host_page("p").key,
+        record: Record { key, edition: None },
         hosts: PageHosts::default(),
     };
     let agent = Some(("agent 9".to_owned(), Duration::ZERO));

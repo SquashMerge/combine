@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use combine_protocol::{HostId, PanelResult, PanelSummary, Panels, RequestId, ResultMark};
+use combine_protocol::{
+    HostId, PanelResult, PanelState, PanelSummary, Panels, RequestId, ResultMark,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -76,11 +78,15 @@ struct Standing {
 struct PageResult {
     /// It is open, so its result is fetched and kept.
     open: bool,
+    /// How many copies of it wait for its result, which is fetched for them too.
+    lends: usize,
     /// The page the rest is of.
     record: Option<Record>,
     offer: Option<Offer>,
     got: Option<Got>,
     standing: Standing,
+    /// Its loader runs and gave nothing yet.
+    first: bool,
     /// The request on its way, and what for. There is one at a time.
     asked: Option<(RequestId, Offer)>,
     /// Why the offer couldn't be had. The next list is reason enough to try again.
@@ -91,6 +97,16 @@ struct PageResult {
     away: bool,
     unsettled: bool,
     told: Option<(Face, News)>,
+}
+
+/// What a page has, for a copy of it.
+#[derive(Debug, Clone, Default)]
+pub struct Loaned {
+    pub news: Option<News>,
+    /// Whether there is a value in it, whether that is an old one, and why there is no newer one.
+    pub has: bool,
+    pub stale: bool,
+    pub trouble: Option<Trouble>,
 }
 
 /// All that a page is told by, but for the value itself.
@@ -146,6 +162,31 @@ struct Told<'a> {
 }
 
 impl PageResult {
+    fn is_used(&self) -> bool {
+        self.open || self.lends > 0
+    }
+
+    /// Lets go of what nobody has any more.
+    fn rest(&mut self) {
+        if !self.is_used() {
+            (self.got, self.told) = (None, None);
+        }
+    }
+
+    /// What there is to say of it, as the page's script takes it.
+    fn text(&self, number: u64) -> News {
+        let (face, got) = (self.face(), self.got.as_ref());
+        let told = Told {
+            number,
+            value: got.map(|got| &*got.value),
+            at: got.map(|got| got.at),
+            stale: face.stale,
+            error: face.error.as_ref(),
+        };
+        let text = serde_json::to_string(&told).unwrap_or_default();
+        (number, text.into())
+    }
+
     /// Forgets all that is of another page than this one.
     fn is_of(&mut self, record: &Record) {
         if self.record.as_ref() != Some(record) {
@@ -190,7 +231,7 @@ impl PageResult {
 
     /// The offer to fetch now.
     fn wanted(&self) -> Option<&Offer> {
-        let free = self.open && self.asked.is_none();
+        let free = self.is_used() && self.asked.is_none();
         self.offer.as_ref().filter(|_| free && self.pulls())
     }
 }
@@ -238,7 +279,7 @@ impl Results {
         if list.error.is_none() {
             self.pages.retain(|page, of| {
                 let here = page.host == *host && page.space == list.space;
-                of.open || !here || list.panels.iter().any(|panel| panel.id == page.panel)
+                of.is_used() || !here || list.panels.iter().any(|panel| panel.id == page.panel)
             });
         }
     }
@@ -274,7 +315,39 @@ impl Results {
     pub fn closed(&mut self, page: &PageRef) {
         if let Some(of) = self.pages.get_mut(page) {
             of.open = false;
-            (of.got, of.told) = (None, None);
+            of.rest();
+        }
+    }
+
+    /// A copy of the page waits for what it has, until [`Results::lent`].
+    pub fn lend(&mut self, page: &PageRef) {
+        self.pages.entry(page.clone()).or_default().lends += 1;
+    }
+
+    /// What a copy of the page, which is that of `record`, gets. None while its first result or a
+    /// newer one is on its way, unless it is `late`.
+    pub fn loan(&self, page: &PageRef, record: &Record, late: bool) -> Option<Loaned> {
+        let of = self.pages.get(page);
+        let Some(of) = of.filter(|of| of.record.as_ref() == Some(record)) else {
+            return late.then(Loaned::default);
+        };
+        let comes = of.pulls() || (of.first && of.got.is_none());
+        if comes && !late {
+            return None;
+        }
+        let face = of.face();
+        Some(Loaned {
+            news: Some(of.text(1)),
+            has: face.got.is_some(),
+            stale: face.stale,
+            trouble: face.error,
+        })
+    }
+
+    pub fn lent(&mut self, page: &PageRef) {
+        if let Some(of) = self.pages.get_mut(page) {
+            of.lends = of.lends.saturating_sub(1);
+            of.rest();
         }
     }
 
@@ -310,7 +383,7 @@ impl Results {
         self.last += 1;
         let number = self.last;
         let (page, of, offer) = self.take_asked(host, result.request)?;
-        if of.offer.as_ref() != Some(&offer) || !of.open {
+        if of.offer.as_ref() != Some(&offer) || !of.is_used() {
             return Some(page);
         }
         let is_it = result.space == page.space
@@ -397,16 +470,7 @@ impl Results {
             return None;
         }
         self.last += 1;
-        let got = of.got.as_ref();
-        let told = Told {
-            number: self.last,
-            value: got.map(|got| &*got.value),
-            at: got.map(|got| got.at),
-            stale: face.stale,
-            error: face.error.as_ref(),
-        };
-        let text = serde_json::to_string(&told).unwrap_or_default();
-        let news = (self.last, text.into());
+        let news = of.text(self.last);
         of.told = Some((face, news));
         of.told.as_ref().map(|(_, news)| news.clone())
     }
@@ -425,6 +489,7 @@ impl Results {
 
 impl PageResult {
     fn listed(&mut self, session: u64, watch: u64, panel: &PanelSummary) {
+        self.first = panel.state == PanelState::Fetching;
         let error = panel.error.as_ref();
         self.standing = Standing {
             stale: true,
@@ -478,12 +543,12 @@ fn value(result: &PanelResult) -> Option<Box<RawValue>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::time::Duration;
 
     use combine_protocol::{
-        ErrorCode, PanelError, PanelRefresh, PanelState, RefreshKind, ResultAnnouncement,
-        ResultDescriptor, ResultJson,
+        ErrorCode, PanelError, PanelRefresh, RefreshKind, ResultAnnouncement, ResultDescriptor,
+        ResultJson,
     };
     use serde_json::{json, Value};
 
@@ -511,7 +576,7 @@ mod tests {
         }
     }
 
-    fn offer(result: u64) -> ResultAnnouncement {
+    pub fn offer(result: u64) -> ResultAnnouncement {
         ResultAnnouncement {
             result_id: result,
             generation: result,
@@ -543,7 +608,7 @@ mod tests {
     }
 
     /// Lists the page with what its panel has now.
-    fn list(rig: &Rig, now: Option<ResultAnnouncement>, change: impl Fn(&mut PanelSummary)) {
+    pub fn list(rig: &Rig, now: Option<ResultAnnouncement>, change: impl Fn(&mut PanelSummary)) {
         let version = version("one", &[]);
         rig.list_with(&[("p", &version, &[], "key")], |panel| {
             panel.plugin.as_mut().unwrap().announcement = now.clone();
@@ -551,7 +616,7 @@ mod tests {
         });
     }
 
-    fn give(rig: &Rig, now: ResultAnnouncement) {
+    pub fn give(rig: &Rig, now: ResultAnnouncement) {
         list(rig, Some(now), |_| {});
     }
 
@@ -562,17 +627,17 @@ mod tests {
         rig.answers_watch.set(None);
     }
 
-    fn failed(panel: &mut PanelSummary) {
+    pub fn failed(panel: &mut PanelSummary) {
         panel.state = PanelState::Failed;
         panel.error = Some(error("exec", "not logged in"));
     }
 
-    fn pulled(rig: &Rig) -> (RequestId, Pull) {
+    pub fn pulled(rig: &Rig) -> (RequestId, Pull) {
         let pull = rig.pulls.recv_timeout(Duration::from_secs(10));
         pull.expect("a result is asked for")
     }
 
-    fn result(request: RequestId, of: u64, json: &str) -> FromHost {
+    pub fn result(request: RequestId, of: u64, json: &str) -> FromHost {
         FromHost::Result(Box::new(PanelResult {
             request,
             space: page("p").space,
@@ -591,12 +656,12 @@ mod tests {
         }))
     }
 
-    fn page_json(value: &str) -> String {
+    pub fn page_json(value: &str) -> String {
         format!(r#"{{"type":"combine/page@1","records":[{value}],"as_of":"x","errors":[]}}"#)
     }
 
     /// Answers the request for the result `of` with this value.
-    fn answer(rig: &Rig, of: u64, value: &str) {
+    pub fn answer(rig: &Rig, of: u64, value: &str) {
         let (request, pull) = pulled(rig);
         assert_eq!(pull.result, of);
         rig.say(result(request, of, &page_json(value)));

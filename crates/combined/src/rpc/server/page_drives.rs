@@ -199,6 +199,7 @@ impl Server {
         let apps = self.conns.iter().filter_map(|(conn, state)| {
             (state.watching && !state.closing && state.mcp.is_none()).then_some(*conn)
         });
+        let apps: Vec<ConnectionId> = apps.collect();
         let target = match call.task {
             PageTask::Check { .. } => None,
             PageTask::Read { target, .. } | PageTask::Act { target, .. } => Some(target),
@@ -210,9 +211,15 @@ impl Server {
                 None => return refused(&call, PageDriveError::NoCopy),
             }
         } else {
-            match self.drive_lane.drives.app(apps) {
+            // An app has the data of a plugin's page only while it shows the page's space.
+            let is_plugins =
+                matches!(&driven, DrivenPage::Panel { edition, .. } if edition.is_some());
+            let any = !is_plugins || target.is_some();
+            let fit = |app: &ConnectionId| any || self.layouts.watched(*app) == Some(&call.space);
+            match self.drive_lane.drives.app(apps.iter().copied().filter(fit)) {
                 Some(app) => app,
-                None => return refused(&call, PageDriveError::NoApp),
+                None if apps.is_empty() => return refused(&call, PageDriveError::NoApp),
+                None => return refused(&call, PageDriveError::SpaceNotOpen),
             }
         };
         let page = RunPage {

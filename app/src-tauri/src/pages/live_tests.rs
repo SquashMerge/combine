@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{ErrorCode, PageData, PageHosts, RequestId, PAGE_ASKS_MAX, PAGE_SAVE_PART};
 
+use super::address::Record;
 use super::engine::{ViewEvent, ViewId};
 use super::hold::{Hold, HoldEnd};
 use super::needs::{Approved, NoUse};
@@ -123,8 +124,9 @@ fn a_press_on_reload_does_not_wait() {
 
 /// What the host says an agent may use.
 fn approved() -> Approved {
+    let key = "key".to_owned();
     Approved::Page {
-        key: "key".to_owned(),
+        record: Record { key, edition: None },
         hosts: PageHosts::default(),
     }
 }
