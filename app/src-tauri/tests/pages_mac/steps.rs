@@ -15,133 +15,21 @@ use combine_app::pages::sdk::{Feed, Saves};
 use combine_app::pages::serve::PageFolder;
 use combine_app::pages::service::{PageState, PagesQueue};
 use combine_protocol::{
-    PageAt, PageControl, PageEnd, PageHosts, PageOutcome, PageRefusal, PageReport, PageScheme,
-    PageStep, PageTarget, PageTask,
+    PageAt, PageEnd, PageHosts, PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
 };
 use objc2_app_kit::NSEventModifierFlags;
 use serde_json::json;
 
-use super::app::{host, page_ref, rules_dir, App, Copies, Rig};
-use super::drives::{ask, ask_for, copy, read_all, USUAL};
+use super::app::{host, page_ref, rules_dir, App, Rig};
+use super::drives::copy;
 use super::own::wheel;
+use super::pages::runs::{
+    ask, ask_for, control, hit, press, read_all, wait, write, Runs, FORM, USUAL,
+};
 use super::window::{click, has_keyboard, key, stand_in, terminal};
 
 const TEST: PageTarget = PageTarget::Test;
 const SHOWN: PageTarget = PageTarget::Shown;
-
-fn press(on: &str) -> PageStep {
-    let text = on.to_owned();
-    PageStep::Click {
-        at: PageAt::Text { text },
-    }
-}
-
-fn write(text: &str) -> PageStep {
-    PageStep::Type {
-        text: text.to_owned(),
-        at: None,
-        clear: false,
-    }
-}
-
-fn hit(key: &str) -> PageStep {
-    PageStep::Key {
-        key: key.to_owned(),
-    }
-}
-
-fn wait(ms: u64) -> PageStep {
-    PageStep::Wait {
-        ms: Some(ms),
-        text: None,
-    }
-}
-
-struct Runs<'a> {
-    app: &'a App,
-    rig: &'a Rig<'a>,
-    copies: &'a Copies,
-}
-
-impl Runs<'_> {
-    fn act(&self, run: u64, target: PageTarget, steps: Vec<PageStep>) {
-        ask_for(self.rig, run, 9, "p", PageTask::Act { target, steps });
-    }
-
-    #[track_caller]
-    fn acted(&self, run: u64, target: PageTarget, steps: Vec<PageStep>) -> PageReport {
-        self.act(run, target, steps);
-        self.copies.report(self.app, run).0
-    }
-
-    #[track_caller]
-    fn done(&self, run: u64, target: PageTarget, steps: Vec<PageStep>) -> PageReport {
-        let all = u32::try_from(steps.len()).unwrap();
-        let report = self.acted(run, target, steps);
-        assert_eq!(report.steps_done, Some(all), "{report:?}");
-        assert_eq!((&report.problem, report.ended), (&None, None));
-        report
-    }
-
-    #[track_caller]
-    fn refused(&self, run: u64) -> PageRefusal {
-        match self.copies.answer(self.app, run).0 {
-            PageOutcome::Refused { why } => why,
-            other @ PageOutcome::Done { .. } => panic!("{other:?}"),
-        }
-    }
-
-    #[track_caller]
-    fn says(&self, run: u64, target: PageTarget) -> PageReport {
-        ask_for(self.rig, run, 9, "p", read_all(target));
-        self.copies.report(self.app, run).0
-    }
-}
-
-const FORM: &str = r#"<!doctype html><title>form</title>
-  <style>body { margin: 0 } #far { margin-top: 2000px }</style>
-  <button id="go">Go on</button> <input id="name" placeholder="Name" value="old">
-  <textarea aria-label="Notes"></textarea> <div id="rich" contenteditable aria-label="Rich"></div>
-  <label>Size <select id="size"><option value="s">Small</option><option value="l">Large</option></select></label>
-  <input id="day" type="date" aria-label="Day"> <input type="password" aria-label="Secret" value="hunter2">
-  <button disabled>Never</button> <p style="display:none">not in sight</p>
-  <div id="host"></div> <iframe srcdoc="<button onclick='parent.said(1, event)'>Framed</button>"></iframe>
-  <button id="far">Far away</button>
-  <script>
-    window.got = [];
-    window.said = (what, event) => got.push([what, event.isTrusted]);
-    document.getElementById("go").onclick = (event) => said("go", event);
-    document.getElementById("far").onclick = (event) => said("far", event);
-    document.getElementById("name").onkeydown = (event) => said(event.key, event);
-    document.getElementById("size").onchange = (event) => said(event.target.value, { isTrusted: false });
-    const root = document.getElementById("host").attachShadow({ mode: "open" });
-    root.innerHTML = "<button>Shadowed</button>";
-    root.querySelector("button").onclick = (event) => {
-      said("shadow", event);
-      setTimeout(() => document.body.append("It is ready"), 300);
-    };
-    // What the page would do with the user's own things.
-    document.getElementById("rich").onclick = async (event) => {
-      const own = /native code/.test(document.execCommand) || /native code/.test(navigator.clipboard?.writeText ?? "")
-        || /native code/.test(HTMLInputElement.prototype.showPicker);
-      if (own) return said("unguarded", event);
-      const tried = [document.execCommand("copy")];
-      try { await navigator.clipboard.writeText("x"); tried.push("wrote"); } catch (error) { tried.push(error.name); }
-      try { document.getElementById("day").showPicker(); tried.push("shown"); } catch (error) { tried.push(error.name); }
-      // A list has one in newer versions of WebKit only.
-      const list = document.getElementById("size");
-      try { list.showPicker?.(); tried.push(list.showPicker ? "shown" : "NotAllowedError"); } catch (error) { tried.push(error.name); }
-      said(tried.join(), event);
-    };
-    window.values = () => [...document.querySelectorAll("input,textarea,select")].map((el) => el.value).join("|")
-      + "|" + document.getElementById("rich").textContent;
-  </script>"#;
-
-fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
-    let controls = &report.view.as_ref().expect("a view").controls;
-    let found = controls.iter().find(|control| control.name == name);
-    found.unwrap_or_else(|| panic!("no {name}: {controls:?}"))
-}
 
 pub fn an_agent_uses_its_copy(app: &App, dir: &Path) {
     let rig = Rig::new(app, dir);
@@ -1081,6 +969,31 @@ pub fn user_takes_over(app: &App, dir: &Path) {
             }
             _ => {}
         }
+    }
+}
+
+/// Our script can't take the page's way to the clipboard from one that froze it, so nothing is done
+/// there, and the agent is told why.
+pub fn a_page_that_cant_be_guarded_gets_no_step(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let copies = &rig.copies(dir, Times::default());
+    let page = "<title>frozen</title><button onclick='window.hit = true'>Count</button>
+        <script>Object.freeze(Document.prototype)</script>";
+    rig.put("p", &[], &[("index.html", page)]);
+    let shown = rig.shown("p");
+    ask(&rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let runs = Runs {
+        app,
+        rig: &rig,
+        copies,
+    };
+    for (run, target, view) in [(2, TEST, copy(app)), (3, SHOWN, shown)] {
+        let report = runs.acted(run, target, vec![press("Count")]);
+        assert_eq!(report.steps_done, Some(0), "{target:?}");
+        let problem = report.problem.expect("a reason");
+        assert!(problem.contains("couldn't be protected"), "{problem}");
+        assert_eq!(app.js(&view, "return window.hit ?? null"), json!(null));
     }
 }
 

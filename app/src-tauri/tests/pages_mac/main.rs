@@ -75,7 +75,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 50] = [
+    const CASES: [(&str, Case); 51] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -168,6 +168,10 @@ mod harness {
         (
             "an_agents_keys_reach_that_page_alone",
             steps::an_agents_keys_reach_that_page_alone,
+        ),
+        (
+            "a_page_that_cant_be_guarded_gets_no_step",
+            steps::a_page_that_cant_be_guarded_gets_no_step,
         ),
         ("user_takes_over", steps::user_takes_over),
         (
