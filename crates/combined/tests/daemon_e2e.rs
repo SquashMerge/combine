@@ -442,13 +442,17 @@ fn combined_connect_exits_0_when_input_reaches_a_socket_the_daemon_already_close
         "the bridge exited before the daemon closed"
     );
 
+    // A process that another test starts just then holds a copy of the daemon's end until its
+    // `exec`, and takes what is written: input goes on until a write finds the end closed.
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"after the close").unwrap();
-    drop(stdin);
     assert!(
-        wait_until(ANSWER_WAIT, || trace_has(&scratch, "input write failed")),
+        wait_until(ANSWER_WAIT, || {
+            stdin.write_all(b"after the close").unwrap();
+            trace_has(&scratch, "input write failed")
+        }),
         "the input thread never wrote to the closed socket"
     );
+    drop(stdin);
 
     let (relayed, errors, status) = drain(&mut child);
     assert!(relayed.iter().all(|byte| *byte == b'x'));
