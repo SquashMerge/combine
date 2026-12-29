@@ -10,10 +10,9 @@ use gtk::glib::object::ObjectType;
 use gtk::prelude::*;
 use webkit2gtk::{WebView, WebViewExt};
 
-use super::super::engine::{Place, ViewId};
-use super::super::service::EngineReports;
+use super::super::engine::Place;
 use super::border::caught;
-use super::keyboard::Keyboard;
+use super::keyboard::{Keyboard, Page};
 
 type Places = Rc<RefCell<BTreeMap<usize, gdk::Rectangle>>>;
 
@@ -79,8 +78,8 @@ impl Stage {
             .set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
     }
 
-    pub fn add(&self, view: &WebView, place: Place, id: ViewId, reports: EngineReports) {
-        self.keyboard.add(view, id, reports);
+    pub fn add(&self, view: &WebView, place: Place, page: Page) {
+        self.keyboard.add(view, page);
         self.places.borrow_mut().insert(key(view), rectangle(place));
         self.overlay.add_overlay(view);
         self.order(view, place);

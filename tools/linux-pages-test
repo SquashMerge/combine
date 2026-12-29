@@ -13,7 +13,7 @@
 #   `on_wayland` run again under a Wayland compositor, whose screen is a window on the virtual one;
 # - small scripts that start the engine's programs, so that a test can hold a start back.
 #
-# Needs: xvfb openbox sway xdotool dbus iproute2 util-linux openssl.
+# Needs: xvfb openbox sway wl-clipboard xclip xdotool dbus iproute2 util-linux openssl.
 #
 # COMBINE_PAGES_RUNS=20       runs them that many times.
 # COMBINE_PAGES_DISPLAY=x11   runs them there only, or, as `wayland`, there only, also with a NAME.
@@ -28,10 +28,10 @@ die() {
   exit 1
 }
 
-# What differs with the way to the screen, and nothing else: a page's place, its keyboard, and what
-# is refused with a press.
-on_wayland='in_its_place never_takes_the_keyboard a_held_key_ends_with_its_page crash_and_hang
-  nothing_by_default'
+# What differs with the way to the screen, and nothing else: a page's place, its keyboard, the
+# clipboard, and what is refused with a press.
+on_wayland='in_its_place never_takes_the_keyboard a_held_key_ends_with_its_page crash_and_hang nothing_by_default
+  the_shield_is_in_every_frame the_shield_comes_back'
 
 # --- Second part: as root, in the namespaces.
 if [ "${1-}" = --inside ]; then
