@@ -24,8 +24,8 @@ Combine is source-available under the [Business Source License 1.1](../LICENSE) 
 | --- | --- | --- |
 | macOS, Apple silicon (arm64) | `combined-<version>-aarch64-apple-darwin.tar.gz` | `Combine-<version>-aarch64-apple-darwin.app.zip` |
 | macOS, Intel (x86_64) | `combined-<version>-x86_64-apple-darwin.tar.gz` | `Combine-<version>-x86_64-apple-darwin.app.zip` |
-| Linux, x86_64 | `combined-<version>-x86_64-unknown-linux-gnu.tar.gz` | `.AppImage` or `.deb` of the same name |
-| Linux, arm64 | `combined-<version>-aarch64-unknown-linux-gnu.tar.gz` | `.AppImage` or `.deb` of the same name |
+| Linux, x86_64 | `combined-<version>-x86_64-unknown-linux-gnu.tar.gz` | `.deb` or `.AppImage` of the same name |
+| Linux, arm64 | `combined-<version>-aarch64-unknown-linux-gnu.tar.gz` | `.deb` or `.AppImage` of the same name |
 
 Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#4-install-the-app).
 
@@ -36,7 +36,7 @@ On Linux, the app shows no [web pages](guide.md#web-pages) or [app URLs](guide.m
 - **[herdr-core](https://github.com/herdrdev/herdr-core) 0.1.23 or newer** (`herdr-core`, also called `hc`) on every agent host. Combine uses the one you have. If you have none, step 1 installs it.
 - **OpenSSH.** The app runs `/usr/bin/ssh`; each remote agent host runs an SSH server you can log in to with a key (macOS: System Settings, General, Sharing, Remote Login).
 - **git 2.38 or newer** (2.45 for a partial clone) on an agent host, for the Local changes panel, the changes in a project file, and lines of code below a permalink to one of the project's own commits. Combine looks for it in fixed places, not on your `PATH`: on macOS in the Command Line Tools, Xcode, `/opt/homebrew/bin` and `/usr/local/bin`, on Linux in `/usr/bin` and `/usr/local/bin`. Everything else works without it.
-- **Linux app:** WebKitGTK 4.1 in version 2.42 or newer, and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
+- **Linux app:** WebKitGTK 4.1 in version 2.42 or newer (the `.deb` asks for 2.50), and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
 
 ## Set up this Mac from the app
 
@@ -262,7 +262,7 @@ The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents
 
 ### Linux
 
-Pick the AppImage or the Debian package, check it against `SHA256SUMS`, and only then install it:
+On Debian or Ubuntu take the Debian package, elsewhere the AppImage. The package uses your system's WebKitGTK, which gets its security fixes from your system. The AppImage carries its own WebKitGTK, which gets security fixes only with Combine's releases, and has no sandbox. Check the file against `SHA256SUMS`, and only then install it:
 
 ```sh
 version=0.2.1
@@ -286,7 +286,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 )
 ```
 
-- **Debian or Ubuntu:** `apt` pulls in WebKitGTK and `xdg-utils`. Launch the app with `combine-app`.
+- **Debian or Ubuntu:** `apt` pulls in WebKitGTK and `xdg-utils`. It also takes `bubblewrap` and `xdg-dbus-proxy`, which the app can do without; WebKit's sandbox for web pages is made with them. On Ubuntu 23.10 and later the package installs an AppArmor profile for `/usr/bin/combine-app`, without which Ubuntu refuses that sandbox, and takes it away again when it is removed. Launch the app with `combine-app`.
 - **AppImage:** run `~/.local/bin/Combine.AppImage`, or `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without FUSE 2, pass `--appimage-extract-and-run`. It opens links with the host's `xdg-open`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu).
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.

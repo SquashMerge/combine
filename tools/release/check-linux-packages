@@ -1,0 +1,86 @@
+#!/bin/sh
+# Installs the .deb that tools/release/build made, and checks what only a whole Ubuntu machine can
+# show: that its dependencies come with it, that its AppArmor profile lets the app use WebKit's
+# sandbox where Ubuntu refuses it to other programs, and that removing it takes all of that away.
+#
+#   tools/release/check-linux-packages <dist dir> [<program>]
+#
+# It installs and removes packages and changes a setting of the kernel, so it runs only on a machine
+# that is thrown away: GitHub's runner, as an ordinary user with sudo.
+#
+# <program> is combine-app built with `linux-pages`. Until web pages are in the app that is given out,
+# it stands in for the installed one, at the same path, which is what the profile goes by.
+#
+# Needs: xvfb dbus bubblewrap apparmor.
+set -eu
+
+die() {
+  echo "check-linux-packages: $*" >&2
+  exit 1
+}
+say() { echo "check-linux-packages: $*"; }
+
+[ "${GITHUB_ACTIONS-}" = true ] || die "this is for a machine that is thrown away"
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then die "usage: check-linux-packages <dist dir> [<program>]"; fi
+dist=$1 stand_in=${2-}
+app=/usr/bin/combine-app profile=/etc/apparmor.d/combine-app
+work=$(mktemp -d)
+
+# 1. Ubuntu's rule for the desktop is in force. The runner's image may have it off.
+aa-enabled || die "AppArmor is off"
+rule=kernel.apparmor_restrict_unprivileged_userns
+say "$(sysctl "$rule")"
+sudo sysctl -qw "$rule=1"
+
+# 2. A program without a profile gets no sandbox. Else the rest would prove nothing.
+if bwrap --unshare-pid --ro-bind / / --proc /proc true 2>"$work/bwrap"; then
+  die "bubblewrap works without a profile"
+fi
+say "without a profile: $(cat "$work/bwrap")"
+
+# 3. The package, as it is and as apt takes it.
+set -- "$dist"/Combine-*.deb
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then die "expected one .deb in $dist"; fi
+deb=$(realpath "$1")
+has() {
+  dpkg-deb -f "$deb" "$1" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -qxF "$2" || die "$1 lacks $2"
+}
+has Depends 'libwebkit2gtk-4.1-0 (>= 2.50)'
+has Recommends bubblewrap
+has Recommends xdg-dbus-proxy
+package=$(dpkg-deb -f "$deb" Package)
+sudo apt-get install -y "$deb"
+[ -x "$app" ] || die "$app isn't there"
+is_loaded() { sudo grep -q '^combine-app ' /sys/kernel/security/apparmor/profiles; }
+is_loaded || die "the profile isn't loaded"
+
+# 4. and 5. WebKit's launch as the app tries it before its first page: it works, and without the
+# profile it ends that program.
+trial() {
+  rm -f "$work/ended"
+  mkdir -p -m 700 "$work/run"
+  # shellcheck disable=SC2016
+  env HOME="$work" XDG_RUNTIME_DIR="$work/run" LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a dbus-run-session -- \
+    sh -c '"$0" --try-the-sandbox-of-web-pages; echo $? >"$1"' "$app" "$work/ended" || :
+  cat "$work/ended"
+}
+if [ -n "$stand_in" ]; then
+  sudo mount --bind "$stand_in" "$app"
+  ended=$(trial)
+  [ "$ended" = 0 ] || die "with the profile the sandbox doesn't work: $ended"
+  sudo apparmor_parser -R "$profile"
+  ended=$(trial)
+  [ "$ended" -gt 128 ] || die "without the profile the trial ended with $ended"
+  say "without the profile WebKit ends the program that asks: $ended"
+  sudo apparmor_parser -r "$profile"
+  sudo umount "$app"
+fi
+
+# 7. Nothing of it is left.
+sudo apt-get remove -y "$package"
+for left in "$app" "$profile" /usr/share/combine-app /usr/lib/Combine; do
+  [ ! -e "$left" ] || die "$left is left behind"
+done
+if is_loaded; then die "the profile is still loaded"; fi
+rm -rf "$work"
+say "all of it is as it should be"
