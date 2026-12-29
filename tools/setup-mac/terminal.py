@@ -1,8 +1,7 @@
-"""Uses a terminal of a new Mac through its combined socket: terminal.py <socket> <terminal>.
+"""Opens the first terminal of a new Mac through its combined socket: terminal.py <socket> <folder>.
 
-The terminal runs a shell (`hc run --bg`). This does what the app does with it: it waits until the
-daemon lists it, starts a second shell in its space, attaches to that, types, and reads what the
-shell printed.
+It does what the app does: New space in the folder, which starts a shell, attach, type, and read
+what the shell printed.
 The wire's encoding and its protocol number are tools/latency/echo_latency.py's.
 """
 
@@ -46,17 +45,18 @@ class Daemon:
         sys.exit(f"terminal: no {wanted} within {LIMIT_S} s")
 
 
-def main(path, first):
+def main(path, folder):
     daemon = Daemon(path)
     daemon.send(type="hello", protocol_version=wire.PROTOCOL_VERSION)
-    daemon.read("welcome")
+    host = daemon.read("welcome")["host_id"]
     daemon.send(type="watch_terminals", request=1)
-    spaces = []
-    while not spaces:
-        listed = daemon.read("terminals")["spaces"]
-        spaces = [space["id"] for space in listed if f"hc:{first}" in space["terminals"]]
-    daemon.send(type="spawn_terminal", request=2, space=spaces[0], source={"type": "shell"})
-    terminal = daemon.read("spawned")["terminal"]
+    instance = daemon.read("terminals")["backend"]["instance"]
+    create = {"type": "create", "folder": folder, "name": "First"}
+    daemon.send(type="space_management", request=2, host_id=host, instance=instance, op=create)
+    result = daemon.read("space_management_result")["result"]
+    if result["type"] != "created":
+        sys.exit(f"terminal: no space: {result}")
+    terminal = result["terminal"]
     options = {"cols": 80, "rows": 24, "display": wire.DISPLAY, "observe": False, "history": 0}
     daemon.send(type="attach", request=3, terminal=terminal, options=options)
     attachment = daemon.read("attached")["attachment"]

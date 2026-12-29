@@ -31,6 +31,9 @@ use crate::ports::{
 
 const DOCUMENT: &str = "herdr-app";
 const DOCUMENT_LIMIT: usize = 1024 * 1024;
+/// herdr-app's own document without a space: it writes this and no other field, and reads a
+/// document that was never written as this one.
+const FIRST_DOCUMENT: &str = r#"{"spaces":[]}"#;
 const ID_LIMIT: usize = 1024;
 const PHASE: Duration = Duration::from_secs(12);
 const CALL: Duration = Duration::from_secs(2);
@@ -208,7 +211,7 @@ impl Manager<'_> {
         .map_err(|_| Refusal::LayoutUnreadable)?;
         for attempt in 0..=BACKOFF.len() {
             let peer = self.open(deadline).await?;
-            let document = peer.document().await?;
+            let document = peer.document_or_first().await?;
             let layout = document.layout()?;
             if layout.spaces.iter().any(|other| other.space.id == space.id) {
                 return Err(Refusal::LayoutConflict);
@@ -622,7 +625,18 @@ impl Peer {
         }
     }
 
+    /// The document, which must be there.
     async fn document(&self) -> Result<Document, Refusal> {
+        self.read_document(false).await
+    }
+
+    /// The document, or [`FIRST_DOCUMENT`] when none was ever written. It is written with version
+    /// 0, so one that somebody else writes first is a conflict. A deleted one stays missing.
+    async fn document_or_first(&self) -> Result<Document, Refusal> {
+        self.read_document(true).await
+    }
+
+    async fn read_document(&self, first: bool) -> Result<Document, Refusal> {
         let reply = self
             .call("doc.get", json!({ "name": DOCUMENT }))
             .await
@@ -632,6 +646,11 @@ impl Peer {
             })?;
         let doc: Document = raw_object(&reply).ok_or(Refusal::LayoutUnreadable)?;
         if doc.value.get() == "null" {
+            if first && doc.version == 0 {
+                let value = RawValue::from_string(FIRST_DOCUMENT.to_owned())
+                    .map_err(|_| Refusal::LayoutMissing)?;
+                return Ok(Document { value, version: 0 });
+            }
             return Err(Refusal::LayoutMissing);
         }
         if doc.version == 0 || doc.value.get().len() > DOCUMENT_LIMIT {
