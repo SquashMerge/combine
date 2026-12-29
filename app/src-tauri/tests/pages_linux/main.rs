@@ -16,6 +16,8 @@ mod app;
 #[cfg(target_os = "linux")]
 mod cases;
 #[cfg(target_os = "linux")]
+mod clipboard;
+#[cfg(target_os = "linux")]
 mod ending;
 #[cfg(target_os = "linux")]
 mod net;
@@ -48,13 +50,13 @@ mod harness {
     use super::app::App;
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
-    use super::{cases, ending, own, plugin, reach, window};
+    use super::{cases, clipboard, ending, own, plugin, reach, window};
 
     const HOME: &str = "PAGES_LINUX_HOME";
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 33] = [
+    const CASES: [(&str, Case); 35] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
@@ -115,6 +117,11 @@ mod harness {
             window::a_held_key_ends_with_its_page,
         ),
         ("crash_and_hang", window::crash_and_hang),
+        (
+            "the_shield_is_in_every_frame",
+            clipboard::the_shield_is_in_every_frame,
+        ),
+        ("the_shield_comes_back", clipboard::the_shield_comes_back),
         ("survives_odd_input", cases::survives_odd_input),
         ("replaced_and_revoked", cases::replaced_and_revoked),
         ("revoked_means_gone", cases::revoked_means_gone),

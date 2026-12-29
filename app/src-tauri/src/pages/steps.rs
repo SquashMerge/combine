@@ -29,6 +29,19 @@ pub const AGENT_WORLD: &str = "combine.agent";
 /// The longest answer of a script that is taken, in UTF-16 units.
 pub const ANSWER_MAX: usize = 512 * 1024;
 
+/// Why no step is made in a page that may still have the user's clipboard.
+const UNGUARDED: &str = "the page's clipboard couldn't be protected, so nothing was done";
+
+/// Whether a [`Script::Guard`] asks for the guard, and not for its end.
+pub fn guards(call: &str) -> bool {
+    serde_json::from_str::<Value>(call).is_ok_and(|call| call["on"] == json!(true))
+}
+
+/// An engine's answer to a [`Script::Guard`] it can't do.
+pub fn unguarded() -> String {
+    json!({ "error": UNGUARDED }).to_string()
+}
+
 /// How long a page may take to answer a question of ours.
 pub(super) const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 /// How long a page may take to find what it gives a value. After that it leaves the value as it is,
@@ -159,10 +172,16 @@ impl Held {
         }
     }
 
-    /// Keeps the page from what is the user's alone while the agent uses it.
+    /// Keeps the page from what is the user's alone while the agent uses it. Nothing is done in one
+    /// that doesn't say it is kept from that.
     fn guard(&self) -> Result<(), Trouble> {
-        self.script(Script::Guard(json!({ "on": true }).to_string()))?;
-        Ok(())
+        let answer = self.script(Script::Guard(json!({ "on": true }).to_string()))?;
+        let answer = answer.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let answer = answer.ok_or_else(|| step(UNGUARDED))?;
+        match answer["error"].as_str() {
+            Some(error) => Err(step(error)),
+            None => Ok(()),
+        }
     }
 
     /// Lets go of the guard, though the hold has ended.
@@ -585,6 +604,51 @@ mod tests {
             assert_eq!(made, all[..stop], "{stop}");
             assert_eq!(done, Err(Trouble::Ended(HoldEnd::Stopped)), "{stop}");
         }
+    }
+
+    #[test]
+    fn a_page_that_isnt_guarded_gets_no_step() {
+        let at = PageAt::Control { control: 1 };
+        let text = "a".to_owned();
+        let value = "b".to_owned();
+        let steps = [
+            PageStep::Click { at: at.clone() },
+            PageStep::Type {
+                text,
+                at: None,
+                clear: false,
+            },
+            PageStep::Key {
+                key: "Enter".to_owned(),
+            },
+            PageStep::Scroll {
+                dx: 0,
+                dy: 9,
+                at: None,
+            },
+            PageStep::Choose { at, value },
+        ];
+        for answered in [None, Some(unguarded()), Some("no".to_owned())] {
+            for step in &steps {
+                let asked = Arc::new(Mutex::new(0));
+                let (told, says) = (Arc::clone(&asked), answered.clone());
+                let held = Held {
+                    pages: PagesHandle::new(move |need| match need {
+                        Need::Script(_, Script::Guard(_), _, answer) => answer(says.clone()),
+                        _ => *told.lock().unwrap() += 1,
+                    }),
+                    page: super::super::testing::page("p"),
+                    view: ViewId(1),
+                    hold: Arc::new(Hold::default()),
+                    until: Instant::now() + Duration::from_secs(60),
+                };
+                let done = held.act(step, &mut Duration::default());
+                assert_eq!(done, Err(Trouble::Step(UNGUARDED.to_owned())), "{step:?}");
+                assert_eq!(*asked.lock().unwrap(), 0, "{step:?}");
+            }
+        }
+        assert!(guards(r#"{"on":true}"#));
+        assert!(!guards(r#"{"on":false}"#) && !guards(""));
     }
 
     #[test]

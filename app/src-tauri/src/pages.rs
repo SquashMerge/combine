@@ -29,6 +29,7 @@ pub mod scroll;
 pub mod sdk;
 pub mod serve;
 pub mod service;
+pub mod shield;
 pub mod shrink;
 pub mod steps;
 pub mod stores;

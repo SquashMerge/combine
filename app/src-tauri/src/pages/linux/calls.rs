@@ -45,6 +45,16 @@ impl Reply for Answered {
     }
 }
 
+/// What a script sent with a message, and the way to answer it, from the values of WebKit's signal.
+pub fn asked(values: &[glib::Value]) -> Option<(Value, Answered)> {
+    let asked = values.get(1)?.get::<Value>().ok()?;
+    let to = Answered {
+        reply: values.get(2)?.clone(),
+        context: asked.context()?,
+    };
+    Some((asked, to))
+}
+
 fn sent(asked: &Value) -> Option<Sent<impl FnOnce() -> String>> {
     let bytes = asked
         .is_string()
@@ -86,15 +96,10 @@ pub fn give(
     let signal = format!("script-message-with-reply-received::{HANDLER}");
     content.connect_local(&signal, false, move |values| {
         answer(view, &reports, (), || {
-            let asked = values[1].get::<Value>().ok();
-            let Some(context) = asked.as_ref().and_then(ValueExt::context) else {
+            let Some((asked, to)) = asked(values) else {
                 return;
             };
-            let to = Answered {
-                reply: values[2].clone(),
-                context,
-            };
-            let event = match own.asked(|| asked.as_ref().and_then(sent), &to) {
+            let event = match own.asked(|| sent(&asked), &to) {
                 Some(Asked::Data(call, ask)) => ViewEvent::Asked { call, ask },
                 Some(Asked::Refresh) => ViewEvent::Refresh,
                 None => return,
