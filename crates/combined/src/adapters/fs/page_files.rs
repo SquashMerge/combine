@@ -21,8 +21,8 @@ use super::file_watch::Stamp;
 use crate::core::valid_panel_folder;
 use crate::model::SpaceId;
 use crate::ports::{
-    PageFile, PageFiles, PageProblem, PageScan, PAGE_DEPTH_MAX, PAGE_DIR, PAGE_FILES_MAX,
-    PAGE_FILE_MAX_BYTES, PAGE_INDEX, PAGE_MAX_BYTES, PAGE_PATH_MAX_BYTES,
+    PageFile, PageFiles, PageProblem, PageScan, PanelIdentity, PAGE_DEPTH_MAX, PAGE_DIR,
+    PAGE_FILES_MAX, PAGE_FILE_MAX_BYTES, PAGE_INDEX, PAGE_MAX_BYTES, PAGE_PATH_MAX_BYTES,
 };
 
 /// The most entries a look at a page reads, folders and dot names included.
@@ -333,8 +333,11 @@ impl PageFiles for FsPageFiles {
         }
     }
 
-    fn folder(&self, space: &SpaceId, panel: &str) -> Option<String> {
-        panel_folder(space, panel).and_then(|(_, meta)| identity(&meta))
+    fn identity(&self, space: &SpaceId, panel: &str) -> PanelIdentity {
+        match panel_folder(space, panel) {
+            None => PanelIdentity::Missing,
+            Some((_, meta)) => identity(&meta).map_or(PanelIdentity::Unknown, PanelIdentity::Is),
+        }
     }
 
     fn read(&self, space: &SpaceId, panel: &str, folder: &str, file: &PageFile) -> Option<Vec<u8>> {

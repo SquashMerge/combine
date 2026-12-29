@@ -27,6 +27,10 @@ pub struct LoadPageData {
     pub panel: String,
     /// The page's key, as `page_files` gave it.
     pub key: String,
+    /// The edition of a plugin's page, as `page_files` gave it. Another one than now is refused
+    /// with `not_approved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
 }
 
 /// Saves a page's JSON text of `size` bytes in place of what it had. The text follows in
@@ -38,6 +42,9 @@ pub struct SavePageData {
     pub space: String,
     pub panel: String,
     pub key: String,
+    /// As in [`LoadPageData`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
     pub size: u64,
 }
 

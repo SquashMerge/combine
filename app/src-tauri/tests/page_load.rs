@@ -162,12 +162,14 @@ impl Link for ToHosts {
                 space,
                 panel,
                 key,
+                edition: None,
             }),
             sdk::Ask::Save(text) => ClientMessage::SavePageData(SavePageData {
                 request,
                 space,
                 panel,
                 key,
+                edition: None,
                 size: text.len() as u64,
             }),
         };

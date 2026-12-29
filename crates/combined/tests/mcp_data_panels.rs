@@ -198,12 +198,17 @@ fn the_records_check_refuses_as_a_field(era: Era) {
     );
     let mut unknown = log_envelope();
     unknown["type"] = json!("combine/nope@1");
-    refused(
+    let says = refused(
         &mut wire,
         json!({"renderer": "records", "records": unknown}),
         "invalid_field",
         Some("records"),
     );
+    assert!(
+        says.contains("combine/diff@1 and combine/object@1"),
+        "{says}"
+    );
+    assert!(!says.contains("combine/page@1"), "no panel is made of one");
     refused(
         &mut wire,
         json!({"renderer": "records", "records": row_envelope()}),

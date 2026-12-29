@@ -172,10 +172,25 @@ pub enum DescriptorRefusal {
     Plugin,
 }
 
+/// The record types that records can be handed over as.
+const RECORD_TYPES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
+
 impl DescriptorRefusal {
+    /// The message where no loader runs, so that nothing can be a page's value.
+    pub fn records_message(&self) -> String {
+        match self {
+            DescriptorRefusal::UnknownType => {
+                format!("type must be one of {RECORD_TYPES} and combine/object@1")
+            }
+            other => other.message(),
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
-            DescriptorRefusal::UnknownType => "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1 and combine/page@1".to_owned(),
+            DescriptorRefusal::UnknownType => {
+                format!("type must be one of {RECORD_TYPES}, combine/object@1 and combine/page@1")
+            }
             DescriptorRefusal::ColumnsMissing => {
                 "combine/row@1 needs columns: 1 to 32 of {id, label, type}".to_owned()
             }

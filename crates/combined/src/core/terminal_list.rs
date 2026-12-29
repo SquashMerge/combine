@@ -84,6 +84,14 @@ impl TerminalList {
         stored
     }
 
+    /// The version the backend says its program has now.
+    pub fn set_backend_version(&mut self, version: Option<String>) {
+        if self.backend.version != version {
+            self.backend.version = version;
+            self.mark(ListChange::Terminals);
+        }
+    }
+
     fn mark(&mut self, change: ListChange) {
         self.changed = self.changed.max(change);
     }
@@ -136,7 +144,7 @@ impl TerminalList {
     /// `Created` and `Changed` replace a known terminal in place and append an unknown one,
     /// `Exited` keeps it with its exit code and no agent status and `Lost` removes it, whether
     /// it ran or had exited (the backend removed it, so a pinned tab reads as gone).
-    /// `Restarted` changes nothing. A `Changed` that touches only `agent` or `title` of a
+    /// `Restarted` and `OtherRelease` change nothing. A `Changed` that touches only `agent` or `title` of a
     /// known terminal is [`ListChange::StatusOnly`], and one that touches only its foreground
     /// folder is [`ListChange::None`]; everything else is [`ListChange::Terminals`]. Spaces are
     /// worked out again after each event, and an event that changes them, moving a terminal or
@@ -145,7 +153,9 @@ impl TerminalList {
     /// Each event also notes what it means for the space the terminal was placed in (see
     /// [`take_notes`](Self::take_notes)).
     pub fn apply_event(&mut self, event: &TermEvent) {
-        let id = event_terminal(event);
+        let Some(id) = event_terminal(event) else {
+            return;
+        };
         let before_space = self.spaces.space_of(id).cloned();
         let before = self
             .terminals
@@ -191,6 +201,7 @@ impl TerminalList {
                 self.terminals.retain(|known| known.id != *id);
                 ListChange::Terminals
             }
+            TermEvent::OtherRelease => return,
             TermEvent::Restarted { id } => {
                 if before.is_some() {
                     let space = self.spaces.space_of(id).cloned();
@@ -471,14 +482,19 @@ impl TerminalList {
                 .map(|space| space_info(space, sessions(&space.id)))
                 .collect(),
             backend: self.backend.clone(),
+            daemon_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }
 }
 
-fn event_terminal(event: &TermEvent) -> &TermId {
+/// The terminal the event is of, if it is of one.
+fn event_terminal(event: &TermEvent) -> Option<&TermId> {
     match event {
-        TermEvent::Created(info) | TermEvent::Changed(info) => &info.id,
-        TermEvent::Exited { id, .. } | TermEvent::Lost { id } | TermEvent::Restarted { id } => id,
+        TermEvent::Created(info) | TermEvent::Changed(info) => Some(&info.id),
+        TermEvent::Exited { id, .. } | TermEvent::Lost { id } | TermEvent::Restarted { id } => {
+            Some(id)
+        }
+        TermEvent::OtherRelease => None,
     }
 }
 

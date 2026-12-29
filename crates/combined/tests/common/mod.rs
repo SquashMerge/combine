@@ -44,6 +44,7 @@ pub fn fake_backend_info() -> BackendInfo {
     BackendInfo {
         id: "fake".to_string(),
         instance: Some("fake-core".to_string()),
+        version: None,
     }
 }
 

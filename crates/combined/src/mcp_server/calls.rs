@@ -1598,7 +1598,7 @@ fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
             | DescriptorRefusal::XAxisValue => "x_axis",
             _ => "columns",
         };
-        ToolError::invalid_field(field, refusal.message())
+        ToolError::invalid_field(field, refusal.records_message())
     })?;
     let registry = RecordTypeRegistry::shipped().map_err(|error| {
         ToolError::new(

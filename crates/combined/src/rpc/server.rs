@@ -3600,6 +3600,9 @@ impl Server {
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
+                    // After `OtherRelease` it is another one.
+                    self.terminals
+                        .set_backend_version(self.driver.backend().core_version());
                     let departures = self.terminals.take_departures();
                     let notes = self.terminals.take_notes();
                     let change = self.terminals.take_change();
@@ -8764,6 +8767,7 @@ impl Server {
             if self.layouts.has_work() {
                 continue;
             }
+            self.follow_plugin_pages();
             self.arm_layouts();
             self.ids
                 .keep_ahead(self.driver.core().high_water())
@@ -20081,6 +20085,7 @@ mod tests {
             combine_protocol::BackendInfo {
                 id: "test".to_owned(),
                 instance: None,
+                version: None,
             },
         );
         let scheduler = Scheduler::new_selection_aware(

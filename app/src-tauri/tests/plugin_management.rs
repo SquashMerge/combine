@@ -173,6 +173,7 @@ fn connect(peer: &mut UnixStream, host: &HostId) {
         BackendInfo {
             id: "fake".into(),
             instance: None,
+            version: None,
         },
     );
 }
@@ -189,6 +190,7 @@ fn connect_to(peer: &mut UnixStream, host: &HostId, backend: BackendInfo) {
             spaces: vec![],
             terminals: vec![],
             backend,
+            daemon_version: None,
         }),
     );
 }
@@ -479,6 +481,7 @@ fn a_malformed_reply_settles_only_a_request_of_its_kind() {
         BackendInfo {
             id: "herdr-core".into(),
             instance: Some("core".into()),
+            version: None,
         },
     );
     let expected = ExpectedSession {

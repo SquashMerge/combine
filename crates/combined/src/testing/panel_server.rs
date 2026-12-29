@@ -32,8 +32,8 @@ use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec, Thread};
 use crate::ports::{
     AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, LocalChanges,
-    Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PageDataStore, PluginHost,
-    ScratchStore, SettingsWatch, StreamRunner, TerminalBackend, ThreadStore,
+    Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PageDataStore, PageFiles,
+    PluginHost, ScratchStore, SettingsWatch, StreamRunner, TerminalBackend, ThreadStore,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::testing::FakeLocalChanges;
@@ -82,6 +82,8 @@ pub struct PanelServerConfig {
     pub host_trust: Option<Arc<dyn HostTrust>>,
     /// Where web pages' texts are kept, in place of the real store.
     pub page_data: Option<Arc<dyn PageDataStore>>,
+    /// What looks at the panels' folders, in place of the disk.
+    pub page_files: Option<Arc<dyn PageFiles>>,
     /// The engine that runs loaders, in place of the real one built from `loader` and `sources`.
     pub loader_engine: Option<Arc<dyn LoaderEngine>>,
     /// The git of local changes panels; `None` is a fresh [`FakeLocalChanges`].
@@ -178,6 +180,7 @@ impl Default for PanelServerConfig {
             sources: None,
             host_trust: None,
             page_data: None,
+            page_files: None,
             loader_engine: None,
             local_changes: None,
             scheduler: None,
@@ -533,6 +536,7 @@ fn launch_server(
     let daemon_sources = config.sources.clone();
     let host_trust = config.host_trust.clone();
     let page_data = config.page_data.clone();
+    let page_files = config.page_files.clone();
     let loader_engine = config.loader_engine.clone();
     let local_changes = config
         .local_changes
@@ -609,6 +613,9 @@ fn launch_server(
                 parts.sources = sources;
             }
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
+            if let Some(page_files) = page_files {
+                parts.page_files = page_files;
+            }
             if let Some(page_data) = page_data {
                 parts.page_data = page_data;
             }

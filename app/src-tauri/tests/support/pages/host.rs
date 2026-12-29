@@ -85,6 +85,7 @@ impl Link for Host {
                     panel: page.panel.clone(),
                     version: version.clone(),
                     key: known.key.clone(),
+                    edition: None,
                     hosts: known.hosts.clone(),
                     files: files.collect(),
                 };

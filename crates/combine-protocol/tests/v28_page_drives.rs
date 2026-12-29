@@ -29,6 +29,7 @@ fn the_daemons_asks_round_trip() {
                 panel: "map".to_owned(),
                 version: "v".to_owned(),
                 key: "k".to_owned(),
+                edition: None,
                 hosts: vec!["api.example.com".to_owned()],
             },
             what: PageTask::Check {

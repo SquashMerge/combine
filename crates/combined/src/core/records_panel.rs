@@ -198,7 +198,7 @@ pub fn check_records_file<'a>(
         x_axis: file.descriptor.x_axis.as_deref(),
         plugin: None,
     })
-    .map_err(|refusal| refused(format!("descriptor: {}", refusal.message())))?;
+    .map_err(|refusal| refused(format!("descriptor: {}", refusal.records_message())))?;
     let result = file.result.get();
     check_result(registry, &descriptor, result, RECORDS_PANEL_AS_OF_BOUND_MS)
         .map_err(|refusal| refused(describe(&refusal)))?;

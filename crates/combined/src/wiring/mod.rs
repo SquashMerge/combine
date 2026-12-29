@@ -245,6 +245,7 @@ pub fn server_parts_with_panels(
     let backend_info = BackendInfo {
         id: backend.id().to_string(),
         instance: backend.instance(),
+        version: backend.core_version(),
     };
     let mut terminals = TerminalList::new(Box::new(FsGitProbe), backend_info);
     terminals.set_agent_state(backend.capabilities().agent_state);

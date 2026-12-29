@@ -10,7 +10,7 @@ A loader is an ES module whose default export is `async function load(ctx)`. It 
 
 It runs in an isolate with no filesystem, network, process or timers. A run gets 16 MiB of heap and 10 seconds, or the panel type's `time_limit_secs` (at most 30) plus 2.
 
-Plugin panel types run loaders on a schedule: see `skill://combine/plugins/SKILL.md`. A direct `produces` loader returns shipped records for the registry records renderer, when one is available. A scheduled kind loader returns records for its kind's authored View, matching the kind's `record`: an eligible shipped registry type (not `combine/row@1` or `combine/series@1`) or the kind's own object-rooted schema. Exact `{}` means no View and falls back only if the record type has a default renderer.
+Plugin panel types run loaders on a schedule: see `skill://combine/plugins/SKILL.md`. A direct `produces` loader returns shipped records for the registry records renderer, if available. A scheduled kind loader returns records for its kind's authored View, matching the kind's `record`: an eligible shipped registry type (not `combine/row@1` or `combine/series@1`) or the kind's own object-rooted schema. Exact `{}` means no View and falls back only if the record type has a default renderer.
 
 ## The `@combine/loader` module
 
@@ -23,10 +23,10 @@ Plugin panel types run loaders on a schedule: see `skill://combine/plugins/SKILL
 
 `ctx.params` is a deep-frozen object: the panel's resolved parameters for a scheduled run, or the `params` given to `run_loader` (at most 16,384 bytes of JSON text, `{}` when omitted).
 
-`ctx.cli.run(label, args)` runs an approved CLI source of this host's allowlist, in this space's folder, with `args` an object of the source's slots (omit it for a source with none).
+`ctx.cli.run(label, args)` runs an approved CLI source of this host's allowlist, in this space's folder, with `args` an object of the source's slots (omit it with none).
 
 - It returns `{text}`, or the parsed value for a source whose output is `json`.
-- Output over 2,000,000 bytes is refused: the call throws `source_failed`.
+- Output over 2,000,000 bytes throws `source_failed`.
 - A result is cached for the source's `ttl_ms`, and a source that failed backs off.
 - It throws a `SourceError` whose code is `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`. An uncaught `not_approved` fails the run with `not_approved`.
 - A command is stopped after its `timeout_ms` (8 seconds by default, at most 30), or 500 ms before the run's limit if sooner.
@@ -83,7 +83,7 @@ A kind panel uses its kind's `paging` declaration. Direct `produces` paging is t
 | `combine/object@1` | `references/object.json` |
 | `combine/page@1` | `references/page.json` |
 
-The envelope's schema is `references/envelope.json`.
+Read a type's schema before writing records; the envelope's is `references/envelope.json`.
 
 - Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes.
 - Series need `x_axis`: `time` or `category`.
@@ -139,7 +139,7 @@ To show records without a plugin, `create_panel` with `renderer` "records" takes
 - `pending`: not approved yet.
 - `changed`: its definition changed, so it needs approval again.
 
-A `pending` or `changed` source answers `not_approved`. Only the user approves a source, in the app or with `combine approvals approve <label>`. No tool can.
+A `pending` or `changed` source answers `not_approved`. Only the user approves a source, in the app or with `combine approvals approve <label>`.
 
 ## Streaming a log
 

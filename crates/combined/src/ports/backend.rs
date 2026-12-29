@@ -264,6 +264,10 @@ pub trait TerminalBackend: Send + Sync {
     /// something only within one instance: another instance may hand out the same ID again.
     /// `None` when the backend names no instance.
     fn instance(&self) -> Option<String>;
+    /// The version of the backend's own program, as it last said; `None` when it doesn't say.
+    fn core_version(&self) -> Option<String> {
+        None
+    }
     fn capabilities(&self) -> Capabilities;
     async fn list(&self) -> BackendResult<Vec<TermInfo>>;
     async fn watch(&self) -> BackendResult<BoxStream<'static, TermEvent>>;

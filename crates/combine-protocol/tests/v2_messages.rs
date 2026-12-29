@@ -54,7 +54,9 @@ fn terminals() -> Terminals {
         backend: BackendInfo {
             id: "herdr-core".into(),
             instance: Some("4bcff4a58f4d97d505396e5a43a807e6".into()),
+            version: None,
         },
+        daemon_version: None,
     }
 }
 

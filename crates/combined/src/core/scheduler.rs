@@ -25,6 +25,7 @@ use super::kinds::{find_kind, resolve_panel_kinds, space_kind, Kind, KindIndex};
 use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_kinds, list_plugins, ListedKind, SettingsView, SpaceListing};
+use super::plugin_pages::{PagePanel, PluginPage};
 use super::plugins::{
     changes_base_schema, changes_digest, changes_facts, changes_param_schema, changes_subject,
     changes_worktree, chosen_install, chosen_worktree, events_descriptor, events_facts,
@@ -142,6 +143,10 @@ pub const JUMP_STREAK_MAX: u32 = 3;
 /// How long dispatching pauses after the engine answered Busy: of long runs only, if it was
 /// one's place that was taken.
 pub const BUSY_RETRY_MS: u64 = 1_000;
+
+/// A panel by space and id, with its revision and what it says of its page; `None` for a panel
+/// that is gone.
+pub type PagePanelNow = (SpaceId, String, Option<(u64, PagePanel)>);
 
 /// What the scheduler may run at once, and how much it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1083,6 +1088,17 @@ struct Evaluation {
     problem: Option<Problem>,
     launch: Option<Launch>,
     sources: Option<PanelSources>,
+    page: TypePage,
+}
+
+/// The page of the panel's type, in the install that an evaluation chose.
+enum TypePage {
+    /// The settings or the lockfile weren't read yet.
+    Unread,
+    /// The plugin isn't installed or can't be used, or has no such type.
+    Unresolved,
+    None,
+    Page(Arc<PluginPage>),
 }
 
 impl Evaluation {
@@ -1094,6 +1110,32 @@ impl Evaluation {
         match &self.launch.as_ref()?.kind {
             LaunchKind::Loader { install, .. } if self.runnable() => Some(install),
             _ => None,
+        }
+    }
+
+    /// What it says of the panel's page.
+    fn page_panel(&self) -> PagePanel {
+        let page = match &self.page {
+            TypePage::Unread => None,
+            // Whatever else is wrong too.
+            TypePage::Unresolved if !self.pending => return PagePanel::Refused(None),
+            TypePage::Unresolved => None,
+            TypePage::None => return PagePanel::NoPage,
+            TypePage::Page(page) => Some(Arc::clone(page)),
+        };
+        if self.pending {
+            return PagePanel::Unsettled(page);
+        }
+        match (&self.problem, page) {
+            (Some(problem), page) => match problem.code {
+                ProblemCode::LockfileUnusable
+                | ProblemCode::SettingsUnusable
+                | ProblemCode::InvalidParams => PagePanel::Unsettled(page),
+                _ => PagePanel::Refused(page),
+            },
+            (None, Some(page)) => PagePanel::Approved(page),
+            // Only a type that resolved is without a problem.
+            (None, None) => PagePanel::NoPage,
         }
     }
 
@@ -1133,6 +1175,7 @@ impl Evaluation {
             problem: None,
             launch: None,
             sources: None,
+            page: TypePage::Unread,
         }
     }
 
@@ -1158,6 +1201,7 @@ impl Evaluation {
             problem: Some(problem),
             launch: None,
             sources: None,
+            page: TypePage::Unread,
         }
     }
 }
@@ -1798,6 +1842,8 @@ pub struct Scheduler {
     /// The spaces where a page run ended, or a pending page was dropped, since the last call to
     /// [`Scheduler::take_page_ends`].
     page_ends: BTreeSet<SpaceId>,
+    /// The panels evaluated, or gone, since `take_page_panels`.
+    page_checks: BTreeSet<Key>,
     /// The spaces whose plugin listing may have changed since `take_listing_changes`.
     listing_changed: BTreeSet<SpaceId>,
     /// Counts the changes of any space's settings.
@@ -2063,6 +2109,37 @@ fn evaluate(
             declared,
         }),
         sources: Some(sources),
+        page: TypePage::None,
+    }
+}
+
+/// The page of the install that [`evaluate`] chose for the panel, from the same facts.
+fn page_of(
+    space: &SpaceId,
+    id: &str,
+    sp: &SpaceSched,
+    panel: &PanelSched,
+    trust: &HostTrustSnapshot,
+) -> TypePage {
+    let reference = &panel.file.reference;
+    if id.starts_with('@') || is_built_in_reference(reference) {
+        return TypePage::None;
+    }
+    if sp.settings.unread() || sp.lock.unread() {
+        return TypePage::Unread;
+    }
+    // Which install is chosen doesn't depend on the lockfile, so one that can't be used hides no
+    // update and no uninstall.
+    let lock = match lock_input(&sp.lock) {
+        LockInput::Unusable(_) => LockInput::Missing,
+        lock => lock,
+    };
+    match resolve(reference, &space.0, &trust.plugins, &lock) {
+        Ok(resolved) => match PluginPage::of(reference, &resolved) {
+            Some(page) => TypePage::Page(Arc::new(page)),
+            None => TypePage::None,
+        },
+        Err(_) => TypePage::Unresolved,
     }
 }
 
@@ -2271,6 +2348,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
             declared: Arc::from(patterns),
         }),
         sources: None,
+        page: TypePage::None,
     }
 }
 
@@ -2386,6 +2464,7 @@ impl Scheduler {
             client_checks: BTreeSet::new(),
             client_changed: BTreeMap::new(),
             page_ends: BTreeSet::new(),
+            page_checks: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
             settings_turn: 0,
             inactive: BTreeSet::new(),
@@ -4310,6 +4389,7 @@ impl Scheduler {
         self.remove_dependent_targets(key);
         self.purge_dependent(key);
         self.projections.remove(key);
+        self.page_checks.insert(key.clone());
         if let Some(sp) = self.spaces.get_mut(&key.0) {
             sp.panels.remove(&key.1);
             sp.marks.remove(&key.1);
@@ -4963,6 +5043,31 @@ impl Scheduler {
         std::mem::take(&mut self.page_ends).into_iter().collect()
     }
 
+    /// What the panels evaluated since the last call say of their page, each with its revision.
+    pub fn take_page_panels(&mut self) -> Vec<PagePanelNow> {
+        let checks = std::mem::take(&mut self.page_checks);
+        checks
+            .into_iter()
+            .map(|(space, id)| {
+                let panel = self.spaces.get(&space).and_then(|sp| sp.panels.get(&id));
+                let now = panel.map(|panel| (panel.revision, self.page_panel(panel)));
+                (space, id, now)
+            })
+            .collect()
+    }
+
+    fn page_panel(&self, panel: &PanelSched) -> PagePanel {
+        let said = match &panel.eval {
+            Some(eval) => eval.page_panel(),
+            None => PagePanel::Unsettled(None),
+        };
+        match said {
+            // Nothing of what is installed is known before trust.json was first read.
+            PagePanel::Refused(page) if !self.trust_accepted => PagePanel::Unsettled(page),
+            said => said,
+        }
+    }
+
     /// The panel's last good result, if it is the one with `result_id`.
     pub fn current_result(
         &self,
@@ -5204,6 +5309,7 @@ impl Scheduler {
         if is_reviews(id) {
             eval = reviews::evaluate_reviews(eval, &self.kinds);
         }
+        eval.page = page_of(space, id, sp, panel, &self.trust);
         let mark = sp.marks.get(id).cloned();
         let mut drop_mark = mark.as_ref().is_some_and(|m| m.revision < panel.revision);
         let mut earned = None;
@@ -5310,6 +5416,10 @@ impl Scheduler {
     }
 
     fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
+        // A private view, of a popup or of reviews, draws no page.
+        if !key.1.starts_with('@') {
+            self.page_checks.insert(key.clone());
+        }
         let runnable = eval.runnable();
         let hash = eval.hash.clone();
         let Some(space) = self.spaces.get(&key.0) else {

@@ -667,6 +667,7 @@ impl<'a> Rig<'a> {
             version: Some(page.version.clone()),
             allowed: false,
             key: Some(page.key.clone()),
+            edition: None,
             problem: false,
         }));
     }
@@ -696,6 +697,7 @@ impl<'a> Rig<'a> {
                 changed_more: 0,
                 problem: None,
                 key: Some(page.key.clone()),
+                plugin: None,
             })),
         });
         self.say(FromHost::Panels(Panels {

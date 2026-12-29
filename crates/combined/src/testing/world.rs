@@ -191,6 +191,7 @@ struct Subscriber {
 
 pub(crate) struct World {
     config: FakeConfig,
+    version: String,
     next_address: u64,
     next_attachment: u64,
     crashed: bool,
@@ -234,6 +235,7 @@ impl World {
     pub(crate) fn new(config: FakeConfig) -> Self {
         World {
             config,
+            version: "0.0.1".to_owned(),
             next_address: 1,
             next_attachment: 1,
             crashed: false,
@@ -1169,6 +1171,16 @@ impl World {
             },
         );
         self.terminals.remove(index);
+    }
+
+    pub(crate) fn version(&self) -> String {
+        self.version.clone()
+    }
+
+    /// As the backend coming back as another release, with the same terminals.
+    pub(crate) fn become_release(&mut self, version: &str) {
+        self.version = version.to_owned();
+        self.raise("", TermEvent::OtherRelease);
     }
 
     pub(crate) fn restart_backend(&mut self) {

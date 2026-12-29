@@ -27,6 +27,7 @@ fn names(event: &TermEvent, id: &TermId) -> bool {
         TermEvent::Exited { id: named, .. }
         | TermEvent::Lost { id: named }
         | TermEvent::Restarted { id: named } => named == id,
+        TermEvent::OtherRelease => false,
     }
 }
 

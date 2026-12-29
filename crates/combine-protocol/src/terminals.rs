@@ -157,4 +157,8 @@ pub struct BackendInfo {
     /// `deserialize_with` gets no implicit `None` when it is missing.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub instance: Option<String>,
+    /// The version of the backend the daemon is connected to, as it says it itself. Left out when it
+    /// names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }

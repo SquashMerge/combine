@@ -563,7 +563,8 @@ fn a_backend_naming_no_instance_says_null() {
             list.backend,
             BackendInfo {
                 id: "backend-a".to_string(),
-                instance: None
+                instance: None,
+                version: None,
             }
         ),
         other => panic!("expected terminals, got {other:?}"),

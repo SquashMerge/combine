@@ -201,6 +201,9 @@ pub struct Terminals {
     pub spaces: Vec<SpaceInfo>,
     /// The backend that owns these terminals.
     pub backend: BackendInfo,
+    /// The daemon's own version, for the user to read (protocol 32, #561).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// A space's layout. With `request: Some(..)` it answers a `watch_layout` or

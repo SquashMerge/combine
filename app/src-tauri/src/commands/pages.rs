@@ -93,12 +93,14 @@ fn data(page: &PageRef, key: &str, ask: &sdk::Ask, request: RequestId) -> Client
             space,
             panel,
             key,
+            edition: None,
         }),
         sdk::Ask::Save(text) => ClientMessage::SavePageData(SavePageData {
             request,
             space,
             panel,
             key,
+            edition: None,
             size: text.len() as u64,
         }),
     }
@@ -630,6 +632,7 @@ mod tests {
             space: space.clone(),
             panel: panel.clone(),
             key: key.clone(),
+            edition: None,
         });
         assert_eq!(data(&page, "k", &sdk::Ask::Load, request), load);
         let save = ClientMessage::SavePageData(SavePageData {
@@ -637,6 +640,7 @@ mod tests {
             space,
             panel,
             key,
+            edition: None,
             size: 3,
         });
         let ask = sdk::Ask::Save("[1]".to_owned());

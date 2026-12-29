@@ -4038,6 +4038,7 @@ mod tests {
             changed_more: 0,
             problem: None,
             key: Some("secret".to_string()),
+            plugin: None,
         };
         let asks = PageSummary {
             hosts: vec!["*".to_string()],

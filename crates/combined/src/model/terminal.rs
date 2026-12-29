@@ -111,7 +111,16 @@ pub struct SpawnSpec {
 pub enum TermEvent {
     Created(TermInfo),
     Changed(TermInfo),
-    Exited { id: TermId, exit_code: Option<i32> },
-    Lost { id: TermId },
-    Restarted { id: TermId },
+    Exited {
+        id: TermId,
+        exit_code: Option<i32>,
+    },
+    Lost {
+        id: TermId,
+    },
+    Restarted {
+        id: TermId,
+    },
+    /// The backend's own program came back as another release.
+    OtherRelease,
 }

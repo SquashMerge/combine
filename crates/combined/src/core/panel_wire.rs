@@ -148,8 +148,14 @@ fn summary_of(
             PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::Web(_) => None,
         },
         page: match &view.file.body {
-            PanelBody::Web(hosts) => Some(Box::new(page_summary(hosts, page))),
-            PanelBody::Static(_) | PanelBody::Plugin(_) | PanelBody::File(_) => None,
+            PanelBody::Web(hosts) => {
+                let page = page.filter(|page| page.plugin.is_none());
+                Some(Box::new(page_summary(hosts, page)))
+            }
+            PanelBody::Plugin(_) => page
+                .filter(|page| page.plugin.is_some())
+                .map(|page| Box::new(page_summary(&page.hosts, Some(page)))),
+            PanelBody::Static(_) | PanelBody::File(_) => None,
         },
     }
 }
@@ -169,6 +175,7 @@ fn page_summary(hosts: &PageHosts, status: Option<&WebPageStatus>) -> PageSummar
             changed_more: 0,
             problem: None,
             key: None,
+            plugin: None,
         };
     };
     let (ask, new_hosts) = match &status.ask {
@@ -179,6 +186,7 @@ fn page_summary(hosts: &PageHosts, status: Option<&WebPageStatus>) -> PageSummar
         Some(PageAsk::Sites(sites)) => (Some(PageAskReason::Sites), sites.clone()),
         Some(PageAsk::Revoked) => (Some(PageAskReason::Revoked), Vec::new()),
         Some(PageAsk::NoIdentity) => (Some(PageAskReason::NoIdentity), Vec::new()),
+        Some(PageAsk::Panel) => (Some(PageAskReason::Panel), Vec::new()),
     };
     PageSummary {
         version: status.version.clone(),
@@ -192,6 +200,7 @@ fn page_summary(hosts: &PageHosts, status: Option<&WebPageStatus>) -> PageSummar
         changed_more: status.changed_more as u64,
         problem: status.problem.clone(),
         key: status.key.clone(),
+        plugin: status.plugin.clone().map(Box::new),
     }
 }
 
@@ -366,7 +375,7 @@ pub fn panels_message_with_settings(
     let panels: Vec<PanelSummary> = views
         .into_iter()
         .map(|view| {
-            let page = pages.status(space, &view.id);
+            let page = pages.listed(space, &view.id);
             summary(view, announcements.get(&view.id), settings, page)
         })
         .collect();

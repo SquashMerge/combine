@@ -82,6 +82,7 @@ fn the_answers_and_the_notice_round_trip() {
             panel: panel.clone(),
             version: "v".to_owned(),
             key: "k".to_owned(),
+            edition: None,
             hosts: vec!["*".to_owned()],
             files: vec![PageFileInfo {
                 path: "index.html".to_owned(),
@@ -128,6 +129,7 @@ fn the_answers_and_the_notice_round_trip() {
             version: None,
             allowed: false,
             key: None,
+            edition: None,
             problem: false,
         }),
     );
@@ -139,6 +141,7 @@ fn the_answers_and_the_notice_round_trip() {
             version: Some("v".to_owned()),
             allowed: true,
             key: Some("k".to_owned()),
+            edition: None,
             problem: false,
         }),
     );
@@ -201,6 +204,7 @@ fn a_panels_page_says_what_waits_and_omits_what_is_empty() {
         changed_more: 0,
         problem: None,
         key: None,
+        plugin: None,
     };
     let small = r#"{"version":null,"hosts":[],"files":0,"bytes":0,"made_here":false}"#;
     assert_eq!(serde_json::to_string(&page).unwrap(), small);

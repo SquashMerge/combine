@@ -2577,6 +2577,7 @@ mod tests {
                 version: Some(v1.clone()),
                 allowed: false,
                 key: Some("key".to_owned()),
+                edition: None,
                 problem: false,
             })
         };

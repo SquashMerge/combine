@@ -979,7 +979,9 @@ mod tests {
             backend: BackendInfo {
                 id: "herdr-core".to_string(),
                 instance: None,
+                version: None,
             },
+            daemon_version: None,
         }
     }
 
@@ -3427,6 +3429,7 @@ mod tests {
             version: Some("v".to_string()),
             allowed: true,
             key: Some("k".to_string()),
+            edition: None,
             problem: false,
         };
         write_daemon(&mut rig, DaemonMessage::Terminals(list()));
@@ -3454,6 +3457,7 @@ mod tests {
             panel: "page".to_string(),
             version: "v".to_string(),
             key: "k".to_string(),
+            edition: None,
             hosts: Vec::new(),
             files: Vec::new(),
         };
@@ -3515,6 +3519,7 @@ mod tests {
             version: Some("v".to_string()),
             allowed: false,
             key: None,
+            edition: None,
             problem: false,
         };
         write_daemon(&mut rig, DaemonMessage::PageChanged(revoked));
@@ -4278,6 +4283,7 @@ mod tests {
             backend: BackendInfo {
                 id: "herdr-core".to_string(),
                 instance: instance.map(str::to_string),
+                version: None,
             },
             ..list()
         }

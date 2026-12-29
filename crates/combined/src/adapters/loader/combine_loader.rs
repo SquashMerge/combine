@@ -4,13 +4,16 @@
 /// The name a loader imports it by.
 pub(super) const COMBINE_LOADER_NAME: &str = "@combine/loader";
 
-/// `ok`, `ref`, `link` and `issueKeys`. For `combine/page@1`, `ok` takes the page's one value. None reads a clock, a random source or anything outside
-/// its arguments.
+/// `ok`, `ref`, `link` and `issueKeys`. For `combine/page@1`, `ok` takes the page's one value;
+/// `undefined` with errors is no value. None reads a clock, a random source or anything outside its
+/// arguments.
 pub(super) const COMBINE_LOADER_SOURCE: &str = r#"const lower = (value) => String(value).toLowerCase();
 const upper = (value) => String(value).toUpperCase();
 const KEY_PREFIX = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
 export function ok(type, records, options) {
-  const envelope = { type, records: type === "combine/page@1" ? [records] : records };
+  const failed = records === undefined && options && options.errors !== undefined;
+  const value = failed ? [] : [records];
+  const envelope = { type, records: type === "combine/page@1" ? value : records };
   if (options !== undefined && options !== null) {
     if (options.page !== undefined) envelope.page = options.page;
     if (options.as_of !== undefined) envelope.as_of = options.as_of;

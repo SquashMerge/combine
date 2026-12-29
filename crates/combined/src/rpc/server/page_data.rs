@@ -1,7 +1,8 @@
 //! What web pages save (`combine.save`, `combine.load`): this loop checks each request against
 //! the page's approval and key, and reads and writes beside itself, one after another for each
 //! page. Which page may, core decides (`core/web_pages.rs`), and it is asked again as long as the
-//! answer isn't on its way: a page that was revoked meanwhile gets nothing, and saves nothing.
+//! answer isn't on its way: a page that was revoked meanwhile gets nothing, and saves nothing, also
+//! when it was approved again since.
 //!
 //! A text to save comes in parts, so that a key typed behind it waits for one part and not for all.
 
@@ -20,7 +21,7 @@ use super::web_pages::page_error;
 use super::{ConnectionId, PanelOut, Server};
 use crate::core::WebPageRefusal;
 use crate::model::SpaceId;
-use crate::ports::{PageDataError, PageDataStore};
+use crate::ports::{DataPlace, PageDataError, PageDataStore};
 
 /// The most texts read or written at once.
 const RUNNING_MAX: usize = 2;
@@ -35,12 +36,13 @@ pub(super) struct PageDataConn {
     loaded: VecDeque<(Page, PageData)>,
 }
 
-/// A page, by the key it asked with.
+/// A page, by the key it asked with, and the edition of a plugin's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Page {
     space: SpaceId,
     panel: String,
     key: String,
+    edition: Option<String>,
 }
 
 impl Page {
@@ -83,11 +85,19 @@ enum Work {
     Saved,
 }
 
+/// A page with a load or save running.
+struct Busy {
+    page: Page,
+    /// Whether the work still may, for the thread that does it.
+    may: Arc<AtomicBool>,
+    /// Why it may not.
+    ended: Option<WebPageRefusal>,
+}
+
 pub(super) struct PageDataLane {
     store: Arc<dyn PageDataStore>,
     waiting: VecDeque<Ask>,
-    /// The pages with a load or save running, each with whether it still may.
-    busy: Vec<(Page, Arc<AtomicBool>)>,
+    busy: Vec<Busy>,
     pub(super) running: FuturesUnordered<BoxFuture<'static, PageDataDone>>,
 }
 
@@ -110,10 +120,10 @@ impl PageDataLane {
         if self.busy.len() >= RUNNING_MAX {
             return None;
         }
-        let next = self.waiting.iter().position(|ask| {
-            let busy = |(page, _): &(Page, _)| page.same_panel(&ask.page);
-            !self.busy.iter().any(busy)
-        })?;
+        let next = self
+            .waiting
+            .iter()
+            .position(|ask| !self.busy.iter().any(|busy| busy.page.same_panel(&ask.page)))?;
         self.waiting.remove(next)
     }
 }
@@ -136,6 +146,7 @@ impl Server {
                 space: SpaceId(ask.space),
                 panel: ask.panel,
                 key: ask.key,
+                edition: ask.edition,
             },
             save: None,
         };
@@ -156,6 +167,7 @@ impl Server {
                 space: SpaceId(ask.space),
                 panel: ask.panel,
                 key: ask.key,
+                edition: ask.edition,
             },
             save: Some(Vec::new()),
         };
@@ -170,7 +182,10 @@ impl Server {
         } else {
             (size == 0).then(|| PageDataError::NotJson.to_string())
         };
-        if let Some(message) = no {
+        if let Some(refusal) = self.page_data_ended(&ask.page).filter(|_| no.is_none()) {
+            let error = page_error(&ask.page.panel, request, refusal);
+            self.page_data_refused(conn, error);
+        } else if let Some(message) = no {
             let error = refused(request, ErrorCode::InvalidRequest, message);
             self.page_data_refused(conn, error);
         } else if let Some(state) = self.conns.get_mut(&conn) {
@@ -232,37 +247,66 @@ impl Server {
         true
     }
 
-    /// The folder the page may keep its data in now.
-    fn page_data_folder(&self, page: &Page) -> Result<String, WebPageRefusal> {
+    /// Where the page may keep its data now.
+    fn page_data_place(&self, page: &Page) -> Result<DataPlace, WebPageRefusal> {
         let trust = self.trust_file();
+        let edition = page.edition.as_deref();
         let pages = self.page_lane.pages();
-        let folder = pages.data_folder(&page.space, &page.panel, &page.key, &trust);
-        folder.map(str::to_owned)
+        pages.data_place(&page.space, &page.panel, &page.key, edition, &trust)
     }
 
-    /// Whether the page may not run any more. Files that are only being read again say nothing.
+    /// Why the page's loads and saves under way end, if they do.
     fn page_data_ended(&self, page: &Page) -> Option<WebPageRefusal> {
-        match self.page_data_folder(page) {
-            Ok(_) | Err(WebPageRefusal::NoVersion) => None,
-            Err(refusal) => Some(refusal),
-        }
+        let refusal = self.page_data_place(page).err()?;
+        let pages = self.page_lane.pages();
+        let goes_on = pages.may_go_on(&page.space, &page.panel, &refusal);
+        (!goes_on).then_some(refusal)
     }
 
-    /// Stops what runs, and takes back what was read and isn't sent, for pages that may not run any
-    /// more. Called in each turn of the loop, before anything is sent.
+    /// Ends every load, save and read of a file that is under way for a page that may not run now:
+    /// what waits, comes or runs, and what was read and isn't sent. Called in each turn of the
+    /// loop, before anything is sent, so none of it outlives a denial that is taken back.
     pub(super) fn follow_page_data(&mut self) {
-        for (page, may) in &self.page_data.busy {
-            if self.page_data_ended(page).is_some() {
-                may.store(false, Ordering::SeqCst);
+        self.end_page_reads();
+        let running = self.page_data.busy.iter();
+        let running: Vec<_> = running
+            .map(|busy| self.page_data_ended(&busy.page))
+            .collect();
+        for (busy, refusal) in self.page_data.busy.iter_mut().zip(running) {
+            // A denial says more than that nobody knew.
+            if refusal.is_some() && matches!(busy.ended, None | Some(WebPageRefusal::NoVersion)) {
+                busy.may.store(false, Ordering::SeqCst);
+                busy.ended = refusal;
+            }
+        }
+        for ask in std::mem::take(&mut self.page_data.waiting) {
+            match self.page_data_ended(&ask.page) {
+                Some(refusal) => {
+                    let error = page_error(&ask.page.panel, ask.request, refusal);
+                    self.page_data_refused(ask.conn, error);
+                }
+                None => self.page_data.waiting.push_back(ask),
             }
         }
         let mut ended = Vec::new();
+        let mut coming = Vec::new();
         for (conn, state) in &self.conns {
+            if let Some((ask, _)) = &state.page_data.coming {
+                if let Some(refusal) = self.page_data_ended(&ask.page) {
+                    coming.push((*conn, page_error(&ask.page.panel, ask.request, refusal)));
+                }
+            }
             for (page, part) in &state.page_data.loaded {
                 if let Some(refusal) = self.page_data_ended(page) {
                     ended.push((*conn, page_error(&page.panel, part.request, refusal)));
                 }
             }
+        }
+        for (conn, error) in coming {
+            if let Some(state) = self.conns.get_mut(&conn) {
+                state.page_data.coming = None;
+            }
+            self.page_data_refused(conn, error);
         }
         for (conn, error) in ended {
             if let Some(state) = self.conns.get_mut(&conn) {
@@ -285,8 +329,8 @@ impl Server {
             if !self.conns.contains_key(&conn) && save.is_none() {
                 continue;
             }
-            let folder = match self.page_data_folder(&page) {
-                Ok(folder) => folder,
+            let place = match self.page_data_place(&page) {
+                Ok(place) => place,
                 Err(refusal) => {
                     let error = page_error(&page.panel, request, refusal);
                     self.page_data_refused(conn, error);
@@ -294,17 +338,21 @@ impl Server {
                 }
             };
             let may = Arc::new(AtomicBool::new(true));
-            self.page_data.busy.push((page.clone(), Arc::clone(&may)));
+            self.page_data.busy.push(Busy {
+                page: page.clone(),
+                may: Arc::clone(&may),
+                ended: None,
+            });
             let store = self.page_data.store();
             self.page_data.running.push(Box::pin(async move {
                 let at = page.clone();
                 let work = tokio::task::spawn_blocking(move || {
                     let (space, panel) = (&at.space, &at.panel);
                     let Some(json) = save else {
-                        return store.load(space, panel, &folder).map(Work::Loaded);
+                        return store.load(space, panel, &place).map(Work::Loaded);
                     };
                     let may = || may.load(Ordering::SeqCst);
-                    let saved = store.save(space, panel, &folder, &json, &may);
+                    let saved = store.save(space, panel, &place, &json, &may);
                     saved.map(|()| Work::Saved)
                 });
                 let result = work
@@ -338,14 +386,20 @@ impl Server {
             .page_data
             .busy
             .iter()
-            .position(|(busy, _)| *busy == page);
-        let may = at.map(|at| self.page_data.busy.swap_remove(at).1);
-        let result = match result {
-            // Revoked while it was read, though it may be approved again by now.
-            Ok(Work::Loaded(_)) if may.is_some_and(|may| !may.load(Ordering::SeqCst)) => {
+            .position(|busy| busy.page == page);
+        let ended = at.and_then(|at| self.page_data.busy.swap_remove(at).ended);
+        let result = match (result, ended) {
+            // It ended while it was read, though the page may run again by now. That also goes
+            // before an error of the file.
+            (Ok(Work::Loaded(_)) | Err(_), Some(ended)) => {
+                if ended == WebPageRefusal::NoVersion {
+                    self.page_data_refused(conn, page_error(&page.panel, request, ended));
+                    self.pump_page_data();
+                    return;
+                }
                 Err(PageDataError::NotAllowed)
             }
-            result => result,
+            (result, _) => result,
         };
         match result {
             Ok(Work::Loaded(found)) => {

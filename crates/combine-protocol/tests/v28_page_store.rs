@@ -14,6 +14,7 @@ fn load_and_saved_round_trip() {
         space: "/work".into(),
         panel: "p".into(),
         key: "ab".into(),
+        edition: None,
     });
     assert_eq!(load.type_name(), "load_page_data");
     assert_eq!(load.encode().unwrap(), control_frame(json));
@@ -41,6 +42,7 @@ fn a_save_says_its_size_and_its_text_comes_in_parts() {
         space: "/work".into(),
         panel: "p".into(),
         key: "ab".into(),
+        edition: None,
         size: 3,
     });
     assert_eq!(save.type_name(), "save_page_data");

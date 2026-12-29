@@ -5,21 +5,25 @@
 mod daemon_support;
 mod mcp_era;
 mod mcp_support;
+mod page_plugin_support;
 mod page_support;
 mod panel_support;
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use combine_protocol::{DaemonMessage, ErrorCode, PageAskReason, RequestId, PAGE_STORE_MAX};
 use combined::adapters::fs::page_data::FsPageData;
 use combined::adapters::fs::page_files::FsPageFiles;
+use combined::core::plugin_data_file;
 use combined::model::SpaceId;
-use combined::ports::{PageDataError, PageDataStore, PageFiles, PAGE_DATA_FILE};
+use combined::ports::{DataPlace, PageDataError, PageDataStore, PageFiles, PAGE_DATA_FILE};
 use combined::testing::{ShortTempDir, ANSWER_WAIT};
-use page_support::{create, load_data, ok, PageRig, Project, SlowReader, PAGE};
+use daemon_support::wait_until;
+use page_plugin_support::{allowed, plugin, PluginRig, ITEMS};
+use page_support::{create, load_data, ok, Held, PageRig, Project, SlowReader, PAGE};
 use serde_json::json;
 
 fn saved(project: &Project) -> PathBuf {
@@ -31,7 +35,7 @@ fn text(project: &Project) -> Option<String> {
 }
 
 /// A page on disk without a daemon, its store, and its folder's identity.
-fn on_disk() -> (ShortTempDir, Project, FsPageData, String) {
+fn on_disk() -> (ShortTempDir, Project, FsPageData, DataPlace) {
     let dir = ShortTempDir::new();
     let space = dir.path().canonicalize().unwrap();
     let project = Project {
@@ -39,7 +43,15 @@ fn on_disk() -> (ShortTempDir, Project, FsPageData, String) {
     };
     project.check_out(&[]);
     let folder = FsPageFiles.folder(&project.space, PAGE).unwrap();
-    (dir, project, FsPageData::default(), folder)
+    (dir, project, FsPageData::default(), at(folder))
+}
+
+/// Where an agent's page in this folder keeps its text.
+fn at(folder: String) -> DataPlace {
+    DataPlace {
+        folder,
+        file: PAGE_DATA_FILE.to_owned(),
+    }
 }
 
 #[test]
@@ -97,7 +109,9 @@ fn only_the_folder_of_the_page_is_read_and_written() {
     let save = |json: &[u8]| store.save(&project.space, PAGE, &folder, json, &|| true);
     save(b"1").unwrap();
     assert_eq!(
-        store.save(&project.space, PAGE, "1-2-3", b"2", &|| true),
+        store.save(&project.space, PAGE, &at("1-2-3".to_owned()), b"2", &|| {
+            true
+        }),
         gone
     );
     assert_eq!(
@@ -196,6 +210,113 @@ fn a_remove_takes_the_text_unless_someone_edited_it() {
     assert_eq!(text(&project), None);
 }
 
+/// Only names that Combine gives are its own, and each file goes only as it was last known.
+#[test]
+fn a_remove_takes_every_text_that_combine_wrote() {
+    let (_dir, project, store, agents) = on_disk();
+    let own = DataPlace {
+        file: plugin_data_file(ITEMS),
+        ..agents.clone()
+    };
+    let edited = DataPlace {
+        file: plugin_data_file("acme@2/items"),
+        ..agents.clone()
+    };
+    let write = |name: &str, text: &str| fs::write(project.panel().join(name), text).unwrap();
+    let others = [
+        "saved-notes.json",
+        "saved-0123456789ABCDEF.json",
+        "saved-0123.json",
+    ];
+    for name in others {
+        write(name, "1");
+    }
+    // Of a plugin that was there before this daemon.
+    write("saved-0123456789abcdef.json", "1");
+    let space = &project.space;
+    for place in [&agents, &own, &edited] {
+        store.save(space, PAGE, place, b"1", &|| true).unwrap();
+    }
+    write(&edited.file, "2");
+    let later = FsPageData::default();
+    later.note(space, PAGE);
+    write(&edited.file, "3");
+    later.remove(space, PAGE);
+    let mut left: Vec<_> = fs::read_dir(project.panel())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("saved"))
+        .collect();
+    left.sort();
+    let mut stays = [&others[..], &[edited.file.as_str()]].concat();
+    stays.sort_unstable();
+    assert_eq!(left, stays);
+}
+
+/// What a plugin's page saved is that of its plugin, major and panel type, in that folder.
+#[test]
+fn saved_data_belongs_to_its_owner() {
+    let rig = PluginRig::new();
+    let mut app = rig.app();
+    let now = rig.opened(&mut app);
+    let first = now.key.unwrap();
+    app.save(&first, b"1").unwrap();
+    rig.install(&plugin("zed", "1.0.0", "one"));
+
+    // Another type, another plugin, another major: each starts with nothing.
+    for (at, reference) in ["acme@1/others", "zed@1/items", "acme@2/items"]
+        .into_iter()
+        .enumerate()
+    {
+        if reference.starts_with("acme@2") {
+            rig.install(&plugin("acme", "2.0.0", "one"));
+        }
+        rig.declare(reference);
+        rig.approve(&mut app);
+        let key = allowed(&mut app).key.unwrap();
+        assert_ne!(key, first, "{reference}");
+        assert_eq!(app.load(&key).unwrap(), b"", "{reference}");
+        assert_eq!(app.save(&first, b"9"), Err(ErrorCode::NotApproved));
+        app.save(&key, format!("[{at}]").as_bytes()).unwrap();
+    }
+    // The first one again, as another release of its major: what it saved is there.
+    rig.install(&plugin("acme", "1.4.0", "two"));
+    rig.declare(ITEMS);
+    rig.approve(&mut app);
+    assert_eq!(allowed(&mut app).key.as_ref(), Some(&first));
+    assert_eq!(app.load(&first).unwrap(), b"1");
+
+    // The panel's folder was made again.
+    let panel = rig.project.panel();
+    let aside = PathBuf::from(&rig.project.space.0).join("aside");
+    fs::rename(&panel, &aside).unwrap();
+    app.gone();
+    rig.declare(ITEMS);
+    let key = allowed(&mut app).key.unwrap();
+    assert_ne!(key, first);
+    assert_eq!(app.load(&key).unwrap(), b"");
+    assert_eq!(app.load(&first), Err(ErrorCode::NotApproved));
+
+    // The panel is removed: what Combine wrote goes, and what someone else did stays.
+    let own = panel.join(plugin_data_file(ITEMS));
+    app.save(&key, b"5").unwrap();
+    fs::write(panel.join("saved-notes.json"), "1").unwrap();
+    rig.server.panels.remove(&rig.project.space, PAGE).unwrap();
+    assert!(wait_until(ANSWER_WAIT, || !own.exists()));
+    assert!(panel.join("saved-notes.json").exists());
+
+    // One that was edited by hand stays, and its folder with it.
+    rig.declare(ITEMS);
+    let key = allowed(&mut app).key.unwrap();
+    app.save(&key, b"6").unwrap();
+    fs::write(&own, "7").unwrap();
+    rig.server.panels.remove(&rig.project.space, PAGE).unwrap();
+    let file = panel.join("panel.json");
+    assert!(wait_until(ANSWER_WAIT, || !file.exists()));
+    app.gone();
+    assert_eq!(fs::read_to_string(&own).unwrap(), "7");
+}
+
 #[test]
 fn a_save_makes_no_version_and_asks_nothing() {
     let rig = PageRig::new();
@@ -274,80 +395,6 @@ fn only_the_page_that_may_load_loads_and_saves() {
     assert_eq!(app.save(&key, b"4"), Err(ErrorCode::NotApproved));
     assert_eq!(app.load(&again).unwrap(), b"");
     assert_eq!(text(&project), None);
-}
-
-/// The real store, which can be held: a save then stops before its last question, and a load after
-/// it has read.
-#[derive(Default)]
-struct Held {
-    inner: FsPageData,
-    /// Whether it is held, and whether something stopped at that.
-    gate: Mutex<(bool, bool)>,
-    turned: Condvar,
-}
-
-impl Held {
-    fn hold(&self) {
-        *self.gate.lock().unwrap() = (true, false);
-    }
-
-    fn stop_here(&self) {
-        let mut gate = self.gate.lock().unwrap();
-        if gate.0 {
-            gate.1 = true;
-            self.turned.notify_all();
-        }
-        let _gate = self.turned.wait_while(gate, |gate| gate.0).unwrap();
-    }
-
-    fn wait_stopped(&self) {
-        let gate = self.gate.lock().unwrap();
-        let (_gate, late) = self
-            .turned
-            .wait_timeout_while(gate, ANSWER_WAIT, |gate| !gate.1)
-            .unwrap();
-        assert!(!late.timed_out(), "nothing was read or saved");
-    }
-
-    fn release(&self) {
-        self.gate.lock().unwrap().0 = false;
-        self.turned.notify_all();
-    }
-}
-
-impl PageDataStore for Held {
-    fn load(
-        &self,
-        space: &SpaceId,
-        panel: &str,
-        folder: &str,
-    ) -> Result<Option<Vec<u8>>, PageDataError> {
-        let found = self.inner.load(space, panel, folder);
-        self.stop_here();
-        found
-    }
-
-    fn save(
-        &self,
-        space: &SpaceId,
-        panel: &str,
-        folder: &str,
-        json: &[u8],
-        may: &dyn Fn() -> bool,
-    ) -> Result<(), PageDataError> {
-        self.inner.save(space, panel, folder, json, &|| {
-            self.stop_here();
-            may()
-        })
-    }
-
-    fn note(&self, space: &SpaceId, panel: &str) {
-        self.inner.note(space, panel);
-    }
-
-    fn remove(&self, space: &SpaceId, panel: &str) {
-        self.inner.remove(space, panel);
-    }
 }
 
 #[test]

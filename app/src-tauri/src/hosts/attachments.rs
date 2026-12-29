@@ -1129,7 +1129,9 @@ mod tests {
             backend: BackendInfo {
                 id: "herdr-core".to_string(),
                 instance: Some("core-a".to_string()),
+                version: None,
             },
+            daemon_version: None,
         });
         assert_eq!(rig.route(terminals.clone()), Some(terminals));
         assert_eq!(rig.route(error(None, None)), Some(error(None, None)));

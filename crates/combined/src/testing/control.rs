@@ -226,6 +226,10 @@ impl FakeControl {
         lock(&self.world).lose(term);
     }
 
+    pub fn become_release(&self, version: &str) {
+        lock(&self.world).become_release(version);
+    }
+
     pub fn restart_backend(&self) {
         lock(&self.world).restart_backend();
     }

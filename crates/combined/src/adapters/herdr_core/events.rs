@@ -377,6 +377,7 @@ mod tests {
         BackendInfo {
             id: "herdr-core".to_string(),
             instance: Some("core-a".to_string()),
+            version: None,
         }
     }
 

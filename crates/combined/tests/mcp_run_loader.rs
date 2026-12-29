@@ -579,6 +579,13 @@ fn run_loader_wraps_a_pages_value(era: Era) {
     let list = run(r#"return ok("combine/page@1", [1, 2]);"#);
     assert_eq!(list.body["records"], json!([[1, 2]]));
 
+    // No value, and why.
+    let failed = run(r#"return ok("combine/page@1", undefined, { errors: [
+            { source: "gh", code: "source_failed", message: "down" }] });"#);
+    assert_eq!(failed.body["error"]["code"], "empty_with_errors");
+    let nothing = run(r#"return ok("combine/page@1");"#);
+    assert_eq!(nothing.body["records"], json!([null]), "{nothing:?}");
+
     let bare = run("return [1, 2];");
     assert_eq!(bare.body["outcome"], "failed", "{bare:?}");
     assert_eq!(bare.body["error"]["code"], "invalid_output");

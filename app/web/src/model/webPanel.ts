@@ -108,12 +108,14 @@ const WHY: Record<PageAskReason, string> = {
   sites: "This page wants to reach sites it wasn't allowed.",
   revoked: 'You stopped allowing this page.',
   no_identity: "This page can't be allowed: its disk can't tell one folder from another.",
+  panel: "This page is a plugin's, and its panel isn't approved.",
 };
 
 export const whyAsked = (reason: PageAskReason): string => WHY[reason];
 
-/** Whether an approval of the page would hold. */
-export const canAllow = (page: PageSummary): boolean => page.version !== null && page.ask !== null && page.ask !== 'no_identity';
+/** Whether an approval of the page would hold. A plugin's page has none: its panel is approved. */
+export const canAllow = (page: PageSummary): boolean =>
+  page.version !== null && page.ask !== null && page.ask !== 'no_identity' && page.ask !== 'panel';
 
 function sizeText(bytes: number): string {
   if (bytes < 1000) return `${bytes} bytes`;
