@@ -1021,10 +1021,13 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-pages")))]
     #[test]
     fn combines_shortcuts_are_the_webviews() {
+        #[cfg(target_os = "macos")]
         let ours = crate::pages::mac::shortcuts();
+        #[cfg(target_os = "linux")]
+        let ours = crate::pages::linux::shortcuts();
         assert_eq!(json!(ours), contract()["appShortcuts"]);
     }
 

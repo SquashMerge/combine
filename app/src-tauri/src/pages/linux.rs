@@ -6,7 +6,7 @@
 //! GTK's objects live on the main thread. The [`Engine`] calls come from any thread and are carried
 //! out there, in order.
 //!
-//! A page's keyboard, agents and app URLs are still to come.
+//! Agents and app URLs are still to come.
 
 mod border;
 mod calls;
@@ -15,9 +15,11 @@ mod delegates;
 pub mod ending;
 pub mod enforce;
 mod files;
+mod keyboard;
 mod messages;
 mod overlay;
 pub mod owner;
+mod ping;
 mod scroll;
 mod title;
 
@@ -44,7 +46,10 @@ use self::check::Check;
 use self::delegates::Voice;
 use self::ending::Followed;
 use self::enforce::Filter;
+#[cfg(test)]
+pub use self::keyboard::shortcuts;
 use self::overlay::Stage;
+use self::ping::Ping;
 use self::scroll::Scroll;
 use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
@@ -133,7 +138,8 @@ struct Native {
     store: Option<StoreId>,
     /// None when it can't be told which processes there are. Then it is never known to be gone.
     followed: Option<Followed>,
-    used: Rc<Cell<Option<Instant>>>,
+    /// None for a test copy, which nobody looks at.
+    _ping: Option<Ping>,
     /// An agent's test copy, which nobody sees.
     copy: Option<Copy>,
 }
@@ -244,6 +250,9 @@ impl Engine for LinuxEngine {
                 entry.visible = visible;
             }
             if let Some(native) = shared.native(view) {
+                if !visible {
+                    shared.stage.keyboard.take_from(&native);
+                }
                 native.set_visible(visible);
             }
         });
@@ -251,7 +260,7 @@ impl Engine for LinuxEngine {
 
     fn focus(&self, view: Option<ViewId>) {
         let Some(view) = view else {
-            return self.run(None, |shared| shared.stage.focus_app());
+            return self.run(None, |shared| shared.stage.keyboard.give_app());
         };
         self.run_for(view, move |shared| {
             if let Some(native) = shared.native(view).filter(WidgetExt::is_visible) {
@@ -425,10 +434,7 @@ impl Shared {
     fn is_used(&self, view: ViewId, long: Duration) -> bool {
         let views = self.views.borrow();
         let native = views.get(&view).and_then(|entry| entry.native.as_ref());
-        native.is_some_and(|native| {
-            let used = native.used.get();
-            native.view.has_focus() || used.is_some_and(|used| used.elapsed() < long)
-        })
+        native.is_some_and(|native| !self.stage.keyboard.rests(&native.view, long))
     }
 
     fn open(self: &Rc<Self>, view: ViewId, content: PageContent) {
@@ -563,7 +569,6 @@ impl Shared {
         delegates::no_files(&web, &voice);
         self.follow_loads(&web, &content.key, &voice);
         title::follow(&web, &voice);
-        let used = delegates::watch_use(&web);
         let copy = content.is_copy().then(|| {
             let window = gtk::OffscreenWindow::new();
             #[allow(clippy::cast_possible_truncation)]
@@ -575,9 +580,13 @@ impl Shared {
         });
         if copy.is_none() {
             self.stage.see_through();
-            self.stage.add(&web, place);
+            let reports = self.reports.clone();
+            self.stage.add(&web, place, view, reports);
             web.set_visible(visible);
         }
+        let ping = copy
+            .is_none()
+            .then(|| Ping::start(&web, Rc::clone(&check), voice));
         if let Some(store) = content.store {
             *self.in_use.borrow_mut().entry(store).or_default() += 1;
         }
@@ -589,7 +598,7 @@ impl Shared {
             scroll,
             store: content.store,
             followed,
-            used,
+            _ping: ping,
             copy,
         })
     }

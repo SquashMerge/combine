@@ -10,8 +10,10 @@ use gtk::glib::object::ObjectType;
 use gtk::prelude::*;
 use webkit2gtk::{WebView, WebViewExt};
 
-use super::super::engine::Place;
+use super::super::engine::{Place, ViewId};
+use super::super::service::EngineReports;
 use super::border::caught;
+use super::keyboard::Keyboard;
 
 type Places = Rc<RefCell<BTreeMap<usize, gdk::Rectangle>>>;
 
@@ -21,6 +23,7 @@ pub struct Stage {
     overlay: gtk::Overlay,
     /// By the views' addresses in memory. Each is taken out before its view ends.
     places: Places,
+    pub keyboard: Rc<Keyboard>,
 }
 
 thread_local! {
@@ -52,14 +55,18 @@ impl Stage {
         }
         let places = Places::default();
         let asked = Rc::clone(&places);
-        overlay.connect_get_child_position(move |_, child| {
-            caught(|| asked.borrow().get(&key(child)).cloned()).flatten()
+        overlay.connect_get_child_position(move |overlay, child| {
+            let within = (overlay.allocated_width(), overlay.allocated_height());
+            let find = || Some(cut(asked.borrow().get(&key(child))?, within));
+            caught(find).flatten()
         });
         overlay.show_all();
+        let keyboard = Keyboard::of(app, &overlay)?;
         let stage = Rc::new(Stage {
             app: app.clone(),
             overlay,
             places,
+            keyboard,
         });
         STAGES.with_borrow_mut(|all| all.push(Rc::clone(&stage)));
         Ok(stage)
@@ -72,7 +79,8 @@ impl Stage {
             .set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
     }
 
-    pub fn add(&self, view: &WebView, place: Place) {
+    pub fn add(&self, view: &WebView, place: Place, id: ViewId, reports: EngineReports) {
+        self.keyboard.add(view, id, reports);
         self.places.borrow_mut().insert(key(view), rectangle(place));
         self.overlay.add_overlay(view);
         self.order(view, place);
@@ -90,12 +98,10 @@ impl Stage {
             .reorder_overlay(view, if place.under { 0 } else { -1 });
     }
 
+    /// To be called before the view ends.
     pub fn remove(&self, view: &WebView) {
+        self.keyboard.remove(view);
         self.places.borrow_mut().remove(&key(view));
-    }
-
-    pub fn focus_app(&self) {
-        self.app.grab_focus();
     }
 }
 
@@ -107,4 +113,33 @@ fn rectangle(place: Place) -> gdk::Rectangle {
     let width = edge(place.x + place.width) - x;
     let height = edge(place.y + place.height) - y;
     gdk::Rectangle::new(x, y, width.max(1), height.max(1))
+}
+
+/// The part of a place that is within the window, of this width and height. GTK draws nothing at all
+/// of a view that reaches above or below it.
+fn cut(place: &gdk::Rectangle, (width, height): (i32, i32)) -> gdk::Rectangle {
+    let window = gdk::Rectangle::new(0, 0, width, height);
+    place.intersect(&window).unwrap_or_else(|| {
+        // Nothing of it can be seen, so it lies beside the window, as large as it is.
+        gdk::Rectangle::new(-place.width(), 0, place.width(), place.height())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_is_cut_at_the_window_and_what_is_left_stays_where_it_is() {
+        let within = |x, y, width, height| {
+            let cut = cut(&gdk::Rectangle::new(x, y, width, height), (640, 480));
+            (cut.x(), cut.y(), cut.width(), cut.height())
+        };
+        assert_eq!(within(20, 30, 400, 300), (20, 30, 400, 300));
+        assert_eq!(within(20, -10, 400, 300), (20, 0, 400, 290));
+        assert_eq!(within(500, 400, 400, 300), (500, 400, 140, 80));
+        assert_eq!(within(-50, -50, 900, 900), (0, 0, 640, 480));
+        // Out of the window as a whole.
+        assert_eq!(within(20, 480, 400, 300), (-400, 0, 400, 300));
+    }
 }
