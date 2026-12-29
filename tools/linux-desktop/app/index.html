@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Running app on {host}</title>
+<style>body { font: 16px sans-serif; margin: 2em }</style>
+<h1>Running app on {host}</h1>
+<p>Edit <code>~/project/app/index.html</code> there: this page follows.</p>
+<p>Loaded at <b id="at"></b>. <a href="/tasks">Another path</a>, <a href="https://api.other.example/">another site</a>.</p>
+<script>
+  at.textContent = new Date().toLocaleTimeString();
+  new EventSource("/changes").onmessage = () => location.reload();
+</script>
