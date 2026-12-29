@@ -69,7 +69,7 @@ use super::hold::Hold;
 use super::links::Home;
 use super::results::News;
 use super::rules::policy;
-use super::scroll::Spot;
+use super::scroll::{Left, Spot};
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
 
@@ -139,8 +139,7 @@ struct State {
     /// The view Combine's own page is drawn in. Places are given in its terms.
     app: Retained<NSView>,
     views: RefCell<BTreeMap<ViewId, Entry>>,
-    /// The view closed last, and how far it was scrolled, for the one that takes its place.
-    left: RefCell<Option<(ViewId, Vec<Spot>)>>,
+    left: RefCell<Left>,
     /// How Combine looks: a number that is another one for each change, and whether it is light.
     theme: RefCell<(u64, Theme)>,
 }
@@ -319,6 +318,12 @@ impl Engine for MacEngine {
         });
     }
 
+    fn forget(&self, view: ViewId) {
+        self.run(None, move |shared, mtm| {
+            shared.state.get(mtm).left.borrow_mut().take(view);
+        });
+    }
+
     fn leave(&self, view: ViewId, rested: Option<Rested>) {
         self.run_for(view, move |shared, mtm| {
             let state = shared.state.get(mtm);
@@ -484,7 +489,7 @@ impl State {
         if let Some(native) = entry.and_then(|entry| entry.native) {
             // Nothing goes on where a test copy was.
             if let (Some(own), None) = (&native.own, &native.cover) {
-                self.left.replace(Some((view, own.scroll.spots())));
+                self.left.borrow_mut().put(view, own.scroll.spots());
             }
             native.close();
         }
@@ -630,6 +635,9 @@ impl Shared {
     }
 
     fn open(self: &Arc<Self>, view: ViewId, mut content: PageContent, mtm: MainThreadMarker) {
+        if let Some(old) = content.resume {
+            self.state.get(mtm).left.borrow_mut().pass(old, view);
+        }
         let system = system_version();
         if system < self.needs.system {
             let text = format!("macOS {system} has no data store for a page of its own");
@@ -659,11 +667,6 @@ impl Shared {
         if !content.is_copy() {
             self.state.get(mtm).see_through();
         }
-        let left = content.resume.and_then(|_| self.state.get(mtm).left.take());
-        let before = Cell::new(match left {
-            Some((of, spots)) if Some(of) == content.resume => spots,
-            _ => Vec::new(),
-        });
         let shared = Arc::clone(self);
         let rules = super::rules::rule_list(&content.key, &content.hosts);
         // The view is made only once its rules are there.
@@ -686,8 +689,9 @@ impl Shared {
                 Ok(list) => {
                     // SAFETY: both are live, on the main thread.
                     unsafe { config.userContentController().addContentRuleList(&list) };
+                    let before = state.left.borrow_mut().take(view);
                     shared
-                        .build(view, &config, &content, before.take(), mtm)
+                        .build(view, &config, &content, before, mtm)
                         .map_err(OpenError::Engine)
                 }
                 Err(text) => Err(OpenError::NotEnforced(text)),

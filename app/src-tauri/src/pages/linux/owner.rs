@@ -1,9 +1,11 @@
 //! One Combine at a time has the web pages: their data, and the lists that say whose it is. It
 //! holds a lock on a file beside them for as long as it runs. The system frees the lock when the
-//! program ends, however it does.
+//! program ends, however it does. What the pages keep is in folders there: `stores/<store>/` for a
+//! page's data, and `copies/<number>/` for a test copy's.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -15,10 +17,54 @@ use super::super::engine::{
 use super::super::results::News;
 use super::super::sdk::{Answer, Theme};
 use super::super::service::EngineReports;
+use super::super::stores::Stores;
 
 /// The right to the pages' folder. It isn't handed to the programs this one starts.
 #[derive(Debug)]
-pub struct Owned(#[allow(dead_code)] File);
+pub struct Owned {
+    folder: PathBuf,
+    #[allow(dead_code)]
+    lock: File,
+}
+
+/// Where a store's data is, in the pages' folder.
+pub fn folder_of(pages: &Path, store: StoreId) -> PathBuf {
+    pages.join("stores").join(store.to_string())
+}
+
+/// Where the test copies' folders are.
+pub fn copies(pages: &Path) -> PathBuf {
+    pages.join("copies")
+}
+
+fn remove(folder: &Path) -> bool {
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            eprintln!("{} can't be deleted: {error}", folder.display());
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Deletes a store's data, and says whether it is gone. No page may have it open.
+pub fn delete(pages: &Path, store: StoreId) -> bool {
+    remove(&folder_of(pages, store))
+}
+
+impl Owned {
+    /// Deletes what an earlier run left: the test copies, and the stores that the `lists` say are to
+    /// go. To be called before any page opens. A store stays in its list until the engine is asked
+    /// to delete it, and says that it is gone.
+    pub fn tidy(&self, lists: &[&str]) {
+        remove(&copies(&self.folder));
+        for list in lists {
+            for store in Stores::load(&self.folder.join(list)).to_delete() {
+                delete(&self.folder, *store);
+            }
+        }
+    }
+}
 
 /// Takes the pages' `folder`, or says why not. One that ends just now is waited for, for `patience`.
 pub fn own(folder: &Path, patience: Duration) -> Result<Owned, String> {
@@ -34,7 +80,10 @@ pub fn own(folder: &Path, patience: Duration) -> Result<Owned, String> {
     let end = Instant::now() + patience;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Owned(file)),
+            Ok(()) => {
+                let folder = folder.to_owned();
+                return Ok(Owned { folder, lock: file });
+            }
             Err(TryLockError::Error(error)) => return Err(failed(error)),
             Err(TryLockError::WouldBlock) if Instant::now() < end => {
                 sleep(Duration::from_millis(50));

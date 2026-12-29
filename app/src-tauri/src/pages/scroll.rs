@@ -3,7 +3,11 @@
 //! puts the same places back in the view that follows. A page can still decide what those places
 //! are called, so what the script says is read as plain numbers and short names.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use super::engine::ViewId;
 
 /// The name of the message handler the script speaks to.
 pub const HANDLER: &str = "combinePageScroll";
@@ -35,6 +39,27 @@ pub fn spots(message: &str) -> Option<Vec<Spot>> {
     Some(spots.filter(sound).take(SPOTS_MAX).collect())
 }
 
+/// How far the views that ended were scrolled, each until the one that follows it takes that.
+#[derive(Default)]
+pub struct Left(BTreeMap<ViewId, Vec<Spot>>);
+
+impl Left {
+    pub fn put(&mut self, view: ViewId, spots: Vec<Spot>) {
+        self.0.insert(view, spots);
+    }
+
+    /// `next` follows `view`. It may end before it is made, and then hands this on.
+    pub fn pass(&mut self, view: ViewId, next: ViewId) {
+        if let Some(spots) = self.0.remove(&view) {
+            self.0.insert(next, spots);
+        }
+    }
+
+    pub fn take(&mut self, view: ViewId) -> Vec<Spot> {
+        self.0.remove(&view).unwrap_or_default()
+    }
+}
+
 /// Asks the script where the page is now.
 pub const NOW: &str = "combineScroll()";
 
@@ -58,13 +83,17 @@ const SCRIPT: &str = r##"(() => {
     return at ?? null;
   };
 
+  // Where it isn't yet, and is still to get to.
+  const left = new Map(before.map((spot) => [spot.at, spot]));
+  let until = Date.now() + 2000;
   const moved = new Set();
   let waits = false;
   const now = () => {
     const spots = [...moved].filter((element) => element.isConnected)
       .map((element) => ({ at: nameOf(element), x: element.scrollLeft, y: element.scrollTop }))
       .filter(({ at }) => at.length <= __NAME__);
-    return JSON.stringify(spots);
+    if (Date.now() >= until) return JSON.stringify(spots);
+    return JSON.stringify([...left.values(), ...spots.filter(({ at }) => !left.has(at))]);
   };
   // For Combine, in this world, which the page has no part in.
   window.combineScroll = now;
@@ -86,12 +115,10 @@ const SCRIPT: &str = r##"(() => {
 
   if (before.length === 0) return;
   // A page that builds itself is as tall as it was only after a while. The user goes first.
-  let until = Date.now() + 2000;
   const stop = () => { until = 0; };
   for (const kind of ["wheel", "pointerdown", "keydown"]) {
     addEventListener(kind, stop, { capture: true, passive: true, once: true });
   }
-  const left = new Map(before.map((spot) => [spot.at, spot]));
   const restore = () => {
     if (until === 0) return;
     for (const [at, { x, y }] of left) {
@@ -119,6 +146,29 @@ pub fn script(before: &[Spot]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_two_pages_renewed_together_each_goes_on_where_it_was() {
+        let at = |y: f64| {
+            let at = String::new();
+            vec![Spot { at, x: 0.0, y }]
+        };
+        let [a, b, new_a, new_b, last_a] = [1, 2, 3, 4, 5].map(ViewId);
+        let mut left = Left::default();
+        // Both have ended before the first of the new ones is made.
+        left.put(a, at(10.0));
+        left.put(b, at(20.0));
+        left.pass(a, new_a);
+        left.pass(b, new_b);
+        // One is loaded again before its view is made.
+        left.pass(new_a, last_a);
+        assert_eq!(left.take(new_b), at(20.0));
+        assert_eq!(left.take(last_a), at(10.0));
+        // One that ended with nothing kept starts anew.
+        left.pass(b, new_b);
+        assert_eq!(left.take(new_b), []);
+        assert!(left.0.is_empty());
+    }
 
     #[test]
     fn only_numbers_and_short_names_are_kept() {

@@ -18,6 +18,8 @@ mod files;
 mod messages;
 mod overlay;
 pub mod owner;
+mod scroll;
+mod title;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -43,6 +45,7 @@ use self::delegates::Voice;
 use self::ending::Followed;
 use self::enforce::Filter;
 use self::overlay::Stage;
+use self::scroll::Scroll;
 use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
 use super::engine::{
@@ -52,6 +55,7 @@ use super::engine::{
 use super::links::Home;
 use super::results::News;
 use super::rules::{policy, rule_list};
+use super::scroll::Left;
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
 
@@ -104,6 +108,10 @@ struct Shared {
     ending: RefCell<BTreeMap<ViewId, bool>>,
     /// How Combine looks, and the number of that look.
     theme: RefCell<(u64, Theme)>,
+    left: RefCell<Left>,
+    /// How many views that may still be there each store has. One that isn't in here nobody opened
+    /// since this start, or all that did are gone.
+    in_use: RefCell<BTreeMap<StoreId, usize>>,
 }
 
 struct Entry {
@@ -121,6 +129,8 @@ struct Native {
     key: PageKey,
     /// What the page asked and waits for.
     calls: Rc<Calls<Answered>>,
+    scroll: Scroll,
+    store: Option<StoreId>,
     /// None when it can't be told which processes there are. Then it is never known to be gone.
     followed: Option<Followed>,
     used: Rc<Cell<Option<Instant>>>,
@@ -162,6 +172,8 @@ impl LinuxEngine {
             views: RefCell::default(),
             ending: RefCell::default(),
             theme: RefCell::default(),
+            left: RefCell::default(),
+            in_use: RefCell::default(),
         };
         ENGINES.with_borrow_mut(|all| all.insert(number, Rc::new(shared)));
         eprintln!("web pages on Linux are being tried ({MARK})");
@@ -200,6 +212,9 @@ impl Engine for LinuxEngine {
                 news: None,
             };
             shared.views.borrow_mut().insert(view, entry);
+            if let Some(old) = content.resume {
+                shared.left.borrow_mut().pass(old, view);
+            }
             shared.open(view, content);
         });
     }
@@ -256,12 +271,24 @@ impl Engine for LinuxEngine {
         });
     }
 
+    fn forget(&self, view: ViewId) {
+        self.run(None, move |shared| {
+            shared.left.borrow_mut().take(view);
+        });
+    }
+
     fn leave(&self, view: ViewId, rested: Option<Rested>) {
         self.run_for(view, move |shared| {
-            if let Some(rested) = rested {
+            if let Some(rested) = &rested {
                 if !rested.is_due() || shared.is_used(view, rested.long) {
                     return shared.say(view, ViewEvent::Gone(false));
                 }
+            } else if let Some((web, scroll)) = shared.scroll(view) {
+                let after = Rc::clone(shared);
+                return scroll.look(&web, move || {
+                    after.end(view);
+                    after.say(view, ViewEvent::Gone(true));
+                });
             }
             shared.end(view);
             shared.say(view, ViewEvent::Gone(true));
@@ -313,9 +340,11 @@ impl Engine for LinuxEngine {
     }
 
     fn delete(&self, store: StoreId) {
-        // It is tried again, and is still in the list when Combine starts anew.
-        self.run(None, move |shared| {
-            shared.reports.send(EngineEvent::Deleted(store, false));
+        self.run(Some(EngineEvent::Deleted(store, false)), move |shared| {
+            // A view that isn't known to be gone may still write there.
+            let free = !shared.in_use.borrow().contains_key(&store);
+            let gone = free && owner::delete(&shared.needs.pages, store);
+            shared.reports.send(EngineEvent::Deleted(store, gone));
         });
     }
 }
@@ -385,6 +414,12 @@ impl Shared {
     fn calls(&self, view: ViewId) -> Option<Rc<Calls<Answered>>> {
         let views = self.views.borrow();
         Some(Rc::clone(&views.get(&view)?.native.as_ref()?.calls))
+    }
+
+    fn scroll(&self, view: ViewId) -> Option<(WebView, Scroll)> {
+        let views = self.views.borrow();
+        let native = views.get(&view)?.native.as_ref()?;
+        Some((native.view.clone(), native.scroll.clone()))
     }
 
     fn is_used(&self, view: ViewId, long: Duration) -> bool {
@@ -463,10 +498,10 @@ impl Shared {
             |error: io::Error| OpenError::Engine(format!("the page's data can't be kept: {error}"));
         let folder = match content.store {
             Some(store) => {
-                let folder = self.needs.pages.join("stores").join(store.to_string());
+                let folder = owner::folder_of(&self.needs.pages, store);
                 std::fs::create_dir_all(&folder).map(|()| folder)
             }
-            None => copy_folder(&self.needs.pages.join("copies")),
+            None => copy_folder(&owner::copies(&self.needs.pages)),
         };
         let folder = folder.map_err(no_folder)?;
         let followed = ending::follow(&folder)
@@ -507,6 +542,8 @@ impl Shared {
             &own,
             self.reports.clone(),
         );
+        let before = self.left.borrow_mut().take(view);
+        let scroll = Scroll::follow(view, before, &own, self.reports.clone());
         let web = WebView::builder()
             .web_context(&context)
             .user_content_manager(&own)
@@ -525,6 +562,7 @@ impl Shared {
         delegates::refuse(&web, &context, home, Rc::clone(&check), &voice);
         delegates::no_files(&web, &voice);
         self.follow_loads(&web, &content.key, &voice);
+        title::follow(&web, &voice);
         let used = delegates::watch_use(&web);
         let copy = content.is_copy().then(|| {
             let window = gtk::OffscreenWindow::new();
@@ -540,11 +578,16 @@ impl Shared {
             self.stage.add(&web, place);
             web.set_visible(visible);
         }
+        if let Some(store) = content.store {
+            *self.in_use.borrow_mut().entry(store).or_default() += 1;
+        }
         Ok(Native {
             view: web,
             check,
             key: content.key.clone(),
             calls,
+            scroll,
+            store: content.store,
             followed,
             used,
             copy,
@@ -569,6 +612,11 @@ impl Shared {
                         let at = web.uri().map(String::from).unwrap_or_default();
                         if !home.owns(&at) {
                             own.say(ViewEvent::Strayed);
+                        }
+                        if let Some((_, scroll)) = shared.scroll(view) {
+                            if !shared.is_checking(view) {
+                                scroll.begin();
+                            }
                         }
                     }
                     LoadEvent::Finished if fails.get() => {}
@@ -673,6 +721,17 @@ impl Shared {
         });
     }
 
+    /// A view of this store is gone for good.
+    fn closed_store(&self, store: StoreId) {
+        let mut in_use = self.in_use.borrow_mut();
+        if let Some(views) = in_use.get_mut(&store) {
+            *views -= 1;
+            if *views == 0 {
+                in_use.remove(&store);
+            }
+        }
+    }
+
     /// Finds out which processes are the page's, while it lives.
     fn look(&self, view: ViewId) {
         let views = self.views.borrow();
@@ -694,11 +753,16 @@ impl Shared {
         let Native {
             view: web,
             calls,
+            scroll,
+            store,
             followed,
             copy,
             ..
         } = native;
         calls.end();
+        if copy.is_none() {
+            self.left.borrow_mut().put(view, scroll.spots());
+        }
         if let Some(followed) = &followed {
             followed.look();
         }
@@ -719,6 +783,9 @@ impl Shared {
         followed.closed(move || {
             if let Some(folder) = folder {
                 let _ = std::fs::remove_dir_all(folder);
+            }
+            if let Some(store) = store {
+                shared.closed_store(store);
             }
             if shared.ending.borrow_mut().remove(&view) == Some(true) {
                 shared.reports.send(EngineEvent::Closed(view));
