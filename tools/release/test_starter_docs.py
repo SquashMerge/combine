@@ -39,7 +39,15 @@ def installer_fixture(root):
         path.chmod(0o755)
     for name in FILES:
         shutil.copytree(ROOT / "plugins" / name, extracted / "combine-starters" / name)
-    return extracted, home / ".local/bin", isolated_env(home)
+    shutil.copyfile(ROOT / "tools/release/herdr-core.pin", extracted / "herdr-core.pin")
+    # A herdr-core that is installed already: test_install_core.py has the other cases.
+    tools = root / "tools"
+    tools.mkdir()
+    core = tools / "herdr-core"
+    core.write_bytes(b"#!/bin/sh\necho hc 999.0.0\n")
+    core.chmod(0o755)
+    env = isolated_env(home)
+    return extracted, home / ".local/bin", env | {"PATH": f"{tools}:{env['PATH']}"}
 
 
 def first_shell_block(document):
@@ -63,7 +71,7 @@ def cli_help():
 class StarterDocsTest(unittest.TestCase):
     def test_install_uses_packaged_helper_and_cli_prefix(self):
         install = text("docs/install.md")
-        cli_install = section(install, "## 2. Install `combined` and `combine`")
+        cli_install = section(install, "## 1. Install `combined` and `combine`")
         self.assertIn(
             '(cd "combined-$version-$target" && sh ./install-cli)', cli_install,
         )

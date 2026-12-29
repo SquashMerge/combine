@@ -295,7 +295,7 @@ The screen needs `combine` installed next to `combined` on the host, as the rele
 
 ### Starter plugins
 
-The [daemon/CLI archive](install.md#2-install-combined-and-combine) bundles starter plugins for GitHub, Jira and Linear. Install them from the [Plugins screen](#the-plugins-screen), or run `combine plugin setup <provider>` on each agent host as the user who runs `combined`, not on a separate desktop client. Both show the plugin and its source grants and ask once before changing anything. Neither signs in, places panels or approves panel execution or space settings.
+The [daemon/CLI archive](install.md#1-install-combined-and-combine) bundles starter plugins for GitHub, Jira and Linear. Install them from the [Plugins screen](#the-plugins-screen), or run `combine plugin setup <provider>` on each agent host as the user who runs `combined`, not on a separate desktop client. Both show the plugin and its source grants and ask once before changing anything. Neither signs in, places panels or approves panel execution or space settings.
 
 For `gh` and `acli`, setup checks a fixed directory rather than your shell's `PATH`: on macOS arm64 it uses `/opt/homebrew/bin`; on macOS x86_64 (including under Rosetta) it uses `/opt/homebrew/bin` if that directory exists and otherwise `/usr/local/bin`; on Linux it checks `/usr/bin` then `/usr/local/bin`.
 
@@ -644,7 +644,8 @@ Start from what you see on screen.
 - **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (29 in 0.2.0 and 0.2.1, 23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service (see [Upgrading](install.md#upgrading)).
 - **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
 - **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).
-  - **Exit 3:** `combined` couldn't reach `herdr-core`. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.
+  - **Exit 3:** `combined` couldn't reach or start `herdr-core`; the log says why. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.
   - **Exit 2:** bad `daemon.json`, unreadable `host.json` / `ids.json`, or another `combined` already holding the socket or data directory lock.
+- **An app URL's port is taken by `ssh` on your Mac:** Combine's own connection opens no ports of your ssh config, but herdr-core on your Mac also keeps an `ssh` link to each machine you added with `hc machine add`, and that link opens the ports of any `LocalForward` lines for the host in `~/.ssh/config`. Remove those lines, or end that link (`hc machine rm <machine>` if you don't need the machine there).
 - **Agent MCP calls fail with `unknown_caller`:** `combine mcp` must run from a herdr-core terminal or with its working directory inside a space listed by the host's daemon.
 - **Space marked `read-only` in the rail:** `.workspace/` couldn't be written, so Combine saved the layout under `<daemon data>/spaces/<sha256>/layout.json`. Once that fallback file exists it takes priority; delete it to return to `<project>/.workspace/layout.json`.

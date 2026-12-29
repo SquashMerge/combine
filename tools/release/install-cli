@@ -1,5 +1,8 @@
 #!/bin/sh
 # Run from the extracted daemon/CLI release. This does not install or restart a service.
+#
+# It installs the bundled herdr-core, as herdr-core's own installer would, only when this machine
+# has none. One that is there is never changed. No core is started, stopped or restarted.
 set -eu
 umask 077
 
@@ -31,6 +34,167 @@ for dir in "$tree"/* "$tree"/.[!.]* "$tree"/..?*; do
     *) die "unexpected starter directory: $dir" ;;
   esac
 done
+
+# --- herdr-core: what the release carries (herdr-core.pin) and what this machine has.
+
+pin="$source_dir/herdr-core.pin"
+bundled="$source_dir/herdr-core"
+[ ! -L "$pin" ] && [ -f "$pin" ] || die "$pin is missing; unpack a fresh release"
+
+is_version() {
+  printf '%s\n' "$1" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'
+}
+core_version=$(sed -n 's/^version //p' "$pin")
+core_minimum=$(sed -n 's/^minimum //p' "$pin")
+is_version "$core_version" && is_version "$core_minimum" || die "$pin is damaged; unpack a fresh release"
+
+# The version a herdr-core program reports ("hc 0.1.23", "hc 0.1.24-beta.1"), or nothing.
+version_of() {
+  "$1" --version 2>/dev/null </dev/null | sed -n '1s/^[a-z-]* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*[^ ]*\).*$/\1/p'
+}
+
+# Whether version $1 is older than the release $2. A prerelease is older than its release.
+older() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
+    exit (a ~ /^[0-9.]+[^0-9.+]/) ? 0 : 1
+  }'
+}
+
+# Sets `core` to the installed herdr-core, and `found` to its version: on PATH, in ~/.local/bin,
+# or Homebrew's. The daemon looks in the same places (crates/combined/src/wiring/backend.rs), and
+# like it this takes the first that is new enough; with none, the first there is.
+find_core() {
+  core=
+  found=
+  set -f
+  old_ifs=$IFS
+  IFS=:
+  for dir in ${PATH:-} "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin /home/linuxbrew/.linuxbrew/bin; do
+    case $dir in /*) ;; *) continue ;; esac
+    if [ -f "$dir/herdr-core" ] && [ -x "$dir/herdr-core" ]; then
+      version=$(version_of "$dir/herdr-core")
+      if [ -n "$version" ] && ! older "$version" "$core_minimum"; then
+        core="$dir/herdr-core"
+        found=$version
+        break
+      elif [ -z "$core" ]; then
+        core="$dir/herdr-core"
+        found=$version
+      fi
+    fi
+  done
+  IFS=$old_ifs
+  set +f
+}
+
+# Says how to update the herdr-core at $1. Nothing here runs it.
+update_command() {
+  real=$(readlink -f "$1" 2>/dev/null) || real=$1
+  case $real in
+    */Cellar/*) echo "brew upgrade herdr-core" ;;
+    /nix/store/*) echo "update it in your Nix configuration" ;;
+    */mise/installs/*) echo "mise upgrade herdr-core" ;;
+    *)
+      if [ -w "$(dirname "$real")" ]; then
+        echo "$1 update"
+      else
+        echo "update it the way it was installed (package manager, or sudo)"
+      fi
+      ;;
+  esac
+}
+
+core_problem() {
+  echo "install-cli: herdr-core wasn't installed: $*" >&2
+  echo "install-cli: Combine itself is installed. Fix this and rerun, or install herdr-core yourself" >&2
+  exit 1
+}
+
+# Herdr's Developer ID, as herdr-core's own installer checks it.
+signed_by_herdr() {
+  /usr/bin/codesign --verify --strict -R \
+    '=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[subject.OU] = "2W9652Q7QR"' "$1"
+}
+
+# Stops when something of a herdr-core is there that isn't an installed program: it is left as it
+# is. Returns 1 when a whole one has appeared, which is used then.
+nothing_there() {
+  find_core
+  [ -z "$core" ] || return 1
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    core_problem "$dest is there but isn't a program; remove it first"
+  fi
+  # Their bundle installer also updates: it would swap this app for the bundled one.
+  share="$HOME/.local/share/herdr-core"
+  for app in "$share/current" "$share/active/Herdr Core.app" "$share/Herdr Core.app"; do
+    if [ -e "$app" ] || [ -L "$app" ]; then
+      echo "install-cli: a herdr-core is in $share, but nothing in $prefix leads to it" >&2
+      real="$app/Contents/MacOS/herdr-core"
+      [ -x "$real" ] || core_problem "it was left as it is, but it isn't whole; remove $share first"
+      core_problem "it was left as it is. To use it: ln -s \"$real\" \"$dest\""
+    fi
+  done
+}
+
+# Installs the bundled one and sets `installed`. When another appears meanwhile, that one is left
+# as it is and `core` names it.
+install_core() {
+  dest="$prefix/herdr-core"
+  nothing_there || return 0
+  program="$bundled/herdr-core"
+  app=
+  if [ "$(uname -s)" = Darwin ]; then
+    if [ "$(id -u)" != 0 ]; then
+      app="$bundled/Herdr Core.app"
+      program="$app/Contents/MacOS/herdr-core"
+    fi
+    signed_by_herdr "${app:-$program}" || core_problem "the bundled copy isn't signed by Herdr"
+  fi
+  if [ -n "$app" ]; then
+    nothing_there || return 0
+    # Their installer's own step: it copies the app to ~/.local/share/herdr-core, links
+    # herdr-core (and hc, if there is none) into the folder, and starts nothing.
+    (umask 022 && "$program" --hc-install-bundle "$program" "$dest") ||
+      core_problem "installing Herdr Core.app failed"
+  else
+    stage=$(mktemp -d "$prefix/.combine-install.XXXXXX")
+    install -m 0755 "$program" "$stage/herdr-core"
+    if [ "$(version_of "$stage/herdr-core")" != "$core_version" ]; then
+      rm -rf "$stage"
+      stage=
+      core_problem "the bundled copy doesn't run on this machine"
+    fi
+    # A hard link, because unlike mv it never replaces what is there by now. It is given the
+    # folder, not the name: a folder of that name would get the program put inside it.
+    published=1
+    ln "$stage/herdr-core" "$prefix/" 2>/dev/null || published=
+    if [ -n "$published" ] && ! command -v hc >/dev/null 2>&1 && [ ! -e "$prefix/hc" ] && [ ! -L "$prefix/hc" ]; then
+      ln -s herdr-core "$stage/hc"
+      mv -n "$stage/hc" "$prefix/" || :
+    fi
+    rm -rf "$stage"
+    stage=
+    if [ -z "$published" ]; then
+      nothing_there || return 0
+      core_problem "can't write $dest"
+    fi
+  fi
+  [ "$(version_of "$dest")" = "$core_version" ] || core_problem "$dest doesn't run"
+  installed=1
+  echo "Installed herdr-core $core_version in $prefix. From now on it is yours: \`herdr-core update\` updates it"
+}
+
+find_core
+if [ -z "$core" ]; then
+  for file in herdr-core LICENSE THIRD-PARTY-NOTICES; do
+    [ ! -L "$bundled/$file" ] && [ -f "$bundled/$file" ] ||
+      die "$bundled/$file is missing; unpack a fresh release"
+  done
+fi
+
+# --- Combine's own files.
 
 check_destination() {
   if [ -L "$prefix" ] || { [ -e "$prefix" ] && [ ! -d "$prefix" ]; }; then
@@ -66,9 +230,7 @@ finish() {
     echo "install-cli: could not release $lock" >&2
     code=1
   fi
-  if [ "$code" -eq 0 ]; then
-    printf 'Installed combine, combined and starter plugins in %s\n' "$prefix"
-  elif [ -n "$stage" ]; then
+  if [ "$code" -ne 0 ] && [ -n "$stage" ]; then
     echo "install-cli: install incomplete; staging retained at $stage" >&2
     echo "install-cli: check the error and rerun from a freshly unpacked matching archive" >&2
   fi
@@ -130,3 +292,31 @@ done
   die "$prefix/$resources contains a nested starter tree"
 rm -rf "$stage"
 stage=
+printf 'Installed combine, combined and starter plugins in %s\n' "$prefix"
+
+installed=
+if [ -z "$core" ]; then
+  install_core
+  [ -z "$installed" ] || exit 0
+fi
+if [ -z "$found" ]; then
+  echo "install-cli: can't read the version of $core; Combine needs herdr-core $core_minimum or newer" >&2
+elif older "$found" "$core_minimum"; then
+  echo "install-cli: $core is herdr-core $found; Combine needs $core_minimum or newer. It was left as it is." >&2
+  echo "install-cli: to update it: $(update_command "$core")" >&2
+else
+  echo "Using the installed herdr-core $found ($core); it was left as it is"
+fi
+# A service's PATH is short, so the daemon finds only these.
+case ${core%/*} in
+  "$HOME/.local/bin" | "$prefix" | /opt/homebrew/bin | /usr/local/bin | /home/linuxbrew/.linuxbrew/bin | /usr/bin | /bin) ;;
+  *)
+    echo "install-cli: as a service, combined doesn't look in ${core%/*}, so it can't start $core." >&2
+    link="$HOME/.local/bin/herdr-core"
+    if [ -e "$link" ] || [ -L "$link" ]; then
+      echo "install-cli: there is another one at $link; update that, or replace it with a link to $core" >&2
+    else
+      echo "install-cli: link it once: ln -s \"$core\" \"$link\"" >&2
+    fi
+    ;;
+esac

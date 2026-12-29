@@ -1,8 +1,10 @@
-"""Check finished artifacts for the license, notices and complete shipped starters.
+"""Check finished artifacts for the license, notices, shipped starters and bundled herdr-core.
 
     python3 -I -B tools/notices/check_dist.py --ref DIR ARTIFACT...
 
-DIR holds LICENSE, THIRD-PARTY-NOTICES.txt and pele-LICENSE from the built commit.
+DIR holds LICENSE, THIRD-PARTY-NOTICES.txt, pele-LICENSE and herdr-core.pin from the built
+commit, and for a daemon/CLI tarball herdr-core's own archive for its target, whose files the
+tarball must hold unchanged.
 Starter references come from the checked inventory and blobs in Git HEAD. An artifact
 is an unpacked .app, a daemon/CLI .tar.gz or a .deb. This checker never runs an artifact
 or extracts an archive. AppImages are not inspected.
@@ -21,15 +23,17 @@ import sys
 import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
+import herdr_core
 from starter_inventory import RESOURCE_DIR, ROOT, verify_head
 
 RESOURCE_NAMES = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
-REF_NAMES = (*RESOURCE_NAMES, "pele-LICENSE")
+PIN_NAME = "herdr-core.pin"
+REF_NAMES = (*RESOURCE_NAMES, "pele-LICENSE", PIN_NAME)
 EXECUTABLES = ("combined", "combine", "install-cli")
 # Tauri's Debian bundler copies resources to usr/lib/<productName>/ (tauri.conf.json).
 DEB_RESOURCE_DIR = "usr/lib/Combine"
 ARCHIVE_NAME = re.compile(
-    r"combined-[0-9]+\.[0-9]+\.[0-9]+-(?:aarch64|x86_64)-(apple-darwin|unknown-linux-gnu)\.tar\.gz"
+    r"combined-[0-9]+\.[0-9]+\.[0-9]+-((?:aarch64|x86_64)-(apple-darwin|unknown-linux-gnu))\.tar\.gz"
 )
 
 
@@ -139,24 +143,42 @@ def resource_refs(refs, starters):
     }
 
 
-def inspect_tarball(tar, filename, refs, starters):
+def core_files(filename, ref_dir, refs):
+    """The pinned herdr-core's files for the tarball `filename`, from the archive in `ref_dir`."""
+    match = ARCHIVE_NAME.fullmatch(filename)
+    if not match:
+        raise Problem("expected a combined-<version>-<target>.tar.gz filename")
+    try:
+        pin = herdr_core.parse_pin(refs[PIN_NAME].decode("ascii"))
+        return herdr_core.contents(Path(ref_dir) / pin.archives[match[1]][0], pin, match[1])
+    except (herdr_core.PinError, OSError, ValueError, tarfile.TarError, EOFError) as err:
+        raise UsageError(f"the reference herdr-core: {err}") from err
+
+
+def inspect_tarball(tar, filename, refs, starters, core):
     match = ARCHIVE_NAME.fullmatch(filename)
     if not match:
         raise Problem("expected a combined-<version>-<target>.tar.gz filename")
     top = filename.removesuffix(".tar.gz")
-    service = "com.squashmerge.combined.plist" if match[1] == "apple-darwin" else "combined.service"
+    service = "com.squashmerge.combined.plist" if match[2] == "apple-darwin" else "combined.service"
     expected = {f"{top}/{rel}": data for rel, data in resource_refs(refs, starters).items()}
+    expected[f"{top}/{PIN_NAME}"] = refs[PIN_NAME]
     wanted = {f"{top}/{exe}": True for exe in EXECUTABLES}
+    for name, (data, mode) in core.items():
+        path = f"{top}/{herdr_core.FOLDER}/{name}"
+        expected[path] = data
+        wanted[path] = bool(mode & 0o100)
     wanted[f"{top}/{service}"] = False
     members = tar_members(tar, wanted, expected)
     return top, members
 
 
-def check_tarball(path, refs, starters):
+def check_tarball(path, refs, starters, ref_dir):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise Problem("tarball is not a regular file")
+    core = core_files(path.name, ref_dir, refs)
     with tarfile.open(path, "r:gz") as tar:
-        inspect_tarball(tar, path.name, refs, starters)
+        inspect_tarball(tar, path.name, refs, starters, core)
 
 
 def app_entry(path, rel, *, directory=False):
@@ -266,13 +288,13 @@ def load_refs(ref_dir):
     return refs
 
 
-def check(artifact, refs, starters):
+def check(artifact, refs, starters, ref_dir):
     if artifact.name.endswith(".AppImage"):
         raise UsageError(f"{artifact}: not inspected: reading an AppImage needs running it")
     if artifact.name.endswith(".app"):
         reader = check_app
     elif artifact.name.endswith(".tar.gz"):
-        reader = check_tarball
+        return check_tarball(artifact, refs, starters, ref_dir)
     elif artifact.name.endswith(".deb"):
         reader = check_deb
     else:
@@ -282,7 +304,7 @@ def check(artifact, refs, starters):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--ref", required=True, type=Path, help="dir with LICENSE, notices and pele-LICENSE")
+    parser.add_argument("--ref", required=True, type=Path, help="dir with the reference files")
     parser.add_argument("artifacts", nargs="+", type=Path, metavar="ARTIFACT")
     args = parser.parse_args(argv)
     try:
@@ -295,7 +317,7 @@ def main(argv):
     failed = False
     for artifact in args.artifacts:
         try:
-            note = check(artifact, refs, starters)
+            note = check(artifact, refs, starters, args.ref)
         except UsageError as err:
             parser.exit(2, f"check_dist: {err}\n")
         except (Problem, tarfile.TarError, OSError, EOFError) as err:

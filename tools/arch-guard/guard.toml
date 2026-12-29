@@ -107,9 +107,10 @@ except = [
   "crates/combined/src/adapters/sources/**",
   "crates/combined/src/adapters/plugin_host.rs",
   "crates/combined/src/adapters/git/**",
+  "crates/combined/src/adapters/herdr_core/start.rs",
 ]
 forbid = ["std::process::Command", "tokio::process"]
-reason = "Only the sources, plugin helper and git adapters start programs."
+reason = "Only the sources, plugin helper and git adapters start programs, and herdr_core/start.rs the default core."
 
 [[rust_path]]
 id = "js-engine-only-in-loader"

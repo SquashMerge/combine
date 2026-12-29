@@ -13,11 +13,12 @@ import sys
 import tarfile
 import tempfile
 
+import herdr_core
 from starter_inventory import RESOURCE_DIR, ROOT, git, verify_head
 from starter_setup_pty import PROMPT, assert_linear_install, isolated_env, run_pty
 
 sys.path.insert(0, str(ROOT / "tools/notices"))
-from check_dist import EXECUTABLES, REF_NAMES, inspect_tarball
+from check_dist import EXECUTABLES, PIN_NAME, RESOURCE_NAMES, core_files, inspect_tarball
 
 
 def digest(path):
@@ -52,12 +53,20 @@ def checked_archive(dist, target):
     return dist / name
 
 
-def unpack_for_install(archive, scratch, starters):
-    refs = {name: git(ROOT, "cat-file", "blob", f"HEAD:{name}") for name in REF_NAMES[:2]}
+def unpack_for_install(archive, target, scratch, starters):
+    refs = {name: git(ROOT, "cat-file", "blob", f"HEAD:{name}") for name in RESOURCE_NAMES}
+    refs[PIN_NAME] = git(ROOT, "cat-file", "blob", f"HEAD:{herdr_core.PIN}")
+    pin = herdr_core.parse_pin(refs[PIN_NAME].decode("ascii"))
+    core_dir = scratch / "herdr-core-archive"
+    core_dir.mkdir()
+    herdr_core.fetch(pin, target, core_dir)
+    core = core_files(archive.name, core_dir, refs)
     with tarfile.open(archive, "r:gz") as tar:
-        top, members = inspect_tarball(tar, archive.name, refs, starters)
+        top, members = inspect_tarball(tar, archive.name, refs, starters, core)
         executables = {f"{top}/{name}" for name in EXECUTABLES}
-        wanted = executables | {f"{top}/{RESOURCE_DIR}/{name}" for name in starters}
+        # The bundled herdr-core stays packed: the cases below have a stand-in installed, so that
+        # no real one is ever run here.
+        wanted = executables | {f"{top}/{PIN_NAME}"} | {f"{top}/{RESOURCE_DIR}/{name}" for name in starters}
         # Only these validated regular files can be written, with fixed modes in private scratch.
         for name in sorted(wanted, key=lambda name: members[name].offset_data):
             member = members[name]
@@ -93,13 +102,17 @@ def installed_case(root, extracted, starters, *, replace):
             (prefix / exe).write_text("#!/bin/sh\nexit 42\n", encoding="ascii")
             (prefix / exe).chmod(0o755)
 
+    prefix.mkdir(parents=True, exist_ok=True)
+    stand_in = prefix / "herdr-core"
+    stand_in.write_text("#!/bin/sh\n[ \"$*\" = --version ] && echo 'hc 999.0.0'\n", encoding="ascii")
+    stand_in.chmod(0o755)
     env = isolated_env(home)
     result = subprocess.run(
         ["/bin/sh", "./install-cli"], cwd=extracted, env=env, capture_output=True, timeout=30,
     )
     assert result.returncode == 0, result
     assert {p.name for p in home.iterdir()} == {".local"} and not config.exists()
-    assert {p.name for p in prefix.iterdir()} == {"combine", "combined", RESOURCE_DIR}
+    assert {p.name for p in prefix.iterdir()} == {"combine", "combined", "herdr-core", RESOURCE_DIR}
     for exe in ("combine", "combined"):
         assert filecmp.cmp(prefix / exe, extracted / exe, shallow=False), exe
         assert stat.S_IMODE((prefix / exe).lstat().st_mode) == 0o755, exe
@@ -143,7 +156,7 @@ def main():
     starters = verify_head(ROOT)
     with tempfile.TemporaryDirectory(prefix="combine-installed-") as scratch:
         root = Path(scratch)
-        extracted = unpack_for_install(archive, root, starters)
+        extracted = unpack_for_install(archive, args.target, root, starters)
         for i in range(20):
             replace = i % 2 == 1
             with tempfile.TemporaryDirectory(dir=root) as case:

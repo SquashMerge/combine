@@ -10,7 +10,7 @@
 [Unit]
 Description=Combine daemon
 Documentation=https://github.com/SquashMerge/combine/blob/main/docs/install.md
-# The daemon exits 3 while herdr-core isn't running and is started again every 10 s, as launchd's
+# The daemon exits 3 while it can't reach or start herdr-core and is started again every 10 s, as launchd's
 # KeepAlive and ThrottleInterval do on macOS, so never stop retrying.
 StartLimitIntervalSec=0
 

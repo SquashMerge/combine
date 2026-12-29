@@ -279,6 +279,9 @@ class Scratch:
         self.cargo = self.root / "fake-cargo"
         self.cargo.write_text("#!%s -I\n%s" % (sys.executable, FAKE_CARGO), encoding="utf-8")
         self.cargo.chmod(0o755)
+        pin = self.root / "tools" / "release" / "herdr-core.pin"
+        pin.parent.mkdir(parents=True)
+        shutil.copyfile(REPO / "tools" / "release" / "herdr-core.pin", pin)
         texts = self.root / "tools" / "notices" / "texts"
         texts.mkdir(parents=True)
         (texts / "MIT.txt").write_bytes(MIT_TEMPLATE)
@@ -369,6 +372,9 @@ class BuildNoticesTest(ScratchTest):
         self.assertIn("-- LICENSE.txt --\n\ngamma\n", text)
         self.assertNotIn("not yet listed", text)
         self.assertIn("The npm packages come first,\nthen the Rust crates compiled into the binaries.", text)
+        core = text.split("\nherdr-core 0.1.23\n", 1)[1].split("\nRust crates\n", 1)[0]
+        self.assertIn("License: Apache-2.0\n", core)
+        self.assertIn("https://releases.herdr.dev/core/0.1.23/\n", core)
         self.assertTrue(text.endswith("\n") and not text.endswith("\n\n"))
         self.assertLess(text.index("\npele 9.9.9\n"), text.index("\nRust crates\n===========\n"))
 

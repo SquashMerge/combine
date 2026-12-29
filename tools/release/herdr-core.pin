@@ -1,0 +1,15 @@
+# The herdr-core that Combine's daemon archives carry, and the oldest one Combine supports.
+# tools/release/herdr_core.py reads and checks this file; install-cli reads its own copy.
+#
+# `version` is one the herdr-core run passed on (its fixtures name it). `minimum` is the first
+# that starts a stopped core with the environment of the login shell, which `combined` relies on.
+# To move the pin: run `sh tools/verify-herdr-core --capture` on the new version, change the lines
+# below to its manifest's (https://releases.herdr.dev/core/<version>/manifest.json), and
+# regenerate THIRD-PARTY-NOTICES.txt.
+version 0.1.23
+minimum 0.1.23
+url https://releases.herdr.dev/core/0.1.23/
+archive aarch64-apple-darwin herdr-core-macos-aarch64.tar.gz 42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09
+archive x86_64-apple-darwin herdr-core-macos-x86_64.tar.gz e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33
+archive x86_64-unknown-linux-gnu herdr-core-linux-x86_64.tar.gz c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d
+archive aarch64-unknown-linux-gnu herdr-core-linux-aarch64.tar.gz 7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d
