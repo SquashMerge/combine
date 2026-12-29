@@ -33,7 +33,7 @@ raw-window-handle = "=0.6.2"
 wry = { version = "=0.58.2", default-features = false }
 
 [dev-dependencies]
-combined = { path = "../../crates/combined", version = "=0.2.0", features = ["test-support"] }
+combined = { path = "../../crates/combined", version = "=0.2.1", features = ["test-support"] }
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 regex = "=1.13.2"
 # The made-up sites pages_mac reaches are https, with a certificate it makes.

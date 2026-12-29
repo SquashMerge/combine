@@ -630,7 +630,7 @@ Start from what you see on screen.
 ### Hosts, daemon and spaces
 
 - **Host won't connect (SSH error under the host name):** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it can't answer prompts. Run `ssh <host>` in a terminal to accept the host key, load your key with `ssh-add`, and verify `combined_path` in `hosts.json` is an absolute path. Then click **Retry** under the host name if the host shows as failed. A dropped connection shows a countdown and reconnects by itself.
-- **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (29 in 0.2.0, 23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service (see [Upgrading](install.md#upgrading)).
+- **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (29 in 0.2.0 and 0.2.1, 23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service (see [Upgrading](install.md#upgrading)).
 - **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
 - **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).
   - **Exit 3:** `combined` couldn't reach `herdr-core`. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.

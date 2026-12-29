@@ -56,7 +56,7 @@ On Linux, herdr-core runs the core as a systemd user service and turns on linger
 Pick the release version and your host's target. In a fresh download directory, use the block below to verify the tarball against `SHA256SUMS`, unpack it, and run its `install-cli` helper. The helper puts both binaries and their matching `combine-starters` directory in `~/.local/bin`, beside herdr-core. It doesn't start the daemon or grant any approvals. The same steps replace a previous install; don't copy just the `combine` binary or merge the starter directories by hand. The app bundle alone doesn't install the host CLI.
 
 ```sh
-version=0.2.0
+version=0.2.1
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 base=https://github.com/SquashMerge/combine/releases/download/v$version
 (
@@ -78,7 +78,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
-When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.2.0 (protocol 29)` and `combine 0.2.0 (protocol 29)`.
+When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.2.1 (protocol 29)` and `combine 0.2.1 (protocol 29)`.
 
 Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
 
@@ -188,7 +188,7 @@ A systemd user service receives `XDG_RUNTIME_DIR`, so it finds the default core'
 Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and verify it against `SHA256SUMS`. The script unpacks into a staging folder beside the destination and swaps `Combine.app` into place only after verifying it exists; if the move fails, it restores the previous copy. As above, the subshell stops at the first failure:
 
 ```sh
-version=0.2.0
+version=0.2.1
 arch=aarch64          # or x86_64
 apps=/Applications    # or ~/Applications
 base=https://github.com/SquashMerge/combine/releases/download/v$version
@@ -232,7 +232,7 @@ The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents
 Pick the AppImage or the Debian package, check it against `SHA256SUMS`, and only then install it:
 
 ```sh
-version=0.2.0
+version=0.2.1
 target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
 kind=deb                           # or AppImage
 base=https://github.com/SquashMerge/combine/releases/download/v$version
@@ -307,13 +307,13 @@ On each agent host:
 
 ```sh
 ~/.local/bin/herdr-core server status         # core is running
-~/.local/bin/combined --version               # combined 0.2.0 (protocol 29)
+~/.local/bin/combined --version               # combined 0.2.1 (protocol 29)
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
 
 That is the default socket path; use your own if `daemon.json` sets `socket` or `data_dir` (see step 3). When it worked, the file is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration or lock problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. Combine 0.2.0 speaks protocol 29:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. Combine 0.2.1 speaks protocol 29:
 
 ```sh
 printf '\000\000\000\047\001{"type":"hello","protocol_version":29}' \
@@ -366,14 +366,22 @@ When it worked, an agent started in one of your spaces sees Combine's MCP tools 
 
 Rerun the tarball install from [step 2](#2-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`), restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)), install the app again from [step 5](#5-install-the-app), and update the starter plugins you use, from the Plugins screen or with `combine plugin setup <provider>`.
 
-The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host, where `client` is the app.
+The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together when a release changes the protocol version; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host, where `client` is the app.
 
-### From 0.1.0 to 0.2.0
+### From 0.2.0 to 0.2.1
 
-0.1.0 speaks protocol 23 and 0.2.0 speaks protocol 29, so they don't connect to each other. Upgrade the app and the daemon on every host in one go. Your terminals and agents keep running meanwhile.
+0.2.1 fixes a security problem in the app: a web page panel could connect to a site it doesn't name, through a link that its own script clicked. On every client, quit Combine, install the 0.2.1 app ([step 5](#5-install-the-app)) and open it again. An app that is still running stays the old version.
 
-1. **On each agent host,** install `combined` and `combine` 0.2.0 together ([step 2](#2-install-combined-and-combine)) and restart the service. An older `combine` or `combined` refuses some of the files the newer one writes.
-2. **On your client,** quit Combine, install the 0.2.0 app ([step 5](#5-install-the-app)) and open it. A host that still runs 0.1.0 shows `protocol version mismatch: client 29, daemon 23`: upgrade it, then click **Retry** under its name. The 0.1.0 app shows `client 23, daemon 29` for a host you have upgraded.
+Both versions speak protocol 29, so a 0.2.1 app works with a 0.2.0 daemon and you can upgrade the hosts later. Nothing needs approving again.
+
+### From 0.1.0 to 0.2
+
+Go straight to 0.2.1.
+
+0.1.0 speaks protocol 23 and 0.2.1 speaks protocol 29, so they don't connect to each other. Upgrade the app and the daemon on every host in one go. Your terminals and agents keep running meanwhile.
+
+1. **On each agent host,** install `combined` and `combine` 0.2.1 together ([step 2](#2-install-combined-and-combine)) and restart the service. An older `combine` or `combined` refuses some of the files the newer one writes.
+2. **On your client,** quit Combine, install the 0.2.1 app ([step 5](#5-install-the-app)) and open it. A host that still runs 0.1.0 shows `protocol version mismatch: client 29, daemon 23`: upgrade it, then click **Retry** under its name. The 0.1.0 app shows `client 23, daemon 29` for a host you have upgraded.
 3. **Let the new daemon see your panels before you update a plugin.** Approving a plugin's panels together works only for panels that this run of the daemon has found approved with the old plugin. After its restart the daemon reads the panels of the spaces in the rail by itself, which can take a moment. Open the spaces whose panels matter to you and check that they show their data. Don't run `combine plugin setup` before the restart, and don't restart the daemon again before step 5 is done: either way the panels ask one by one.
 4. **Update the starter plugins.** Click **Plugins…**, choose the host and click **Review update** on each starter. GitHub goes from 2.2.1 to 2.5.0, Jira from 2.1.1 to 2.2.0 and Linear from 1.0.1 to 1.1.0. GitHub's review names four new sources that read from GitHub: `github-pr-files`, `github-pr-review`, `github-branch-pr` and `github-file`. The sources you approved before stay approved. If the review offers **Also approve the N panels you already use**, tick it to do step 5 for those panels at once. If a project pins the starter, copy the plugin hash under **Show files** before you confirm: step 5 needs it.
 5. **Approve the panels again.** An update makes a plugin's panels ask for your approval.
