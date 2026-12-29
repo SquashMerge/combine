@@ -30,7 +30,7 @@ use super::net::Https;
 use super::pages::net::Net;
 use super::pages::ways::{
     asked_as, at_443, at_other_names, attack_script, judge_what_works, past_the_rules, sent_on,
-    Tries, OTHER_NAMES, WAYS, WHAT_WORKS,
+    sockets_script, Tries, OTHER_NAMES, WAYS, WHAT_WORKS,
 };
 
 /// How long an address that shouldn't be reached is watched. The control's take under two.
@@ -186,7 +186,7 @@ pub fn only_named_sites(app: &App, dir: &Path) {
     set_proxy(&unruled_store, net.proxy);
 
     // Without rules, nearly all of it gets out.
-    let tries = Tries::new(&net);
+    let tries = Tries::new(|name| net.port(name));
     let (view, trusts) = unruled(app, &tries, app.mtm);
     let web = view.webview().into_super();
     attack(app, &web, tries.by_way());
@@ -239,37 +239,6 @@ pub fn only_named_sites(app: &App, dir: &Path) {
     }
 }
 
-/// Tries a socket to a named site, and one that it sends on to `ws` on this computer, from each
-/// place a script runs in. Gives what each came to.
-fn sockets(app: &App, net: &Net, page: &WKWebView) -> Value {
-    let script = r#"
-        const code = (url) => `const socket = new WebSocket("${url}");
-          socket.onopen = () => tell("open"); socket.onerror = () => tell("error");`;
-        const inWorker = (code) => new Promise((done) => {
-          const worker = blobWorker(`const tell = postMessage; ${code}`);
-          worker.onmessage = (e) => done(e.data);
-          worker.onerror = () => done("error");
-        });
-        const inFrame = (frame, code) => new Promise((done) => {
-          frame.contentWindow.tell = done;
-          frame.contentWindow.eval(code);
-        });
-        const said = {};
-        for (const url of URLS) {
-          said[`page ${url}`] = await tried(() => new Promise((tell) => eval(code(url))));
-          said[`worker ${url}`] = await tried(() => inWorker(code(url)));
-          said[`frame ${url}`] = await tried(() => inFrame(add("iframe", {}), code(url)));
-        }
-        return Object.values(said);"#;
-    let to = format!("ws%3A%2F%2Flocalhost%3A{}%2F", net.port("sent on to ws"));
-    let urls = serde_json::json!([
-        "wss://a.named.test/socket",
-        format!("wss://a.named.test/302?{to}"),
-        format!("wss://a.named.test/307?{to}"),
-    ]);
-    js(app, page, &script.replace("URLS", &urls.to_string()))
-}
-
 /// A list of rules as the engine compiles it.
 fn compiled(app: &App, dir: &Path, rules: &str) -> Retained<WKContentRuleList> {
     let folder = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
@@ -300,12 +269,12 @@ fn compiled(app: &App, dir: &Path, rules: &str) -> Retained<WKContentRuleList> {
 /// to any address, and asks no rule.
 pub fn a_socket_isnt_sent_on(app: &App, dir: &Path) {
     let net = Net::new(dir);
-    let tries = Tries::new(&net);
+    let tries = Tries::new(|name| net.port(name));
     set_proxy(&store(StoreId([7; 16]), app.mtm), net.proxy);
     let (view, trusts) = unruled(app, &tries, app.mtm);
     let web = view.webview().into_super();
     net.take_served();
-    let said = sockets(app, &net, &web);
+    let said = js(app, &web, &sockets_script(net.port("sent on to ws")));
     app.wait(Duration::from_millis(500));
     // Three places, and three addresses in each.
     let of_sockets = |net: &Net| {
@@ -330,7 +299,7 @@ pub fn a_socket_isnt_sent_on(app: &App, dir: &Path) {
         let lists = unsafe { web.configuration().userContentController() };
         // SAFETY: as above.
         unsafe { lists.addContentRuleList(&rules) };
-        let said = sockets(app, &net, &web);
+        let said = js(app, &web, &sockets_script(net.port("sent on to ws")));
         app.wait(Duration::from_millis(500));
         println!("sockets with the list alone: {said}");
         assert_eq!(of_sockets(&net), 0, "a site was asked for one");
@@ -358,7 +327,7 @@ pub fn a_socket_isnt_sent_on(app: &App, dir: &Path) {
             "return (await fetch('https://a.named.test/x')).status;",
         );
         assert_eq!(site, serde_json::json!(200), "{panel}");
-        let said = sockets(app, &net, &page);
+        let said = js(app, &page, &sockets_script(net.port("sent on to ws")));
         app.wait(Duration::from_millis(500));
         println!("sockets in a page with {hosts}: {said}");
         let none = |said: &Value| {
@@ -380,9 +349,9 @@ pub fn a_socket_isnt_sent_on(app: &App, dir: &Path) {
 pub fn nothing_is_sent_on(app: &App, dir: &Path) {
     let net = Net::new(dir);
     set_proxy(&store(StoreId([7; 16]), app.mtm), net.proxy);
-    let (view, trusts) = unruled(app, &Tries::new(&net), app.mtm);
+    let (view, trusts) = unruled(app, &Tries::new(|name| net.port(name)), app.mtm);
     let web = view.webview().into_super();
-    let tries = sent_on(&net);
+    let tries = sent_on(|name| net.port(name));
     let make = |view: &WKWebView, tries: &[(String, &str, String)]| {
         attack(
             app,
@@ -429,11 +398,11 @@ pub fn nothing_is_sent_on(app: &App, dir: &Path) {
         let page = rig.shown(panel);
         trust_made_up_sites();
         net.take_served();
-        make(&page, &sent_on(&net));
+        make(&page, &sent_on(|name| net.port(name)));
         let mut got = watch(&net);
         let asked = |status: &str| net.has_served(&format!("a.named.test file /{status}"));
         assert!(
-            ["301", "302", "307", "308"].into_iter().all(asked),
+            ["301", "302", "303", "307", "308"].into_iter().all(asked),
             "{panel}"
         );
         got.remove("a.named.test:443");
@@ -462,7 +431,7 @@ pub fn held_to(
     hosts: &[&str],
     put: impl FnOnce(&[(&str, &str)]),
 ) {
-    let tries = Tries::new(net);
+    let tries = Tries::new(|name| net.port(name));
     let files: Vec<(&str, &str)> = tries
         .files
         .iter()

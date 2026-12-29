@@ -3,4 +3,6 @@
 
 pub mod host;
 pub mod net;
+pub mod program;
+pub mod rig;
 pub mod ways;
