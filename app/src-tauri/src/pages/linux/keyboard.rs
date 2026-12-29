@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::gdk::{keys, EventKey, EventType, ModifierType};
@@ -20,8 +21,10 @@ use gtk::prelude::*;
 use webkit2gtk::{WebView, WebViewExt};
 
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::hold::{Hold, HoldEnd};
 use super::super::service::EngineReports;
 use super::border::caught;
+use super::clipboard::Shield;
 
 /// A shortcut of Combine's (`app/web/src/shell/useGlobalShortcut.ts`), always with Control: the
 /// character, the key's place on the keyboard where that counts too, and whether Shift is part of
@@ -93,19 +96,52 @@ fn address(widget: &impl IsA<gtk::Widget>) -> usize {
     widget.upcast_ref::<gtk::Widget>().as_ptr() as usize
 }
 
-struct Page {
+/// A page as the keyboard knows it.
+pub struct Page {
     /// Its view, which isn't kept alive here.
     at: usize,
     view: WeakRef<WebView>,
     id: ViewId,
     reports: EngineReports,
+    shield: Rc<Shield>,
+    /// The agent that uses it.
+    hold: RefCell<Option<Arc<Hold>>>,
     /// When the user last used it.
     used: Cell<Option<Instant>>,
+    /// When they last clicked or typed in it.
+    user_in: Cell<Option<Instant>>,
     /// When it was last told that they scroll over it.
     scrolled: Cell<Option<Instant>>,
 }
 
 impl Page {
+    pub fn new(web: &WebView, id: ViewId, shield: Rc<Shield>, reports: EngineReports) -> Page {
+        Page {
+            at: address(web),
+            view: web.downgrade(),
+            id,
+            reports,
+            shield,
+            hold: RefCell::default(),
+            used: Cell::default(),
+            user_in: Cell::default(),
+            scrolled: Cell::default(),
+        }
+    }
+
+    /// The user is in the page now. The clipboard is theirs there again before the page hears of
+    /// what they do, which may be to paste.
+    fn taken_over(&self) {
+        self.is_used();
+        self.user_in.set(Some(Instant::now()));
+        if let Some(hold) = &*self.hold.borrow() {
+            hold.end(HoldEnd::UserTookOver);
+        }
+        self.shield.release();
+        // Also between an agent's calls.
+        self.say(ViewEvent::UserIn);
+    }
+
     fn say(&self, event: ViewEvent) {
         self.reports.send(EngineEvent::View(self.id, event));
     }
@@ -359,8 +395,7 @@ impl Keyboard {
         }
         let mut to = at;
         if let Some(page) = page {
-            page.is_used();
-            page.say(ViewEvent::UserIn);
+            page.taken_over();
             if is_shortcut(event.keyval().to_unicode(), code, held) {
                 self.take_back();
                 to = address(&self.app);
@@ -434,27 +469,19 @@ impl Keyboard {
     }
 
     /// A page's view is in the window.
-    pub fn add(self: &Rc<Self>, view: &WebView, id: ViewId, reports: EngineReports) {
-        let at = address(view);
+    pub fn add(self: &Rc<Self>, view: &WebView, page: Page) {
+        let at = page.at;
         if self.listens.borrow().is_empty() {
             self.listen();
         }
-        self.pages.borrow_mut().push(Rc::new(Page {
-            at,
-            view: view.downgrade(),
-            id,
-            reports,
-            used: Cell::default(),
-            scrolled: Cell::default(),
-        }));
+        self.pages.borrow_mut().push(Rc::new(page));
         let own = Rc::downgrade(self);
         view.connect_button_press_event(move |_, event| {
             caught(|| {
                 let page = own.upgrade().and_then(|own| own.page(at));
                 // A second click soon after is told again as a double one.
                 if let Some(page) = page.filter(|_| event.event_type() == EventType::ButtonPress) {
-                    page.is_used();
-                    page.say(ViewEvent::UserIn);
+                    page.taken_over();
                     page.say(ViewEvent::Pressed);
                 }
             });
@@ -474,6 +501,22 @@ impl Keyboard {
             });
             Propagation::Proceed
         });
+    }
+
+    /// An agent uses a page, or none does any more. A page the user was in for the last `alone`
+    /// stays theirs: a click that comes while the agent takes it is one of a page nobody held yet.
+    pub fn hold(&self, view: &WebView, hold: Option<Arc<Hold>>, alone: Duration) {
+        let Some(page) = self.page(address(view)) else {
+            return;
+        };
+        let theirs = page.user_in.get().is_some_and(|at| at.elapsed() < alone);
+        if let Some(hold) = hold.as_ref().filter(|_| theirs) {
+            hold.end(HoldEnd::UserTookOver);
+        }
+        if hold.is_none() {
+            page.shield.release();
+        }
+        page.hold.replace(hold);
     }
 
     /// Whether the user is done with a page: it doesn't have the keyboard, and they haven't used it

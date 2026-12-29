@@ -11,6 +11,7 @@
 mod border;
 mod calls;
 pub mod check;
+pub mod clipboard;
 mod delegates;
 pub mod ending;
 pub mod enforce;
@@ -20,6 +21,7 @@ mod messages;
 mod overlay;
 pub mod owner;
 mod ping;
+mod scripts;
 mod scroll;
 mod title;
 
@@ -29,11 +31,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{PageHosts, PageScheme};
 use gtk::prelude::*;
 use gtk::{gio, glib};
+use javascriptcore::{Value, ValueExt};
 use webkit2gtk::{
     CookieAcceptPolicy, CookieManagerExt, CookiePersistentStorage, LoadEvent, SecurityManagerExt,
     UserContentManager, WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager,
@@ -43,6 +47,7 @@ use webkit2gtk::{
 use self::border::{answer, caught};
 use self::calls::Answered;
 use self::check::Check;
+use self::clipboard::Shield;
 use self::delegates::Voice;
 use self::ending::Followed;
 use self::enforce::Filter;
@@ -55,14 +60,16 @@ use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
 use super::engine::{
     AppContent, AppEngine, Engine, EngineEvent, Go, NotSupported, OpenError, PageContent, Place,
-    Rested, ViewEvent, ViewId,
+    Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
+use super::hold::Hold;
 use super::links::Home;
 use super::results::News;
 use super::rules::{policy, rule_list};
 use super::scroll::Left;
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
+use super::steps;
 
 /// Runs a function on the main thread, after those given before it.
 pub type OnMain = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send>;
@@ -137,6 +144,7 @@ struct Native {
     /// What the page asked and waits for.
     calls: Rc<Calls<Answered>>,
     scroll: Scroll,
+    shield: Rc<Shield>,
     store: Option<StoreId>,
     /// None when it can't be told which processes there are. Then it is never known to be gone.
     followed: Option<Followed>,
@@ -356,6 +364,41 @@ impl Engine for LinuxEngine {
         });
     }
 
+    fn hold(&self, view: ViewId, hold: Option<Arc<Hold>>, alone: Duration) {
+        self.run_for(view, move |shared| {
+            if let Some(native) = shared.native(view) {
+                shared.stage.keyboard.hold(&native, hold, alone);
+            }
+        });
+    }
+
+    fn script(&self, view: ViewId, script: Script, hold: Option<Arc<Hold>>, answer: ScriptAnswer) {
+        self.run_for(view, move |shared| {
+            let may = move || hold.as_ref().is_none_or(|hold| hold.ended().is_none());
+            let found = shared.native(view).zip(shared.shield(view));
+            let Some((web, shield)) = found.filter(|_| may()) else {
+                return answer(None);
+            };
+            match &script {
+                Script::Find(_) => scripts::run(&web, &script, answer),
+                Script::Guard(call) if !steps::guards(call) => {
+                    shield.release();
+                    scripts::run(&web, &script, answer);
+                }
+                Script::Guard(_) => shield.hold(move |safe| {
+                    if !safe {
+                        return answer(Some(steps::unguarded()));
+                    }
+                    if may() {
+                        scripts::run(&web, &script, answer);
+                    } else {
+                        answer(None);
+                    }
+                }),
+            }
+        });
+    }
+
     fn delete(&self, store: StoreId) {
         self.run(Some(EngineEvent::Deleted(store, false)), move |shared| {
             // A view that isn't known to be gone may still write there.
@@ -417,6 +460,16 @@ fn context(folder: &Path) -> Result<(WebsiteDataManager, WebContext), String> {
     Ok((data, context))
 }
 
+/// A script's answer, if it is a text of no more than so many UTF-16 units.
+fn text(said: &Value, most: usize) -> Option<String> {
+    let bytes = said
+        .is_string()
+        .then(|| said.to_string_as_bytes())
+        .flatten()?;
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    (text.encode_utf16().count() <= most).then_some(text)
+}
+
 impl Shared {
     fn say(&self, view: ViewId, event: ViewEvent) {
         self.reports.send(EngineEvent::View(view, event));
@@ -431,6 +484,11 @@ impl Shared {
     fn calls(&self, view: ViewId) -> Option<Rc<Calls<Answered>>> {
         let views = self.views.borrow();
         Some(Rc::clone(&views.get(&view)?.native.as_ref()?.calls))
+    }
+
+    fn shield(&self, view: ViewId) -> Option<Rc<Shield>> {
+        let views = self.views.borrow();
+        Some(Rc::clone(&views.get(&view)?.native.as_ref()?.shield))
     }
 
     fn scroll(&self, view: ViewId) -> Option<(WebView, Scroll)> {
@@ -576,6 +634,7 @@ impl Shared {
         );
         let before = self.left.borrow_mut().take(view);
         let scroll = Scroll::follow(view, before, &own, self.reports.clone());
+        let shield = Shield::give(view, content.is_copy(), &own, self.reports.clone());
         let web = WebView::builder()
             .web_context(&context)
             .user_content_manager(&own)
@@ -595,6 +654,7 @@ impl Shared {
         delegates::no_files(&web, &voice);
         self.follow_loads(&web, &content.key, &voice);
         title::follow(&web, &voice);
+        shield.follow(&web);
         let copy = content.is_copy().then(|| {
             let window = gtk::OffscreenWindow::new();
             #[allow(clippy::cast_possible_truncation)]
@@ -607,7 +667,8 @@ impl Shared {
         if copy.is_none() {
             self.stage.see_through();
             let reports = self.reports.clone();
-            self.stage.add(&web, place, view, reports);
+            let page = keyboard::Page::new(&web, view, Rc::clone(&shield), reports);
+            self.stage.add(&web, place, page);
             web.set_visible(visible);
         }
         let ping = copy
@@ -622,6 +683,7 @@ impl Shared {
             key: content.key.clone(),
             calls,
             scroll,
+            shield,
             store: content.store,
             followed,
             _ping: ping,
