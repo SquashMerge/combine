@@ -1,6 +1,7 @@
 //! Tauri commands and the event for web pages, and what the pages need of the rest of the app:
 //! the host connections, the window, and the folders.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,14 +18,14 @@ use crate::hosts::web_pages::PageTraffic;
 use crate::pages::address::{PageRef, Record};
 use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
 use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
-use crate::pages::engine::{AppEngine, Go, NoEngine, Place};
+use crate::pages::engine::{AppEngine, Go, NoEngine, Place, ViewId};
 use crate::pages::fetch::Ask;
 use crate::pages::needs::PagesHandle;
 use crate::pages::results::{Pull, Refresh};
 use crate::pages::sdk;
 use crate::pages::service::{
     Decision, EngineReports, FromHost, Link, PageEvent, PageSink, PagesDirs, PagesQueue,
-    PagesService,
+    PagesService, Unselected,
 };
 
 /// The event the webview listens on for everything about its open pages.
@@ -529,6 +530,48 @@ pub fn page_theme(pages: State<'_, PagesService>, drives: State<'_, Drives>, the
     pages.theme(theme);
 }
 
+/// Tells the plugins' pages what is selected in a space now, as JSON by key. Each hears of the keys
+/// it follows alone.
+#[tauri::command]
+pub fn page_selection(
+    pages: State<'_, PagesService>,
+    host_id: String,
+    space: String,
+    values: BTreeMap<String, String>,
+    number: u64,
+) {
+    pages.selection(HostId(host_id), space, values, number);
+}
+
+/// The window watches another space, or the same one anew.
+#[tauri::command]
+pub fn page_watch(pages: State<'_, PagesService>, number: u64) {
+    pages.watch(number);
+}
+
+/// Answers a `select` event of a page: nothing, or why nothing was selected.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn page_selected(
+    pages: State<'_, PagesService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    opened: u32,
+    view: u64,
+    call: u64,
+    problem: Option<Unselected>,
+) {
+    let done = problem.map_or(Ok(()), Err);
+    pages.selected(
+        page(host_id, space, panel),
+        opened,
+        ViewId(view),
+        call,
+        done,
+    );
+}
+
 /// Ends a page. Its data stays.
 #[tauri::command]
 pub fn drop_page(
@@ -623,7 +666,7 @@ mod tests {
     use super::*;
     use crate::pages::console::{ConsoleLine, Level};
     use crate::pages::engine::NotSupported;
-    use crate::pages::service::{PageState, Problem};
+    use crate::pages::service::{Asker, PageState, Problem};
 
     fn contract() -> Value {
         let path = concat!(
@@ -854,16 +897,23 @@ mod tests {
         let contract = contract();
         assert_eq!(contract["webPageEvent"], WEB_PAGE_EVENT);
         let version = || "v2".to_owned();
+        let by = Asker {
+            view: 4,
+            document: 2,
+            watch: 7,
+        };
         let states = [
             PageState::Waiting,
             PageState::NotAllowed,
             PageState::Loading {
                 version: version(),
                 hosts: None,
+                view: None,
             },
             PageState::Loading {
                 version: version(),
                 hosts: Some(Vec::new()),
+                view: Some(4),
             },
             PageState::Loaded {
                 version: version(),
@@ -922,6 +972,23 @@ mod tests {
             },
             PageState::Driven { agent: None },
             PageState::Unsettled { unsettled: true },
+            PageState::Select {
+                by,
+                call: 5,
+                key: "issue".to_owned(),
+                value: Some(r#"{"id":18446744073709551615}"#.to_owned()),
+            },
+            PageState::Select {
+                by,
+                call: 6,
+                key: "issue".to_owned(),
+                value: None,
+            },
+            PageState::Refresh { by },
+            PageState::Document {
+                view: 4,
+                document: 2,
+            },
         ];
         let events: Vec<Value> = states
             .into_iter()

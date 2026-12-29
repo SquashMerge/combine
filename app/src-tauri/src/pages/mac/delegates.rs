@@ -5,7 +5,7 @@
 //! WebKit asks some of these only through calls that aren't public (`_webView:…`). Where it
 //! doesn't make such a call, it refuses by itself.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use block2::DynBlock;
 use objc2::rc::Retained;
@@ -26,6 +26,7 @@ use combine_protocol::AppAddress;
 
 use super::super::console::{cut, ConsoleLine};
 use super::super::engine::{AppEvent, EngineEvent, Led, LoadError, ViewEvent, ViewId};
+use super::super::gesture::Gestures;
 use super::super::links::{
     judge, judge_window, link_or_refusal, refused, Home, Load, Where, NO_WINDOW, SHOWN_MAX_BYTES,
 };
@@ -107,6 +108,8 @@ pub struct NavigationIvars {
     reports: EngineReports,
     /// Where an agent's step leads, until it is told how that ended.
     lead: RefCell<Option<Lead>>,
+    /// The user's input in the view, for a page of a panel.
+    gestures: OnceCell<Gestures>,
 }
 
 /// One [`super::super::engine::AppEngine::lead`].
@@ -200,6 +203,10 @@ define_class!(
         #[unsafe(method(webView:didCommitNavigation:))]
         fn committed(&self, web: Option<&WKWebView>, load: Unread) {
             self.answer((), || {
+                // What was pressed was in the document before.
+                if let Some(gestures) = self.ivars().gestures.get() {
+                    self.say(ViewEvent::Document(gestures.another()));
+                }
                 if let Some(lead) = &mut *self.ivars().lead.borrow_mut() {
                     lead.came |= lead.is(load);
                 }
@@ -327,9 +334,15 @@ impl Navigation {
             home,
             reports,
             lead: RefCell::default(),
+            gestures: OnceCell::new(),
         });
         // SAFETY: `init` of NSObject.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// The user's input in the view counts for no document that comes after it.
+    pub fn forgets(&self, gestures: Gestures) {
+        let _ = self.ivars().gestures.set(gestures);
     }
 
     /// `load` leads to `address` for an agent's step. Nothing of it was told yet: that comes in a

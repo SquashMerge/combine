@@ -53,7 +53,9 @@ export type PageEvent =
   | { type: 'waiting' }
   | { type: 'not_allowed' }
   /** `hosts` are the sites this version may reach, once its host has named them. */
-  | { type: 'loading' | 'loaded'; version: string; hosts?: readonly string[] }
+  | { type: 'loaded'; version: string; hosts?: readonly string[] }
+  /** The same; `view` is the view it loads in, once there is one. */
+  | { type: 'loading'; version: string; hosts?: readonly string[]; view?: number }
   /** A newer version waits, since the page is in use. */
   | { type: 'newer'; version: string }
   /** The version shown is the newest again. */
@@ -74,8 +76,28 @@ export type PageEvent =
   | { type: 'driven'; agent: string | null }
   /** Whether the host can't say just now if the plugin's page shown may run. It stays as it was. */
   | { type: 'unsettled'; unsettled: boolean }
+  /** The page wants to select something, or to clear a key, just after the user's input in it. The view and
+   * `call` name what is answered. */
+  | { type: 'select'; by: PageAsker; call: number; key: string; valueJson: string | null }
+  /** The page wants its panel's loader run, just after the user's input in it. */
+  | { type: 'refresh'; by: PageAsker }
+  /** Another document is in the page's view, which the page may have loaded itself. */
+  | { type: 'document'; view: number; document: number }
   /** Of an app URL's page only. */
   | { type: 'app'; app: AppState };
+
+/** Who wants something for the user's input: which document of which view, in which watch of a space. */
+export interface PageAsker {
+  view: number;
+  document: number;
+  watch: number;
+}
+
+/** Why what a page wanted to select isn't selected, for its script. */
+export interface Unselected {
+  why: 'refused' | 'dropped' | 'offline' | 'unknown';
+  text: string;
+}
 
 export interface WebPageEvent extends OpenedPage {
   event: PageEvent;
@@ -91,6 +113,13 @@ function count(value: unknown, what: string): number {
     throw new ModelError(`${what} must be a whole number`);
   }
   return value;
+}
+
+function parseAsker(value: unknown): PageAsker {
+  const by = asRecord(value, 'who asks in a web page');
+  return {
+    view: count(by['view'], 'web page view'), document: count(by['document'], 'web page document'), watch: count(by['watch'], 'web page watch'),
+  };
 }
 
 function parseProblem(value: unknown): PageProblem {
@@ -135,13 +164,25 @@ function parseEvent(value: unknown): PageEvent {
     case 'pressed':
     case 'left':
       return { type };
+    case 'refresh':
+      return { type, by: parseAsker(event['by']) };
+    case 'document':
+      return { type, view: count(event['view'], 'web page view'), document: count(event['document'], 'web page document') };
+    case 'select': {
+      const value = event['valueJson'];
+      return {
+        type, by: parseAsker(event['by']), call: count(event['call'], 'web page call'),
+        key: text(event['key'], 'web page selection key'), valueJson: value === null ? null : text(value, 'web page selection'),
+      };
+    }
     case 'loading':
     case 'loaded': {
       const version = text(event['version'], 'web page version');
       const hosts = event['hosts'];
-      if (hosts === undefined) return { type, version };
-      if (!Array.isArray(hosts)) throw new ModelError('web page sites must be a list');
-      return { type, version, hosts: hosts.map((host) => text(host, 'web page site')) };
+      if (hosts !== undefined && !Array.isArray(hosts)) throw new ModelError('web page sites must be a list');
+      const sites = hosts === undefined ? {} : { hosts: hosts.map((host) => text(host, 'web page site')) };
+      const view = type === 'loading' && event['view'] !== undefined ? { view: count(event['view'], 'web page view') } : {};
+      return { type, version, ...sites, ...view };
     }
     case 'driven': {
       const agent = event['agent'];

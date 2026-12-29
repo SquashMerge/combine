@@ -19,6 +19,7 @@ use objc2_foundation::NSString;
 use objc2_web_kit::WKWebView;
 
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::gesture::Gestures;
 use super::super::hold::{Hold, HoldEnd};
 use super::super::service::EngineReports;
 use super::border::caught;
@@ -73,6 +74,8 @@ struct Page {
     view: Retained<NSView>,
     id: ViewId,
     reports: EngineReports,
+    /// What the page may take for the user's input.
+    gestures: Gestures,
     /// The agent that uses it.
     hold: Option<Arc<Hold>>,
     /// When the user last used it.
@@ -116,7 +119,8 @@ thread_local! {
     static WATCHED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The view that has the keyboard from now on. A page that got or lost it is told of.
+/// The view that has the keyboard from now on. A page that got or lost it is told of, and what was
+/// done in one that lost it counts no more.
 fn moved_to(view: *const NSView) {
     let before = HOLDER.replace(view);
     if before == view {
@@ -128,6 +132,9 @@ fn moved_to(view: *const NSView) {
             let has = at == view;
             (has || at == before).then(|| {
                 page.used.set(Some(Instant::now()));
+                if !has {
+                    page.gestures.elsewhere();
+                }
                 (page.id, page.reports.clone(), has)
             })
         });
@@ -201,6 +208,9 @@ pub fn watch(app: &Retained<NSView>) {
     let mask = NSEventMask::LeftMouseDown
         | NSEventMask::RightMouseDown
         | NSEventMask::OtherMouseDown
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::RightMouseUp
+        | NSEventMask::OtherMouseUp
         | NSEventMask::ScrollWheel
         | NSEventMask::KeyDown;
     // SAFETY: the block gives back the event it got, or null.
@@ -231,8 +241,24 @@ fn pass(event: &NSEvent, mtm: MainThreadMarker) -> bool {
         scroll(event, &app);
         return true;
     }
+    if matches!(
+        event.r#type(),
+        NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp
+    ) {
+        release(event);
+        return true;
+    }
     press(event, &app);
     true
+}
+
+/// A button was let go, maybe outside the page it was pressed in, which gets that too.
+fn release(event: &NSEvent) {
+    KEYBOARD.with_borrow(|keyboard| {
+        for page in &keyboard.pages {
+            page.gestures.release(event.buttonNumber());
+        }
+    });
 }
 
 /// How often it is told that the user scrolls over a page, in seconds: every turn of a wheel is
@@ -298,6 +324,12 @@ fn under(event: &NSEvent, app: &Retained<NSView>) -> Option<(Retained<NSView>, O
 }
 
 fn press(event: &NSEvent, app: &Retained<NSView>) {
+    let button = event.buttonNumber();
+    KEYBOARD.with_borrow(|keyboard| {
+        for page in &keyboard.pages {
+            page.gestures.elsewhere();
+        }
+    });
     let Some((view, page)) = under(event, app) else {
         return;
     };
@@ -311,7 +343,10 @@ fn press(event: &NSEvent, app: &Retained<NSView>) {
     if front || view.acceptsFirstMouse(Some(event)) {
         moved_to(Retained::as_ptr(&view));
         if let Some((id, reports)) = page {
-            with_page(&view, |page| page.used.set(Some(Instant::now())));
+            with_page(&view, |page| {
+                page.used.set(Some(Instant::now()));
+                page.gestures.press(button);
+            });
             reports.send(EngineEvent::View(id, ViewEvent::Pressed));
         }
     }
@@ -333,13 +368,16 @@ fn is_shortcut(event: &NSEvent, flags: NSEventModifierFlags) -> bool {
 fn key(event: &NSEvent) -> bool {
     let page = KEYBOARD.with_borrow(|keyboard| {
         let holds = |page: &&Page| Retained::as_ptr(&page.view) == HOLDER.get();
+        for page in keyboard.pages.iter().filter(|page| !holds(page)) {
+            page.gestures.elsewhere();
+        }
         let page = keyboard.pages.iter().find(holds);
         page.map(|page| {
             page.taken_over();
-            page.heard()
+            (page.heard(), page.gestures.clone())
         })
     });
-    let Some((id, reports)) = page else {
+    let Some(((id, reports), gestures)) = page else {
         return true;
     };
     let every = NSEventModifierFlags::Command
@@ -360,6 +398,7 @@ fn key(event: &NSEvent) -> bool {
             return false;
         }
     }
+    gestures.key(event.timestamp(), event.isARepeat());
     true
 }
 
@@ -403,11 +442,12 @@ pub fn give_page(view: &NSView) {
 }
 
 /// A page's view is in the window.
-pub fn add(view: Retained<NSView>, id: ViewId, reports: EngineReports) {
+pub fn add(view: Retained<NSView>, id: ViewId, reports: EngineReports, gestures: Gestures) {
     let page = Page {
         view,
         id,
         reports,
+        gestures,
         hold: None,
         used: Cell::default(),
         user_in: Cell::default(),
@@ -425,6 +465,9 @@ pub fn hold(view: &NSView, hold: Option<Arc<Hold>>, alone: Duration) {
             let theirs = page.user_in.get().is_some_and(|at| at.elapsed() < alone);
             if let Some(hold) = hold.as_ref().filter(|_| theirs) {
                 hold.end(HoldEnd::UserTookOver);
+            } else if hold.is_some() {
+                // From here on what the page does may come of the agent's input.
+                page.gestures.forget();
             }
             page.hold = hold;
         }

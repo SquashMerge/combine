@@ -11,12 +11,22 @@ use super::address::{PageKey, StoreId};
 use super::console::ConsoleLine;
 use super::hold::Hold;
 use super::results::News;
-use super::sdk::{Answer, Ask, Feed, Saves, Theme};
+use super::sdk::{Act, Answer, Ask, Feed, Saves, Theme};
 use super::serve::PageFolder;
 
 /// One native view. Never used again, so that what a replaced view still says can be told apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ViewId(pub u64);
+
+/// How long after the user's input a page may do what it may do only then.
+pub const GESTURE: Duration = Duration::from_secs(1);
+
+/// A press or a key of the user's in the page of `view` (`gesture.rs`). Each view numbers its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gesture {
+    pub number: u64,
+    pub view: ViewId,
+}
 
 /// Where a page is drawn, in the CSS pixels of Combine's own page, and whether it lies under that
 /// page, because something of Combine's is over it.
@@ -56,6 +66,8 @@ pub struct PageContent {
     /// Whether it has the data of a panel, and what that is as it starts.
     pub feed: Feed,
     pub news: News,
+    /// What is selected as it starts, of the keys it may know.
+    pub selection: News,
     /// The view, closed just before, whose scroll position this one starts at.
     pub resume: Option<ViewId>,
     /// The appearance a test copy is shown in.
@@ -128,8 +140,21 @@ pub enum ViewEvent {
         call: u64,
         ask: Ask,
     },
-    /// The page's script asks for a run of its panel's loader. Nothing answers it.
-    Refresh,
+    /// Another document is in the view, loaded by the page itself too: the one with this number.
+    /// They are counted up.
+    Document(u64),
+    /// The page's script wants what depends on the user's input: the engine adds the gesture this
+    /// came just after, if there is one. A selection is answered with [`Engine::answer`].
+    ///
+    /// `document` is the one in the view that asks, as [`ViewEvent::Document`] numbers them, and
+    /// `watch` the window's watch of a space at that moment. All of it is read where the page's
+    /// message arrives, before this waits anywhere.
+    Acts {
+        act: Act,
+        document: u64,
+        watch: u64,
+        gesture: Option<Gesture>,
+    },
     /// What came of [`Engine::leave`]: the view is gone, or the user uses it.
     Gone(bool),
     /// Combine itself failed at something the page did. The view must be closed.
@@ -313,6 +338,8 @@ pub trait Engine: Send {
     fn answer(&self, view: ViewId, call: u64, answer: Answer);
     /// Tells the page of `view` what is new of its panel's data.
     fn news(&self, view: ViewId, news: News);
+    /// Tells the page of `view` what is selected now.
+    fn selection(&self, view: ViewId, now: News);
     /// How Combine looks from now on, for the pages there are and those to come.
     fn theme(&self, theme: Theme);
     /// Takes a picture of what the view draws, and of nothing else on the screen.
@@ -366,6 +393,7 @@ impl Engine for NoEngine {
     fn leave(&self, _: ViewId, _: Option<Rested>) {}
     fn answer(&self, _: ViewId, _: u64, _: Answer) {}
     fn news(&self, _: ViewId, _: News) {}
+    fn selection(&self, _: ViewId, _: News) {}
     fn theme(&self, _: Theme) {}
     fn delete(&self, _: StoreId) {}
 }

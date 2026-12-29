@@ -63,7 +63,7 @@ pub fn give(
     view: ViewId,
     saves: Saves,
     theme: News,
-    (feed, news): (Feed, News),
+    (feed, news, selection): (Feed, News, News),
     content: &UserContentManager,
     reports: EngineReports,
 ) -> Rc<Calls<Answered>> {
@@ -81,7 +81,7 @@ pub fn give(
         &[],
     ));
     content.add_script(&UserScript::new(&of_page, frames, start, &[], &[]));
-    let calls = Rc::new(Calls::new(saves, theme, news));
+    let calls = Rc::new(Calls::new(saves, theme, news, selection));
     let own = Rc::clone(&calls);
     let signal = format!("script-message-with-reply-received::{HANDLER}");
     content.connect_local(&signal, false, move |values| {
@@ -96,7 +96,14 @@ pub fn give(
             };
             let event = match own.asked(|| asked.as_ref().and_then(sent), &to) {
                 Some(Asked::Data(call, ask)) => ViewEvent::Asked { call, ask },
-                Some(Asked::Refresh) => ViewEvent::Refresh,
+                // Nothing here notes the user's input yet, so nothing is done for it: a selection is
+                // refused, and a refresh is the page's own.
+                Some(Asked::Act(act)) => ViewEvent::Acts {
+                    act,
+                    document: 0,
+                    watch: reports.watch(),
+                    gesture: None,
+                },
                 None => return,
             };
             reports.send(EngineEvent::View(view, event));

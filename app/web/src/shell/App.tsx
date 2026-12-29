@@ -959,7 +959,16 @@ export function App({
     const write = patchSpace(space, (state) => withSelection(state, key, value));
     if (write !== null) persist(write, space.hostId);
   }, [patchSpace, persist]);
-  const selections = useSpaceSelection(panelPort, states, statesRef, saveSelection);
+  const tellSelection = useCallback(async ({ hostId, path }: SpaceKey, values: Readonly<Record<string, string>>, number: number) => {
+    await webPagePort?.selection(hostId, path, values, number);
+  }, [webPagePort]);
+  const tellWatch = useCallback(() => webPages?.watch(), [webPages]);
+  const selections = useSpaceSelection(panelPort, states, statesRef, saveSelection, webPagePort === undefined ? undefined : tellSelection, tellWatch);
+  const { fromPage } = selections;
+  useEffect(() => {
+    webPages?.selectWith(fromPage);
+    return () => webPages?.selectWith(null);
+  }, [webPages, fromPage]);
 
   /** Holds a rail choice made before the host's client state has loaded, and shows it. */
   const holdRail = useCallback((hostId: HostId, change: PendingRail) => {

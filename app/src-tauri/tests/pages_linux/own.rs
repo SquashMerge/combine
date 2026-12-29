@@ -488,6 +488,7 @@ pub fn a_copy_saves_nowhere(app: &App, _: &Net, dir: &Path) {
             saves: Saves::InView,
             feed: Feed::None,
             news: (0, "".into()),
+            selection: (0, "".into()),
             resume: None,
             scheme: PageScheme::Light,
         };

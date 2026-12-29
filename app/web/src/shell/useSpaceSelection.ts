@@ -5,6 +5,7 @@ import { compareDecimalU64, type DecimalU64, type HostId } from '../model/ids';
 import { isRelatedSelectionKey, type ChosenIn, type DetailScope, type PanelList, type PanelsEvent, type SelectionMutation, type SelectionReply } from '../model/panels';
 import { sameSpace, spaceKeyId, type SpaceKey } from '../model/space';
 import type { DataPanelProps, RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
+import { countsFrom, type PageSelection } from '../panels/webPages';
 import type { SelectionIntakeResult } from '../panels/viewActionDispatcher';
 import { resolvePointer } from '../renderers/view/binder';
 import { sameSelectionValue } from '../renderers/view/collectionKeys';
@@ -29,6 +30,8 @@ interface ValueIntent {
   applicable: () => boolean;
   afterAuthority?: number;
   detail?: ArmedDetail;
+  /** Set for what a plugin's page selects, whose script waits for what comes of it. */
+  page?: PageSelection;
 }
 
 type Intent = ValueIntent | { reason: 'related'; detail: ArmedRelatedDetail };
@@ -77,6 +80,9 @@ interface SpaceSession {
   /** The panels whose newest list entry names later pages. A refresh of one is never a whole list. */
   paged: Set<string>;
   consumed: Set<string>;
+  /** The values that the pages were told, as text, and whether the app got them, once that is known. */
+  told: string | null;
+  handed: Promise<boolean>;
 }
 
 interface SelectionPorts {
@@ -85,6 +91,21 @@ interface SelectionPorts {
   save(space: SpaceKey, key: string, value: string | null): void;
   changed(): void;
   dropped(): void;
+  /** Tells the plugins' pages what is selected in a space. `number` goes up with each call. Done once
+   * the app has it, and fails if it never will. */
+  tell?: ((space: SpaceKey, values: Readonly<Record<string, string>>, number: number) => Promise<void>) | undefined;
+  /** Another space is watched, or the same one anew. */
+  watched?: (() => void) | undefined;
+}
+
+type Outcome = Parameters<PageSelection['done']>[0];
+const DROPPED: Outcome = { why: 'dropped', text: 'The page was replaced, or its space left, before this was selected.' };
+const LEFT: Outcome = { why: 'offline', text: 'The host is not connected.' };
+const UNANSWERED: Outcome = { why: 'unknown', text: "The host didn't answer, so it isn't known whether this was selected." };
+const UNTOLD: Outcome = { why: 'unknown', text: "It was selected, but the page couldn't be told, so it may still have what was selected before." };
+
+function settle(intent: Intent, outcome: Outcome): void {
+  if (intent.reason !== 'related') intent.page?.done(outcome);
 }
 
 /** Registration-scoped intent, not optimistic state. Only replies and live clears reach disk. */
@@ -93,6 +114,7 @@ class SpaceSelections implements SelectionLifecycle {
   private readonly retired = new Map<string, DecimalU64>();
   private readonly spaces = new Map<string, SpaceSession>();
   private nextMutation = 0;
+  private tells = countsFrom();
   private watched: SpaceKey | null = null;
   private detail: { armed: ArmedDetail; state: SpaceSession; row?: { key: string; valueJson: string } } | undefined;
 
@@ -104,6 +126,8 @@ class SpaceSelections implements SelectionLifecycle {
   }
 
   private retire(hostId: string): void {
+    // The next watch of the space is another one, also before it is asked for.
+    if (this.watched?.hostId === hostId) this.ports().watched?.();
     if (this.detail?.state.space.hostId === hostId) this.cancelDetail();
     for (const [id, state] of this.spaces) {
       if (state.space.hostId !== hostId) continue;
@@ -111,9 +135,11 @@ class SpaceSelections implements SelectionLifecycle {
         clearTimeout(state.flight.timer);
         state.flight.intent.detail?.cancel();
       }
-      for (const intent of state.queue) this.deferred.delete(intent);
-      if (state.flight !== null) this.deferred.delete(state.flight.intent);
       this.spaces.delete(id);
+      for (const intent of [...state.queue, ...(state.flight === null ? [] : [state.flight.intent])]) {
+        this.deferred.delete(intent);
+        settle(intent, LEFT);
+      }
     }
   }
 
@@ -136,7 +162,7 @@ class SpaceSelections implements SelectionLifecycle {
       state = {
         space, nativeSession, authority: null, revision: 0, restored: false,
         queue: [], flight: null, values: new Map(), resent: new Set(), versions: new Map(), clears: new Map(),
-        owners: new Map(), paged: new Set(), consumed: new Set(),
+        owners: new Map(), paged: new Set(), consumed: new Set(), told: null, handed: Promise.resolve(true),
       };
       this.spaces.set(id, state);
     }
@@ -147,9 +173,19 @@ class SpaceSelections implements SelectionLifecycle {
     this.cancelDetail();
     if (this.watched !== null) {
       const previous = this.spaces.get(spaceKeyId(this.watched));
-      if (previous !== undefined) previous.authority = null;
+      if (previous !== undefined) {
+        previous.authority = null;
+        // What a page wanted was meant for this watch. One that was sent still lands.
+        const waits = previous.queue.filter((intent) => intent.reason !== 'related' && intent.page !== undefined);
+        previous.queue = previous.queue.filter((intent) => !waits.includes(intent));
+        for (const intent of waits) {
+          this.deferred.delete(intent);
+          settle(intent, DROPPED);
+        }
+      }
     }
     this.watched = space;
+    this.ports().watched?.();
   };
 
   onAuthority = (space: SpaceKey, nativeSession: DecimalU64, list: PanelList | null): void => {
@@ -168,7 +204,7 @@ class SpaceSelections implements SelectionLifecycle {
     if (this.detail?.state === state
       && (!this.detail.armed.current() || (this.detail.row !== undefined && list === null))) this.cancelDetail();
     this.drain(state);
-    this.ports().changed();
+    this.changed(state);
   };
 
   onEvent = (event: PanelsEvent): void => {
@@ -194,15 +230,19 @@ class SpaceSelections implements SelectionLifecycle {
       state.queue = state.queue.filter((intent) => {
         if (intent.reason === 'related' || intent.key !== event.key) return true;
         this.deferred.delete(intent);
+        settle(intent, { why: 'dropped', text: 'The host cleared this key meanwhile.' });
         return false;
       });
       this.ports().save(space, event.key, null);
-      this.ports().changed();
+      this.changed(state);
     }
   };
 
   loaded = (): void => {
-    for (const state of this.spaces.values()) this.drain(state);
+    for (const state of this.spaces.values()) {
+      this.drain(state);
+      this.tell(state);
+    }
   };
 
   dispose = (): void => {
@@ -214,6 +254,28 @@ class SpaceSelections implements SelectionLifecycle {
     this.sessions.clear();
     this.deferred.clear();
   };
+
+  private changed(state: SpaceSession): void {
+    this.tell(state);
+    this.ports().changed();
+  }
+
+  /** Tells the pages what is selected, once what was saved is selected again. */
+  private tell(state: SpaceSession): void {
+    const { tell } = this.ports();
+    const restores = [...state.queue, state.flight?.intent].some((intent) => intent?.reason === 'restore');
+    if (tell === undefined || !state.restored || restores) return;
+    const values = Object.fromEntries([...state.values].sort(([a], [b]) => (a < b ? -1 : 1)));
+    const text = JSON.stringify(values);
+    if (text === state.told) return;
+    state.told = text;
+    state.handed = tell(state.space, values, ++this.tells).then(() => true, (cause: unknown) => {
+      console.error('web pages were not told the selection', cause);
+      // The next change says it again, unless something newer was said meanwhile.
+      if (state.told === text) state.told = null;
+      return false;
+    });
+  }
 
   private applicable(state: SpaceSession, intent: Intent): boolean {
     return this.spaces.get(spaceKeyId(state.space)) === state
@@ -248,6 +310,7 @@ class SpaceSelections implements SelectionLifecycle {
       if (!this.applicable(state, intent)) {
         state.queue.shift();
         this.deferred.delete(intent);
+        settle(intent, DROPPED);
         continue;
       }
       if (intent.reason !== 'related' && intent.afterAuthority !== undefined && state.authority <= intent.afterAuthority) return;
@@ -259,8 +322,9 @@ class SpaceSelections implements SelectionLifecycle {
         if (intent.reason === 'related') intent.detail.refuse('The host did not confirm this link.');
         intent.detail?.cancel();
         this.deferred.delete(intent);
+        settle(intent, UNANSWERED);
         this.drain(state);
-        this.ports().changed();
+        this.changed(state);
       }, SETTLEMENT_MS);
       state.flight = { intent, mutation, authority: state.authority, timer };
       // Correlation exists before invoke, so even a synchronous native reply can settle it.
@@ -291,8 +355,9 @@ class SpaceSelections implements SelectionLifecycle {
         clearTimeout(timer);
         state.flight = null;
         this.deferred.delete(intent);
+        settle(intent, { why: 'offline', text: cause instanceof Error ? cause.message : String(cause) });
         this.drain(state);
-        this.ports().changed();
+        this.changed(state);
       });
       return;
     }
@@ -323,7 +388,7 @@ class SpaceSelections implements SelectionLifecycle {
         }
       } else intent.detail.cancel();
       this.drain(state);
-      this.ports().changed();
+      this.changed(state);
       return;
     }
     if (intent.key !== reply.key) return;
@@ -344,7 +409,8 @@ class SpaceSelections implements SelectionLifecycle {
         }
       }
     } else if (reply.outcome === 'refused') {
-      this.ports().dropped();
+      // A page hears itself what came of what it wanted.
+      if (intent.page === undefined) this.ports().dropped();
       // A queued gesture has no acknowledged value yet. Only changed saved text or a live clear
       // can make this restore's cleanup obsolete; an accepted gesture writes its own value later.
       if (stillApplicable && intent.reason === 'restore') {
@@ -385,8 +451,15 @@ class SpaceSelections implements SelectionLifecycle {
       this.deferred.delete(intent);
       deferred?.();
     } else if (!state.queue.includes(intent)) this.deferred.delete(intent);
+    const waits = state.queue.includes(intent);
     this.drain(state);
-    this.ports().changed();
+    this.changed(state);
+    if (waits) return;
+    // It would have been asked again, but its page or its watch is gone.
+    if (reply.outcome === 'unavailable' && !stillApplicable) settle(intent, DROPPED);
+    else if ('message' in reply) settle(intent, { why: 'refused', text: reply.message });
+    // After the pages know the value, so that a script reads what it selected.
+    else void state.handed.then((has) => settle(intent, has ? null : UNTOLD));
   }
 
   private refresh(state: SpaceSession, request: Extract<ViewSelectionChange, { reason: 'refresh' }>): void {
@@ -490,8 +563,30 @@ class SpaceSelections implements SelectionLifecycle {
       ...(detail === undefined ? {} : { detail }),
     });
     this.drain(state);
-    this.ports().changed();
+    this.changed(state);
     return 'accepted';
+  };
+
+  /** A plugin's page selects something by the user's input in it, in turn with all other selections. */
+  fromPage = (selection: PageSelection): void => {
+    const { page: { hostId, space: path, panel }, key, valueJson } = selection;
+    const space: SpaceKey = { hostId, path };
+    const here = (): boolean => this.watched !== null && sameSpace(this.watched, space) && selection.current();
+    const nativeSession = this.sessions.get(hostId);
+    if (!here() || nativeSession === undefined || this.retired.get(hostId) === nativeSession) {
+      selection.done(here() ? LEFT : DROPPED);
+      return;
+    }
+    const state = this.get(space, nativeSession);
+    this.cancelDetail();
+    const version = (state.versions.get(key) ?? 0) + 1;
+    state.versions.set(key, version);
+    state.queue.push({
+      key, valueJson, reason: 'gesture', version, panel, page: selection,
+      clearEpoch: state.clears.get(key) ?? 0, applicable: here,
+    });
+    this.drain(state);
+    this.changed(state);
   };
 
   related = (space: SpaceKey, request: RelatedRefChange, arm: ArmRelated): SelectionIntakeResult => {
@@ -531,18 +626,20 @@ export function useSpaceSelection(
   states: ReadonlyMap<HostId, ClientState>,
   statesRef: RefObject<ReadonlyMap<HostId, ClientState>>,
   save: SelectionPorts['save'],
+  tell?: SelectionPorts['tell'],
+  watched?: SelectionPorts['watched'],
 ) {
   const [, changed] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const ports = useRef<SelectionPorts>({
-    port, states: statesRef, save, changed: () => changed((n) => n + 1), dropped: () => setNotice('selection dropped'),
+    port, states: statesRef, save, changed: () => changed((n) => n + 1), dropped: () => setNotice('selection dropped'), tell, watched,
   });
-  ports.current = { ...ports.current, port, states: statesRef, save };
+  ports.current = { ...ports.current, port, states: statesRef, save, tell, watched };
   const [controller] = useState(() => new SpaceSelections(() => ports.current));
   useEffect(() => { controller.loaded(); }, [controller, states]);
   useEffect(() => () => controller.dispose(), [controller]);
   return useMemo(() => ({
     onEvent: controller.onEvent, onWatch: controller.onWatch, onAuthority: controller.onAuthority,
-    view: controller.view, related: controller.related, notice,
+    view: controller.view, related: controller.related, fromPage: controller.fromPage, notice,
   }), [controller, notice]);
 }

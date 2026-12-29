@@ -906,6 +906,7 @@ impl Worker {
             PageState::Loading {
                 version,
                 hosts: None,
+                view: None,
             },
         );
     }
@@ -1103,7 +1104,8 @@ impl Worker {
             | ViewEvent::Used
             | ViewEvent::Asked { .. }
             | ViewEvent::Strayed
-            | ViewEvent::Refresh
+            | ViewEvent::Document(_)
+            | ViewEvent::Acts { .. }
             | ViewEvent::Gone(_) => {}
             ViewEvent::LeftByKey => self.tell(page, PageState::Left),
             ViewEvent::Crashed | ViewEvent::Broke => {
@@ -1292,6 +1294,7 @@ mod tests {
         fn leave(&self, _: ViewId, _: Option<super::super::engine::Rested>) {}
         fn answer(&self, _: ViewId, _: u64, _: sdk::Answer) {}
         fn news(&self, _: ViewId, _: super::super::results::News) {}
+        fn selection(&self, _: ViewId, _: super::super::results::News) {}
         fn theme(&self, _: sdk::Theme) {}
         fn delete(&self, store: StoreId) {
             self.call(Call::Delete(store));
@@ -1348,6 +1351,7 @@ mod tests {
         PageState::Loading {
             version: String::new(),
             hosts: None,
+            view: None,
         }
     }
 

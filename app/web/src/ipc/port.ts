@@ -35,7 +35,7 @@ import type { JsonObject } from '../model/records';
 import type { PopupBox, PopupBoxes, StoredPopup } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
-import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, WebPageEvent } from '../model/webPage';
+import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, Unselected, WebPageEvent } from '../model/webPage';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { SetupState } from '../model/setup';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
@@ -92,6 +92,14 @@ export interface WebPagePort {
   reload(page: OpenedPage): Promise<void>;
   /** How Combine looks from now on, for the script of every panel's page. */
   theme(theme: PageTheme): Promise<void>;
+  /** What is selected in a space from now on, as JSON by key, for the pages that follow it. `number` goes up
+   * with each call, since a later one may arrive first. Done once the app has it. */
+  selection(hostId: HostId, space: string, values: Readonly<Record<string, string>>, number: number): Promise<void>;
+  /** The window watches another space, or the same one anew, with this number, which goes up. What a page
+   * wants for the user's input names it. */
+  watch(number: number): Promise<void>;
+  /** Answers a `select` event, by its view and call: null once the host took it. */
+  selected(page: OpenedPage, view: number, call: number, problem: Unselected | null): Promise<void>;
   /** Ends the page. What it stored stays. */
   drop(page: OpenedPage): Promise<void>;
   /** Deletes what the page stored in this app, whether it is open or not. Rejects with the reason, as a

@@ -15,6 +15,7 @@ pub mod console;
 pub mod drive;
 pub mod engine;
 pub mod fetch;
+pub mod gesture;
 pub mod hold;
 pub mod links;
 #[cfg(all(target_os = "linux", feature = "linux-pages"))]
@@ -27,6 +28,7 @@ pub mod results;
 pub mod rules;
 pub mod scroll;
 pub mod sdk;
+pub mod selections;
 pub mod serve;
 pub mod service;
 pub mod shrink;

@@ -889,6 +889,7 @@ pub fn a_click_as_an_agent_takes_the_page_counts(app: &App, dir: &Path) {
         saves: Saves::InView,
         feed: Feed::None,
         news: (0, "".into()),
+        selection: (0, "".into()),
         resume: None,
         scheme: PageScheme::Light,
     };

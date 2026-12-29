@@ -365,6 +365,7 @@ fn content(panel: &str, store: Option<StoreId>) -> PageContent {
         saves: Saves::Host,
         feed: Feed::None,
         news: News::default(),
+        selection: News::default(),
         resume: None,
         scheme: PageScheme::default(),
     }
