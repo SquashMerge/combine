@@ -2,7 +2,6 @@
 //! own, and the pages service with a host the test plays.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -13,21 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use combine_app::pages::address::{page_version, sha256_hex, PageRef, Record, StoreId};
+use combine_app::pages::address::{PageRef, Record, StoreId};
 use combine_app::pages::apps::{AppsQueue, AppsService, Ways};
-use combine_app::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
-use combine_app::pages::engine::Place;
+use combine_app::pages::drive::{CopySlot, DriveLink, Drives, Times, COPIES_MAX};
 use combine_app::pages::fetch::Ask;
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::sdk;
-use combine_app::pages::service::{
-    Decision, FromHost, Link, PageEvent, PageSink, PageState, PagesDirs, PagesQueue, PagesService,
-};
-use combine_protocol::{
-    HostId, PageChanged, PageDriven, PageHosts as Sites, PageOutcome, PagePart, PagePlugin,
-    PageReport, PageSummary, PanelLifetime, PanelState, PanelSummary, Panels, PluginPanel,
-    Renderer, RequestId,
-};
+use combine_app::pages::service::{Decision, Link, PageState, PagesDirs, PagesQueue, PagesService};
+use combine_protocol::{HostId, PageDriven, PageOutcome, PagePart, PageReport, RequestId};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -43,8 +35,9 @@ use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, Window
 use serde_json::Value;
 use wry::{WebView, WebViewBuilder};
 
+use super::pages::host::Host;
 pub use super::pages::host::{host, key, page_ref};
-use super::pages::host::{Host, HostPage, Saved};
+use super::pages::rig::Turns;
 
 /// The longest any one thing may take. Nothing waits this long unless it is broken.
 pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -354,14 +347,6 @@ pub fn store(id: StoreId, mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore>
     })
 }
 
-struct Sink(Sender<PageEvent>);
-
-impl PageSink for Sink {
-    fn page(&self, event: PageEvent) {
-        let _ = self.0.send(event);
-    }
-}
-
 enum Told {
     Part(PagePart),
     Driven(PageDriven),
@@ -444,6 +429,15 @@ impl Link for NoHost {
     }
 }
 
+impl Turns for App {
+    fn until(&self, done: impl FnMut() -> bool) -> bool {
+        App::until(self, done)
+    }
+}
+
+/// The pages of one run of the app, with its folders.
+pub type Rig<'a> = super::pages::rig::Rig<'a, App>;
+
 /// Lets agents have hidden pages of apps, one for each of `queues`, by the ways `way` gives. They
 /// hold ports of this Mac if `opens_ports`.
 pub fn hidden_apps(
@@ -494,26 +488,6 @@ pub fn hidden_apps(
     }
 }
 
-/// The pages of one run of the app, with its folders.
-pub struct Rig<'a> {
-    pub app: &'a App,
-    pub service: PagesService,
-    pages: Arc<Mutex<BTreeMap<String, HostPage>>>,
-    pub hosts: PageHosts,
-    session: Arc<AtomicU64>,
-    pub saved: Arc<Saved>,
-    events: Receiver<PageEvent>,
-    /// The events taken from the service so far, by panel.
-    seen: RefCell<Vec<PageEvent>>,
-}
-
-impl Drop for Rig<'_> {
-    /// The copies' services hold the drives, and the drives them: neither goes by itself.
-    fn drop(&mut self) {
-        self.hosts.drives.stop();
-    }
-}
-
 impl<'a> Rig<'a> {
     pub fn new(app: &'a App, dir: &Path) -> Rig<'a> {
         Rig::with(app, dir, Needs::new(rules_dir(dir)))
@@ -521,9 +495,6 @@ impl<'a> Rig<'a> {
 
     pub fn with(app: &'a App, dir: &Path, needs: Needs) -> Rig<'a> {
         let queue = PagesQueue::default();
-        let hosts = queue.hosts();
-        let (tx, events) = mpsc::channel();
-        let pages: Arc<Mutex<BTreeMap<String, HostPage>>> = Arc::default();
         let calling = app.calling.clone();
         let engine = MacEngine::new(
             app.main_view().into_super(),
@@ -534,40 +505,7 @@ impl<'a> Rig<'a> {
             }),
             app.mtm,
         );
-        let session = Arc::new(AtomicU64::new(1));
-        let link = Host {
-            pages: Arc::clone(&pages),
-            reports: hosts.clone(),
-            session: Arc::clone(&session),
-            next: AtomicU64::new(1),
-            saved: Arc::default(),
-        };
-        let saved = Arc::clone(&link.saved);
-        let service = PagesService::start(
-            queue,
-            &PagesDirs {
-                cache: dir.join("files"),
-                stores: Some(dir.join("stores.json")),
-            },
-            Box::new(link),
-            Box::new(Sink(tx)),
-            Box::new(engine),
-        );
-        hosts.send(&host(), 1, FromHost::Connected);
-        service.app_loaded();
-        Rig {
-            app,
-            service,
-            pages,
-            hosts: PageHosts {
-                pages: hosts,
-                drives: Drives::default(),
-            },
-            session,
-            saved,
-            events,
-            seen: RefCell::default(),
-        }
+        Rig::start(app, dir, queue, Box::new(engine))
     }
 
     /// Lets agents have test copies of the host's pages. Gives what the app tells the host.
@@ -613,191 +551,6 @@ impl<'a> Rig<'a> {
             told,
             parts: RefCell::default(),
         }
-    }
-
-    /// The page as its host has it.
-    pub fn host_page(&self, panel: &str) -> HostPage {
-        self.pages.lock().unwrap()[panel].clone()
-    }
-
-    pub fn say(&self, said: FromHost) {
-        let session = self.session.load(Ordering::Relaxed);
-        self.hosts.send(&host(), session, said);
-    }
-
-    /// The host is back, over a new connection.
-    pub fn connect_again(&self) {
-        self.session.fetch_add(1, Ordering::Relaxed);
-        self.say(FromHost::Connected);
-    }
-
-    /// Gives the host a page that may load, or a new version of one.
-    pub fn put(&self, panel: &str, hosts: &[&str], files: &[(&str, &str)]) {
-        self.put_page(panel, None, hosts, files);
-    }
-
-    /// Gives the host a plugin's page that may load, or another install of it.
-    pub fn put_plugins(&self, panel: &str, edition: &str, files: &[(&str, &str)]) {
-        self.put_page(panel, Some(edition), &[], files);
-    }
-
-    fn put_page(&self, panel: &str, edition: Option<&str>, hosts: &[&str], files: &[(&str, &str)]) {
-        let hashes: Vec<(&str, String)> = files
-            .iter()
-            .map(|(path, text)| (*path, sha256_hex(text.as_bytes())))
-            .collect();
-        let hashes: Vec<(&str, &str)> = hashes.iter().map(|(p, h)| (*p, h.as_str())).collect();
-        let sites = Sites::parse(hosts).expect("sites");
-        let page = HostPage {
-            version: page_version(&sites, &hashes).expect("a version"),
-            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
-            key: "record".to_owned(),
-            edition: edition.map(str::to_owned),
-            allowed: true,
-            files: files
-                .iter()
-                .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
-                .collect(),
-        };
-        self.pages.lock().unwrap().insert(panel.to_owned(), page);
-        self.list();
-    }
-
-    pub fn remove(&self, panel: &str) {
-        self.pages.lock().unwrap().remove(panel);
-        self.list();
-    }
-
-    pub fn revoke(&self, panel: &str) {
-        let mut pages = self.pages.lock().unwrap();
-        let page = pages.get_mut(panel).expect("a page");
-        page.allowed = false;
-        self.say(FromHost::Changed(PageChanged {
-            space: page_ref(panel).space,
-            panel: panel.to_owned(),
-            version: Some(page.version.clone()),
-            allowed: false,
-            key: Some(page.key.clone()),
-            edition: page.edition.clone(),
-            problem: false,
-        }));
-    }
-
-    fn list(&self) {
-        let pages = self.pages.lock().unwrap();
-        let panels = pages.iter().map(|(id, page)| PanelSummary {
-            id: id.clone(),
-            title: None,
-            renderer: match page.edition {
-                Some(_) => Renderer::Records,
-                None => Renderer::Web,
-            },
-            revision: 1,
-            state: PanelState::Validated,
-            error: None,
-            created_by: None,
-            lifetime: PanelLifetime::Persistent,
-            plugin: page.edition.is_some().then(|| PluginPanel {
-                reference: "acme@1/items".to_owned(),
-                kind: None,
-                refresh: None,
-                manifest_hash: None,
-                announcement: None,
-                selection_empty: false,
-                failed_generation: None,
-                source_approval: None,
-                worktree: None,
-                topics: None,
-            }),
-            file: None,
-            page: Some(Box::new(PageSummary {
-                version: Some(page.version.clone()),
-                hosts: page.hosts.clone(),
-                files: 1,
-                bytes: 1,
-                made_here: true,
-                ask: None,
-                new_hosts: Vec::new(),
-                changed: Vec::new(),
-                changed_more: 0,
-                problem: None,
-                key: Some(page.key.clone()),
-                plugin: page.edition.clone().map(|edition| {
-                    Box::new(PagePlugin {
-                        edition,
-                        selects: Vec::new(),
-                        follows: Vec::new(),
-                        without_pages: None,
-                    })
-                }),
-            })),
-        });
-        self.say(FromHost::Panels(Panels {
-            request: None,
-            space: page_ref("").space,
-            panels: panels.collect(),
-            closed: Vec::new(),
-            skipped: Vec::new(),
-            error: None,
-        }));
-    }
-
-    pub fn open(&self, panel: &str) {
-        let place = Place {
-            x: 20.0,
-            y: 30.0,
-            width: 400.0,
-            height: 300.0,
-            under: false,
-        };
-        self.service.open(page_ref(panel), 1, place, true);
-    }
-
-    fn collect(&self) {
-        let mut seen = self.seen.borrow_mut();
-        while let Ok(event) = self.events.try_recv() {
-            seen.push(event);
-        }
-    }
-
-    /// Waits for the first event of a page that `wanted` takes, and forgets those before it.
-    #[track_caller]
-    pub fn event(&self, panel: &str, wanted: impl Fn(&PageState) -> bool) -> PageState {
-        let mut found = None;
-        self.app.until(|| {
-            self.collect();
-            let mut seen = self.seen.borrow_mut();
-            let at = seen
-                .iter()
-                .position(|event| event.panel == panel && wanted(&event.event));
-            if let Some(at) = at {
-                found = Some(seen.remove(at).event);
-                let mut place = 0..;
-                seen.retain(|event| {
-                    let before = place.next().is_some_and(|n: usize| n < at);
-                    !before || event.panel != panel
-                });
-            }
-            found.is_some()
-        });
-        let Some(found) = found else {
-            panic!("{panel} told only this: {:#?}", self.seen.borrow());
-        };
-        found
-    }
-
-    /// Everything a page told since what was last waited for.
-    pub fn told(&self, panel: &str) -> Vec<PageState> {
-        self.collect();
-        let mut told = Vec::new();
-        self.seen.borrow_mut().retain(|event| {
-            let own = event.panel == panel;
-            if own {
-                told.push(event.event.clone());
-            }
-            !own
-        });
-        told
     }
 
     /// Opens a page and gives its view once it loaded.
