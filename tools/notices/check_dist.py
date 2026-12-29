@@ -1,10 +1,11 @@
 """Check finished artifacts for the license, notices, shipped starters and bundled herdr-core.
 
-    python3 -I -B tools/notices/check_dist.py --ref DIR ARTIFACT...
+    python3 -I -B tools/notices/check_dist.py --ref DIR [--daemon ARCHIVE] ARTIFACT...
 
 DIR holds LICENSE, THIRD-PARTY-NOTICES.txt, pele-LICENSE and herdr-core.pin from the built
 commit, and for a daemon/CLI tarball herdr-core's own archive for its target, whose files the
-tarball must hold unchanged.
+tarball must hold unchanged. ARCHIVE is the release's daemon/CLI tarball for the target of an
+.app, which must carry exactly that file; an .app can't be checked without it.
 Starter references come from the checked inventory and blobs in Git HEAD. An artifact
 is an unpacked .app, a daemon/CLI .tar.gz or a .deb. This checker never runs an artifact
 or extracts an archive. AppImages are not inspected.
@@ -13,6 +14,7 @@ Exit status: 0 all passed, 1 some artifact failed, 2 a usage or reference proble
 """
 
 import argparse
+import filecmp
 import io
 import os
 from pathlib import Path
@@ -24,6 +26,7 @@ import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import herdr_core
+from starter_bundle_config import DAEMON_DIR
 from starter_inventory import RESOURCE_DIR, ROOT, verify_head
 
 RESOURCE_NAMES = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
@@ -198,7 +201,7 @@ def app_entry(path, rel, *, directory=False):
     return entry
 
 
-def check_app(path, refs, starters):
+def check_app(path, refs, starters, daemon):
     if not stat.S_ISDIR(path.lstat().st_mode):
         raise Problem("app is not a real directory")
     app_entry(path, "Contents", directory=True)
@@ -216,6 +219,10 @@ def check_app(path, refs, starters):
         with entry.open("rb") as handle:
             if handle.read(len(data) + 1) != data:
                 raise Problem(f"{name} differs from the reference")
+    require_no_extras(app_entry(resources, DAEMON_DIR, directory=True), {daemon.name})
+    rel = f"Contents/Resources/{DAEMON_DIR}/{daemon.name}"
+    if not filecmp.cmp(app_entry(path, rel), daemon, shallow=False):
+        raise Problem(f"{rel} isn't the release's archive")
 
 
 def require_no_extras(directory, expected):
@@ -288,23 +295,25 @@ def load_refs(ref_dir):
     return refs
 
 
-def check(artifact, refs, starters, ref_dir):
+def check(artifact, refs, starters, ref_dir, daemon=None):
     if artifact.name.endswith(".AppImage"):
         raise UsageError(f"{artifact}: not inspected: reading an AppImage needs running it")
     if artifact.name.endswith(".app"):
-        reader = check_app
+        if daemon is None or not ARCHIVE_NAME.fullmatch(daemon.name) or not daemon.is_file():
+            raise UsageError(f"{artifact}: --daemon must name the release's daemon archive for its target")
+        return check_app(artifact, refs, starters, daemon)
     elif artifact.name.endswith(".tar.gz"):
         return check_tarball(artifact, refs, starters, ref_dir)
     elif artifact.name.endswith(".deb"):
-        reader = check_deb
+        return check_deb(artifact, refs, starters)
     else:
         raise UsageError(f"{artifact}: unknown artifact type")
-    return reader(artifact, refs, starters)
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--ref", required=True, type=Path, help="dir with the reference files")
+    parser.add_argument("--daemon", type=Path, metavar="ARCHIVE", help="the daemon archive an .app must carry")
     parser.add_argument("artifacts", nargs="+", type=Path, metavar="ARTIFACT")
     args = parser.parse_args(argv)
     try:
@@ -317,7 +326,7 @@ def main(argv):
     failed = False
     for artifact in args.artifacts:
         try:
-            note = check(artifact, refs, starters, args.ref)
+            note = check(artifact, refs, starters, args.ref, args.daemon)
         except UsageError as err:
             parser.exit(2, f"check_dist: {err}\n")
         except (Problem, tarfile.TarError, OSError, EOFError) as err:

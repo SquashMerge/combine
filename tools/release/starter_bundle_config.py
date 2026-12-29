@@ -1,4 +1,4 @@
-"""Emit the Tauri overlay for the verified release-only starter stage."""
+"""Emit the Tauri overlay for the verified release-only starter stage, and on macOS the daemon archive."""
 
 import argparse
 import json
@@ -10,8 +10,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from starter_inventory import RESOURCE_DIR, ROOT, verify_head
 
+# The folder of Combine.app's resources that holds the daemon archive (check_dist.py checks it).
+DAEMON_DIR = "daemon"
 
-def release_config(root, staged):
+
+def release_config(root, staged, daemon=None):
     expected = verify_head(root)
     if not stat.S_ISDIR(staged.lstat().st_mode):
         raise ValueError(f"not a real starter directory: {staged}")
@@ -34,15 +37,20 @@ def release_config(root, staged):
             if not stat.S_ISREG(path.lstat().st_mode) or path.read_bytes() != data:
                 raise ValueError(f"staged starter does not match HEAD: {path}")
             resources[str(path)] = f"{RESOURCE_DIR}/{provider}/{name}"
+    if daemon is not None:
+        if not stat.S_ISREG(daemon.lstat().st_mode):
+            raise ValueError(f"not a regular file: {daemon}")
+        resources[str(daemon.resolve())] = f"{DAEMON_DIR}/{daemon.name}"
     return {"bundle": {"resources": resources}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path, metavar="COMBINE-STARTERS")
+    parser.add_argument("--daemon", type=Path, metavar="ARCHIVE", help="the daemon archive that Combine.app carries")
     args = parser.parse_args()
     try:
-        print(json.dumps(release_config(ROOT, args.stage), indent=2))
+        print(json.dumps(release_config(ROOT, args.stage, args.daemon), indent=2))
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
         parser.exit(1, f"starter bundle config: {err}\n")
 

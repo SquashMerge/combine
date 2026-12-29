@@ -11,7 +11,7 @@
 #
 #   combined-<version>-<target>.tar.gz         both binaries, install-cli, starters, notices, the service sample
 #                                              and herdr-core's own release, unchanged (herdr-core.pin)
-#   Combine-<version>-<target>.app.zip         macOS: Combine.app, signed ad hoc
+#   Combine-<version>-<target>.app.zip         macOS: Combine.app, signed ad hoc, with that tarball inside
 #   Combine-<version>-<target>.AppImage        Linux: the app as an AppImage
 #   Combine-<version>-<target>.deb             Linux: the app as a Debian package
 #
@@ -130,7 +130,6 @@ check_dist() { python3 -I -B tools/notices/check_dist.py --ref "$ref" "$@"; }
 starters="$scratch/combine-starters"
 overlay="$scratch/starter-bundle.json"
 python3 -I -B tools/release/starter_inventory.py --stage-head "$starters"
-python3 -I -B tools/release/starter_bundle_config.py "$starters" >"$overlay"
 
 # The frontend is the same for every target; the app bundles app/web/dist.
 npm ci --prefix app/web --ignore-scripts </dev/null
@@ -179,6 +178,9 @@ for target in $targets; do
   # The app: Tauri builds the bundle from app/web/dist without the csp-probe feature.
   case $target in
     *-apple-darwin)
+      # The app carries the same daemon archive, to set up the Mac it runs on (SPEC.md, "Setting up
+      # a Mac from the app").
+      python3 -I -B tools/release/starter_bundle_config.py --daemon "$out/$name.tar.gz" "$starters" >"$overlay"
       (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --config "$overlay" --bundles app </dev/null)
       app="$CARGO_TARGET_DIR/$target/release/bundle/macos/Combine.app"
       exe="$app/Contents/MacOS/$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
@@ -198,9 +200,10 @@ for target in $targets; do
       mkdir "$unpacked"
       /usr/bin/ditto -x -k "$zip" "$unpacked"
       check_adhoc "$unpacked/Combine.app"
-      check_dist "$unpacked/Combine.app"
+      check_dist --daemon "$out/$name.tar.gz" "$unpacked/Combine.app"
       ;;
     *-linux-*)
+      python3 -I -B tools/release/starter_bundle_config.py "$starters" >"$overlay"
       (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --config "$overlay" --bundles deb,appimage </dev/null)
       bundle="$CARGO_TARGET_DIR/$target/release/bundle"
       shipped="$CARGO_TARGET_DIR/$target/release/combine-app"
