@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use combine_app::forward::service::{Blocked, Way, WayId};
 use combine_protocol::{AppUrl, HostId};
-use support::app_urls::{check_out, free, Client, Ports};
+use combined::testing::free_port;
+use support::app_urls::{check_out, Client, Ports};
 use support::{PanelDaemon, ScratchDir};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000520";
@@ -63,7 +64,7 @@ impl Rig {
         let scratch = ScratchDir::new();
         let mut daemon = PanelDaemon::new(&scratch, "core", HOST);
         daemon.keep_trust();
-        let port = free();
+        let port = free_port();
         let app = AppUrl::parse("Shop", &format!("http://localhost:{port}"), &[]).unwrap();
         let ports = Ports::from([(port, program)]);
         check_out(&daemon, std::slice::from_ref(&app), &ports);
@@ -319,7 +320,7 @@ fn a_host_that_goes_and_comes_back_closes_the_port_and_opens_it_again() {
 
 #[test]
 fn nobody_at_the_programs_port_is_told_and_the_port_stays_open() {
-    let nobody = free();
+    let nobody = free_port();
     let rig = Rig::opened(nobody);
     let mut stream = rig.connect();
     assert_eq!(stream.read(&mut [0; 1]).unwrap_or(0), 0);

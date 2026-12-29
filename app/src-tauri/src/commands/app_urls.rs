@@ -390,6 +390,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
+    use crate::forward::listen::free_port;
     use crate::pages::service::{PageEvent, PageState};
 
     fn contract() -> Value {
@@ -449,14 +450,10 @@ mod tests {
         for name in [first, second] {
             reports.send(&host(name), 1, FromHost::Connected);
         }
-        let free = || {
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            port.local_addr().unwrap().port()
-        };
-        let port = free();
+        let port = free_port();
         // What comes of a way: the request's number is that of a further port of its own.
         let open = |on: &str, tab: bool| {
-            let further = free();
+            let further = free_port();
             let url = AppUrl::parse("app", &format!("http://localhost:{port}"), &[further]);
             let url = url.unwrap();
             let way = of(tab).open(&app_page(host(on), "/s".to_owned(), &url.url), &url);

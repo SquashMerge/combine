@@ -18,13 +18,14 @@ use combine_app::pages::engine::{Go, Place};
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::service::{PageEvent, PageState};
 use combine_protocol::AppUrl;
+use combined::testing::free_port;
 use objc2::rc::Retained;
 use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
 
 use super::app::{hidden_apps, rules_dir, App, Copies, PATIENCE};
 use super::apps::{Dev, Sink, BIG};
-use super::support::app_urls::{check_out, free, Client, Ports};
+use super::support::app_urls::{check_out, Client, Ports};
 use super::support::{PanelDaemon, ScratchDir};
 use super::window::{click, has_keyboard, kill, stand_in, types_nowhere};
 
@@ -98,7 +99,7 @@ impl<'a> Rig<'a> {
         let scratch = ScratchDir::new();
         let mut daemon = PanelDaemon::new(&scratch, "core", HOST);
         daemon.keep_trust();
-        let (port, program) = (free(), free());
+        let (port, program) = (free_port(), free_port());
         let url = |path: &&str| {
             let url = format!("http://localhost:{port}{path}");
             AppUrl::parse("Shop", &url, &[]).unwrap()

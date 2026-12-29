@@ -20,6 +20,7 @@ use combine_app::pages::engine::{Go, Place};
 use combine_app::pages::mac::{MacEngine, Needs};
 use combine_app::pages::service::{PageEvent, PageSink, PageState};
 use combine_protocol::AppUrl;
+use combined::testing::free_port;
 use objc2::rc::Retained;
 use objc2_web_kit::WKWebView;
 use serde_json::json;
@@ -311,10 +312,7 @@ impl<'a> Rig<'a> {
 /// Nobody answers, then somebody does; hot reload; moving about; and the server gone again.
 pub fn a_running_app_with_hot_reload(app: &App, dir: &Path) {
     let rig = Rig::new(app, dir);
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let port = free_port();
     let nobody = |state: &PageState| {
         matches!(
             state,

@@ -848,8 +848,8 @@ mod tests {
     fn a_port_another_program_has_blocks_the_way_until_it_is_free() {
         let rig = Rig::new();
         rig.reports.send(&host("a"), 1, FromHost::Connected);
-        let theirs = TcpListener::bind("[::1]:0").unwrap();
-        let port = theirs.local_addr().unwrap().port();
+        let [port] = free();
+        let theirs = TcpListener::bind(("::1", port)).unwrap();
         let app = app(port, &[]);
         let way = rig.open("a", &app);
         let request = rig.asked("a");
