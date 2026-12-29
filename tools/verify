@@ -106,6 +106,10 @@ fi
 step "tools: ci_verify.sh (factory verify)"
 python3 -I -B tools/ci-verify/test_ci_verify.py
 
+# What keeps the self-hosted runner's build directory small (verify.yml), with scratch folders.
+step "tools: ci_target.sh"
+python3 -I -B tools/ci-target/test_ci_target.py
+
 # The sequential runner the factory's evidence entries use: a regression that exits 0 after a
 # failure would make every later observation a false green.
 step "tools: run-each.sh"
