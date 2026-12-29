@@ -1839,6 +1839,11 @@ li[data-dimmed="true"] > .terminal-entry .name {
   resize: vertical;
 }
 
+/* What a page put in the box is read before it is sent: `useFilledBox` gives the field its height. */
+.request-thread:has(.request-filled) {
+  max-height: 75%;
+}
+
 .request-removed {
   display: flex;
   flex: none;

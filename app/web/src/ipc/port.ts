@@ -35,7 +35,7 @@ import type { JsonObject } from '../model/records';
 import type { PopupBox, PopupBoxes, StoredPopup } from '../model/popupBox';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
-import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, Unselected, WebPageEvent } from '../model/webPage';
+import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, Undone, WebPageEvent } from '../model/webPage';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { SetupState } from '../model/setup';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
@@ -98,8 +98,8 @@ export interface WebPagePort {
   /** The window watches another space, or the same one anew, with this number, which goes up. What a page
    * wants for the user's input names it. */
   watch(number: number): Promise<void>;
-  /** Answers a `select` event, by its view and call: null once the host took it. */
-  selected(page: OpenedPage, view: number, call: number, problem: Unselected | null): Promise<void>;
+  /** Answers a `select` or `ask` event, by its view and call: null once the host took the value, or the box is filled. */
+  acted(page: OpenedPage, view: number, call: number, problem: Undone | null): Promise<void>;
   /** Ends the page. What it stored stays. */
   drop(page: OpenedPage): Promise<void>;
   /** Deletes what the page stored in this app, whether it is open or not. Rejects with the reason, as a
@@ -109,6 +109,8 @@ export interface WebPagePort {
   focus(page: OpenedPage): Promise<void>;
   /** Gives Combine's own page the keyboard back, for something the user asked for there. */
   focusApp(): Promise<void>;
+  /** The same, but only from this view of the page: not when the user went on to something else. */
+  unfocus(page: OpenedPage, view: number): Promise<void>;
   /** The user clicked or typed in this window. Agents try their pages in the app used last. */
   appUsed(): Promise<void>;
   /** Ends what an agent does in the page, and keeps it away for a while. */

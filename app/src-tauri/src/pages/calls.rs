@@ -30,7 +30,7 @@ pub struct Sent<F> {
 pub enum Asked {
     /// Something about what it saves. The call with this number waits for [`Calls::answer`].
     Data(u64, Ask),
-    /// Something that depends on the user's input. A selection waits in the same way.
+    /// Something that depends on the user's input. All but a refresh waits in the same way.
     Act(Act),
 }
 
@@ -159,6 +159,10 @@ impl<R: Reply> Calls<R> {
             Some(Said::Select(pick)) => {
                 let call = self.wait(to)?;
                 Some(Asked::Act(Act::Select { call, pick }))
+            }
+            Some(Said::Ask(about)) => {
+                let call = self.wait(to)?;
+                Some(Asked::Act(Act::Ask { call, about }))
             }
             Some(Said::Refresh) => {
                 end(to, &Ok(None));

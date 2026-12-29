@@ -41,6 +41,7 @@ import {
   ADDRESS_TEXT,
   commentLabel,
   linesLabel,
+  requestAbout,
   requestView,
   subjectLabel,
   subjectOf,
@@ -48,8 +49,11 @@ import {
   waitingRequests,
 } from '../model/panelThreads';
 import type { SpaceKey } from '../model/space';
+import type { Undone } from '../model/webPage';
 import { DiffQuote } from '../renderers/view/DiffComment';
 import { focusPicked } from '../renderers/view/diffPick';
+import { fillsNow, focusFilled, useFilledBox } from './filledBox';
+import type { PageAbout } from './webPages';
 
 /** A panel's entry, redrawing the caller when it changes. */
 export function useThreadEntry(
@@ -145,6 +149,16 @@ export function openBox(threads: PanelThreads, space: SpaceKey, panel: string, r
   const open = () => threads.store.open(space, panel, startingChoice(threads.store.entry(space, panel).thread, offered), replyTo);
   if (threads.store.entry(space, panel).comment === null) open();
   else threads.store.leave(space, panel, offered.session, open);
+}
+
+/** A plugin's page puts what the user may ask about in the box, where only they send it. */
+export function fillBox(threads: PanelThreads, space: SpaceKey, panel: string, about: PageAbout): Undone | null {
+  const text = requestAbout(about);
+  if (text === null) return { why: 'refused', text: 'The label has nothing to read.' };
+  const problem = threads.store.prefill(space, panel, startingChoice(threads.store.entry(space, panel).thread, threads.space(space)), text);
+  if (problem !== null) return { why: 'busy', text: problem };
+  fillsNow();
+  return null;
 }
 
 /** The tile bar's button that opens the box. */
@@ -607,12 +621,18 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
     };
   }, []);
 
+  const filled = (comment === null && replyTo === null ? entry.filledAt : undefined) ?? null;
+  const note = useRef<HTMLParagraphElement>(null);
+  const { above, below, seen, ready } = useFilledBox(field, note, filled, draft);
+  const hiddenId = useId();
+
   // Only after a click: a box drawn again, after a tab switch or a reconnect, takes no focus.
   useEffect(() => {
     if (!entry.wantsFocus) return;
-    if (field.current !== null) focusText(field.current, comment);
+    if (field.current !== null && filled === null) focusText(field.current, comment);
+    else if (field.current !== null) focusFilled(field.current);
     store.focused(space, panel);
-  }, [comment, entry.wantsFocus, panel, space, store]);
+  }, [comment, entry.wantsFocus, filled, panel, space, store]);
 
   const terminal = picked(entry.choice, offered, thread);
   const none = noAgent(thread, offered);
@@ -631,6 +651,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
   };
   const send = (): void => {
     if (blocked || offered.session === null || terminal === undefined) return;
+    if (!ready()) return;
     if (comment !== null) {
       if (!unnamable) void store.saveComment(space, panel, offered.session, { terminal });
       return;
@@ -661,6 +682,8 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
       <textarea
         ref={field}
         rows={2}
+        className={filled === null ? undefined : 'request-filled'}
+        aria-describedby={above + below > 0 ? hiddenId : undefined}
         data-testid="thread-text"
         aria-label={comment !== null ? commentLabel(comment.anchor)
           : replyTo === null ? `Request about ${title}` : `Answer about ${title}`}
@@ -670,6 +693,13 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
         onChange={(event) => store.setDraft(space, panel, event.target.value)}
         onKeyDown={onKeyDown}
       />
+      {above + below > 0 && (
+        <p ref={note} id={hiddenId} className="request-note" data-testid="thread-hidden">
+          {[[above, 'above'], [below, 'below']].filter(([count]) => count !== 0)
+            .map(([count, where]) => `${count} more ${count === 1 ? 'line' : 'lines'} ${where}`).join(', ')}
+          {!seen && '. Scroll through all of it to send.'}
+        </p>
+      )}
       {gone ? (
         <div className="request-buttons">
           <CopyText text={draft} />
@@ -708,7 +738,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
             <button
               type="button"
               data-testid="thread-send"
-              aria-disabled={blocked || unnamable ? 'true' : undefined}
+              aria-disabled={blocked || unnamable || !ready() ? 'true' : undefined}
               title={offline ?? undefined}
               onClick={(event) => {
                 if (event.detail > 1) return;

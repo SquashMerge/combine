@@ -13,7 +13,7 @@ use super::console::{cut, ConsoleLine, Rate, LINES_MAX, PER_SECOND};
 use super::engine::{AppEvent, EngineEvent, PictureTaken, Place, ViewEvent, ViewId};
 use super::needs::Need;
 use super::sdk::{Act, Theme};
-use super::service::{Decision, FromHost, Unselected};
+use super::service::{Decision, FromHost, Undone};
 
 const TITLE_MAX_BYTES: usize = 512;
 /// A longer link isn't offered: the user couldn't judge it.
@@ -37,6 +37,7 @@ pub(super) enum Message {
     Clear(PageRef, Turn, std::sync::mpsc::Sender<Result<(), String>>),
     Focus(PageRef, u32),
     FocusApp,
+    Unfocus(PageRef, u32, ViewId),
     /// The appearance of the test copies opened from now on.
     Scheme(PageScheme),
     Picture(PageRef, u32, PictureTaken),
@@ -44,13 +45,13 @@ pub(super) enum Message {
     Theme(Theme),
     /// What is selected in a space now, as JSON by key, and the number of this word of it.
     Selection(HostId, String, BTreeMap<String, String>, u64),
-    /// What came of a selection that the page of this view asked for in the call with this number.
-    Selected {
+    /// What came of what the page of this view wanted in the call with this number.
+    Acted {
         page: PageRef,
         opened: u32,
         view: ViewId,
         call: u64,
-        done: Result<(), Unselected>,
+        done: Result<(), Undone>,
     },
     Agent(Need),
     /// Combine's own page loaded, anew too: no tile of an earlier one is left.

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { type DecimalU64, type TermId } from '../../src/model/ids';
+import { type DecimalU64, type HostId, type TermId } from '../../src/model/ids';
 import {
   type CommentAnchor,
   type DiffAnchor,
@@ -24,8 +24,12 @@ import {
   subjectLabel,
   subjectOf,
   quotedPath,
+  requestAbout,
   unquotable,
 } from '../../src/model/panelThreads';
+import type { PanelPort } from '../../src/ipc/port';
+import type { SpaceKey } from '../../src/model/space';
+import { ThreadStore } from '../../src/shell/usePanelThreads';
 
 const TERMINAL = 'hc:t8' as TermId;
 const AGENT = { terminal: TERMINAL, app: 'codex' };
@@ -384,5 +388,51 @@ describe('comments on a passage and on a part of a diagram', () => {
       for (const key of ['subject', 'part', 'id', 'author', 'url']) expect(() => read(at({ [key]: undefined }))).toThrow(key);
       expect(() => read(at({ part: 'title' as never }))).toThrow('part');
     });
+  });
+});
+
+describe('what a plugin’s page puts in the box', () => {
+  const SPACE: SpaceKey = { hostId: 'host-1' as HostId, path: '/work' };
+  const CHOICE = { terminal: TERMINAL, seen: null, instance: null };
+  const LINES: DiffAnchor = {
+    type: 'diff', path: 'a.ts', side: 'new', section: 0, start: 1, end: 1, blob: null, lines: [{ text: 'a', changed: true, cut: false }], subject: null, lost: false,
+  };
+  const session = { connectionNumber: '1' as DecimalU64, instance: 'core-a' };
+
+  it('is the label with the text quoted, and nothing the user can’t see', () => {
+    expect(requestAbout({ label: ' save ', text: 'calls\r\n\n\twrite\n' })).toBe('save\n\n> calls\n>\n> \twrite\n\n');
+    expect(requestAbout({ label: 'save', text: '' })).toBe('save\n\n');
+    const tag = String.fromCodePoint(0xe0041);
+    expect(requestAbout({ label: `sa\u202eve${tag}`, text: `a\u2028b\u0007\u200b${tag}` })).toBe('save\n\n> ab\n\n');
+    expect(requestAbout({ label: `\u200b${tag}`, text: 'a' })).toBeNull();
+  });
+
+  it('a prefill never replaces work', async () => {
+    const never = (): Promise<never> => new Promise(() => undefined);
+    const work: [string, (store: ThreadStore) => void, string][] = [
+      ['an empty box', (store) => store.open(SPACE, 'p', CHOICE), 'is open'],
+      ['a box with text', (store) => { store.open(SPACE, 'p', CHOICE); store.setDraft(SPACE, 'p', 'mine'); }, 'is open'],
+      ['a closed draft', (store) => { store.open(SPACE, 'p', CHOICE); store.setDraft(SPACE, 'p', 'mine'); store.close(SPACE, 'p'); }, 'not sent'],
+      ['an answer', (store) => store.open(SPACE, 'p', CHOICE, '3' as DecimalU64), 'is open'],
+      ['a closed answer', (store) => { store.open(SPACE, 'p', CHOICE, '3' as DecimalU64); store.setDraft(SPACE, 'p', 'yes'); store.close(SPACE, 'p'); }, 'not sent'],
+      ['a comment', (store) => store.pick(SPACE, 'p', LINES, 'pointer', false, CHOICE, session), 'is open'],
+      ['a request being sent', (store) => { store.open(SPACE, 'p', CHOICE); store.setDraft(SPACE, 'p', 'mine'); void store.send(SPACE, 'p', TERMINAL, session); store.close(SPACE, 'p'); }, 'being sent'],
+      ['an action being sent', (store) => void store.act(SPACE, 'p', { type: 'close', id: '3' as DecimalU64 }, session), 'being sent'],
+      ['a panel being closed', (store) => store.dismiss(SPACE, 'p'), 'being closed'],
+    ];
+    for (const [name, start, why] of work) {
+      const store = new ThreadStore({ sendPanelRequest: never, actOnPanelThread: never } as unknown as PanelPort);
+      start(store);
+      const before = store.entry(SPACE, 'p');
+      expect(store.prefill(SPACE, 'p', CHOICE, 'theirs'), name).toContain(why);
+      expect(store.entry(SPACE, 'p'), name).toBe(before);
+    }
+    const store = new ThreadStore(undefined);
+    // Emptied by the user, so nothing is kept.
+    store.open(SPACE, 'p', CHOICE);
+    store.setDraft(SPACE, 'p', '');
+    store.close(SPACE, 'p');
+    expect(store.prefill(SPACE, 'p', CHOICE, 'theirs')).toBeNull();
+    expect(store.entry(SPACE, 'p')).toMatchObject({ open: true, replyTo: null, comment: null, drafts: { '': 'theirs' }, choice: CHOICE, wantsFocus: true, askKey: null });
   });
 });

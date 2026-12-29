@@ -229,6 +229,7 @@ impl Engine for Shown {
     fn place(&self, _: ViewId, _: Place) {}
     fn show(&self, _: ViewId, _: bool) {}
     fn focus(&self, _: Option<ViewId>) {}
+    fn unfocus(&self, _: ViewId) {}
     fn close(&self, _: ViewId) {}
     fn leave(&self, view: ViewId, _: Option<Rested>) {
         let gone = ViewEvent::Gone(true);
