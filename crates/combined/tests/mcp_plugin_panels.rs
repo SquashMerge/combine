@@ -2857,6 +2857,8 @@ fn a_page_can_be_run_and_read_with_nothing_selected(era: Era) {
     );
     world.panel("map", &panel_json("maps@1/map"));
     world.approve("map");
+    // The daemon takes in what was written to trust.json as soon as it hears of it.
+    world.wait_status("map", |body| body["trust"]["state"] == "approved");
     let nothing = r#"{"panel":"map","input":{"state":{}}}"#;
     let refreshed = raw_tool(&mut world.wire, era, "refresh_panel", nothing);
     assert!(!refreshed.is_error, "{refreshed:?}");

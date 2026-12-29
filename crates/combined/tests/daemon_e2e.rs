@@ -444,10 +444,15 @@ fn combined_connect_exits_0_when_input_reaches_a_socket_the_daemon_already_close
 
     // A process that another test starts just then holds a copy of the daemon's end until its
     // `exec`, and takes what is written: input goes on until a write finds the end closed.
+    // It stays below what a pipe holds, so that no write waits for a bridge that doesn't read.
     let mut stdin = child.stdin.take().unwrap();
+    let mut left = 4096;
     assert!(
         wait_until(ANSWER_WAIT, || {
-            stdin.write_all(b"after the close").unwrap();
+            if left > 0 {
+                stdin.write_all(b"x").unwrap();
+                left -= 1;
+            }
             trace_has(&scratch, "input write failed")
         }),
         "the input thread never wrote to the closed socket"

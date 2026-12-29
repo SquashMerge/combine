@@ -69,7 +69,8 @@ path = "tests/pages_linux/main.rs"
 harness = false
 required-features = ["linux-pages"]
 
-# So does the whole app.
+# The whole app starts, as an app of its own that never shows a window. It has its own main too: the
+# menu wants the main thread.
 [[test]]
 name = "starts_mac"
 path = "tests/starts_mac/main.rs"
