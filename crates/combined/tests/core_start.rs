@@ -10,13 +10,13 @@ mod daemon_support;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use combined::adapters::herdr_core::start::{ensure_running, CoreStart, CoreStarted, CoreVersion};
+use combined::testing::write_executable;
 use combined::wiring::backend::{self, BackendChoice};
 use combined::wiring::config::{self, DaemonEnv, HerdrCoreSource};
 use daemon_support::{
@@ -45,8 +45,7 @@ echo "$*" >>'{notes}/calls'
 
 fn script(scratch: &ShortTempDir, name: &str, text: &str) -> PathBuf {
     let path = scratch.path().join(name);
-    fs::write(&path, text).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&path, text);
     path
 }
 
