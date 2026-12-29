@@ -199,6 +199,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential file libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
+          # For the tests of web pages: a screen of their own, a user's hands, and what WebKit draws
+          # and plays with.
+          sudo apt-get install -y --no-install-recommends bubblewrap dbus dbus-user-session \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good iproute2 libegl1 libgl1-mesa-dri \
+            openbox openssl sway wl-clipboard xclip xdg-dbus-proxy xdotool xvfb
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
@@ -237,12 +242,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: "rust: tests"
-        run: cargo test --workspace --all-features --locked
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
-      - name: "rust: shipped daemon and app, without test-support or csp-probe"
+      # Real WebKitGTK views, in a network and on a screen of their own. Every case has to run.
+      - name: "web pages: tools/linux-pages-test"
+        timeout-minutes: 20
+        run: tools/linux-pages-test
+
+      - name: "rust: shipped daemon and app, without test-support, csp-probe or linux-pages"
         run: |
           cargo clippy -p combined -p combine-app --all-targets --locked -- -D warnings
           cargo test -p combined --locked --test shipped_build
+          cargo test -p combine-app --locked --lib commands::pages
 
       - name: "frontend: npm ci, typecheck, tests"
         run: |
