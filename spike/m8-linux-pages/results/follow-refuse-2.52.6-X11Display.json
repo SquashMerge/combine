@@ -1,0 +1,95 @@
+{
+ "version": "2.52.6",
+ "backend": "X11Display",
+ "press on color, made": [
+  [
+   [
+    "color chooser"
+   ]
+  ],
+  "new windows",
+  0
+ ],
+ "press on color, real": [
+  [],
+  "new windows",
+  0
+ ],
+ "press on date, made": [
+  [],
+  "new windows",
+  0
+ ],
+ "press on date, real": [
+  [],
+  "new windows",
+  0
+ ],
+ "press on file, made": [
+  [
+   [
+    "file picker"
+   ]
+  ],
+  "new windows",
+  1
+ ],
+ "press on file, real": [
+  [
+   [
+    "file picker"
+   ]
+  ],
+  "new windows",
+  0
+ ],
+ "press on time, made": [
+  [],
+  "new windows",
+  0
+ ],
+ "press on time, real": [
+  [],
+  "new windows",
+  0
+ ],
+ "a file dropped on the page": [
+  [
+   [
+    "dragenter",
+    [
+     "text/uri-list",
+     "text/html"
+    ],
+    0
+   ],
+   [
+    "dragenter",
+    [
+     "text/uri-list",
+     "text/html"
+    ],
+    0
+   ],
+   [
+    "drop",
+    [
+     "text/uri-list",
+     "text/html"
+    ],
+    0
+   ]
+  ],
+  "combine-page://k555/index.html",
+  [
+   "6291459"
+  ]
+ ],
+ "a file dropped on the page, drag_dest_unset": [
+  [],
+  "combine-page://k555/index.html",
+  [
+   "6291459"
+  ]
+ ]
+}

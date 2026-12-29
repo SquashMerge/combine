@@ -1,0 +1,88 @@
+{
+ "version": "2.54.5",
+ "backend": "X11Display",
+ "targets": "a list",
+ "drags: as it is": {
+  "inside_twice": [
+   [
+    [
+     "inside",
+     [
+      "text/plain"
+     ],
+     0
+    ]
+   ],
+   [
+    [
+     "inside",
+     [
+      "text/plain"
+     ],
+     0
+    ]
+   ]
+  ],
+  "file": [
+   [
+    "",
+    [
+     "text/uri-list"
+    ],
+    0
+   ]
+  ],
+  "at": "combine-page://k555/index.html"
+ },
+ "drags: the engine's own target list put back for the page's own drags": {
+  "inside_twice": [
+   [
+    [
+     "inside",
+     [
+      "text/plain"
+     ],
+     0
+    ]
+   ],
+   [
+    [
+     "inside",
+     [
+      "text/plain"
+     ],
+     0
+    ]
+   ]
+  ],
+  "file": [],
+  "at": "combine-page://k555/index.html"
+ },
+ "drags: a list without addresses": {
+  "inside_twice": [
+   [],
+   []
+  ],
+  "file": [],
+  "at": "combine-page://k555/index.html"
+ },
+ "the switch off before the page loads": [
+  "undefined",
+  "undefined",
+  "undefined"
+ ],
+ "blob: as the top": [
+  "http://localhost:3000/",
+  [
+   "3000/",
+   "3000/"
+  ]
+ ],
+ "blob: as the top, refused at its answer": [
+  "http://localhost:3000/",
+  [
+   "3000/",
+   "3000/"
+  ]
+ ]
+}

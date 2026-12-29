@@ -1,0 +1,1284 @@
+{
+ "version": "2.52.6",
+ "backend": "X11Display",
+ "lists that compile": {
+  "top-document": "yes",
+  "document+top-frame": "yes"
+ },
+ "no list: link pressed": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "link-clicked",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: location": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: location.replace": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: redirect of its own address": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "redirect",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: meta refresh": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    ""
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: form post": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "form-submitted",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: a frame moves the top": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "about:srcdoc",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    ""
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: a named frame's link to _top": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "about:srcdoc",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "link-clicked",
+    ""
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "no list: data: address": {
+  "at": "http://localhost:3000/",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "data:text/html,hi",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "data:text/html,hi",
+    "main"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "data:text/html,hi",
+    "Frame load interrupted",
+    "WebKitPolicyError/102"
+   ]
+  ]
+ },
+ "no list: FRAME to the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "part"
+   ]
+  ],
+  "load": []
+ },
+ "no list: FRAME redirected to the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "redirect",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "part"
+   ]
+  ],
+  "load": []
+ },
+ "no list: FETCH of the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [],
+  "load": []
+ },
+ "no list: own page": {
+  "at": "http://localhost:3000/second",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/second",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:3000/second",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "top-document: link pressed": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "link-clicked",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: location": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: location.replace": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: redirect of its own address": {
+  "at": "http://localhost:3000/to?http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "redirect",
+    "other",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: meta refresh": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    ""
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: form post": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "form-submitted",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: a frame moves the top": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "about:srcdoc",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    ""
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: a named frame's link to _top": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "about:srcdoc",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "link-clicked",
+    ""
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "top-document: data: address": {
+  "at": "http://localhost:3000/",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "data:text/html,hi",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "data:text/html,hi",
+    "main"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "data:text/html,hi",
+    "Frame load interrupted",
+    "WebKitPolicyError/102"
+   ]
+  ]
+ },
+ "top-document: FRAME to the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "part"
+   ]
+  ],
+  "load": []
+ },
+ "top-document: FRAME redirected to the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "redirect",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "part"
+   ]
+  ],
+  "load": []
+ },
+ "top-document: FETCH of the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [],
+  "load": []
+ },
+ "top-document: own page": {
+  "at": "http://localhost:3000/second",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/second",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:3000/second",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "document+top-frame: link pressed": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "link-clicked",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: location": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: location.replace": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: redirect of its own address": {
+  "at": "http://localhost:3000/to?http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "redirect",
+    "other",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: meta refresh": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    ""
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: form post": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "form-submitted",
+    "gesture"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: a frame moves the top": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "about:srcdoc",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    ""
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: a named frame's link to _top": {
+  "at": "http://localhost:4000/w",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "about:srcdoc",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "link-clicked",
+    ""
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "http://localhost:4000/w",
+    "The URL was blocked by a content blocker",
+    "WebKitPolicyError/104"
+   ]
+  ]
+ },
+ "document+top-frame: data: address": {
+  "at": "http://localhost:3000/",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "data:text/html,hi",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "data:text/html,hi",
+    "main"
+   ]
+  ],
+  "load": [
+   [
+    "load failed",
+    "data:text/html,hi",
+    "Frame load interrupted",
+    "WebKitPolicyError/102"
+   ]
+  ]
+ },
+ "document+top-frame: FRAME to the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "part"
+   ]
+  ],
+  "load": []
+ },
+ "document+top-frame: FRAME redirected to the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/to?http://localhost:4000/w",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "navigation-action",
+    "http://localhost:4000/w",
+    "frame name: None",
+    "redirect",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:4000/w",
+    "part"
+   ]
+  ],
+  "load": []
+ },
+ "document+top-frame: FETCH of the other": {
+  "at": "http://localhost:3000/",
+  "other_heard": [
+   "/w"
+  ],
+  "policy": [],
+  "load": []
+ },
+ "document+top-frame: own page": {
+  "at": "http://localhost:3000/second",
+  "other_heard": [],
+  "policy": [
+   [
+    "navigation-action",
+    "http://localhost:3000/second",
+    "frame name: None",
+    "",
+    "other",
+    "gesture"
+   ],
+   [
+    "response",
+    "http://localhost:3000/second",
+    "main"
+   ]
+  ],
+  "load": []
+ },
+ "cookies, storage, worker": [
+  true,
+  "a=1",
+  "1",
+  "ready",
+  "sw"
+ ],
+ "the other store at the same address": [
+  "",
+  null,
+  0
+ ],
+ "[::1] and 127.0.0.1": [
+  [
+   true,
+   "http://[::1]:3000/"
+  ],
+  [
+   true,
+   "http://127.0.0.1:3000/"
+  ]
+ ],
+ "nobody there": [
+  [
+   "load",
+   "started"
+  ],
+  [
+   "load failed",
+   "http://localhost:3999/",
+   "Could not connect to localhost: Connection refused",
+   "g-io-error-quark/39"
+  ],
+  [
+   "load",
+   "finished"
+  ]
+ ],
+ "a download": [
+  [
+   "navigate",
+   "http://localhost:3000/file",
+   "other",
+   "by script",
+   "allowed"
+  ],
+  [
+   "load",
+   "started"
+  ],
+  [
+   "load failed",
+   "http://localhost:3000/file",
+   "Load request cancelled",
+   "WebKitNetworkError/302"
+  ],
+  [
+   "load",
+   "finished"
+  ],
+  [
+   "load",
+   "started"
+  ]
+ ],
+ "load events: load_uri": [
+  [
+   "uri",
+   "http://localhost:3000/a"
+  ],
+  [
+   "started",
+   "http://localhost:3000/a"
+  ],
+  [
+   "committed",
+   "http://localhost:3000/a"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/a"
+  ]
+ ],
+ "load events: load_uri twice": [
+  [
+   "uri",
+   "http://localhost:3000/b"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/c"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/a"
+  ],
+  [
+   "started",
+   "http://localhost:3000/a"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/c"
+  ],
+  [
+   "committed",
+   "http://localhost:3000/c"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/c"
+  ]
+ ],
+ "load events: the page moves, then load_uri": [
+  [
+   "started",
+   "http://localhost:3000/c"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/d"
+  ],
+  [
+   "failed",
+   "http://localhost:3000/hang",
+   "WebKitNetworkError/302"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/d"
+  ],
+  [
+   "started",
+   "http://localhost:3000/d"
+  ],
+  [
+   "committed",
+   "http://localhost:3000/d"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/d"
+  ]
+ ],
+ "load events: load_uri, then the page moves": [
+  [
+   "uri",
+   "http://localhost:3000/hang"
+  ],
+  [
+   "started",
+   "http://localhost:3000/hang"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/d"
+  ],
+  [
+   "failed",
+   "http://localhost:3000/hang",
+   "WebKitNetworkError/302"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/d"
+  ],
+  [
+   "started",
+   "http://localhost:3000/d"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/e"
+  ],
+  [
+   "committed",
+   "http://localhost:3000/e"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/e"
+  ]
+ ],
+ "load events: pushState": [
+  [
+   "uri",
+   "http://localhost:3000/pushed"
+  ]
+ ],
+ "load events: back": [
+  [
+   "uri",
+   "http://localhost:3000/e"
+  ]
+ ],
+ "load events: reload": [
+  [
+   "started",
+   "http://localhost:3000/e"
+  ],
+  [
+   "committed",
+   "http://localhost:3000/e"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/e"
+  ]
+ ],
+ "load events: a # part": [
+  [
+   "uri",
+   "http://localhost:3000/e#x"
+  ]
+ ],
+ "load events: a redirect": [
+  [
+   "uri",
+   "http://localhost:3000/to?/f"
+  ],
+  [
+   "started",
+   "http://localhost:3000/to?/f"
+  ],
+  [
+   "uri",
+   "http://localhost:3000/f"
+  ],
+  [
+   "redirected",
+   "http://localhost:3000/f"
+  ],
+  [
+   "committed",
+   "http://localhost:3000/f"
+  ],
+  [
+   "finished",
+   "http://localhost:3000/f"
+  ]
+ ],
+ "connections before": [
+  45,
+  45,
+  42
+ ],
+ "the view destroyed, its context kept: connections gone after, network processes": [
+  6.03,
+  [
+   "users:((\"WebKitNetworkPr\",pid=4076,fd=26))",
+   "users:((\"WebKitNetworkPr\",pid=2846,fd=12))",
+   "users:((\"WebKitNetworkPr\",pid=2916,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2985,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3055,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3123,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3529,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3596,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3663,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3731,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3800,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1336,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3868,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3936,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=4004,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=4073,fd=22))",
+   "users:((\"WebKitNetworkPr\",pid=4076,fd=22))",
+   "users:((\"WebKitNetworkPr\",pid=2508,fd=11))",
+   "users:((\"WebKitNetworkPr\",pid=2576,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2643,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2710,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2778,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=4293,fd=23))",
+   "users:((\"WebKitNetworkPr\",pid=3190,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3259,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3326,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3395,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3462,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2167,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2236,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2304,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=2372,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=2440,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=1482,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1550,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1618,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1687,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=1756,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1824,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1893,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1961,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2030,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=2099,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=4076,fd=23))"
+  ],
+  42,
+  [
+   "view",
+   "context",
+   "data"
+  ]
+ ],
+ "the context let go: connections gone after, network processes": [
+  6.03,
+  [
+   "users:((\"WebKitNetworkPr\",pid=4076,fd=26))",
+   "users:((\"WebKitNetworkPr\",pid=2846,fd=12))",
+   "users:((\"WebKitNetworkPr\",pid=2916,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2985,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3055,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3123,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3529,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3596,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3663,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3731,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3800,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1336,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3868,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3936,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=4004,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=4073,fd=22))",
+   "users:((\"WebKitNetworkPr\",pid=4076,fd=22))",
+   "users:((\"WebKitNetworkPr\",pid=2508,fd=11))",
+   "users:((\"WebKitNetworkPr\",pid=2576,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2643,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2710,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2778,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=3190,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3259,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3326,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3395,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=3462,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2167,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2236,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2304,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=2372,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=2440,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=1482,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1550,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1618,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1687,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=1756,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1824,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1893,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=1961,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=2030,fd=14))",
+   "users:((\"WebKitNetworkPr\",pid=2099,fd=13))",
+   "users:((\"WebKitNetworkPr\",pid=4076,fd=23))"
+  ],
+  41,
+  [
+   "view",
+   "context",
+   "data"
+  ]
+ ]
+}

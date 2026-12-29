@@ -1,0 +1,56 @@
+{
+ "version": "2.52.6",
+ "backend": "X11Display",
+ "registered": true,
+ "there before the page's script": "object",
+ "three at once, one late": [
+  "answer to one",
+  "answer to late",
+  "answer to ü🙂"
+ ],
+ "the page has a handler to call": "ERROR WebKitJavascriptError/699: ReferenceError: Can't find variable: webkit",
+ "1,000,000 and 3,000,000 characters": [
+  "answer to xxxxxxxxxxxxxxxxxxxx",
+  "!too_large",
+  "heard",
+  [
+   1000020
+  ]
+ ],
+ "the page sends odd things itself: heard, turned away": [
+  [],
+  7
+ ],
+ "the page sends a proper one by hand (as it may)": [
+  [
+   27,
+   "by hand"
+  ]
+ ],
+ "frames: own shim, own bridge, the top's through parent": [
+  "undefined",
+  "undefined",
+  "nobody answers",
+  "answer to through parent"
+ ],
+ "a worker": [
+  "undefined",
+  "undefined"
+ ],
+ "the page spoils its built-ins; heard": [
+  [
+   34,
+   "after spoiling"
+  ]
+ ],
+ "a new document while an answer is under way: errors, still works": [
+  [
+   [
+    28,
+    "late one"
+   ]
+  ],
+  "answer to again"
+ ],
+ "the view closed while an answer is under way": "the program lives"
+}

@@ -1,0 +1,459 @@
+{
+ "version": "2.54.5",
+ "backend": "X11Display",
+ "bare: Control+v": {
+  "field": "MARKER page text",
+  "page_heard": [
+   [
+    "paste",
+    null,
+    "MARKER"
+   ],
+   [
+    "beforeinput",
+    "insertFromPaste",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Control+Shift+v": {
+  "field": "MARKER page text",
+  "page_heard": [
+   [
+    "paste",
+    null,
+    "MARKER"
+   ],
+   [
+    "beforeinput",
+    "insertFromPaste",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Shift+Insert": {
+  "field": "MARKER page text",
+  "page_heard": [
+   [
+    "paste",
+    null,
+    "MARKER"
+   ],
+   [
+    "beforeinput",
+    "insertFromPaste",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Control+c": {
+  "field": "secret page text",
+  "page_heard": [
+   [
+    "copy",
+    null,
+    ""
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "secret",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Control+Insert": {
+  "field": "secret page text",
+  "page_heard": [
+   [
+    "copy",
+    null,
+    ""
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "secret",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Control+x": {
+  "field": " page text",
+  "page_heard": [
+   [
+    "cut",
+    null,
+    ""
+   ],
+   [
+    "beforeinput",
+    "deleteByCut",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "secret",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Shift+Delete": {
+  "field": " page text",
+  "page_heard": [
+   [
+    "cut",
+    null,
+    ""
+   ],
+   [
+    "beforeinput",
+    "deleteByCut",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "secret",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: middle click": {
+  "field": "secret page textsecret",
+  "page_heard": [
+   [
+    "paste",
+    null,
+    "MARKER"
+   ],
+   [
+    "beforeinput",
+    "insertFromPaste",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: click, page calls execCommand paste": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": false,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": [
+   [
+    "permission",
+    "ClipboardPermissionRequest"
+   ]
+  ]
+ },
+ "bare: click, page calls execCommand copy": {
+  "field": "secret page text",
+  "page_heard": [
+   [
+    "copy",
+    null,
+    ""
+   ]
+  ],
+  "script": true,
+  "hits": [],
+  "clipboard": "secret page text",
+  "primary": "secret page text",
+  "asked": []
+ },
+ "bare: click, page calls readText": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": "NotAllowedError: The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.",
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": [
+   [
+    "permission",
+    "ClipboardPermissionRequest"
+   ]
+  ]
+ },
+ "bare: click, page calls writeText": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": "done",
+  "hits": [],
+  "clipboard": "written",
+  "primary": "secret",
+  "asked": []
+ },
+ "bare: Control+a (selects)": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret page text",
+  "asked": []
+ },
+ "bare: editing command Paste": {
+  "field": "MARKER page text",
+  "page_heard": [
+   [
+    "paste",
+    null,
+    "MARKER"
+   ],
+   [
+    "beforeinput",
+    "insertFromPaste",
+    null
+   ]
+  ],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Control+v": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "paste",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Control+Shift+v": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "paste",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Shift+Insert": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "paste",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Control+c": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "copy",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Control+Insert": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "copy",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Control+x": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "cut",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Shift+Delete": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "cut",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: middle click": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "paste",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: click, page calls execCommand paste": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": false,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": [
+   [
+    "permission",
+    "ClipboardPermissionRequest"
+   ]
+  ]
+ },
+ "shield: click, page calls execCommand copy": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": true,
+  "hits": [
+   [
+    "copy",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret page text",
+  "asked": []
+ },
+ "shield: click, page calls readText": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": "NotAllowedError: The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.",
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": [
+   [
+    "permission",
+    "ClipboardPermissionRequest"
+   ]
+  ]
+ },
+ "shield: click, page calls writeText": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": "done",
+  "hits": [],
+  "clipboard": "written",
+  "primary": "secret",
+  "asked": []
+ },
+ "shield: Control+a (selects)": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [],
+  "clipboard": "MARKER",
+  "primary": "secret page text",
+  "asked": []
+ },
+ "shield: editing command Paste": {
+  "field": "secret page text",
+  "page_heard": [],
+  "script": null,
+  "hits": [
+   [
+    "paste",
+    true
+   ]
+  ],
+  "clipboard": "MARKER",
+  "primary": "secret",
+  "asked": []
+ },
+ "the shield in a frame made by script (asked through its paste)": true,
+ "Escape, page does nothing, made: what the window hears": [
+  [
+   "before",
+   "Escape",
+   true
+  ],
+  [
+   "after",
+   "Escape",
+   true
+  ]
+ ],
+ "Escape, page does nothing, real: what the window hears": [
+  [
+   "before",
+   "Escape",
+   false
+  ],
+  [
+   "before",
+   "Escape",
+   false
+  ],
+  [
+   "after",
+   "Escape",
+   false
+  ]
+ ],
+ "Escape, page takes it, made: what the window hears": [],
+ "Escape, page takes it, real: what the window hears": [
+  [
+   "before",
+   "Escape",
+   false
+  ]
+ ]
+}

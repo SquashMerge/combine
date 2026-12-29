@@ -1,0 +1,124 @@
+{
+ "version": "2.50.4",
+ "backend": "X11Display",
+ "after a refused way out": [
+  [
+   "undefined",
+   "",
+   "about:blank",
+   "The URL was blocked by a content blocker"
+  ],
+  "http://localhost:4000/w"
+ ],
+ "and then its own next page": "http://localhost:3000/third",
+ "after a refused way out, load-failed answered": [
+  [
+   "number",
+   "3000/",
+   "http://localhost:3000/",
+   "3000/"
+  ],
+  "http://localhost:3000/"
+ ],
+ "blob: as the top address": [
+  true,
+  1,
+  null,
+  "blob:http://localhost:3000/2ad0608c-25b3-4e94-bee2-108dcac3a6af",
+  "",
+  [
+   [
+    "load",
+    "started"
+   ],
+   [
+    "load",
+    "committed"
+   ],
+   [
+    "load",
+    "finished"
+   ]
+  ]
+ ],
+ "end of a page: view destroyed, context let go": {
+  "connections": 3,
+  "none_after": 0.08,
+  "process_gone": true,
+  "after": 0.08,
+  "context": [
+   "context"
+  ],
+  "last_tick": 3
+ },
+ "end of a page: about:blank first": {
+  "connections": 3,
+  "none_after": 0.1,
+  "process_gone": true,
+  "after": 0.12,
+  "context": [
+   "context"
+  ],
+  "last_tick": 0
+ },
+ "end of a page: network process ended by us": {
+  "connections": 3,
+  "none_after": 0.01,
+  "process_gone": true,
+  "after": 0.01,
+  "context": [
+   "context"
+  ],
+  "last_tick": 0
+ },
+ "a script selects; the keyboard is elsewhere: X selection": "secret page text",
+ "a made Control+a; the keyboard is elsewhere: X selection": "secret page text",
+ "the same in the off-screen copy: script, key": [
+  "secret page text",
+  "secret page text"
+ ],
+ "switches named clipboard or DOM paste": [
+  "DOMPasteAllowed",
+  "JavaScriptCanAccessClipboard",
+  "AsyncClipboardAPI",
+  "BidiContentAwarePaste",
+  "CustomPasteboardData",
+  "DOMPasteAccessRequests"
+ ],
+ "switch True on an open page: writeText at a click, by an object it kept": [
+  true,
+  "done",
+  "done"
+ ],
+ "switch False on an open page: writeText at a click, by an object it kept": [
+  false,
+  "done",
+  "done"
+ ],
+ "a real press on color": [
+  [
+   [
+    "color chooser"
+   ]
+  ],
+  "color",
+  3
+ ],
+ "a real press on date": [
+  [],
+  "date",
+  3
+ ],
+ "a real press on time": [
+  [],
+  "time",
+  3
+ ],
+ "dragging inside a page, as it is": [
+  "inside"
+ ],
+ "dragging inside a page, drop target off": [],
+ "dragging inside a page, off, and on while the drag is the page's own": [
+  ""
+ ]
+}

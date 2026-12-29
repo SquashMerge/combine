@@ -1,0 +1,13 @@
+{
+ "version": "2.52.6",
+ "backend": "X11Display",
+ "the launch in a program of its own": [
+  -5,
+  1.3,
+  " to create new namespace, likely because the kernel does not allow non-privileged user namespaces. See <https://deb.li/bubblewrap> or <file:///usr/share/doc/bubblewrap/README.Debian.gz>.\n\n** (follow.py:475): ERROR **: 03:21:51.580: Failed to fully launch dbus-proxy: Child process exited with code 1\n"
+ ],
+ "the page then": [
+  true,
+  "without"
+ ]
+}

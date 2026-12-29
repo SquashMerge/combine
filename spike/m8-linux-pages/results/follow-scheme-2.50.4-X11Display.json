@@ -1,0 +1,79 @@
+{
+ "version": "2.50.4",
+ "backend": "X11Display",
+ "features by name": [
+  "PunchOutWhiteBackgroundsInDarkMode",
+  "ShouldRestrictBaseURLSchemes",
+  "UseSystemAppearance",
+  "CSSAppearanceBase"
+ ],
+ "settings by name": [
+  "theme-color"
+ ],
+ "at the start": [
+  false,
+  "Yaru",
+  [
+   {
+    "media": false,
+    "css": "rgb(1, 1, 1)",
+    "lightdark": "rgb(1, 1, 1)",
+    "canvas": "rgb(255, 255, 255)"
+   },
+   {
+    "media": false,
+    "css": "rgb(1, 1, 1)",
+    "lightdark": "rgb(1, 1, 1)",
+    "canvas": "rgb(255, 255, 255)"
+   }
+  ]
+ ],
+ "the program asks GTK for dark: two pages with contexts of their own": [
+  {
+   "media": true,
+   "css": "rgb(2, 2, 2)",
+   "lightdark": "rgb(1, 1, 1)",
+   "canvas": "rgb(255, 255, 255)"
+  },
+  {
+   "media": true,
+   "css": "rgb(2, 2, 2)",
+   "lightdark": "rgb(1, 1, 1)",
+   "canvas": "rgb(255, 255, 255)"
+  }
+ ],
+ "then a sheet with color-scheme light in one, dark in the other": [
+  {
+   "media": true,
+   "css": "rgb(2, 2, 2)",
+   "lightdark": "rgb(1, 1, 1)",
+   "canvas": "rgb(255, 255, 255)"
+  },
+  {
+   "media": true,
+   "css": "rgb(2, 2, 2)",
+   "lightdark": "rgb(2, 2, 2)",
+   "canvas": "rgb(30, 30, 30)"
+  }
+ ],
+ "GTK light again, the sheets stay": [
+  {
+   "media": false,
+   "css": "rgb(1, 1, 1)",
+   "lightdark": "rgb(1, 1, 1)",
+   "canvas": "rgb(255, 255, 255)"
+  },
+  {
+   "media": false,
+   "css": "rgb(1, 1, 1)",
+   "lightdark": "rgb(2, 2, 2)",
+   "canvas": "rgb(30, 30, 30)"
+  }
+ ],
+ "a user's sheet with color-scheme dark": {
+  "media": false,
+  "css": "rgb(1, 1, 1)",
+  "lightdark": "rgb(2, 2, 2)",
+  "canvas": "rgb(30, 30, 30)"
+ }
+}

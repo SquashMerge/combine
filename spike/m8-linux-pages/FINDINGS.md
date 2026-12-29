@@ -185,3 +185,26 @@ In this folder: `sh env.sh image` (once, 2 GB), `sh env.sh up`, then `sh env.sh 
 The Tauri window: `sh build.sh` through the medium lane, before `env.sh up`; then `view.py`. The sandbox needs a container that may make user namespaces:
 `NAME=combine-lx-box IP=10.77.0.4 SECCOMP=seccomp.json PROC=1 sh env.sh page`, then `NAME=combine-lx-box sh env.sh in dbus-run-session python3 sandbox.py`.
 `seccomp.json` is Docker's own list plus six calls; with `PROC=1` `/proc` isn't masked. No privileged mode. Last `sh env.sh remove`. Raw answers are in `results/`.
+
+## Follow-up, after the reviews of the plan
+
+`follow.py <part>`, answers in `results/follow-*`. WebKitGTK 2.50.4, 2.52.6 and 2.54.5 on X11 gave the same answers but for small things; `clipboard` also ran on sway with 2.52.6. The containers had no network.
+
+| Question | Answer |
+|---|---|
+| `prefers-color-scheme` for one view | **No way found.** No setting, no switch. GTK's `gtk-application-prefer-dark-theme` changes every page of the program at once, with a context of its own too. `color-scheme` in a sheet of one page works for that page's `light-dark()` and form fields, not for the media query |
+| Made Control+C, X, V, Control+Shift+V, Shift+Insert, Control+Insert, Shift+Delete | All work as copy, cut and paste: the page's `paste` event had the system clipboard's text |
+| A script of ours in a world of its own, in every frame, that stops trusted `copy`, `cut` and `paste` first | Holds for all of these, for a middle click, for `execCommand` and for the engine's own editing command. The page heard nothing |
+| `navigator.clipboard` | Reading what others copied asks us (`ClipboardPermissionRequest`): refused. **Writing at a click asks nobody.** The switch `AsyncClipboardAPI` takes the whole object away, but only if it is off before the page loads |
+| The X11 selection (middle click) | **Any page changes it as soon as its script selects text,** also without the keyboard and in an off-screen copy. Not seen on sway |
+| A key the page does nothing with | Comes back through the window, a made one too. One the page takes doesn't |
+| Which frame a navigation is for | **`decide-policy` doesn't say.** Link, script, redirect, form, `top.location` and a frame's own load look alike |
+| Holding only an app's top document to its origin | **Works with a filter** on `resource-type: ["top-document"]`: no request to the other origin in eight ways out, redirects included; frames and `fetch` to it go on. `load-failed` (104) names it. That signal has to be answered, or the engine puts its error page in the place of the app |
+| `http://localhost` | cookies, storage, service worker; two folders share nothing; `[::1]` and `127.0.0.1` load |
+| The end of a page with an open request | View destroyed and context let go: last connection gone after 0.08 to 0.15 s, with the network process. A reference left behind keeps both for good |
+| The reply bridge (events on `window`, handler in our own world) | Works, also when the page spoils its built-ins; too long a text is turned away before the handler; a frame and a worker find nothing. A frame of the page's own origin can ask through `parent`, as on macOS |
+| Files dropped on a page | The page hears of the drop and gets no `File`; whether it can read the address was not asked. `gtk_drag_dest_unset` stops it. Put back from `drag-begin` to `drag-end` with the engine's own target list, dragging inside the page still works |
+| A real press on a colour field | `run-color-chooser` comes to us. Date and time open nothing |
+| The sandbox's launch in a program of its own | Where bwrap can't run, that program dies (SIGTRAP, 1.3 s) and the page then opens without |
+
+Not run: real keys on Wayland in this round, hot reload, a port that changes its host.
