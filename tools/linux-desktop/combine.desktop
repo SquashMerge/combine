@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Combine
+Exec=/combine/combine-app
+Icon=/combine/combine.png
+StartupWMClass=combine-app
