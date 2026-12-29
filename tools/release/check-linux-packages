@@ -56,12 +56,13 @@ is_loaded || die "the profile isn't loaded"
 
 # 4. and 5. WebKit's launch as the app tries it before its first page: it works, and without the
 # profile it ends that program.
+# xvfb-run gives back all that is said as its own output.
 trial() {
   rm -f "$work/ended"
-  mkdir -p -m 700 "$work/run"
+  [ -d "$work/run" ] || mkdir -m 700 "$work/run"
   # shellcheck disable=SC2016
   env HOME="$work" XDG_RUNTIME_DIR="$work/run" LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a dbus-run-session -- \
-    sh -c '"$0" --try-the-sandbox-of-web-pages; echo $? >"$1"' "$app" "$work/ended" || :
+    sh -c '"$0" --try-the-sandbox-of-web-pages; echo $? >"$1"' "$app" "$work/ended" >&2 || :
   cat "$work/ended"
 }
 if [ -n "$stand_in" ]; then
