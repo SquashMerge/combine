@@ -1,8 +1,8 @@
 /**
  * One Tracker item or question in full (#540), with a box to answer it (#546), in a popup the user opened
  * by a press on its row or on a space's number. It follows the item as it changes and says so when it goes
- * or its host drops; it closes only by the user, or as they go where the item leads, and goes to another
- * item only by Previous and Next.
+ * or its host drops; it closes only by the user, once their Done was taken, or as they go where the item
+ * leads, and goes to another item only by Previous and Next.
  */
 import { type MouseEvent, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
@@ -100,6 +100,15 @@ export function TrackerPopup({ opened, view, presses, answers, through, onStep, 
       if (!isQuestion(at)) await by.follow(at, { kind: 'page', address });
     },
   }), []);
+
+  // Done was the last thing to do here, unless the user went on to another item or has an answer not sent yet.
+  const finished = useRef<(key: string) => void>(() => {});
+  useLayoutEffect(() => {
+    finished.current = (key) => {
+      if (key === row.key && answers.draftOf(row).text.trim() === '') onClose();
+    };
+    return () => { finished.current = () => {}; };
+  });
 
   const { about, offline } = row;
   const status = groupOf(row);
@@ -205,7 +214,7 @@ export function TrackerPopup({ opened, view, presses, answers, through, onStep, 
                 onChoosing={setChoosing}
                 onAct={(action) => {
                   setChoosing(null);
-                  presses.act(row, action);
+                  presses.act(row, action, undefined, action.type === 'done' ? () => finished.current(row.key) : undefined);
                 }}
                 onFollow={(to) => {
                   if (to.kind === 'page') void presses.follow(row, to);

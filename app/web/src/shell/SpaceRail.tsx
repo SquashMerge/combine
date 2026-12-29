@@ -32,6 +32,7 @@ import type { CloseOpener } from './closeQuestion';
 import { moveSpace, sortSpaces } from './order';
 import { useSpaceDrag } from './useSpaceDrag';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
+import { noRepeat } from './trackerParts';
 import logoUrl from './combine-icon-small.svg';
 
 interface SpaceRailProps {
@@ -352,6 +353,7 @@ function HostSection({
                     className="space-waiting"
                     aria-haspopup="dialog"
                     title={`${waiting} waiting for you: shows what has waited longest`}
+                    onKeyDown={noRepeat}
                     onClick={(event) => onShowWaiting?.(space.key, event.currentTarget)}
                   >
                     <StateGlyph shape="flag" />
