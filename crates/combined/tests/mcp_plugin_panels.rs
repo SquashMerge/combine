@@ -386,6 +386,11 @@ fn followed_state_raw_bytes_are_bounded_before_lookup_and_schema_checks(era: Era
             assert_eq!(reply.code(), "invalid_field", "{tool}: {reply:?}");
             assert_eq!(reply.body["error"]["field"], "input");
         }
+        // Nothing selected is an input only for a panel that draws its own page.
+        let nothing = r#"{"panel":"detail","input":{"state":{}}}"#;
+        let reply = raw_tool(&mut world.wire, era, tool, nothing);
+        assert_eq!(reply.code(), "invalid_field", "{tool}: {reply:?}");
+        assert_eq!(reply.body["error"]["field"], "input");
     }
     // Every compact state at the existing four-key, 64-byte-key and 4,096-byte-value maxima
     // fits the aggregate guard exactly.
@@ -417,7 +422,6 @@ fn selected_arguments_are_presence_aware_and_bounded(era: Era) {
         r#""connection":1,"connection":2"#,
         r#""input":null"#,
         r#""input":{}"#,
-        r#""input":{"state":{}}"#,
         r#""input":{"state":{"a":null}}"#,
         r#""input":{"state":{"A":1}}"#,
         r#""input":{"state":{"_a":1}}"#,
@@ -455,6 +459,7 @@ fn selected_arguments_are_presence_aware_and_bounded(era: Era) {
         );
     }
     for input in [
+        r#"{"state":{}}"#,
         r#"{"state":{"a":1}}"#,
         r#"{"state":{"a":1},"last":null}"#,
         r#"{"state":{"a":1,"b":[true,{"nested":null}]},"last":"a"}"#,
@@ -475,7 +480,7 @@ fn selected_arguments_are_presence_aware_and_bounded(era: Era) {
         let input = &schema["properties"]["input"];
         assert_eq!(input["additionalProperties"], false);
         assert_eq!(input["required"], json!(["state"]));
-        assert_eq!(input["properties"]["state"]["minProperties"], 1);
+        assert!(input["properties"]["state"].get("minProperties").is_none());
         assert_eq!(input["properties"]["state"]["maxProperties"], 4);
         assert_eq!(
             input["properties"]["state"]["propertyNames"]["pattern"],
@@ -2831,3 +2836,39 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
         "each runs once"
     );
 }
+
+fn a_page_can_be_run_and_read_with_nothing_selected(era: Era) {
+    combined::core::allow_page_types();
+    let mut world = World::start(era);
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"maps","release":"1.0.0","panels":{"map":{"title":"Map",
+                "page":"pages/map","loader":"l.js","follows":["file"],"loads_for":["file"]}}}"#,
+            ),
+            ("l.js", LOADER),
+            ("pages/map/index.html", "<h1>map</h1>"),
+        ],
+    );
+    world.panel("map", &panel_json("maps@1/map"));
+    world.approve("map");
+    let nothing = r#"{"panel":"map","input":{"state":{}}}"#;
+    let refreshed = raw_tool(&mut world.wire, era, "refresh_panel", nothing);
+    assert!(!refreshed.is_error, "{refreshed:?}");
+    assert!(world.engine.wait_for_runs(1));
+    let value = r#"{"type":"combine/page@1","records":[{"nodes":3}]}"#;
+    let returned = HeldLoaderEngine::returned(value, START_WALL_MS + 1_000);
+    world.engine.finish(0, Ok(returned));
+    let status = poll("the page's run", || {
+        let status = raw_tool(&mut world.wire, era, "panel_status", nothing);
+        (status.body["run"]["last"]["outcome"] == "ok").then_some(status.body)
+    });
+    assert_eq!(
+        status["run"]["last"]["generation"],
+        refreshed.body["generation"]
+    );
+}
+
+both_eras!(a_page_can_be_run_and_read_with_nothing_selected);

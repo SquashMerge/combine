@@ -13,7 +13,7 @@ use super::canonical::canonical_json;
 use super::effects::ConnectionId;
 use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
 use super::panel_store::{DetailMembership, PanelApiError, PanelStore, SelectionIncarnation};
-use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, Violation};
+use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, SchemaRoot, Violation};
 use super::scheduler::{Scheduler, SelectionContext, TurnToken};
 use super::trust::ManifestRead;
 use crate::model::{EventSource, PluginPanelFile, Provenance, SpaceId};
@@ -113,7 +113,7 @@ pub enum SelectionRefusal {
 impl fmt::Display for SelectionRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSetter => f.write_str("no kind in this space sets the key"),
+            Self::NoSetter => f.write_str("no panel in this space sets the key"),
             Self::Disagrees { key } => {
                 write!(
                     f,
@@ -258,6 +258,7 @@ pub enum SelectionInitError {
     Registry(&'static SchemaError),
     MissingRefSchema(RecordType),
     DifferentRefSchemas,
+    TextSchema(SchemaError),
 }
 
 impl fmt::Display for SelectionInitError {
@@ -268,6 +269,7 @@ impl fmt::Display for SelectionInitError {
             Self::DifferentRefSchemas => {
                 f.write_str("the issue and pull request Ref schemas differ")
             }
+            Self::TextSchema(error) => write!(f, "couldn't load the text schema: {error}"),
         }
     }
 }
@@ -288,18 +290,56 @@ impl PanelFacts {
             .explicit_reads()
             .filter_map(|kind| kind.selection()?.sets())
             .chain(self.kinds.default_read())
+            .chain(self.kinds.page_loads())
             .filter(|key| seen.insert(*key))
             .map(str::to_owned)
             .collect()
     }
 }
 
-enum KeyFacts<'a> {
+/// What a key's values are checked against.
+#[derive(Clone)]
+enum KeySchema {
+    /// The `selection.schema` of this kind, which has one.
+    Kind(Arc<Kind>),
+    /// A page's key that no kind gives a schema.
+    Text(Arc<Schema>),
+}
+
+impl KeySchema {
+    fn get(&self) -> Option<&Schema> {
+        match self {
+            Self::Kind(kind) => kind.selection()?.schema(),
+            Self::Text(schema) => Some(schema),
+        }
+    }
+}
+
+/// What sets a key: a panel through the kind it fills, or a panel's own page.
+#[derive(Clone)]
+enum Setter {
+    Kind(Arc<Kind>),
+    Page(KeySchema),
+}
+
+impl Setter {
+    fn schema(&self) -> Option<&Schema> {
+        match self {
+            Self::Kind(kind) => kind.selection()?.schema(),
+            Self::Page(schema) => schema.get(),
+        }
+    }
+}
+
+/// A page's value for a key that no kind gives a schema: 1 to 1,024 characters. A pattern, since
+/// `maxLength` counts bytes.
+const PAGE_TEXT: &str = "(?s)^.{1,1024}$";
+
+enum KeyFacts {
     NoSetter,
     Disagrees,
     Agreed {
-        schema: &'a Schema,
-        setter: &'a Arc<Kind>,
+        setter: Setter,
         agreement: Agreement,
     },
 }
@@ -311,7 +351,7 @@ struct Agreement {
 }
 
 impl Agreement {
-    fn invalidation(&self, next: Option<&KeyFacts<'_>>) -> Option<ClearReason> {
+    fn invalidation(&self, next: Option<&KeyFacts>) -> Option<ClearReason> {
         match next {
             None | Some(KeyFacts::NoSetter) => Some(ClearReason::LastSetterLost),
             Some(KeyFacts::Disagrees) => Some(ClearReason::AgreementLost),
@@ -322,17 +362,18 @@ impl Agreement {
     }
 }
 
-impl KeyFacts<'_> {
+impl KeyFacts {
     fn validate(&self, key: &str, value: &NonNullSelectionValue) -> Result<(), SelectionRefusal> {
-        let schema = match self {
+        let setter = match self {
             Self::NoSetter => return Err(SelectionRefusal::NoSetter),
             Self::Disagrees => {
                 return Err(SelectionRefusal::Disagrees {
                     key: key.to_owned(),
                 })
             }
-            Self::Agreed { schema, .. } => schema,
+            Self::Agreed { setter, .. } => setter,
         };
+        let schema = setter.schema().ok_or(SelectionRefusal::NoSetter)?;
         check_value(schema, value.json(), value.canonical.len())
     }
 
@@ -356,18 +397,34 @@ fn check_value(schema: &Schema, value: &Value, bytes: usize) -> Result<(), Selec
         .map_err(SelectionRefusal::InvalidSchema)
 }
 
-struct Contributions<'a> {
+struct Contributions {
+    schema: KeySchema,
     canonical_schema: String,
     disagrees: bool,
-    setter: Option<(&'a Schema, &'a Arc<Kind>)>,
+    setter: Option<Setter>,
     ref_key: Option<RefKey>,
 }
 
+impl Contributions {
+    fn new(schema: KeySchema, canonical_schema: String) -> Self {
+        Self {
+            schema,
+            canonical_schema,
+            disagrees: false,
+            setter: None,
+            ref_key: None,
+        }
+    }
+}
+
+/// What the kinds of the space's panels agree on, and then what its pages add: a page never makes
+/// a key disagree, and sets one only by the schema the kinds agreed on.
 fn reduce<'a>(
     panels: &'a BTreeMap<String, PanelFacts>,
     ref_schema: &str,
-) -> BTreeMap<&'a str, KeyFacts<'a>> {
-    let mut keys = BTreeMap::new();
+    text: &Arc<Schema>,
+) -> BTreeMap<&'a str, KeyFacts> {
+    let mut keys: BTreeMap<&str, Contributions> = BTreeMap::new();
     for panel in panels.values() {
         let fill = panel.kinds.filled().into_iter().map(|kind| (kind, true));
         let reads = panel.kinds.explicit_reads().map(|kind| (kind, false));
@@ -379,16 +436,13 @@ fn reduce<'a>(
                 continue;
             };
             let canonical = canonical_json(schema.json());
-            let contributions = keys.entry(key).or_insert_with(|| Contributions {
-                canonical_schema: canonical.clone(),
-                disagrees: false,
-                setter: None,
-                ref_key: None,
+            let contributions = keys.entry(key).or_insert_with(|| {
+                Contributions::new(KeySchema::Kind(Arc::clone(kind)), canonical.clone())
             });
             if setter {
                 let ref_key = RefKey::of_setter(kind);
                 if contributions.setter.is_none() {
-                    contributions.setter = Some((schema, kind));
+                    contributions.setter = Some(Setter::Kind(Arc::clone(kind)));
                     contributions.ref_key = ref_key;
                 } else if contributions.ref_key != ref_key {
                     contributions.ref_key = None;
@@ -397,13 +451,33 @@ fn reduce<'a>(
             contributions.disagrees |= contributions.canonical_schema != canonical;
         }
     }
+    let selects = panels.values().flat_map(|panel| panel.kinds.page_selects());
+    for (key, own) in selects {
+        let own = own.and_then(|kind| {
+            let schema = canonical_json(kind.selection()?.schema()?.json());
+            Some((KeySchema::Kind(Arc::clone(kind)), schema))
+        });
+        if let Some(agreed) = keys.get_mut(key) {
+            let differs = own.is_some_and(|(_, schema)| schema != agreed.canonical_schema);
+            if agreed.setter.is_none() && !agreed.disagrees && !differs {
+                agreed.setter = Some(Setter::Page(agreed.schema.clone()));
+            }
+            continue;
+        }
+        let (schema, canonical) = own.unwrap_or_else(|| {
+            let canonical = canonical_json(text.json());
+            (KeySchema::Text(Arc::clone(text)), canonical)
+        });
+        let mut contributions = Contributions::new(schema.clone(), canonical);
+        contributions.setter = Some(Setter::Page(schema));
+        keys.insert(key, contributions);
+    }
     keys.into_iter()
         .map(|(key, facts)| {
             let binding = match (facts.setter, facts.disagrees) {
                 (None, _) => KeyFacts::NoSetter,
                 (Some(_), true) => KeyFacts::Disagrees,
-                (Some((schema, setter)), false) => KeyFacts::Agreed {
-                    schema,
+                (Some(setter), false) => KeyFacts::Agreed {
                     setter,
                     agreement: Agreement {
                         ref_key: (facts.canonical_schema == ref_schema)
@@ -445,7 +519,7 @@ impl ConnectionSelections {
     fn replace_keys(
         &mut self,
         space: &SpaceId,
-        keys: &BTreeMap<&str, KeyFacts<'_>>,
+        keys: &BTreeMap<&str, KeyFacts>,
     ) -> Vec<AutomaticClear> {
         let previous = mem::take(&mut self.agreed);
         let excluded: Vec<_> = previous
@@ -486,6 +560,8 @@ impl ConnectionSelections {
 pub struct SelectionStore {
     spaces: BTreeMap<SpaceId, SpaceSelection>,
     ref_schema: String,
+    /// What a page's key takes that no kind gives a schema: a short text.
+    text: Arc<Schema>,
 }
 
 impl SelectionStore {
@@ -697,9 +773,13 @@ impl SelectionStore {
         if ref_schema != schema(RecordType::PullRequest)? {
             return Err(SelectionInitError::DifferentRefSchemas);
         }
+        let text = json!({"type": "string", "pattern": PAGE_TEXT});
+        let text = Schema::from_value_limited(text, SchemaRoot::Any)
+            .map_err(SelectionInitError::TextSchema)?;
         Ok(Self {
             spaces: BTreeMap::new(),
             ref_schema,
+            text: Arc::new(text),
         })
     }
 
@@ -743,7 +823,7 @@ impl SelectionStore {
             }
             state.panels.insert(member.id.to_owned(), facts);
         }
-        let keys = reduce(&state.panels, &self.ref_schema);
+        let keys = reduce(&state.panels, &self.ref_schema, &self.text);
         let reports = state.connections.replace_keys(space, &keys);
         (
             reports,
@@ -847,7 +927,7 @@ impl ProjectedPanel {
 }
 
 #[derive(Clone)]
-pub(super) struct SelectionBindings(BTreeMap<String, (Arc<Kind>, Option<RefKey>)>);
+pub(super) struct SelectionBindings(BTreeMap<String, (Setter, Option<RefKey>)>);
 
 impl SelectionBindings {
     pub(super) fn agrees_on_starter_ref(&self, kind: RefKey) -> bool {
@@ -856,20 +936,24 @@ impl SelectionBindings {
             .is_some_and(|(_, agreed)| *agreed == Some(kind))
     }
 
+    /// `unselected` says whether nothing selected is an input too, as it is for a page.
     pub(super) fn validate(
         &self,
         follows: &[String],
         state: BTreeMap<String, Value>,
         last: Option<String>,
+        unselected: bool,
     ) -> Option<SelectionContext> {
-        if state.is_empty() || last.as_ref().is_some_and(|key| !state.contains_key(key)) {
+        if (state.is_empty() && !unselected)
+            || last.as_ref().is_some_and(|key| !state.contains_key(key))
+        {
             return None;
         }
         for (key, value) in &state {
             if value.is_null() || !follows.contains(key) {
                 return None;
             }
-            let schema = self.0.get(key)?.0.selection()?.schema()?;
+            let schema = self.0.get(key)?.0.schema()?;
             check_value(schema, value, canonical_json(value).len()).ok()?;
         }
         Some(SelectionContext { state, last })
@@ -982,7 +1066,7 @@ impl SchedulingSelectionTurn<'_> {
                     .filter_map(|(&key, facts)| match facts {
                         KeyFacts::Agreed {
                             setter, agreement, ..
-                        } => Some((key.to_owned(), (Arc::clone(setter), agreement.ref_key))),
+                        } => Some((key.to_owned(), (setter.clone(), agreement.ref_key))),
                         _ => None,
                     })
                     .collect(),
@@ -1000,7 +1084,7 @@ impl SchedulingSelectionTurn<'_> {
 pub struct SelectionTurn<'a> {
     space: &'a SpaceId,
     panels: &'a BTreeMap<String, PanelFacts>,
-    keys: BTreeMap<&'a str, KeyFacts<'a>>,
+    keys: BTreeMap<&'a str, KeyFacts>,
     clients: &'a mut BTreeMap<ConnectionId, ClientSelection>,
     _panels: &'a PanelStore,
     _scheduler: &'a Scheduler,

@@ -553,12 +553,12 @@ pub fn allow_page_types() {
 }
 
 #[cfg(feature = "test-support")]
-fn page_types_allowed() -> bool {
+pub(crate) fn page_types_allowed() -> bool {
     PAGE_TYPES_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(not(feature = "test-support"))]
-fn page_types_allowed() -> bool {
+pub(crate) fn page_types_allowed() -> bool {
     false
 }
 

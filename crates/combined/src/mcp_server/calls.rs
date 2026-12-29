@@ -329,7 +329,7 @@ fn followed_state<'de, D: serde::Deserializer<'de>>(
         type Value = BTreeMap<String, serde_json::Value>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("one to four unique followed keys with non-null JSON values")
+            formatter.write_str("at most four unique followed keys with non-null JSON values")
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -341,7 +341,7 @@ fn followed_state<'de, D: serde::Deserializer<'de>>(
             while let Some(key) = map.next_key::<String>()? {
                 if state.len() == 4 || !valid_param_name(&key) || state.contains_key(&key) {
                     return Err(A::Error::custom(
-                        "input.state requires one to four unique valid keys",
+                        "input.state takes at most four unique valid keys",
                     ));
                 }
                 let value = map.next_value::<serde_json::Value>()?;
@@ -349,9 +349,6 @@ fn followed_state<'de, D: serde::Deserializer<'de>>(
                     return Err(A::Error::custom("input.state values must not be null"));
                 }
                 state.insert(key, value);
-            }
-            if state.is_empty() {
-                return Err(A::Error::custom("input.state must not be empty"));
             }
             Ok(state)
         }
