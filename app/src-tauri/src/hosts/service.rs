@@ -2,6 +2,7 @@
 //! snapshot after every change.
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -165,7 +166,8 @@ struct Inner {
     registry: Mutex<HostRegistry>,
     sink: Arc<dyn SnapshotSink>,
     store: Arc<HostsStore>,
-    hosts: Vec<HostConfig>,
+    /// In the rail's order. It only grows. Taken after the registry's lock, never before it.
+    hosts: Mutex<Vec<HostConfig>>,
     deps: ServiceDeps,
     management_sink: Option<Arc<dyn SpaceManagementSink>>,
     plugin_sink: Option<Arc<dyn PluginManagementSink>>,
@@ -174,6 +176,10 @@ struct Inner {
 impl Inner {
     fn registry(&self) -> MutexGuard<'_, HostRegistry> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hosts(&self) -> MutexGuard<'_, Vec<HostConfig>> {
+        self.hosts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Mutates the registry and publishes the result while still holding the lock, so
@@ -287,6 +293,23 @@ impl HostEvents for Inner {
     }
 }
 
+/// A host nothing is known of yet but its entry.
+fn new_view(host: &HostConfig) -> HostView {
+    HostView {
+        name: host.name.clone(),
+        host_id: host.host_id.clone(),
+        connection: ConnectionState::Connecting,
+        spaces: Vec::new(),
+        spaces_live: false,
+        connection_number: DecimalU64(0),
+        backend: None,
+        tracker: Vec::new(),
+        tracker_unsent: false,
+        questions: Vec::new(),
+        questions_total: 0,
+    }
+}
+
 struct Running {
     name: String,
     stop: StopSignal,
@@ -295,7 +318,11 @@ struct Running {
 
 pub struct HostsService {
     inner: Arc<Inner>,
-    running: Mutex<Vec<Running>>,
+    /// `None` once stopped: nothing is started after that.
+    running: Mutex<Option<Vec<Running>>>,
+    /// How many of the next supervisors can't be started.
+    #[cfg(test)]
+    failing_starts: std::sync::atomic::AtomicUsize,
 }
 
 impl HostsService {
@@ -327,22 +354,7 @@ impl HostsService {
             Ok(config) => (None, config.hosts),
             Err(e) => (Some(e.to_string()), Vec::new()),
         };
-        let views = hosts
-            .iter()
-            .map(|h| HostView {
-                name: h.name.clone(),
-                host_id: h.host_id.clone(),
-                connection: ConnectionState::Connecting,
-                spaces: Vec::new(),
-                spaces_live: false,
-                connection_number: DecimalU64(0),
-                backend: None,
-                tracker: Vec::new(),
-                tracker_unsent: false,
-                questions: Vec::new(),
-                questions_total: 0,
-            })
-            .collect();
+        let views = hosts.iter().map(new_view).collect();
         let status = ConfigStatus {
             path: path.to_string_lossy().into_owned(),
             error,
@@ -351,29 +363,56 @@ impl HostsService {
             registry: Mutex::new(HostRegistry::new(status, views)),
             sink,
             store: Arc::new(store),
-            hosts,
+            hosts: Mutex::new(hosts.clone()),
             deps,
             management_sink,
             plugin_sink,
         });
         let service = HostsService {
             inner,
-            running: Mutex::new(Vec::new()),
+            running: Mutex::new(Some(Vec::new())),
+            #[cfg(test)]
+            failing_starts: Default::default(),
         };
-        {
-            let mut running = service.running();
-            for host in &service.inner.hosts {
-                running.push(service.spawn(host, host.host_id.clone()));
+        if let Some(running) = service.running().as_mut() {
+            for host in &hosts {
+                service.run(running, host, host.host_id.clone());
             }
         }
         service
     }
 
-    fn running(&self) -> MutexGuard<'_, Vec<Running>> {
+    fn running(&self) -> MutexGuard<'_, Option<Vec<Running>>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn spawn(&self, host: &HostConfig, stored: Option<HostId>) -> Running {
+    /// Starts the host's supervisor. If that fails the host shows it, and can be retried.
+    fn run(&self, running: &mut Vec<Running>, host: &HostConfig, stored: Option<HostId>) {
+        match self.spawn(host, stored) {
+            Ok(started) => running.push(started),
+            Err(e) => self.inner.connection(
+                &host.name,
+                ConnectionState::Failed {
+                    message: "Combine could not start connecting to this host".to_string(),
+                    detail: Some(e.to_string()),
+                },
+            ),
+        }
+    }
+
+    fn spawn(&self, host: &HostConfig, stored: Option<HostId>) -> io::Result<Running> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let one_less = |left: usize| left.checked_sub(1);
+            if self
+                .failing_starts
+                .fetch_update(SeqCst, SeqCst, one_less)
+                .is_ok()
+            {
+                return Err(io::Error::other("no more threads"));
+            }
+        }
         let inner = &self.inner;
         let stop = StopSignal::new();
         let ssh = match &host.transport {
@@ -391,11 +430,26 @@ impl HostsService {
             phase: Arc::clone(&inner.deps.phase),
             outbound: Arc::clone(&inner.deps.outbound),
         };
-        Running {
+        Ok(Running {
             name: host.name.clone(),
-            thread: spawn_supervisor(host.name.clone(), stored, ssh, deps, stop.clone()),
+            thread: spawn_supervisor(host.name.clone(), stored, ssh, deps, stop.clone())?,
             stop,
+        })
+    }
+
+    /// Adds a host at the end of the list and starts its supervisor, as if it had been in
+    /// `hosts.json` from the start. Its name and host ID are no other host's. Once the service is
+    /// stopped this does nothing.
+    pub fn add(&self, host: HostConfig) {
+        if let Some(running) = self.running().as_mut() {
+            self.admit(running, &host);
         }
+    }
+
+    fn admit(&self, running: &mut Vec<Running>, host: &HostConfig) {
+        self.inner.hosts().push(host.clone());
+        self.inner.mutate(|r| r.add(new_view(host)));
+        self.run(running, host, host.host_id.clone());
     }
 
     /// Tells whether a host is this Mac, reached through its own socket and not over SSH.
@@ -407,7 +461,7 @@ impl HostsService {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             registry.name_of(host_id).is_some_and(|name| {
-                inner.hosts.iter().any(|host| {
+                inner.hosts().iter().any(|host| {
                     host.name == name && matches!(host.transport, Transport::Local { .. })
                 })
             })
@@ -571,11 +625,15 @@ impl HostsService {
     pub fn retry(&self, name: &str) -> Result<(), RetryError> {
         let host = self
             .inner
-            .hosts
+            .hosts()
             .iter()
             .find(|h| h.name == name)
+            .cloned()
             .ok_or_else(|| RetryError::UnknownHost(name.to_string()))?;
         let mut running = self.running();
+        let Some(running) = running.as_mut() else {
+            return Ok(());
+        };
         let stored = {
             let registry = self.inner.registry();
             match registry.host(name) {
@@ -590,13 +648,13 @@ impl HostsService {
             old.stop.stop();
             let _ = old.thread.join();
         }
-        running.push(self.spawn(host, stored));
+        self.run(running, &host, stored);
         Ok(())
     }
 
     /// Stops every supervisor, closing its link, and waits for them to end.
     pub fn stop(&self) {
-        let all: Vec<Running> = std::mem::take(&mut *self.running());
+        let all: Vec<Running> = self.running().take().unwrap_or_default();
         for r in &all {
             r.stop.stop();
         }
@@ -1295,6 +1353,76 @@ mod tests {
         let error = retry(&f.service, "nope").expect_err("unknown host");
         assert_eq!(error.to_string(), r#"no host named "nope" in hosts.json"#);
         stop(&f.service);
+    }
+
+    #[test]
+    fn a_host_added_later_is_published_and_retried_like_another() {
+        let f = start(&file(&[]), vec![("mini", vec![])], FakeClock::new());
+        f.service.add(HostConfig {
+            name: "mini".to_string(),
+            host_id: Some(host_id(HOST_A)),
+            transport: Transport::Local {
+                socket: PathBuf::from("/nowhere/combined.sock"),
+            },
+        });
+        let first = wait_for_snapshot(&f.snapshots, |s| !s.hosts.is_empty());
+        assert_eq!(first.revision, DecimalU64(1));
+        assert_eq!(first.hosts[0].connection, ConnectionState::Connecting);
+        assert_eq!(first.hosts[0].host_id, Some(host_id(HOST_A)));
+        wait_failed(&f, "mini");
+        retry(&f.service, "mini").expect("it is in the list");
+        wait_failed(&f, "mini");
+        assert_eq!(f.connectors["mini"].connect_count(), 2);
+        assert_eq!(f.built.load(Ordering::SeqCst), 2);
+        stop(&f.service);
+    }
+
+    #[test]
+    fn a_host_whose_supervisor_cannot_be_started_fails_and_can_be_retried() {
+        let double = Double::welcome(host_id(HOST_A));
+        let f = start(
+            &file(&[]),
+            vec![("mini", vec![Step::Serve(double)])],
+            FakeClock::new(),
+        );
+        f.service.failing_starts.store(2, Ordering::SeqCst);
+        f.service.add(HostConfig {
+            name: "mini".to_string(),
+            host_id: Some(host_id(HOST_A)),
+            transport: Transport::Local {
+                socket: PathBuf::from("/nowhere/combined.sock"),
+            },
+        });
+        let expected = failed(
+            "Combine could not start connecting to this host",
+            Some("no more threads"),
+        );
+        assert_eq!(wait_failed(&f, "mini"), expected);
+        retry(&f.service, "mini").expect("in the list");
+        assert_eq!(wait_failed(&f, "mini"), expected);
+        retry(&f.service, "mini").expect("in the list");
+        wait_for_snapshot(&f.snapshots, |s| {
+            connection_of(s, "mini") == Some(ConnectionState::Connected)
+        });
+        stop(&f.service);
+    }
+
+    #[test]
+    fn nothing_joins_or_starts_after_the_stop() {
+        let f = start(&file(&[MINI_ENTRY]), Vec::new(), FakeClock::new());
+        wait_failed(&f, "mini");
+        stop(&f.service);
+        let before = f.service.snapshot();
+        f.service.add(HostConfig {
+            name: "late".to_string(),
+            host_id: None,
+            transport: Transport::Local {
+                socket: PathBuf::from("/nowhere/combined.sock"),
+            },
+        });
+        retry(&f.service, "mini").expect("in the list");
+        assert_eq!(f.service.snapshot(), before);
+        assert_eq!(f.built.load(Ordering::SeqCst), 1);
     }
 
     #[test]
