@@ -405,6 +405,29 @@ fn the_audit_line_is_written_without_the_source(era: Era) {
 
 both_eras!(the_audit_line_is_written_without_the_source);
 
+fn a_loader_may_name_its_next_run(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let source = |retry: &str| {
+        format!(
+            r#"import {{ ok }} from "@combine/loader";
+export default () => ok("combine/log@1", [{{ at: "2023-11-14T22:00:00Z", text: "x" }}], {{ retry_in: {retry} }});"#
+        )
+    };
+    let run = wire.tool("run_loader", log_arguments(&source("60")));
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "ok");
+    assert_eq!(run.body["counts"], json!({"records": 1, "errors": 0}));
+
+    let run = wire.tool("run_loader", log_arguments(&source("0.5")));
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "failed");
+    let error = &run.body["error"];
+    assert_eq!(error["code"], "invalid_output");
+    assert_eq!(error["pointer"], "/retry_secs");
+}
+
+both_eras!(a_loader_may_name_its_next_run);
+
 fn a_string_cut_inside_an_emoji_names_its_record_and_pointer(era: Era) {
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
     let source = r#"import { ok } from "@combine/loader";

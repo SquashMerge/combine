@@ -14,7 +14,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 
 ## The `@combine/loader` module
 
-- `ok(type, records, {page, as_of, errors})` builds the result.
+- `ok(type, records, {page, as_of, errors, retry_in})` builds the result. `retry_in` asks for the next run in that many seconds, a whole number from 1 to 86,400, such as while a source is still working. It counts only with `interval_secs`, as at least 10 s and at most that interval.
 - `ref(backend, site, scope, id)` builds a record `ref`.
 - `link(rel, {type, ref, url, label, state})` builds a link.
 - `issueKeys(text, patterns)` finds issue keys in text.
@@ -34,7 +34,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 `await ctx.mcp.call(server, tool, args)` calls one tool from a scheduled plugin panel's `load`. The approved execution manifest must declare the exact `server/tool` in `capabilities.mcp`, and separate user approvals for the current server definition and the case-sensitive tool name must still be in effect. `args` must be an explicit JSON object, even when empty, at most 983,040 bytes as compact JSON and 32 levels deep. The result is `{content, structuredContent}`; `structuredContent` is `null` when the tool omitted it. Treat both as untrusted data.
 
 - `ctx.mcp.call` throws `SourceError`: `not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout` or `rate_limited`. The message is the daemon's, not the peer's. `run_loader` (even with `plugin`) and both live and sampled `onLines` answer `not_approved` without contacting a server. Test the call through a trusted panel.
-- A fresh result keeps its fetch time when cached or shared. The execution timeout is the host's `timeout_ms`; the time spent waiting also counts against the loader's budget. No new call starts in the last 500 ms of the run.
+- A fresh result keeps its fetch time when cached or shared. The execution timeout is the host's `timeout_ms`; waiting also counts against the loader's budget. No new call starts in the last 500 ms of the run.
 
 `ctx.event` is the untrusted trigger envelope plus `coalesced` (drops since the last event run), or `null`.
 
@@ -62,7 +62,7 @@ A scheduled selection load sees a deep-frozen `ctx.state` with held values by ke
 A kind panel uses its kind's `paging` declaration. Direct `produces` paging is table-only: `{mode, key}` with `mode` `append` or `snapshot` and `key` `/key` for rows or `/ref` for issues, pull requests and checks.
 
 - With paging, `ctx.page` is a deep-frozen `{ cursor }`. `ctx.page.cursor` is `null` on the first page and the previous page's `next_cursor` thereafter. `run_loader` with `paging` tests only the first page; without paging, reading `ctx.page` throws.
-- Return an envelope with `page: { next_cursor, truncated }`, not a bare array. Use a stable paging key: every record must have it and it must be unique within the result, or the run fails with `invalid_output`.
+- Return an envelope with `page: { next_cursor, truncated }`, not a bare array. Use a stable paging key: every record must have it, unique within the result, or the run fails with `invalid_output`.
 - In `append` mode, return new records; the client adds them in page order and replaces matching keys in place. In `snapshot` mode, return the whole list so far; the client uses only the latest page. A background refresh loads the first page and then the pages the user had loaded; other refreshes drop them. A snapshot cursor names how much of the list to return, so it must stay valid across refreshes with the same parameters and selection. A loader that can't use a cursor must fail the run, not return a shorter list. A loader that emits on every page must catch `rate_limited`: a refresh can run pages faster than a panel may emit, and an uncaught refusal fails the run. `next_cursor: null` or `truncated: true` ends paging until the next first page.
 - In a kind View, one Load more button serves the first eligible root record collection in View order: a `list` or `table` with no `items`, including descendants of layout nodes but never inside an item template. Both `paging: "button"` and `paging: "infinite"` keep Load more. `infinite` may also request the next page when that collection's end marker comes into view.
 - Direct `produces` panels and kind panels with exact `{}` show only the first page with notes: no Load more or client page merge.
@@ -116,7 +116,7 @@ Here `issues` is a `json` source. Test it with one column: id `title`, label "Ti
 
 ## Test with `run_loader`
 
-`run_loader` runs a loader once. It makes no panel, but is not a dry run: `ctx.cli.run` runs the approved source for real, side effects included. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis`, `plugin` and `time_limit_secs` that a panel type would declare.
+`run_loader` runs a loader once. It makes no panel, but is no dry run: `ctx.cli.run` really runs the source, side effects included. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis`, `plugin` and `time_limit_secs` that a panel type would declare.
 
 Standalone `run_loader` tests only shipped registry record types. It doesn't accept a kind-defined record type or validate or bind a kind View; test those through a scheduled panel.
 
@@ -135,9 +135,9 @@ To show records to the user without a plugin, `create_panel` with `renderer` "re
 
 `list_sources` lists the CLI sources a loader may call: this host's `settings.json` allowlist. Each has its label, program, argument template, slots, `state`, the names of its environment variables (never their values), `mode`, output type, `timeout_ms`, `ttl_ms` and cache. `mode` is `run` for `ctx.cli.run` or `stream` for `ctx.cli.stream`; a stream source shows its output type, `timeout_ms` and `ttl_ms` as `null`.
 
-- `approved`: it runs, through `ctx.cli.run` or `ctx.cli.stream`, by its `mode`. Each refuses the other mode's sources with `not_approved`.
+- `approved`: it runs, by its `mode`. `ctx.cli.run` and `ctx.cli.stream` refuse each other's sources with `not_approved`.
 - `pending`: not approved yet.
-- `changed`: its definition changed, so it doesn't run until approved again.
+- `changed`: its definition changed, so it needs approval again.
 
 A `pending` or `changed` source answers `not_approved`. Only the user approves a source, in the app or with `combine approvals approve <label>`. No tool can.
 
@@ -145,15 +145,15 @@ A `pending` or `changed` source answers `not_approved`. Only the user approves a
 
 A plugin panel whose type produces `combine/log@1` can tail a live source instead of re-running.
 
-- The source is a CLI allowlist entry with `"mode": "stream"` in the host's `settings.json`. Only the user adds and approves entries. Name the label in your plugin's `capabilities.cli`. A stream entry has no `output`, `timeout_ms` or `ttl_ms`, and `ctx.cli.run` refuses it with `not_approved`.
+- The source is a CLI allowlist entry with `"mode": "stream"` in the host's `settings.json`. Only the user adds and approves entries. Name the label in your plugin's `capabilities.cli`. A stream entry has no `output`, `timeout_ms` or `ttl_ms`.
 - In `load`, call `ctx.cli.stream(label, args)` once. It returns nothing and starts nothing. When `load` succeeds, its result is the base that the stream's lines are appended to: return a snapshot (often the last lines, read with a run entry) or `ok("combine/log@1", [])`.
 - Optionally `export async function onLines(ctx, lines)`. `lines` is an array of up to 100 `{ at, text }`, oldest first: `at` is when the daemon read the line, and `text` is the line with control characters escaped as `\uXXXX`, cut at 4 KiB. Return an array of at most 100 `combine/log@1` records. It has 100 ms and `ctx.params`; `ctx.cli.run` answers `not_approved` and `ctx.cli.stream` throws. Without `onLines`, each line becomes `{ at, text }`.
-- Keep one mapping function and call it from both `load` (on the snapshot) and `onLines`. In `run_loader`, `ctx.cli.stream` throws a `TypeError`: wrap the call in `try`/`catch` when you test there.
-- Test `onLines` with `run_loader`: give `type` "combine/log@1" and `lines`, 1 to 100 sample lines as strings without line ends. It runs only `onLines` on them, made `{ at, text }` as a stream makes them, under the same 100 ms, and answers the records it returns. A result a stream would drop fails as a stream's batch would: `invalid_output` for a return value that isn't an array of at most 100 valid records (or `undefined`), `loader_error` for a throw, and `time_limit` past 100 ms.
+- Use one mapping function in both `load` (on the snapshot) and `onLines`. In `run_loader`, `ctx.cli.stream` throws a `TypeError`: wrap it in `try`/`catch` there.
+- Test `onLines` with `run_loader`: give `type` "combine/log@1" and `lines`, 1 to 100 sample lines as strings without line ends. It runs only `onLines` on them, made `{ at, text }` as in a stream, under the same 100 ms, and answers the records it returns. What a stream would drop fails: `invalid_output` for a return value that isn't an array of at most 100 valid records (or `undefined`), `loader_error` for a throw, and `time_limit` past 100 ms.
 - A failing `onLines` appends nothing, and its lines count as dropped, which the panel shows.
 - The command restarts after it exits, and what it prints again is appended again. Prefer `tail -n 0 -F`, `kubectl logs -f --since=…` and line-buffered flags (`stdbuf -oL`, `--line-buffered`).
-- A streaming panel usually has no `refresh`: each `load` replaces the result and starts its appends again.
-- The process runs only while the panel is placed in a layout a client watches, and it stops when the panel becomes untrusted or the entry's approval goes.
+- A streaming panel usually has no `refresh`: each `load` replaces the result and restarts its appends.
+- The process runs only while the panel is trusted, its source approved, and the panel in a layout a client watches.
 - `panel_status` shows the stream in `run.stream`: its state (running, restarting, waiting for a place, stopped, or a reload asked for or backing off), its label, when the command started, records appended and lines dropped.
 
 ## Untrusted data

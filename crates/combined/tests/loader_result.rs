@@ -213,6 +213,53 @@ fn an_envelope_is_type_records_page_as_of_errors() {
 }
 
 #[test]
+fn retry_secs_is_a_whole_number_of_seconds_up_to_a_day() {
+    let descriptor = plain("combine/log@1");
+    let own = own_kind(false);
+    let own_descriptor = kind_descriptor("producer", &own);
+    let own_type = own_descriptor.name();
+    let envelope = |record_type: &str, retry: &str| {
+        format!(r#"{{"type":"{record_type}","records":[],"retry_secs":{retry}}}"#)
+    };
+    for (text, secs) in [("1", 1), ("60", 60), ("60.0", 60), ("86400", 86_400)] {
+        let valid = check(&descriptor, &envelope("combine/log@1", text)).expect("valid");
+        assert_eq!(valid.retry_secs, Some(secs), "{text}");
+        assert_eq!(valid.outcome(), ResultOutcome::Complete);
+        let RunReport::Valid(valid) = own_report(&own, envelope(own_type, text)) else {
+            panic!("{text} was refused for a kind's own records");
+        };
+        assert_eq!(valid.retry_secs, Some(secs), "{text}");
+    }
+    for (text, message) in [
+        ("0", "must be at least 1"),
+        ("-5", "must be at least 1"),
+        ("86401", "must be at most 86400"),
+        ("1e99", "must be at most 86400"),
+        ("1.5", "must be an integer"),
+        ("null", "must be an integer"),
+        ("\"60\"", "must be an integer"),
+        ("[60]", "must be an integer"),
+    ] {
+        let refused = refusal(check(&descriptor, &envelope("combine/log@1", text)));
+        assert_eq!(
+            (refused.index, refused.pointer.as_str()),
+            (None, "/retry_secs")
+        );
+        let summary = format!("the value at the pointer {message}");
+        assert_eq!(refused.summary, summary, "{text}");
+        let refused = failure(own_report(&own, envelope(own_type, text)));
+        assert_eq!(refused.code, RunErrorCode::InvalidOutput);
+        assert_eq!(refused.pointer.as_deref(), Some("/retry_secs"), "{text}");
+    }
+    let none = json!({"type": "combine/log@1", "records": []});
+    assert_eq!(
+        check_value(&descriptor, &none).expect("valid").retry_secs,
+        None
+    );
+    assert_eq!(check(&descriptor, "[]").expect("valid").retry_secs, None);
+}
+
+#[test]
 fn a_bare_array_is_shorthand_without_paging() {
     let valid = check_value(&plain("combine/log@1"), &json!([log(), log()])).expect("valid");
     assert_eq!(valid.records.len(), 2);
