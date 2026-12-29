@@ -71,6 +71,11 @@ fn start(scratch: &ShortTempDir, socket: &Path, programs: Vec<PathBuf>) -> CoreS
     }
 }
 
+/// The cases that `combine setup` is tested with too (`crates/combine/tests/setup_core.rs`).
+fn rules() -> serde_json::Value {
+    serde_json::from_str(include_str!("fixtures/herdr_core_rules.json")).unwrap()
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -295,6 +300,11 @@ fn versions_compare_by_number() {
         assert_eq!(CoreVersion::parse(odd), None, "{odd}");
     }
     assert_eq!(backend::minimum_core(), version("0.1.23"));
+    for case in rules()["versions"].as_array().unwrap() {
+        let found = CoreVersion::parse(case["text"].as_str().unwrap());
+        let usable = found.is_some_and(|found| found >= backend::minimum_core());
+        assert_eq!(Some(usable), case["usable"].as_bool(), "{case}");
+    }
 }
 
 #[test]
@@ -302,18 +312,16 @@ fn a_socket_in_herdr_cores_config_starts_nothing() {
     let scratch = ShortTempDir::new();
     let socket = scratch.sock("d.sock");
     let plan = start(&scratch, &socket, vec![program(&scratch, "exit 0")]);
-    let sets = "config.toml sets `socket`";
-    let quoted = "config.toml has a key in quotes";
-    for (line, problem) in [
-        ("socket = \"/x.sock\"", sets),
-        ("  socket='/x.sock'", sets),
-        ("\"socket\" = \"/x.sock\"", quoted),
-        ("'socket' = \"/x.sock\"", quoted),
-        ("\"\\u0073ocket\" = \"/x.sock\"", quoted),
-    ] {
-        fs::write(&plan.config, format!("notes = true\n{line}\n")).unwrap();
+    let rules = rules();
+    let cases = |moves: bool| {
+        let cases = rules["config"].as_array().unwrap().iter();
+        cases.filter(move |case| case["moves"].is_string() == moves)
+    };
+    for case in cases(true) {
+        fs::write(&plan.config, case["text"].as_str().unwrap()).unwrap();
         let error = run(&plan).unwrap_err();
-        assert!(error.contains(problem), "{error}");
+        let problem = format!("config.toml {}", case["moves"].as_str().unwrap());
+        assert!(error.contains(&problem), "{case}: {error}");
         assert!(error.contains("herdr_core_socket"), "{error}");
     }
     fs::remove_file(&plan.config).unwrap();
@@ -324,13 +332,12 @@ fn a_socket_in_herdr_cores_config_starts_nothing() {
 
     // Other settings, and a comment, move nothing: the program runs.
     fs::remove_dir(&plan.config).unwrap();
-    fs::write(
-        &plan.config,
-        "# socket = \"/x.sock\"\nshell = [\n  \"nu\",\n]\nheadless = \"80x24\"\n",
-    )
-    .unwrap();
-    run(&plan).unwrap_err();
-    assert_eq!(calls(&scratch), ["ls --json"]);
+    for (count, case) in cases(false).enumerate() {
+        fs::write(&plan.config, case["text"].as_str().unwrap()).unwrap();
+        run(&plan).unwrap_err();
+        assert_eq!(calls(&scratch).len(), count + 1, "{case}");
+    }
+    assert_eq!(calls(&scratch)[0], "ls --json");
 }
 
 #[test]

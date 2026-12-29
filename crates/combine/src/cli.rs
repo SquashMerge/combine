@@ -9,7 +9,7 @@ use combine_protocol::PROTOCOL_VERSION;
 
 use crate::approvals::{self, mcp_discovery::Family, ApprovalsAction, McpAction, TtyConfirm};
 use crate::trust::{self, TrustAction};
-use crate::{host_files, plugins, relay, settings, socket};
+use crate::{host_files, plugins, relay, settings, setup, socket};
 
 pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals list [--config <path>]
@@ -27,6 +27,7 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine trust revoke <panel> [--project <path>] [--config <path>]
+       combine setup plan
        combine license
        combine --version";
 
@@ -67,6 +68,7 @@ pub enum Invocation {
         socket: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    SetupPlan,
     License,
     Version,
     Help,
@@ -82,6 +84,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("--version") => no_more(args, Invocation::Version),
         Some("help" | "--help") => no_more(args, Invocation::Help),
         Some("license") => no_more(args, Invocation::License),
+        Some("setup") => match args.next() {
+            Some(action) if action == "plan" => no_more(args, Invocation::SetupPlan),
+            _ => Err("setup needs plan".to_string()),
+        },
         Some("mcp") => parse_mcp(args),
         Some("approvals") => parse_approvals(args),
         Some("plugin") => parse_plugin(args),
@@ -505,6 +511,10 @@ pub fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Invocation::SetupPlan => ExitCode::from(setup::run_plan(
+            setup::Places::of_this_mac(),
+            &mut std::io::stdout().lock(),
+        )),
         Invocation::License => print_text(LICENSE),
         Invocation::Help => {
             println!("{USAGE}");
@@ -913,6 +923,13 @@ mod tests {
                 vec!["plugin", "install", "a", "--config"],
                 Err("--config needs a value".into()),
             ),
+            (vec!["setup", "plan"], Ok(Invocation::SetupPlan)),
+            (vec!["setup"], Err("setup needs plan".into())),
+            (vec!["setup", "run"], Err("setup needs plan".into())),
+            (
+                vec!["setup", "plan", "x"],
+                Err("unexpected argument x".into()),
+            ),
             (
                 vec!["trust"],
                 Err("trust needs list or approve <manifest hash>".into()),
@@ -1015,12 +1032,13 @@ mod tests {
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust revoke <panel> [--project <path>] [--config <path>]",
+            "combine setup plan",
             "combine license",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 18);
+        assert_eq!(USAGE.lines().count(), 19);
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn absolute(what: &'static str, path: PathBuf) -> Result<PathBuf, SocketError> {
     }
 }
 
-fn short_socket(what: &'static str, path: PathBuf) -> Result<PathBuf, SocketError> {
+pub(crate) fn short_socket(what: &'static str, path: PathBuf) -> Result<PathBuf, SocketError> {
     let path = absolute(what, path)?;
     if path.as_os_str().len() > MAX_SOCKET_PATH {
         return Err(SocketError::TooLong { what, path });

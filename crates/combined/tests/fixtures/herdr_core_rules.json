@@ -1,0 +1,26 @@
+{
+  "config": [
+    { "text": "", "moves": null },
+    { "text": "# socket = \"/x.sock\"\nshell = [\n  \"nu\",\n]\nheadless = \"80x24\"\n", "moves": null },
+    { "text": "notes = true\nsocket = \"/x.sock\"\n", "moves": "sets `socket`" },
+    { "text": "\ufeffsocket = \"/x.sock\"\n", "moves": "sets `socket`" },
+    { "text": "  socket='/x.sock'", "moves": "sets `socket`" },
+    { "text": "[other]\nsocket = 1\n", "moves": "sets `socket`" },
+    { "text": "\"socket\" = \"/x.sock\"\n", "moves": "has a key in quotes" },
+    { "text": "'socket' = \"/x.sock\"\n", "moves": "has a key in quotes" },
+    { "text": "notes = true\n\"\\u0073ocket\" = \"/x.sock\"\n", "moves": "has a key in quotes" }
+  ],
+  "versions": [
+    { "text": "0.1.23", "usable": true },
+    { "text": "0.1.23+build.5", "usable": true },
+    { "text": "0.1.24-beta.1", "usable": true },
+    { "text": "0.2.0", "usable": true },
+    { "text": "1.0.0", "usable": true },
+    { "text": "0.1.23-beta.1", "usable": false },
+    { "text": "0.1.22", "usable": false },
+    { "text": "0.0.99", "usable": false },
+    { "text": "0.1", "usable": false },
+    { "text": "v0.1.23", "usable": false },
+    { "text": "unknown", "usable": false }
+  ]
+}
