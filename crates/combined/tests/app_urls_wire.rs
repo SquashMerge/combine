@@ -23,6 +23,7 @@ use combine_protocol::{
     StreamEnd, StreamRoom, StreamsArrived, UnwatchLayout, WatchLayout, WatchTerminals,
     STREAM_WINDOW,
 };
+use combined::model::{TrustFile, ValueApproval, VALUE_APPROVALS_MAX};
 use combined::testing::{attach, free_port, WireClient, ANSWER_WAIT};
 use page_support::{PageRig, Project};
 use serde_json::json;
@@ -349,6 +350,30 @@ fn what_the_user_types_opens_and_what_the_repository_brings_waits_for_a_click() 
     let refused = app.approve(&other);
     assert!(matches!(refused, DaemonMessage::Error(e) if e.code == ErrorCode::SettingConflict));
     assert_eq!(app.start(&other), Err(ErrorCode::InvalidRequest));
+}
+
+/// The file is full, and everything in it is newer by the clock.
+#[test]
+fn the_urls_of_one_save_are_approved_together() {
+    let rig = PageRig::new();
+    let project = rig.project();
+    check_out(&project, &[]);
+    let old = |i| ValueApproval {
+        space: "/work/p".to_owned(),
+        key: "a.b".to_owned(),
+        value: json!(i),
+        at_ms: u64::MAX >> 11,
+    };
+    let old: Vec<_> = (0..VALUE_APPROVALS_MAX).map(old).collect();
+    let full = TrustFile::empty().with_values(&old).unwrap();
+    fs::write(rig.cfg.join("trust.json"), full.encode()).unwrap();
+    rig.trust.reread();
+
+    let mut app = App::open(&rig, &project);
+    let (one, two) = (app_url("One", 5000), app_url("Two", 6000));
+    let saved = app.save(&[], &[one.clone(), two.clone()]);
+    assert!(matches!(saved, DaemonMessage::AppUrlsSaved(m) if m.approved));
+    app.listed(&[(&one, true), (&two, true)]);
 }
 
 #[test]

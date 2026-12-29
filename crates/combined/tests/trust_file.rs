@@ -183,9 +183,11 @@ fn approvals_given_together_stay_together_or_none_is_added() {
     }
     assert_eq!(file.with_approvals(batch(1)), Some(file.clone()));
 
-    let most = file.with_approvals(batch(4096)).unwrap();
+    // As many as fit, and one more. Nothing has to go for them, which would take long.
+    let empty = TrustFile::empty();
+    let most = empty.with_approvals(batch(4096)).unwrap();
     assert_eq!(most.manifests().len(), 4096);
-    assert_eq!(file.with_approvals(batch(4097)), None);
+    assert_eq!(empty.with_approvals(batch(4097)), None);
 
     // By size too: each is more than 1 MiB, and the file takes 8.
     let fat = |n: u64, origin| ManifestApproval {
@@ -468,6 +470,23 @@ fn past_the_value_cap_the_oldest_value_goes() {
     assert_eq!(file.values().len(), VALUE_APPROVALS_MAX);
     assert!(!file.values().iter().any(|v| v.value == json!(0)));
     assert!(file.values().iter().any(|v| v.value == json!("new")));
+}
+
+/// With a clock set back, those just approved are the oldest.
+#[test]
+fn values_approved_together_stay_together_or_none_is_added() {
+    let values = |n: std::ops::Range<u64>, at_ms| -> Vec<_> {
+        n.map(|i| value("/work/p", "a.b", json!(i), at_ms))
+            .collect()
+    };
+    let empty = TrustFile::empty();
+    let full = empty.with_values(&values(0..4096, 100)).unwrap();
+    let next = full.with_values(&values(5_000..5_002, 1)).unwrap();
+    assert_eq!(next.values().len(), VALUE_APPROVALS_MAX);
+    for n in [5_000, 5_001] {
+        assert!(next.values().iter().any(|v| v.value == json!(n)), "{n}");
+    }
+    assert_eq!(empty.with_values(&values(0..4097, 100)), None);
 }
 
 #[test]

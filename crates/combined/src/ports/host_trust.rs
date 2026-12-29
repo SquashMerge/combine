@@ -157,7 +157,13 @@ pub trait HostTrust: Send + Sync {
     fn record_popup(&self, approval: PopupApproval) -> Result<(), TrustWriteError>;
 
     /// Blocking: adds a value approval under the file's lock, after which the snapshot holds it.
-    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError>;
+    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
+        self.record_values(vec![approval])
+    }
+
+    /// Blocking: adds the value approvals in one write under the file's lock, all or none, after
+    /// which the snapshot holds them.
+    fn record_values(&self, approvals: Vec<ValueApproval>) -> Result<(), TrustWriteError>;
 
     /// Blocking: the plugin in `folder` as `install` would run it, or `None` when the folder
     /// doesn't hold exactly those files. It installs and approves nothing.
@@ -199,7 +205,7 @@ impl HostTrust for NoHostTrust {
         Err(TrustWriteError::NoFile)
     }
 
-    fn record_value(&self, _approval: ValueApproval) -> Result<(), TrustWriteError> {
+    fn record_values(&self, _approvals: Vec<ValueApproval>) -> Result<(), TrustWriteError> {
         Err(TrustWriteError::NoFile)
     }
 

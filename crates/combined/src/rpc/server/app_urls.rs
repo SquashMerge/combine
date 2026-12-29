@@ -462,7 +462,7 @@ impl Server {
             };
             *running = running.saturating_sub(1);
         }
-        // Also after a failure, since the records before it were written.
+        // Also after a failure, since something may have been taken back before it.
         self.reread_host_trust();
         let out = match outcome {
             Err(refusal) => {

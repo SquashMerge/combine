@@ -16930,11 +16930,11 @@ mod tests {
                 self.trust.record_popup(approval)
             }
 
-            fn record_value(
+            fn record_values(
                 &self,
-                approval: crate::model::ValueApproval,
+                approvals: Vec<crate::model::ValueApproval>,
             ) -> Result<(), TrustWriteError> {
-                self.trust.record_value(approval)
+                self.trust.record_values(approvals)
             }
 
             fn forget_value(

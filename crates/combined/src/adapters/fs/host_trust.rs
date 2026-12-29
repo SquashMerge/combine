@@ -343,10 +343,10 @@ impl HostTrust for FsHostTrust {
         result
     }
 
-    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
+    fn record_values(&self, approvals: Vec<ValueApproval>) -> Result<(), TrustWriteError> {
         let result = self
             .inner
-            .write_with(|file| Some(file.with_value(approval)));
+            .write_else(TrustWriteError::Full, |file| file.with_values(&approvals));
         self.reread();
         result
     }
