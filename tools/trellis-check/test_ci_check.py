@@ -69,6 +69,8 @@ REBUILD_IN_PROGRESS = (
     b"Error: rebuild_in_progress: a publication of 1337 documents has locked the index for 40 s; "
     b"retry after it commits\n"
 )
+# Captured on 2026-12-29 in main's own CI run on the self-hosted runner, all of its stderr:
+STORAGE_BUSY = b"Error: storage_busy: CLI read contention wait expired\n"
 # A typed failure that is not retried: 0.2.2's cap on the source of a large checkout, which
 # 0.2.4 no longer has.
 BOUNDED_WORK = (
@@ -405,6 +407,7 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.code(1, b"", RECREATING_INDEX), "index_not_ready")
         self.assertEqual(self.code(1, b"", DEADLINE_EXCEEDED), "deadline_exceeded")
         self.assertEqual(self.code(1, b"", REBUILD_IN_PROGRESS), "rebuild_in_progress")
+        self.assertEqual(self.code(1, b"", STORAGE_BUSY), "storage_busy")
         self.assertEqual(self.code(1, b"", COLD_DEADLINE_EXCEEDED), "deadline_exceeded")
         self.assertEqual(self.code(1, b"", DEADLINE_EXCEEDED_WITH_MESSAGE), "deadline_exceeded")
         self.assertIsNone(self.code(1, b"", BOUNDED_WORK))

@@ -2,11 +2,12 @@
 
     python3 -I -B tools/trellis-check/classify.py <exit-status> <stdout-file> <stderr-file>
 
-Exits 0, printing the code, when the failure is trellis 0.2.4's typed cold-start answer:
-`index_not_ready` (the first index outlasted the CLI's 90 s wait), `rebuild_in_progress` (the
-index is locked while it is written) or `deadline_exceeded` (the architecture build outlasted
-its 30 s wait, or the reply its bound). Exits 1, saying why on stderr, for anything else, so the
-caller fails at once.
+Exits 0, printing the code, when the failure is one of trellis's typed answers for a state that
+passes: `index_not_ready` (the first index outlasted the CLI's 90 s wait), `rebuild_in_progress`
+(the index is locked while it is written), `deadline_exceeded` (the architecture build outlasted
+its 30 s wait, or the reply its bound) or `storage_busy` (the index was in use by another for as
+long as the CLI waits). Exits 1, saying why on stderr, for anything else, so the caller fails at
+once.
 
 Those arrive as a daemon reply whose `error` is a string, which the CLI turns into its
 error before printing anything: stdout is empty, the process exits 1, and stderr ends with
@@ -22,7 +23,7 @@ import re
 import sys
 from pathlib import Path
 
-RETRYABLE = ("index_not_ready", "rebuild_in_progress", "deadline_exceeded")
+RETRYABLE = ("index_not_ready", "rebuild_in_progress", "deadline_exceeded", "storage_busy")
 ERROR_LINE = re.compile(r"Error: (?P<code>[a-z_]+)(?:: .*)?")
 # "recreating …" is the first run after an upgrade that changed the index's format.
 PROGRESS_LINE = re.compile(
