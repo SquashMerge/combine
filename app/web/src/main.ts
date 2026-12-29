@@ -8,6 +8,7 @@ import { createTauriLookPort } from './ipc/look';
 import { createTauriPanelPort } from './ipc/panels';
 import { createTauriPluginManagementPort } from './ipc/pluginManagement';
 import { createTauriQuitPort } from './ipc/quit';
+import { createTauriSetupPort } from './ipc/setup';
 import { createTauriSpaceManagementPort } from './ipc/spaceManagement';
 import { createTauriSpawnPort } from './ipc/spawn';
 import { createTauriTerminalActionPort } from './ipc/terminalActions';
@@ -64,6 +65,7 @@ void look.ready.then(() =>
           openUrlPort: createTauriOpenUrlPort(),
           quitPort: createTauriQuitPort(),
           aboutPort: createTauriAboutPort(),
+          setupPort: createTauriSetupPort(),
           webPagePort: createTauriWebPagePort(),
           appUrlPort: createTauriAppUrlPort(),
           lookController: look,

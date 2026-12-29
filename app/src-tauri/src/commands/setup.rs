@@ -20,6 +20,19 @@ use crate::state::license_notice::LicenseNotice;
 /// The event the webview listens on for every new state of the setup.
 pub const SETUP_EVENT: &str = "setup-changed";
 
+/// The app menu's **Set up this Mac** was chosen. Only macOS has that menu.
+#[cfg(any(target_os = "macos", test))]
+pub const SETUP_REQUESTED_EVENT: &str = "setup-requested";
+
+/// Has the page open Set up this Mac, in front of other windows.
+#[cfg(target_os = "macos")]
+pub fn request<R: Runtime>(app: &AppHandle<R>) {
+    super::quit::bring_forward(app);
+    if let Err(err) = app.emit(SETUP_REQUESTED_EVENT, ()) {
+        eprintln!("could not emit {SETUP_REQUESTED_EVENT}: {err}");
+    }
+}
+
 struct TauriSink<R: Runtime>(AppHandle<R>);
 
 impl<R: Runtime> SetupSink for TauriSink<R> {
@@ -106,6 +119,12 @@ fn archive(resources: &Path) -> Option<Archive> {
     })
 }
 
+/// The daemon archive in this app, if it carries one.
+pub fn own_archive<R: Runtime>(app: &AppHandle<R>) -> Option<Archive> {
+    let resources = app.path().resource_dir().ok()?;
+    archive(&resources)
+}
+
 /// Starts the setup's service, once the app manages its [`HostsService`]. `connections` comes from
 /// the hosts' sink.
 pub fn start<R: Runtime>(
@@ -115,7 +134,7 @@ pub fn start<R: Runtime>(
     connections: Receiver<()>,
 ) -> SetupService {
     let places = Places {
-        archive: (app.path().resource_dir().ok()).and_then(|resources| archive(&resources)),
+        archive: own_archive(app),
         cache: cache_dir.join("setup"),
         data: data_dir.to_owned(),
         tar: "/usr/bin/tar".into(),
@@ -170,6 +189,7 @@ mod tests {
             serde_json::from_str(include_str!("../../../web/test/fixtures/ipc-contract.json"))
                 .unwrap();
         assert_eq!(contract["setupEvent"], SETUP_EVENT);
+        assert_eq!(contract["setupRequestedEvent"], SETUP_REQUESTED_EVENT);
         let line = json!({
             "type": "plan", "id": "p1", "plan": "set_up", "version": "0.3.0",
             "target": "aarch64-apple-darwin", "steps": ["programs", "host"], "found": [],

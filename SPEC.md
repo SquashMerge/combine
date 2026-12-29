@@ -1,10 +1,16 @@
-# Combine — Spec (rev 233)
+# Combine — Spec (rev 234)
 
 Updated 2026-12-29
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 233 (#562, step 5: the setup's page):**
+
+- **Set up this Mac** is a window of the app (Setting up a Mac from the app, The page): it shows what would be done, does it after a click, shows each step, and at the end how agents use Combine and **New space…**. It is offered in the rail while there are no hosts, and always in the app menu and the palette.
+- **A rail without hosts** says that Combine isn't connected to a machine yet. Where the app can't set up the computer, it links the install guide.
+- **The install guide starts with the app** on a Mac. The steps by hand stay, for other machines and for Linux.
 
 **Changes from rev 232 (#562, step 4b: the app runs the setup):**
 
@@ -5689,7 +5695,7 @@ The app names in `rules.toml` (`combined`, `combine`, `combine-app`, `combine-we
 
 ### Setting up a Mac from the app
 
-Being built (#562); so far there are the archive in the app, the plan, the run, the app's part, and adding this Mac as a host, but no page. `Combine.app` carries `Contents/Resources/daemon/combined-<version>-<target>.tar.gz`, the release's archive of its version and architecture (Artifacts); it unpacks it and runs the archive's own `combine setup`. A build without it, and Linux, offer no setup. It replaces, updates, repairs and removes nothing, with one gap: a herdr-core that somebody installs in the very moment its own installer installs the archive's (herdr-core on a host). **A check without a clear answer counts as "no":** the plan stops and says what was found.
+Being built (#562); the archive in the app, the plan, the run, the app's part, adding this Mac as a host, and the page are there. What is missing is the pass by hand on a new Mac. `Combine.app` carries `Contents/Resources/daemon/combined-<version>-<target>.tar.gz`, the release's archive of its version and architecture (Artifacts); it unpacks it and runs the archive's own `combine setup`. A build without it, and Linux, offer no setup. It replaces, updates, repairs and removes nothing, with one gap: a herdr-core that somebody installs in the very moment its own installer installs the archive's (herdr-core on a host). **A check without a clear answer counts as "no":** the plan stops and says what was found.
 
 **`combine setup plan`** prints one line of JSON with `"type":"plan"`: which plan it is, its steps, what was found (a code for the page, a text for the user, and a command if one helps), and an ID, a SHA-256 of what decides the steps. It exits 0 for every plan, also one that stops. It asks each program at most 5 s. The plan runs the login shell once to read its `PATH`; it writes, starts and stops nothing itself. A program that fails, or that left something running which may still write to its answer, gave none. The first row that fits decides; before all of them the app itself knows whether it is connected to this Mac's daemon.
 
@@ -5764,6 +5770,18 @@ A service that was switched off is seen in step 4, after its file was written. W
 - **If only the host couldn't be added,** the app says so: Combine is installed, and this Mac isn't in the hosts. Everything stays. The next plan is `connect` if `hosts.json` is as the app loaded it, and otherwise `stop` with the code `hosts_file`, until the app was started again.
 - **The marker** goes when a connection to this Mac's daemon is there and no run is going on, whichever start of the app that is. It goes only if it is one of this app's archive, with its version and target, and only while the setup's lock isn't there, so that no second app takes it from a run.
 - **#561's notice** counts as read once a run was started: its page shows the license.
+
+**The page.** **Set up this Mac** is a modal window with About Combine's rules for the focus, Tab, Escape and closing, and for what it may open over. It never opens by itself.
+
+- **Where it is offered:** in the rail while the app has no hosts, above "Or add another machine to" and the path of `hosts.json`; and always in the palette and in the macOS app menu, below About Combine. The menu's brings the window forward, and does nothing while the palette is open. Where the app says that it can't set up this computer, the rail has **Open the guide** instead and the palette has no entry; before it has said so, neither has any. An app without the archive has no menu entry.
+- **It shows the app's one state** and keeps none of its own; a state with a lower `revision` than the last is dropped. Opened while nothing goes on, it looks again, since an older plan may no longer fit. Opened during a run, or after one ended, it shows that. Closing it stops nothing. On a Mac that is set up it says so, and links the guide's part about agents.
+- **A plan that can be run** (`set_up`, `finish`, `connect`) has a sentence for each step, which herdr-core is used if one is there, that shell files and agents' settings stay as they are, and the license as the notice has it, with the whole text one press away and herdr-core's by name. The text is loaded on that press; when that fails, the page says so and links it on GitHub, and the setup can still be started, since the notice itself is part of the page. It also names what else is written: the log's folder, herdr-core's own folder and the marker. The button is named after what it does and gives no consent to the license. Each plan ID has a button of its own, so a press that began on one plan can't run the next. A plan that took the place of the chosen one says that nothing was done.
+- **Any other plan** has no such button: what was found, with its commands to copy, **Look again**, and the part of the guide for the first finding that has one. `locked` first says to wait and look again, and only then how to remove the lock.
+- **The run:** each step waits, runs or is done, with a word beside its sign, and the installation's last lines as plain text. A screen reader hears the step, not the lines. It says that an installation that has begun goes on when the app is quit, but that this Mac may not be added yet, and that the page then finishes the rest.
+- **A failure** names the step and shows what each one came to: done, failed, not started, or perhaps still running, and then it says to wait before the next look. When only herdr-core failed, it says that Combine's programs are installed. A look that failed says that nothing was done.
+- **The focus** goes to the title when the control that has it goes or is disabled, in whatever state. No other change of state moves it.
+- **Ready** is said only when the host is connected in the hosts' own state; until then its connection is shown, with **Retry** for a failed one. Then come the command for each agent with the whole path of `combine`, the line for the shell's `PATH`, which the user adds, and **New space…** on this Mac.
+- **The guide's links** go to `docs/install.md` on `main`. A test holds their headings, and the agents' commands, against that file.
 
 **The host.** The app adds this Mac to its `hosts.json` by the socket and the host ID its daemon answered with, and connects to it without a restart.
 

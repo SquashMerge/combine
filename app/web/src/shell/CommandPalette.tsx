@@ -64,8 +64,9 @@ function PaletteDialog({
         handlers.onOpenSettings !== undefined,
         spaceOrders,
         handlers.onOpenAbout !== undefined,
+        handlers.onOpenSetup !== undefined,
       ),
-    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout],
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));

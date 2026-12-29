@@ -1,0 +1,89 @@
+.setup-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+.setup-steps[data-progress="true"] {
+  padding: 0;
+  list-style: none;
+}
+
+.setup-steps[data-progress="true"] li {
+  display: grid;
+  grid-template-columns: 12px 72px 1fr;
+  gap: 8px;
+}
+
+.setup-steps .state-glyph {
+  margin-top: 4px;
+}
+
+.setup-step-state {
+  color: var(--text-muted);
+}
+
+.setup-body > p,
+.setup-body > [role="status"] > :first-child,
+.about-body .setup-found {
+  margin: 0;
+}
+
+.setup-body,
+.setup-error {
+  overflow-wrap: anywhere;
+}
+
+.setup-error {
+  margin: 0;
+}
+
+.setup-found li + li {
+  margin-top: 8px;
+}
+
+.setup-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 8px;
+  background: var(--ink);
+  border-radius: 8px;
+}
+
+.setup-command code {
+  flex: 1;
+  min-width: 0;
+}
+
+.setup-command button {
+  flex: none;
+}
+
+.setup-agents {
+  margin-top: 8px;
+}
+
+.about-body .setup-log {
+  max-height: 160px;
+}
+
+.setup-body section > .about-row {
+  margin-top: 8px;
+}
+
+.about-body .setup-agents dt {
+  padding-top: 12px;
+}
+
+.setup-actions {
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.setup-actions:empty {
+  display: none;
+}
