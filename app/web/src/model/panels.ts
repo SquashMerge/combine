@@ -198,7 +198,7 @@ export interface PanelSummary {
   plugin?: PluginPanel | null;
   /** The project file the panel shows; absent when it shows none. */
   file?: FollowedFile;
-  /** A web panel's page; absent on any other panel. */
+  /** The page of a web panel, or of a plugin's panel that draws its own; absent on any other. */
   page?: PageSummary;
 }
 
@@ -224,6 +224,8 @@ export interface PageSummary {
   changedMore: DecimalU64;
   /** Why the files, as they are now, aren't `version`. */
   problem: string | null;
+  /** Set for a plugin's page. `withoutPages` is its panel type to offer where no page can be shown. */
+  plugin?: { withoutPages: string | null };
 }
 
 /**
@@ -1056,6 +1058,7 @@ function parsePage(value: unknown, what: string): PageSummary {
   const ask = PAGE_ASKS.find((known) => known === r['ask']) ?? null;
   // A reason this app doesn't know still means that the page may not load.
   if (ask === null && r['ask'] !== null) throw new ModelError(`${what}.ask is unknown`);
+  const plugin = r['plugin'] === undefined ? null : asRecord(r['plugin'], `${what}.plugin`);
   if (typeof r['madeHere'] !== 'boolean') throw new ModelError(`${what}.madeHere must be a boolean`);
   return {
     version: nullableStr(r['version'], `${what}.version`),
@@ -1068,6 +1071,7 @@ function parsePage(value: unknown, what: string): PageSummary {
     changed: texts('changed'),
     changedMore: parseDecimalU64(r['changedMore']),
     problem: nullableStr(r['problem'], `${what}.problem`),
+    ...(plugin === null ? {} : { plugin: { withoutPages: nullableStr(plugin['withoutPages'], `${what}.plugin.withoutPages`) } }),
   };
 }
 

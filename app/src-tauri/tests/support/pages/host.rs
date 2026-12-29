@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use combine_app::pages::address::{sha256_hex, PageKey, PageRef};
+use combine_app::pages::address::{sha256_hex, PageKey, PageRef, Record};
 use combine_app::pages::fetch::Ask;
 use combine_app::pages::sdk;
 use combine_app::pages::service::{Decision, FromHost, HostReports, Link};
@@ -18,6 +18,8 @@ pub struct HostPage {
     pub version: String,
     pub hosts: Vec<String>,
     pub key: String,
+    /// Of a plugin's page only.
+    pub edition: Option<String>,
     pub allowed: bool,
     pub files: BTreeMap<String, String>,
 }
@@ -85,7 +87,7 @@ impl Link for Host {
                     panel: page.panel.clone(),
                     version: version.clone(),
                     key: known.key.clone(),
-                    edition: None,
+                    edition: known.edition.clone(),
                     hosts: known.hosts.clone(),
                     files: files.collect(),
                 };
@@ -103,7 +105,7 @@ impl Link for Host {
         None
     }
 
-    fn data(&self, page: &PageRef, _: u64, _: &str, ask: &sdk::Ask) -> Option<RequestId> {
+    fn data(&self, page: &PageRef, _: u64, _: &Record, ask: &sdk::Ask) -> Option<RequestId> {
         let request = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
         self.saved.asked.fetch_add(1, Ordering::Relaxed);
         if self.saved.silent.load(Ordering::Relaxed) {

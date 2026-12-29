@@ -447,13 +447,28 @@ pub fn nothing_is_sent_on(app: &App, dir: &Path) {
 
 /// The same page with Combine's rules.
 fn ruled(app: &App, rig: &Rig<'_>, net: &Net, https: &Https, panel: &str, hosts: &[&str]) {
+    held_to(app, rig, net, https, panel, hosts, |files| {
+        rig.put(panel, hosts, files)
+    });
+}
+
+/// Tries all of it in the page that `put` gives the host with these files, which may reach `hosts`.
+pub fn held_to(
+    app: &App,
+    rig: &Rig<'_>,
+    net: &Net,
+    https: &Https,
+    panel: &str,
+    hosts: &[&str],
+    put: impl FnOnce(&[(&str, &str)]),
+) {
     let tries = Tries::new(net);
     let files: Vec<(&str, &str)> = tries
         .files
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
-    rig.put(panel, hosts, &files);
+    put(&files);
     // The engine gives the page this very store while it is held here.
     let held = store(StoreId::new(&key(panel), 0), app.mtm);
     set_proxy(&held, net.proxy);

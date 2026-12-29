@@ -3,7 +3,7 @@ import type { KeyboardEvent, MouseEvent } from 'react';
 import type { HostId } from '../model/ids';
 import type { PanelTypeListing, SettingsListing, SpacePlugins } from '../model/panels';
 import { builtInDescription, isBuiltInPanel } from '../model/builtInPanels';
-import { builtInGroups, neededParams, pickerGroups } from '../model/pluginPicker';
+import { builtInGroups, neededParams, pickerGroups, typeToPlace } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { PanelParamsForm } from './PanelParamsForm';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -25,6 +25,8 @@ interface PanelPickerProps {
    * the hold to end.
    */
   keyHeld?: boolean;
+  /** The panel type that was asked for already, by its reference: the dialog starts as if it was picked. */
+  type?: string | undefined;
   /** Why nothing can be placed yet, such as a tile still being split off; null when placing is fine. */
   waiting?: string | null;
   onPlaced: (panel: string) => void;
@@ -69,6 +71,7 @@ export function PanelPicker({
   listing,
   port,
   keyHeld = false,
+  type: asked,
   waiting = null,
   onPlaced,
   onClose,
@@ -167,6 +170,14 @@ export function PanelPicker({
       setFailure(`Couldn't place ${type.title}: ${failureText(error)}`);
     }
   }
+
+  const started = useRef(false);
+  useEffect(() => {
+    if (asked === undefined || started.current) return;
+    started.current = true;
+    const type = typeToPlace(listing, asked);
+    if (type !== null) void pick(type);
+  }, []);
 
   /** A click the keyboard made (`detail` 0) while the opening key is still held is not an answer. */
   function heldKeyClick(event: MouseEvent<HTMLButtonElement>): boolean {

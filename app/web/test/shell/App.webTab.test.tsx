@@ -77,7 +77,7 @@ async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page
   await lay(root);
   await list(panels);
   const ops = () => layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? call.ops : []));
-  return { lay, list, ops, port: webPagePort };
+  return { lay, list, ops, port: webPagePort, panelPort };
 }
 
 const tileOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"]`)!;
@@ -125,6 +125,47 @@ it('shows a page in a tab of its own, which has the page then, and presses focus
   act(() => port!.say('a', { type: 'pressed' }));
   await act(async () => {});
   expect(document.querySelector('.tile[aria-current="true"]')?.getAttribute('data-tile-id')).toBe('t2');
+});
+
+const pluginPage = (change: Partial<PanelSummary> = {}): PanelSummary => ({
+  ...page('items'), title: 'Work items', renderer: 'records',
+  plugin: { reference: 'acme@1/items', kind: null, refresh: null, manifestHash: null, announcement: null },
+  page: { ...page('items').page!, plugin: { withoutPages: 'layers' } }, ...change,
+});
+
+it("draws a plugin's page in its panel's own tab, for as long as the page may still be there", async () => {
+  const { port, list } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [pluginPage()]);
+  expect(port!.last('open')).toMatchObject({ panel: 'items' });
+  // Its host started again and doesn't know the type yet, which ends nothing that is open.
+  const { page: _, ...unresolved } = pluginPage({ state: 'validating' });
+  await list([unresolved]);
+  expect(port!.of('drop')).toEqual([]);
+  expect(tileOf('t2').querySelector('.web-page')).not.toBeNull();
+  await list([pluginPage()]);
+  expect(port!.of('open')).toHaveLength(1);
+  // The plugin is uninstalled.
+  await list([{ ...unresolved, state: 'failed', error: { code: 'plugin_missing', message: 'gone', line: null, column: null, snippet: null } }]);
+  expect(port!.last('drop')).toMatchObject({ panel: 'items' });
+  expect(tileOf('t2').querySelector('.web-page')).toBeNull();
+  expect(tileOf('t2').textContent).toContain('Plugin missing');
+  await list([unresolved]);
+  expect(tileOf('t2').querySelector('.web-page')).toBeNull();
+});
+
+it('makes the panel that stands in for a page in the same tile, in the normal way', async () => {
+  const { port, panelPort } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', ['items'])), [pluginPage()]);
+  act(() => panelPort.emitSpacePlugins(HOST_A, {
+    space: HERE, skipped: [], settings: { state: 'loaded', values: new Map(), reason: null },
+    plugins: [{
+      name: 'acme', major: 1, release: '1.0.0', scope: 'host', description: null, availability: 'available', message: null,
+      types: [{ reference: 'acme@1/layers', panelType: 'layers', title: 'Layers', produces: 'table', params: [] }],
+    }],
+  }));
+  act(() => port!.say('items', { type: 'failed', problem: { type: 'not_supported', why: { type: 'platform' } } }));
+  await click(screen.getByRole('button', { name: 'Show "Layers" instead' }));
+  expect(panelPort.creates).toMatchObject([{ space: HERE, plugin: 'acme@1/layers', params: {}, title: 'Layers', tile: 't2' }]);
+  await act(async () => panelPort.creates[0]!.resolve('layers'));
+  expect(screen.queryByRole('dialog', { name: 'Add a panel' })).toBeNull();
 });
 
 const SHOP_PANEL = 'app/http://localhost:3000/';

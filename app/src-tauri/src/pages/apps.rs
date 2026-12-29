@@ -851,7 +851,7 @@ impl Worker {
         self.next_view += 1;
         let view = ViewId(self.next_view);
         let stores = self.stores.as_mut();
-        let store = stores.map(|stores| stores.of(page, &PageKey::new(page, "app URL")));
+        let store = stores.map(|stores| stores.of(page, &PageKey::new(page, "app URL"), false));
         let store = match store.transpose() {
             Ok(store) => store,
             Err(text) => {

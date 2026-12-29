@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ErrorCode, HostId, PageChanged, PageData, PageFiles, PageHosts, PageProblem, PageScheme,
-    PageSummary, Panels, Renderer, RequestId,
+    PageSummary, PanelState, Panels, Renderer, RequestId,
 };
 use serde::{Deserialize, Serialize};
 
-use super::address::{PageKey, PageRef, StoreId};
+use super::address::{PageKey, PageRef, Record, StoreId};
 use super::apps::{self, AppState};
 use super::asks::{Caller, HostAsks, Want};
 use super::cache::FileCache;
@@ -25,7 +25,7 @@ use super::engine::{
     Engine, EngineEvent, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
     ViewEvent, ViewId,
 };
-use super::fetch::{Ask, Fetched, Fetches};
+use super::fetch::{Ask, Fetched, Fetches, PLUGIN_SITES};
 use super::hold::{Hold, HoldEnd};
 use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
 use super::queue::{Message, Queue, Turn};
@@ -61,9 +61,15 @@ pub trait Link: Send {
     fn ask(&self, ask: &Ask) -> Option<RequestId>;
     /// Sends what the user decided about a page. None when the host isn't connected.
     fn decide(&self, page: &PageRef, decision: &Decision) -> Option<RequestId>;
-    /// Asks for what the page with the record's `key` keeps on its host, or says how long a text to
-    /// save there will be, through the connection with that number. None when it is over.
-    fn data(&self, page: &PageRef, session: u64, key: &str, ask: &sdk::Ask) -> Option<RequestId>;
+    /// Asks for what the page of `record` keeps on its host, or says how long a text to save there
+    /// will be, through the connection with that number. None when it is over.
+    fn data(
+        &self,
+        page: &PageRef,
+        session: u64,
+        record: &Record,
+        ask: &sdk::Ask,
+    ) -> Option<RequestId>;
     /// Sends the next part of the text that `request` said will come, through the connection with
     /// that number. False when it is over.
     fn part(&self, host: &HostId, session: u64, request: RequestId, bytes: Vec<u8>) -> bool;
@@ -176,6 +182,11 @@ pub enum PageState {
     /// An agent uses the page, or none does any more.
     Driven {
         agent: Option<String>,
+    },
+    /// The host can't say just now whether the plugin's page shown may run, so it stays as it was,
+    /// or the host can again.
+    Unsettled {
+        unsettled: bool,
     },
     /// Something only an app URL's page has (`apps.rs`).
     App {
@@ -449,16 +460,31 @@ struct Known {
     version: Option<String>,
     allowed: bool,
     key: Option<String>,
+    /// Of a plugin's page only: which approved install it is.
+    edition: Option<String>,
     /// The sites it may reach. None until the host names those of the version.
     hosts: Option<PageHosts>,
     /// The files on the host aren't the version now, so asking for it is of no use.
     problem: bool,
+    /// The host can't say just now whether a plugin's page may run. Nothing of it opens, and what is
+    /// open stays, for as long as that lasts.
+    unsettled: bool,
+    /// It is a plugin's page with a site, which none may have.
+    refused: bool,
     /// Said over the connection there is now. What a host said before it was away says nothing
     /// about what holds since.
     fresh: bool,
 }
 
 impl Known {
+    /// Whether another page than that of `record` is at the panel. Another edition of a plugin's
+    /// page is one too, also with the same files.
+    fn is_other(&self, record: &Record) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|key| *key != record.key || self.edition != record.edition)
+    }
+
     /// Whether the host's last word lets `shown` run: that very version, or one that may reach
     /// all that `shown` may. None when its last word doesn't tell.
     fn allows(&self, shown: &Whole) -> Option<bool> {
@@ -515,14 +541,16 @@ struct Tile {
     unsure: Option<Instant>,
     /// The state last told, so that it is told again to another tile and not twice to one.
     state: Option<PageState>,
+    /// The tile was told that nobody can say whether what it shows may run.
+    unsettled: bool,
     title: Option<String>,
     console: Console,
     /// Who uses the page, and the name to say so with when it is the one the user has open.
     held: Option<(Arc<Hold>, Option<String>)>,
     /// When the user last clicked or typed in it.
     user_in: Option<Instant>,
-    /// The record's key of the page a test copy is of.
-    copy_of: Option<String>,
+    /// The page a test copy is of.
+    copy_of: Option<Record>,
 }
 
 enum Leaving {
@@ -542,8 +570,8 @@ struct View {
 struct Whole {
     version: String,
     key: PageKey,
-    /// The key of the record the page may run by, as its host knows it.
-    record: String,
+    /// The page as its host knows it.
+    record: Record,
     hosts: PageHosts,
     files: PageFolder,
 }
@@ -782,6 +810,9 @@ impl Worker {
                 self.engine.show(view.id, visible);
             }
             let mut told: Vec<PageState> = tile.state.clone().into_iter().collect();
+            if tile.unsettled {
+                told.push(PageState::Unsettled { unsettled: true });
+            }
             told.extend(tile.title.clone().map(|title| PageState::Title { title }));
             let ready = tile.ready.as_ref().filter(|_| tile.view.is_some());
             if let Some(ready) = ready.filter(|_| tile.offered) {
@@ -819,6 +850,7 @@ impl Worker {
                 waits: false,
                 unsure: None,
                 state: None,
+                unsettled: false,
                 title: None,
                 console: Console::default(),
                 held: None,
@@ -1009,8 +1041,37 @@ impl Worker {
     /// While its host is away it stays as it is. Once the host is there, its last word must let
     /// it run: a word that doesn't ends it at once, and none within [`CONFIRM_WITHIN`] does too.
     fn settle(&mut self, page: &PageRef) {
+        self.retire_asks(page);
         self.bring(page);
+        self.tell_unsettled(page);
         self.renew(page);
+    }
+
+    /// Drops what a page that may not run, or that another one replaced, still wants of its host: a
+    /// save that waits must not go once the page may run again. A page without a tile has some too.
+    fn retire_asks(&mut self, page: &PageRef) {
+        let Some(known) = self.known.get(page) else {
+            return;
+        };
+        let denied = known.fresh && !known.allowed;
+        let ended = |of: &PageRef, by: &Record| of == page && (denied || known.is_other(by));
+        let asks = self.asks.get_mut(&page.host);
+        if asks.is_some_and(|asks| asks.retire(ended)) {
+            self.pump_asks(&page.host);
+        }
+    }
+
+    /// Tells the tile when what it shows begins or ceases to be a page nobody can tell of.
+    fn tell_unsettled(&mut self, page: &PageRef) {
+        let known = self.known.get(page).is_some_and(|known| known.unsettled);
+        let Some(tile) = self.tiles.get_mut(page) else {
+            return;
+        };
+        let unsettled = known && tile.view.is_some();
+        if tile.unsettled != unsettled {
+            tile.unsettled = unsettled;
+            self.tell(page, PageState::Unsettled { unsettled });
+        }
     }
 
     fn bring(&mut self, page: &PageRef) {
@@ -1025,6 +1086,14 @@ impl Worker {
         let live = self.is_live(&page.host);
         let nothing = Known::default();
         let known = self.known.get(page).unwrap_or(&nothing);
+        if known.refused {
+            self.not_approved(page);
+            self.blank(page);
+            let text = PLUGIN_SITES.to_owned();
+            let problem = Problem::Page { text };
+            self.state(page, PageState::Failed { problem });
+            return;
+        }
         if known.fresh && !known.allowed {
             self.not_approved(page);
             self.blank(page);
@@ -1038,27 +1107,29 @@ impl Worker {
                 return;
             };
             if tile.copy_of.is_none() {
-                tile.copy_of.clone_from(&known.key);
+                tile.copy_of = known.key.clone().map(|key| Record {
+                    key,
+                    edition: known.edition.clone(),
+                });
             }
             let view = tile.view.as_ref();
             let over = view.is_some_and(|view| known.allows(&view.whole) == Some(false));
-            if over || (known.key.is_some() && known.key != tile.copy_of) {
+            if over || tile.copy_of.as_ref().is_some_and(|of| known.is_other(of)) {
                 self.not_approved(page);
                 self.blank(page);
                 self.state(page, PageState::NotAllowed);
                 return;
             }
         }
-        let key = known.key.as_ref().map(|record| PageKey::new(page, record));
-        let version = known.version.clone();
+        let (version, named) = (known.version.clone(), known.key.is_some());
         let (fresh, problem) = (known.fresh, known.problem);
         let Some(tile) = self.tiles.get_mut(page) else {
             return;
         };
-        let other_key = |whole: &Whole| key.as_ref().is_some_and(|key| whole.key != *key);
+        let is_other = |whole: &Whole| known.is_other(&whole.record);
         let no_more = |whole: &Whole| known.allows(whole) == Some(false);
         if tile.ready.as_ref().is_some_and(|ready| {
-            other_key(ready) || no_more(ready) || version.as_ref() != Some(&ready.version)
+            is_other(ready) || no_more(ready) || version.as_ref() != Some(&ready.version)
         }) {
             tile.ready = None;
             // What is on disk again is what is shown.
@@ -1072,8 +1143,9 @@ impl Worker {
             return;
         };
         if let Some(view) = &tile.view {
-            // Another key is another folder at its place: another page, with other data.
-            if other_key(&view.whole) || no_more(&view.whole) {
+            // Another key is another folder at its place: another page, with other data. Another
+            // edition is another install of a plugin, whose page starts anew.
+            if is_other(&view.whole) || no_more(&view.whole) {
                 self.not_approved(page);
                 self.close(page);
             }
@@ -1082,7 +1154,8 @@ impl Worker {
             return;
         };
         let known = self.known.get(page).unwrap_or(&nothing);
-        let doubt = |view: &View| live && known.allows(&view.whole).is_none();
+        let in_doubt = live && !known.unsettled;
+        let doubt = |view: &View| in_doubt && known.allows(&view.whole).is_none();
         if tile.view.as_ref().is_some_and(doubt) {
             tile.unsure
                 .get_or_insert_with(|| Instant::now() + CONFIRM_WITHIN);
@@ -1090,7 +1163,7 @@ impl Worker {
             tile.unsure = None;
         }
         let shows = tile.view.is_some();
-        let (Some(version), Some(_)) = (version, key) else {
+        let Some(version) = version.filter(|_| named) else {
             if !shows {
                 self.state(page, PageState::Waiting);
             }
@@ -1111,7 +1184,7 @@ impl Worker {
             }
             return;
         }
-        if tile.waits || !live || (fresh && problem) {
+        if tile.waits || !live || known.unsettled || (fresh && problem) {
             if !shows {
                 self.state(page, PageState::Waiting);
             }
@@ -1120,7 +1193,8 @@ impl Worker {
         // What is there already is asked for too, when the host was away: the answer says whether
         // it may still run.
         if self.fetches.version(page) != Some(&version) {
-            self.fetches.start(page, &version);
+            let plugin = known.edition.is_some();
+            self.fetches.start(page, &version, plugin);
         }
         if !shows {
             let hosts = known.hosts.as_ref().map(PageHosts::to_list);
@@ -1266,6 +1340,7 @@ impl Worker {
             known.fresh = false;
             known.hosts = None;
             known.problem = false;
+            known.unsettled = false;
         }
         for page in self.fetches.disconnected(host) {
             let tile = self.tiles.get(&page);
@@ -1277,12 +1352,14 @@ impl Worker {
             if let Some(tile) = self.tiles.get_mut(&page) {
                 tile.unsure = None;
             }
+            self.tell_unsettled(&page);
             self.keep_undue(&page);
         }
     }
 
     /// Takes what a list says of its space's pages. A page it doesn't name is gone, and its data
-    /// goes too.
+    /// goes too. A plugin's panel without a page may still be one: its plugin may not be installed
+    /// now, or the host doesn't know its type yet.
     fn listed(&mut self, host: &HostId, list: Panels) {
         let space = list.space;
         let whole = list.error.is_none();
@@ -1291,17 +1368,26 @@ impl Worker {
         present.extend(list.skipped.into_iter().map(|panel| panel.panel));
         let mut pages: Vec<PageRef> = Vec::new();
         let mut unread: BTreeSet<PageRef> = BTreeSet::new();
+        let mut unsettled: BTreeSet<PageRef> = BTreeSet::new();
         for panel in list.panels {
             // A panel of another kind took the page's place, so the page is gone. One that is
             // closed or couldn't be read may still be it.
-            if panel.renderer == Renderer::Web {
+            if panel.renderer == Renderer::Web || panel.plugin.is_some() {
                 present.insert(panel.id.clone());
             }
-            let Some(summary) = panel.page else { continue };
             let page = PageRef {
                 host: host.clone(),
                 space: space.clone(),
                 panel: panel.id,
+            };
+            let Some(summary) = panel.page else {
+                let known = self.known.get(&page);
+                let was_plugins = known.is_some_and(|known| known.edition.is_some());
+                if was_plugins && panel.plugin.is_some() && panel.state == PanelState::Validating {
+                    pages.push(page.clone());
+                    unsettled.insert(page);
+                }
+                continue;
             };
             let PageSummary {
                 version,
@@ -1309,27 +1395,38 @@ impl Worker {
                 ask,
                 problem,
                 key,
+                plugin,
                 ..
             } = *summary;
+            let refused = plugin.is_some() && !hosts.is_empty();
             // Sites that can't be read are none.
             let hosts = Some(PageHosts::parse(&hosts).unwrap_or_default());
             pages.push(page.clone());
             if version.is_none() && ask.is_none() && problem.is_none() && key.is_none() {
                 // The daemon hasn't looked at the page yet: only the sites are a word on it.
-                self.known.entry(page.clone()).or_default().hosts = hosts;
-                unread.insert(page);
+                let known = self.known.entry(page.clone()).or_default();
+                (known.hosts, known.refused) = (hosts, refused);
+                if plugin.is_some() {
+                    unsettled.insert(page);
+                } else {
+                    unread.insert(page);
+                }
                 continue;
             }
             let known = Known {
-                allowed: ask.is_none() && key.is_some(),
+                allowed: ask.is_none() && key.is_some() && !refused,
                 version,
                 key,
+                edition: plugin.map(|plugin| plugin.edition),
                 hosts,
                 problem: problem.is_some(),
+                unsettled: false,
+                refused,
                 fresh: true,
             };
             let before = self.known.insert(page.clone(), known);
-            if before.is_some_and(|before| before.key != self.known[&page].key) {
+            let now = &self.known[&page];
+            if before.is_some_and(|before| before.key != now.key || before.edition != now.edition) {
                 // What is on its way is of the page that was there before.
                 self.fetches.cancel(&page);
             }
@@ -1358,12 +1455,22 @@ impl Worker {
         for page in &unread {
             self.unread(page);
         }
+        for page in &unsettled {
+            self.unsettled(page);
+        }
         for page in self.tiles_of(host) {
-            if page.space == space && !unread.contains(&page) {
+            if page.space == space && !unread.contains(&page) && !unsettled.contains(&page) {
                 if let Some(tile) = self.tiles.get_mut(&page) {
                     tile.waits = false;
                 }
                 self.settle(&page);
+            }
+        }
+        // Those without a tile, which can have left a save behind.
+        let pages: Vec<PageRef> = self.known.keys().cloned().collect();
+        for page in pages {
+            if page.host == *host && page.space == space && !self.tiles.contains_key(&page) {
+                self.retire_asks(&page);
             }
         }
         // After the views that used them were ended.
@@ -1385,15 +1492,41 @@ impl Worker {
             known.hosts = None;
         }
         if change.version.is_none() {
-            self.unread(&page);
+            if change.edition.is_some() {
+                self.unsettled(&page);
+            } else if known.edition.is_some() {
+                // The panel is gone, and what its page stored here goes too. A list may never say
+                // so: the app may watch another space.
+                *known = Known {
+                    fresh: true,
+                    ..Known::default()
+                };
+                self.settle(&page);
+                self.forget_store(&page);
+            } else {
+                // The app may have started again since it showed the page, or a list may have named
+                // it as closed. An ordinary page that wasn't read yet is told of in the same way.
+                let ordinary = known.key.is_some();
+                let stores = self.stores.as_ref();
+                if !ordinary && stores.is_some_and(|stores| stores.is_plugins(&page)) {
+                    self.forget_store(&page);
+                }
+                self.unread(&page);
+            }
             return;
         }
-        if known.key != change.key {
+        if known.edition != change.edition {
+            // What was wrong with the one before.
+            known.refused = false;
+        }
+        if known.key != change.key || known.edition != change.edition {
             // Another page is at the panel now: what is on its way isn't of this one.
             self.fetches.cancel(&page);
         }
         known.allowed = change.allowed && change.key.is_some();
         known.key = change.key;
+        known.edition = change.edition;
+        known.unsettled = false;
         known.version = change.version;
         known.problem = change.problem;
         known.fresh = true;
@@ -1402,6 +1535,14 @@ impl Worker {
             tile.waits = false;
         }
         self.settle(&page);
+    }
+
+    /// Deletes what a page that is gone stored in the app.
+    fn forget_store(&mut self, page: &PageRef) {
+        if let Some(stores) = &mut self.stores {
+            stores.forget_page(page);
+        }
+        self.delete_soon();
     }
 
     /// The host holds no version of the page, so it says nothing of whether it may run: what was
@@ -1417,12 +1558,21 @@ impl Worker {
         self.stale(page);
     }
 
+    /// The host can't say just now whether a plugin's page may run, and tells when it can. Unlike a
+    /// page that wasn't read, an open one stays until then, however long that takes.
+    fn unsettled(&mut self, page: &PageRef) {
+        if let Some(known) = self.known.get_mut(page) {
+            known.unsettled = true;
+        }
+        self.unread(page);
+    }
+
     fn fetched(&mut self, fetched: Fetched) {
         match fetched {
             Fetched::Listed {
                 page,
                 version,
-                key,
+                record,
                 hosts,
             } => {
                 let known = self.known.entry(page.clone()).or_default();
@@ -1432,10 +1582,12 @@ impl Worker {
                     return;
                 }
                 known.version = Some(version);
-                known.key = Some(key);
+                known.key = Some(record.key);
+                known.edition = record.edition;
                 known.hosts = Some(hosts);
                 known.allowed = true;
                 known.problem = false;
+                known.unsettled = false;
                 known.fresh = true;
                 self.settle(&page);
                 // All of it may have been in the cache.
@@ -1446,17 +1598,17 @@ impl Worker {
             Fetched::Whole {
                 page,
                 version,
-                key,
+                record,
                 hosts,
                 files,
             } => {
                 let Some(known) = self.known.get(&page) else {
                     return;
                 };
-                let same = known.key.as_ref() == Some(&key);
+                let same = known.key.is_some() && !known.is_other(&record);
                 let whole = Whole {
-                    key: PageKey::new(&page, &key),
-                    record: key,
+                    key: PageKey::new(&page, &record.key),
+                    record,
                     version,
                     hosts,
                     files,
@@ -1468,12 +1620,14 @@ impl Worker {
                 }
             }
             Fetched::Stale(page) => self.stale(&page),
+            Fetched::Unsettled(page) => self.unsettled(&page),
             Fetched::Problem { page, version, key } => {
                 if let Some(known) = self.known.get_mut(&page) {
                     // It is asked for in this order: another version, not approved, a problem. So
                     // the page with this key is at this version, and may run. One with another key
                     // may not, though it has the same files.
-                    if known.version.as_ref() == Some(&version) {
+                    // Of a plugin's page it doesn't say which install it is of.
+                    if known.version.as_ref() == Some(&version) && known.edition.is_none() {
                         known.key = Some(key);
                         known.allowed = true;
                         known.problem = true;
@@ -1485,6 +1639,7 @@ impl Worker {
             Fetched::Refused(page) => {
                 if let Some(known) = self.known.get_mut(&page) {
                     known.allowed = false;
+                    known.unsettled = false;
                     known.fresh = true;
                 }
                 self.settle(&page);
@@ -1587,12 +1742,17 @@ impl Worker {
 
     /// Whether the version that waits may load right now.
     fn may_renew(&self, page: &PageRef) -> bool {
+        self.may_run(page) && self.known.get(page).is_some_and(|known| !known.problem)
+    }
+
+    /// Whether the host lets the version that waits run right now.
+    fn may_run(&self, page: &PageRef) -> bool {
         let ready = self.tiles.get(page).and_then(|tile| tile.ready.as_ref());
         let known = self.known.get(page).filter(|known| known.fresh);
         let (Some(ready), Some(known)) = (ready, known) else {
             return false;
         };
-        self.is_live(&page.host) && !known.problem && known.allows(ready) == Some(true)
+        self.is_live(&page.host) && known.allows(ready) == Some(true)
     }
 
     /// The view that was to end by itself stays, if the engine hasn't ended it yet, once the version
@@ -1614,7 +1774,7 @@ impl Worker {
     }
 
     /// A page's script asks for its data. The view is of one page, and its host is asked for exactly
-    /// that one, by the key of its record. Whether it still may, the host decides.
+    /// that one, by its record. Whether it still may, the host decides.
     fn asked(&mut self, page: &PageRef, view: ViewId, call: u64, ask: sdk::Ask) {
         let caller = Caller { view, call };
         let shown = self.tiles.get(page).and_then(|tile| tile.view.as_ref());
@@ -1623,7 +1783,7 @@ impl Worker {
         };
         let want = Want {
             page: page.clone(),
-            key: shown.whole.record.clone(),
+            record: shown.whole.record.clone(),
             ask,
             callers: vec![caller],
         };
@@ -1651,7 +1811,7 @@ impl Worker {
             let Some(want) = asks.next(now) else {
                 return;
             };
-            match self.link.data(&want.page, session, &want.key, &want.ask) {
+            match self.link.data(&want.page, session, &want.record, &want.ask) {
                 Some(request) => asks.sent(want, request, now),
                 None => self.answer(want.callers, &Err(sdk::Refusal::offline())),
             }
@@ -1662,7 +1822,9 @@ impl Worker {
     fn show_whole(&mut self, page: &PageRef, whole: Whole, resume: Option<ViewId>) {
         self.blank(page);
         let stores = self.stores.as_mut();
-        let store = match stores.map(|stores| stores.of(page, &whole.key)).transpose() {
+        let plugin = whole.record.edition.is_some();
+        let store = stores.map(|stores| stores.of(page, &whole.key, plugin));
+        let store = match store.transpose() {
             Ok(store) => store,
             Err(text) => {
                 let problem = Problem::Page { text };
@@ -1738,11 +1900,16 @@ impl Worker {
     }
 
     /// The newest version there is, in a new view: the one that waits, the one shown, or the one
-    /// the host has.
+    /// the host has. A plugin's page that isn't open, since it crashed, opens only with the host's
+    /// word that it may run now: without it, it is asked for as any page that isn't open.
     fn replace(&mut self, page: &PageRef) {
+        let may = self.may_run(page);
         let Some(tile) = self.tiles.get_mut(page) else {
             return;
         };
+        if tile.view.is_none() && !may {
+            tile.ready.take_if(|ready| ready.record.edition.is_some());
+        }
         let whole = tile
             .ready
             .take()
@@ -1966,6 +2133,8 @@ fn page_answer(said: FromHost) -> sdk::Answer {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use combine_protocol::ClosedPanel;
+
     use super::super::console::Level;
     use super::super::testing::{page, version, Call, Rig};
     use super::*;
@@ -1974,6 +2143,14 @@ mod tests {
         PageState::Loading {
             version: version.to_owned(),
             hosts: Some(hosts.iter().map(|&host| host.to_owned()).collect()),
+        }
+    }
+
+    /// The same before the host named the sites.
+    fn loading_unnamed(version: &str) -> PageState {
+        PageState::Loading {
+            version: version.to_owned(),
+            hosts: None,
         }
     }
 
@@ -2799,5 +2976,486 @@ mod tests {
         rig.service.clear(page("p")).unwrap();
         assert_eq!(rig.state(), PageState::Cleared);
         assert!(rig.asked_nothing());
+    }
+
+    /// Brings the rest of a page whose list was asked for, and gives its view once it loaded.
+    fn brought(rig: &mut Rig, text: &str, new: bool) -> ViewId {
+        let v = version(text, &[]);
+        rig.answer_list(&v, &[], &[("index.html", text)]);
+        if new {
+            rig.answer_file(text);
+        }
+        let (view, content) = rig.opened();
+        assert_eq!(content.resume, None, "it starts anew");
+        rig.view(view, ViewEvent::Loaded);
+        let mut state = rig.state();
+        if state == loading(&v, &[]) {
+            // A notice didn't name its sites; its files did.
+            state = rig.state();
+        }
+        assert_eq!(state, loaded(&v, &[]));
+        view
+    }
+
+    #[test]
+    fn a_denied_plugin_page_closes_for_good() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        let v1 = version("one", &[]);
+        rig.changed("p", Some(&v1), false);
+        assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.state(), PageState::NotAllowed);
+        // Denied again while its files come: what still arrives opens nothing.
+        let v2 = version("two", &[]);
+        rig.edition = Some("e2".to_owned());
+        rig.changed("p", Some(&v2), true);
+        assert_eq!(rig.state(), loading_unnamed(&v2));
+        rig.answer_list(&v2, &[], &[("index.html", "two")]);
+        assert_eq!(rig.state(), loading(&v2, &[]));
+        rig.changed("p", Some(&v2), false);
+        assert_eq!(rig.state(), PageState::NotAllowed);
+        rig.answer_file("two");
+        rig.service.reload(page("p"), 1);
+        rig.service.show(page("p"), 1, false);
+        // The last call is dealt with after all of it.
+        assert_eq!(rig.service.clear(page("p")), Ok(()));
+        assert_eq!(rig.call(), Call::Delete(rig.store));
+        assert!(rig.calls_nothing());
+        assert!(rig.asked_nothing());
+    }
+
+    #[test]
+    fn a_page_denied_while_away_closes() {
+        for by_list in [true, false] {
+            let mut rig = Rig::new();
+            let view = rig.shown_plugins("one", "e1");
+            let v1 = version("one", &[]);
+            rig.disconnect();
+            rig.service.show(page("p"), 1, false);
+            assert_eq!(rig.call(), Call::Show(view, false), "it runs on");
+            rig.connect(2);
+            if by_list {
+                rig.list_with(&[("p", &v1, &[], "key")], |panel| {
+                    if let Some(page) = &mut panel.page {
+                        page.ask = Some(combine_protocol::PageAskReason::Panel);
+                    }
+                });
+            } else {
+                rig.refuse(ErrorCode::NotApproved);
+            }
+            assert_eq!(rig.call(), Call::Close(view));
+            assert_eq!(rig.state(), PageState::NotAllowed);
+            assert!(rig.calls_nothing());
+        }
+    }
+
+    /// Neither the same files nor the keyboard in the page keep a view of the install before.
+    #[test]
+    fn an_update_never_keeps_the_old_view() {
+        for (text, by_list) in [("one", true), ("one", false), ("two", true), ("two", false)] {
+            let mut rig = Rig::new();
+            let old = rig.shown_plugins("one", "e1");
+            rig.view(old, ViewEvent::Keyboard(true));
+            let v = version(text, &[]);
+            rig.edition = Some("e2".to_owned());
+            if by_list {
+                rig.list(&[("p", &v, &[], "key")]);
+            } else {
+                rig.changed("p", Some(&v), true);
+            }
+            assert_eq!(rig.call(), Call::Close(old), "{text}, {by_list}");
+            assert!(matches!(rig.state(), PageState::Loading { .. }));
+            if !by_list {
+                rig.answer_list(&v, &[], &[("index.html", text)]);
+                if text == "two" {
+                    // The list names the sites of the new version, which are none.
+                    assert_eq!(rig.state(), loading(&v, &[]));
+                    rig.answer_file(text);
+                }
+                let (_, content) = rig.opened();
+                assert_eq!(content.resume, None);
+            } else {
+                brought(&mut rig, text, text == "two");
+            }
+            assert!(rig.leaves.try_recv().is_err(), "it was offered as newer");
+        }
+    }
+
+    /// It happened while the host was away: the answer to the app's question tells.
+    #[test]
+    fn an_update_while_the_host_was_away_closes_the_old_view_too() {
+        let mut rig = Rig::new();
+        let old = rig.shown_plugins("one", "e1");
+        rig.disconnect();
+        rig.connect(2);
+        rig.edition = Some("e2".to_owned());
+        rig.answer_list(&version("one", &[]), &[], &[("index.html", "one")]);
+        assert_eq!(rig.call(), Call::Close(old));
+        let (_, content) = rig.opened();
+        assert_eq!(content.store, Some(rig.store), "its data stays");
+    }
+
+    /// The app watches another space, so no list comes: only the notice does.
+    #[test]
+    fn an_update_in_a_space_not_watched_closes_the_hidden_page() {
+        let mut rig = Rig::new();
+        let old = rig.shown_plugins("one", "e1");
+        rig.service.show(page("p"), 1, false);
+        assert_eq!(rig.call(), Call::Show(old, false));
+        rig.edition = Some("e2".to_owned());
+        rig.changed("p", Some(&version("one", &[])), false);
+        assert_eq!(rig.call(), Call::Close(old));
+        assert_eq!(rig.state(), PageState::NotAllowed);
+        rig.changed("p", Some(&version("one", &[])), true);
+        rig.answer_list(&version("one", &[]), &[], &[("index.html", "one")]);
+        let (new, _) = rig.opened();
+        assert_ne!(new, old);
+    }
+
+    fn unresolved(rig: &Rig, state: PanelState) {
+        rig.list_with(&[("p", &version("one", &[]), &[], "key")], |panel| {
+            panel.state = state;
+            panel.page = None;
+        });
+    }
+
+    #[test]
+    fn an_unresolved_plugin_keeps_its_store() {
+        // The daemon started again and doesn't know the type yet.
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.disconnect();
+        rig.connect(2);
+        rig.refuse(ErrorCode::InvalidRequest);
+        unresolved(&rig, PanelState::Validating);
+        thread::sleep(CONFIRM_WITHIN + Duration::from_millis(300));
+        assert!(rig.calls_nothing(), "it stays as it was");
+        assert_eq!(rig.state(), PageState::Unsettled { unsettled: true });
+        rig.changed("p", Some(&version("one", &[])), true);
+        assert_eq!(rig.state(), PageState::Unsettled { unsettled: false });
+        // The plugin is uninstalled.
+        unresolved(&rig, PanelState::Failed);
+        assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.state(), PageState::NotAllowed);
+        assert!(rig.calls_nothing(), "its data stays");
+        // It is installed again, and the page finds its data.
+        rig.edition = Some("e2".to_owned());
+        rig.list(&[("p", &version("one", &[]), &[], "key")]);
+        assert_eq!(rig.state(), loading(&version("one", &[]), &[]));
+        let store = rig.store;
+        brought(&mut rig, "one", false);
+        assert_eq!(rig.store, store);
+        // The panel is removed.
+        rig.list(&[]);
+        assert!(matches!(rig.call(), Call::Close(_)));
+        assert_eq!(rig.call(), Call::Delete(store));
+    }
+
+    /// Of whatever install: after a restart the host can't name the one there was.
+    #[test]
+    fn a_page_nobody_can_tell_of_stays_as_it_is_and_opens_nowhere() {
+        let v1 = version("one", &[]);
+        for edition in ["e1", "e2"] {
+            let mut rig = Rig::new();
+            let view = rig.shown_plugins("one", "e1");
+            rig.unsettled(edition);
+            thread::sleep(CONFIRM_WITHIN + Duration::from_millis(300));
+            assert!(rig.calls_nothing());
+            assert!(rig.asked_nothing());
+            assert_eq!(rig.state(), PageState::Unsettled { unsettled: true });
+            rig.changed("p", Some(&v1), true);
+            assert_eq!(rig.state(), PageState::Unsettled { unsettled: false });
+            rig.service.show(page("p"), 1, false);
+            assert_eq!(rig.call(), Call::Show(view, false));
+            assert!(rig.calls_nothing());
+            rig.unsettled(edition);
+            assert_eq!(rig.state(), PageState::Unsettled { unsettled: true });
+            rig.changed("p", Some(&v1), false);
+            assert_eq!(rig.call(), Call::Close(view));
+            assert_eq!(rig.state(), PageState::NotAllowed);
+            assert_eq!(rig.state(), PageState::Unsettled { unsettled: false });
+            rig.unsettled(edition);
+            assert_eq!(rig.state(), PageState::Waiting);
+            assert!(rig.calls_nothing());
+            assert!(rig.asked_nothing());
+        }
+    }
+
+    /// The panel is gone, which the notice says by naming no install.
+    #[test]
+    fn a_plugin_page_that_is_gone_closes_at_once() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.edition = None;
+        rig.changed("p", None, false);
+        assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.state(), PageState::NotAllowed);
+        // No list comes of a space that isn't watched, so the notice ends its store too.
+        assert_eq!(rig.call(), Call::Delete(rig.store));
+        // Another panel with its name and owner starts with nothing.
+        let before = rig.store;
+        rig.edition = Some("e1".to_owned());
+        rig.changed("p", Some(&version("one", &[])), true);
+        assert_eq!(rig.state(), loading_unnamed(&version("one", &[])));
+        brought(&mut rig, "one", false);
+        assert_ne!(rig.store, before);
+    }
+
+    /// Nothing but what is stored tells then that the page was a plugin's.
+    #[test]
+    fn a_plugin_page_that_is_gone_leaves_no_store_after_a_restart_or_a_close() {
+        for restart in [true, false] {
+            let mut rig = Rig::new();
+            let view = rig.shown_plugins("one", "e1");
+            let store = rig.store;
+            if restart {
+                rig = rig.restarted();
+                rig.service.app_loaded();
+                rig.connect(1);
+            } else {
+                rig.say(FromHost::Panels(Panels {
+                    request: None,
+                    space: page("p").space,
+                    panels: Vec::new(),
+                    closed: vec![ClosedPanel {
+                        id: "p".to_owned(),
+                        title: None,
+                        renderer: Renderer::Records,
+                    }],
+                    skipped: Vec::new(),
+                    error: None,
+                }));
+                assert_eq!(rig.call(), Call::Close(view));
+                assert_eq!(rig.state(), PageState::NotAllowed);
+                rig.service.drop_page(page("p"), 1);
+            }
+            assert!(rig.calls_nothing(), "its data stays");
+            rig.edition = None;
+            rig.changed("p", None, false);
+            assert_eq!(rig.call(), Call::Delete(store), "restart: {restart}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_page_that_was_not_read_keeps_its_store() {
+        let mut rig = Rig::new();
+        rig.shown("one", &[]);
+        let store = rig.store;
+        rig.changed("p", None, false);
+        assert!(rig.calls_nothing());
+        // As a Combine without the mark wrote it.
+        let written = std::fs::read_to_string(rig.stores_file()).unwrap();
+        assert!(!written.contains("plugin"));
+        let mut rig = rig.restarted();
+        rig.service.app_loaded();
+        rig.connect(1);
+        rig.changed("p", None, false);
+        assert!(rig.calls_nothing());
+        let v1 = version("one", &[]);
+        rig.changed("p", Some(&v1), true);
+        rig.open("p", 1);
+        rig.answer_list(&v1, &[], &[("index.html", "one")]);
+        rig.opened();
+        assert_eq!(rig.store, store);
+    }
+
+    /// The files it crashed with are still here, and the tile asks for them at once.
+    #[test]
+    fn a_crashed_plugin_page_starts_again_only_when_it_may() {
+        let v1 = version("one", &[]);
+        for (away, allowed) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut rig = Rig::new();
+            let view = rig.shown_plugins("one", "e1");
+            if away {
+                rig.disconnect();
+            } else {
+                rig.unsettled("e1");
+                assert_eq!(rig.state(), PageState::Unsettled { unsettled: true });
+            }
+            rig.view(view, ViewEvent::Crashed);
+            assert_eq!(rig.state(), PageState::Crashed);
+            assert_eq!(rig.call(), Call::Close(view));
+            rig.service.reload(page("p"), 1);
+            assert_eq!(rig.state(), PageState::Waiting);
+            if !away {
+                assert_eq!(rig.state(), PageState::Unsettled { unsettled: false });
+            }
+            rig.service.reload(page("p"), 1);
+            assert!(rig.calls_nothing(), "away: {away}");
+            assert!(rig.asked_nothing());
+            if away {
+                rig.connect(2);
+                assert_eq!(rig.state(), loading_unnamed(&v1));
+            }
+            if !allowed {
+                rig.changed("p", Some(&v1), false);
+                assert_eq!(rig.state(), PageState::NotAllowed);
+                rig.service.reload(page("p"), 1);
+                assert!(rig.calls_nothing());
+                continue;
+            }
+            if !away {
+                rig.changed("p", Some(&v1), true);
+                assert_eq!(rig.state(), loading_unnamed(&v1));
+            }
+            brought(&mut rig, "one", false);
+        }
+        // With the host's word it needs nothing more.
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.view(view, ViewEvent::Crashed);
+        assert_eq!(rig.state(), PageState::Crashed);
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.service.reload(page("p"), 1);
+        rig.opened();
+        assert!(rig.asked_nothing());
+    }
+
+    #[test]
+    fn a_tile_hears_that_nobody_can_tell_of_its_page() {
+        let unsettled = |unsettled| PageState::Unsettled { unsettled };
+        let v1 = version("one", &[]);
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.unsettled("e1");
+        rig.unsettled("e1");
+        assert_eq!(rig.state(), unsettled(true));
+        // Another tile that takes the page over hears it too.
+        rig.open("p", 2);
+        assert_eq!(rig.state(), loaded(&v1, &[]));
+        assert_eq!(rig.state(), unsettled(true));
+        rig.changed("p", Some(&v1), true);
+        assert_eq!(rig.state(), unsettled(false));
+        // The host may say so to a question as well, here after a new connection.
+        rig.disconnect();
+        rig.connect(2);
+        rig.refuse(ErrorCode::InvalidRequest);
+        assert_eq!(rig.state(), unsettled(true));
+        rig.disconnect();
+        assert_eq!(rig.state(), unsettled(false));
+        rig.connect(3);
+        rig.refuse(ErrorCode::InvalidRequest);
+        assert_eq!(rig.state(), unsettled(true));
+        rig.changed("p", Some(&v1), false);
+        assert_eq!(rig.state(), PageState::NotAllowed);
+        assert_eq!(rig.state(), unsettled(false));
+        assert!(matches!(rig.call(), Call::Place(_)));
+        assert_eq!(rig.call(), Call::Show(view, true));
+        assert_eq!(rig.call(), Call::Close(view));
+    }
+
+    #[test]
+    fn a_plugin_pages_store_follows_its_owner() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        let (v1, first) = (version("one", &[]), rig.store);
+        // Another major or type is another key.
+        rig.key = "another".to_owned();
+        rig.edition = Some("e2".to_owned());
+        rig.list(&[("p", &v1, &[], "another")]);
+        assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.state(), loading(&v1, &[]));
+        assert_eq!(rig.call(), Call::Delete(first));
+        let view = brought(&mut rig, "one", false);
+        let second = rig.store;
+        assert_ne!(second, first);
+        // Clear page data empties the browser's part, and asks nothing of the host.
+        assert_eq!(rig.service.clear(page("p")), Ok(()));
+        assert_eq!(rig.state(), PageState::Cleared);
+        assert_eq!(rig.call(), Call::Close(view));
+        let (view, _) = rig.opened();
+        let third = rig.store;
+        assert_ne!(third, second);
+        assert_eq!(rig.call(), Call::Delete(second));
+        assert!(rig.no_data());
+        // The panel is removed.
+        rig.list(&[]);
+        assert_eq!(rig.call(), Call::Close(view));
+        assert_eq!(rig.call(), Call::Delete(third));
+    }
+
+    #[test]
+    fn an_absent_host_opens_no_page() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.disconnect();
+        rig.service.show(page("p"), 1, false);
+        assert_eq!(rig.call(), Call::Show(view, false), "an open page stays");
+        assert!(rig.calls_nothing());
+        // Its tile is gone, and with it the view. The files are still in the cache.
+        rig.service.drop_page(page("p"), 1);
+        assert_eq!(rig.call(), Call::Close(view));
+        rig.open("p", 2);
+        assert_eq!(rig.state(), PageState::Waiting);
+        assert!(rig.calls_nothing());
+        rig.connect(2);
+        assert_eq!(rig.state(), loading_unnamed(&version("one", &[])));
+        rig.answer_list(&version("one", &[]), &[], &[("index.html", "one")]);
+        rig.opened();
+    }
+
+    #[test]
+    fn a_plugin_page_with_a_site_is_refused() {
+        let sites = ["a.example"];
+        let v = version("one", &sites);
+        let failed = |state: PageState| {
+            assert!(
+                matches!(&state, PageState::Failed { problem: Problem::Page { text } }
+                    if text == PLUGIN_SITES),
+                "{state:?}"
+            );
+        };
+        // In the list.
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.list(&[("p", &v, &sites, "key")]);
+        assert_eq!(rig.call(), Call::Close(view));
+        failed(rig.state());
+        rig.service.reload(page("p"), 1);
+        rig.changed("p", Some(&v), true);
+        assert_eq!(rig.service.clear(page("p")), Ok(()));
+        assert!(rig.asked_nothing());
+        // In the answer with the files.
+        let mut rig = Rig::new();
+        rig.edition = Some("e1".to_owned());
+        rig.connect(1);
+        rig.changed("p", Some(&v), true);
+        rig.open("p", 1);
+        assert_eq!(rig.state(), loading_unnamed(&v));
+        rig.answer_list(&v, &sites, &[("index.html", "one")]);
+        failed(rig.state());
+        assert!(rig.calls_nothing());
+        assert!(rig.asked_nothing());
+    }
+
+    #[test]
+    fn a_plugin_pages_data_is_asked_for_by_its_install() {
+        let mut rig = Rig::new();
+        let view = rig.shown_plugins("one", "e1");
+        rig.view(
+            view,
+            ViewEvent::Asked {
+                call: 1,
+                ask: sdk::Ask::Load,
+            },
+        );
+        assert_eq!(rig.data().1, "p key e1");
+    }
+
+    /// What the host says is wrong with the copy it keeps reaches the tile.
+    #[test]
+    fn a_damaged_copy_of_a_plugin_page_says_so() {
+        let mut rig = Rig::new();
+        rig.edition = Some("e1".to_owned());
+        let v1 = version("one", &[]);
+        rig.connect(1);
+        rig.list(&[("p", &v1, &[], "key")]);
+        rig.open("p", 1);
+        assert_eq!(rig.state(), loading(&v1, &[]));
+        rig.answer_list(&v1, &[], &[("index.html", "one")]);
+        rig.refuse(ErrorCode::PageProblem);
+        let text = "refused".to_owned();
+        let problem = Problem::Page { text };
+        assert_eq!(rig.state(), PageState::Failed { problem });
     }
 }

@@ -18,6 +18,23 @@ struct Entry {
     panel: String,
     key: String,
     generation: u32,
+    /// A plugin drew the page. Left out for every other one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plugin: bool,
+}
+
+/// What is known of a page's store.
+#[derive(Clone)]
+struct Kept {
+    key: PageKey,
+    generation: u32,
+    plugin: bool,
+}
+
+impl Kept {
+    fn store(&self) -> StoreId {
+        StoreId::new(&self.key, self.generation)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -30,7 +47,7 @@ struct File {
 
 pub struct Stores {
     path: PathBuf,
-    pages: BTreeMap<PageRef, (PageKey, u32)>,
+    pages: BTreeMap<PageRef, Kept>,
     delete: Vec<StoreId>,
     /// The file is from a later Combine or unreadable. It stays as it is, and no page has a store:
     /// the one it would get may be one that was cleared.
@@ -61,7 +78,12 @@ impl Stores {
                         panel: entry.panel,
                     };
                     if let Some(key) = PageKey::from_text(&entry.key) {
-                        stores.pages.insert(page, (key, entry.generation));
+                        let kept = Kept {
+                            key,
+                            generation: entry.generation,
+                            plugin: entry.plugin,
+                        };
+                        stores.pages.insert(page, kept);
                     }
                 }
                 stores.delete = file
@@ -93,12 +115,13 @@ impl Stores {
             pages: self
                 .pages
                 .iter()
-                .map(|(page, (key, generation))| Entry {
+                .map(|(page, kept)| Entry {
                     host: page.host.0.clone(),
                     space: page.space.clone(),
                     panel: page.panel.clone(),
-                    key: key.as_str().to_owned(),
-                    generation: *generation,
+                    key: kept.key.as_str().to_owned(),
+                    generation: kept.generation,
+                    plugin: kept.plugin,
                 })
                 .collect(),
             delete: self.delete.iter().map(StoreId::to_string).collect(),
@@ -129,28 +152,43 @@ impl Stores {
     }
 
     /// The store of a page that is about to open, or why it can have none. A page with another key
-    /// at the same panel is another page: the store before it is to be deleted.
-    pub fn of(&mut self, page: &PageRef, key: &PageKey) -> Result<StoreId, String> {
+    /// at the same panel is another page: the store before it is to be deleted. `plugin` says whether
+    /// a plugin draws the page now.
+    pub fn of(&mut self, page: &PageRef, key: &PageKey, plugin: bool) -> Result<StoreId, String> {
         if self.unreadable {
             return Err(self.refusal());
         }
-        if let Some((known, generation)) = self.pages.get(page) {
-            if known == key {
-                return Ok(StoreId::new(key, *generation));
+        if let Some(kept) = self.pages.get_mut(page) {
+            if kept.key == *key {
+                let store = kept.store();
+                if std::mem::replace(&mut kept.plugin, plugin) != plugin {
+                    self.save();
+                }
+                return Ok(store);
             }
             self.forget_quietly(page);
         }
         // A page that comes back to an earlier key must not meet a store that is to be deleted.
         let generation = self.unused(key, 0);
-        self.pages.insert(page.clone(), (key.clone(), generation));
+        let kept = Kept {
+            key: key.clone(),
+            generation,
+            plugin,
+        };
+        let store = kept.store();
+        self.pages.insert(page.clone(), kept);
         self.save();
-        Ok(StoreId::new(key, generation))
+        Ok(store)
     }
 
     /// The store a page has, if it ever opened here.
     pub fn known(&self, page: &PageRef) -> Option<StoreId> {
-        let (key, generation) = self.pages.get(page)?;
-        Some(StoreId::new(key, *generation))
+        self.pages.get(page).map(Kept::store)
+    }
+
+    /// Whether the page that has a store here was a plugin's.
+    pub fn is_plugins(&self, page: &PageRef) -> bool {
+        self.pages.get(page).is_some_and(|kept| kept.plugin)
     }
 
     /// Gives a page a new store, since the one it has couldn't be emptied, which is then to be
@@ -159,16 +197,20 @@ impl Stores {
         if self.unreadable {
             return Err(self.refusal());
         }
-        let Some((key, before)) = self.pages.get(page).cloned() else {
+        let Some(before) = self.pages.get(page).cloned() else {
             return Ok(());
         };
         let deleting = self.delete.len();
-        self.discard(StoreId::new(&key, before));
-        let generation = self.unused(&key, before.saturating_add(1));
-        self.pages.insert(page.clone(), (key.clone(), generation));
+        self.discard(before.store());
+        let generation = self.unused(&before.key, before.generation.saturating_add(1));
+        let kept = Kept {
+            generation,
+            ..before.clone()
+        };
+        self.pages.insert(page.clone(), kept);
         self.write().inspect_err(|_| {
             self.delete.truncate(deleting);
-            self.pages.insert(page.clone(), (key, before));
+            self.pages.insert(page.clone(), before);
             // The new text may be in place already, only not for sure.
             self.save();
         })
@@ -194,6 +236,14 @@ impl Stores {
         self.pages.remove(page);
     }
 
+    /// Drops a page that is gone; its store is to be deleted.
+    pub fn forget_page(&mut self, page: &PageRef) {
+        if self.pages.contains_key(page) {
+            self.forget_quietly(page);
+            self.save();
+        }
+    }
+
     /// Drops the pages of a space for which `gone` says so; their stores are to be deleted.
     pub fn forget(
         &mut self,
@@ -204,7 +254,9 @@ impl Stores {
         let pages: Vec<PageRef> = self
             .pages
             .iter()
-            .filter(|(page, (key, _))| page.host == *host && page.space == space && gone(page, key))
+            .filter(|(page, kept)| {
+                page.host == *host && page.space == space && gone(page, &kept.key)
+            })
             .map(|(page, _)| page.clone())
             .collect();
         for page in &pages {
@@ -249,25 +301,25 @@ mod tests {
         let key = PageKey::new(&p, "r");
         let mut stores = Stores::load(&path);
         assert_eq!(stores.known(&p), None);
-        let first = stores.of(&p, &key).unwrap();
-        let other = stores.of(&q, &PageKey::new(&q, "r")).unwrap();
+        let first = stores.of(&p, &key, false).unwrap();
+        let other = stores.of(&q, &PageKey::new(&q, "r"), false).unwrap();
         assert_ne!(first, other);
 
         let mut stores = Stores::load(&path);
         assert_eq!(stores.known(&p), Some(first));
-        assert_eq!(stores.of(&p, &key).unwrap(), first);
+        assert_eq!(stores.of(&p, &key, false).unwrap(), first);
         stores.renew(&p).unwrap();
-        let second = stores.of(&p, &key).unwrap();
+        let second = stores.of(&p, &key, false).unwrap();
         assert_ne!(second, first);
 
         let mut stores = Stores::load(&path);
-        assert_eq!(stores.of(&p, &key).unwrap(), second);
+        assert_eq!(stores.of(&p, &key, false).unwrap(), second);
         assert_eq!(stores.to_delete(), [first]);
         // The folder came back: another key, another store, and the old one goes.
-        let third = stores.of(&p, &PageKey::new(&p, "s")).unwrap();
+        let third = stores.of(&p, &PageKey::new(&p, "s"), false).unwrap();
         assert_eq!(stores.to_delete(), [first, second]);
         // Back at the first key, it meets none of the stores that still wait to be deleted.
-        let fourth = stores.of(&p, &key).unwrap();
+        let fourth = stores.of(&p, &key, false).unwrap();
         assert!(![first, second, third].contains(&fourth));
 
         stores.forget(&p.host, "/other", |_, _| true);
@@ -282,6 +334,32 @@ mod tests {
     }
 
     #[test]
+    fn a_plugins_page_is_marked_as_long_as_the_store_is_its_own() {
+        let temp = ShortTempDir::new();
+        let path = temp.path().join("stores.json");
+        let (p, q) = (page("p"), page("q"));
+        let key = |page, record| PageKey::new(page, record);
+        let mut stores = Stores::load(&path);
+        let ordinary = stores.of(&q, &key(&q, "r"), false).unwrap();
+        // As every file was before there was a mark.
+        assert!(!fs::read_to_string(&path).unwrap().contains("plugin"));
+        let mut stores = Stores::load(&path);
+        assert_eq!(stores.known(&q), Some(ordinary));
+        stores.of(&p, &key(&p, "r"), true).unwrap();
+        // Written again for something else, and for a new store of its own.
+        let mut stores = Stores::load(&path);
+        stores.renew(&q).unwrap();
+        stores.renew(&p).unwrap();
+        let mut stores = Stores::load(&path);
+        assert!(stores.is_plugins(&p) && !stores.is_plugins(&q));
+        // Another page takes the panel, with its own key or, however that came, the same.
+        for (record, plugin) in [("s", false), ("t", true), ("t", false), ("t", true)] {
+            stores.of(&p, &key(&p, record), plugin).unwrap();
+            assert_eq!(Stores::load(&path).is_plugins(&p), plugin, "{record}");
+        }
+    }
+
+    #[test]
     fn a_file_it_cannot_read_is_left_alone() {
         let temp = ShortTempDir::new();
         let path = temp.path().join("stores.json");
@@ -291,7 +369,7 @@ mod tests {
             // It may say that the page's first store was cleared, so no page gets one.
             let p = page("p");
             let key = PageKey::new(&p, "r");
-            assert!(stores.of(&p, &key).is_err());
+            assert!(stores.of(&p, &key, false).is_err());
             assert!(stores.renew(&p).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
@@ -304,12 +382,12 @@ mod tests {
         let p = page("p");
         let key = PageKey::new(&p, "r");
         let mut stores = Stores::load(&path);
-        let first = stores.of(&p, &key).unwrap();
+        let first = stores.of(&p, &key, false).unwrap();
         // The file can't be written: something else has the name of its new text.
         let blocker = path.with_extension("json.new");
         fs::create_dir(&blocker).unwrap();
         assert!(stores.renew(&p).is_err());
-        assert_eq!(stores.of(&p, &key), Ok(first));
+        assert_eq!(stores.of(&p, &key, false), Ok(first));
         assert!(stores.to_delete().is_empty());
         assert_eq!(Stores::load(&path).known(&p), Some(first));
         fs::remove_dir(&blocker).unwrap();
@@ -319,11 +397,11 @@ mod tests {
         let renewed = stores.renew(&p);
         mode(0o700).unwrap();
         assert!(renewed.is_err());
-        assert_eq!(stores.of(&p, &key), Ok(first));
+        assert_eq!(stores.of(&p, &key, false), Ok(first));
         assert_eq!(Stores::load(&path).known(&p), Some(first));
         stores.renew(&p).unwrap();
         let mut again = Stores::load(&path);
-        assert_ne!(again.of(&p, &key), Ok(first));
+        assert_ne!(again.of(&p, &key, false), Ok(first));
         assert_eq!(again.to_delete(), [first]);
     }
 }

@@ -72,6 +72,19 @@ describe('parsePanelsChanged', () => {
     }
   });
 
+  it("reads a panel's page, and that a plugin draws it", () => {
+    const { list, ...event } = fixture.plugins as { list: object };
+    const parse = (panels: unknown[]) => {
+      const parsed = parsePanelsChanged({ ...event, list: { ...list, panels } });
+      return parsed.kind === 'list' ? parsed.list.panels : [];
+    };
+    expect(parse(contract.webPanels)).toEqual(contract.webPanels);
+    const entry = contract.webPanels[2]!;
+    for (const bad of [null, 'list', {}, { withoutPages: 7 }]) {
+      expect(() => parse([{ ...entry, page: { ...entry.page, plugin: bad } }])).toThrow('plugin');
+    }
+  });
+
   it('parses_a_plugin_panel_and_its_announcement', () => {
     const pushed = parsePanelsChanged(fixture.plugins);
     if (pushed.kind !== 'list') throw new Error('a list');

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{RequestId, PAGE_ASKS_MAX, PAGE_SAVE_PART};
 
-use super::address::PageRef;
+use super::address::{PageRef, Record};
 use super::engine::ViewId;
 use super::sdk::Ask;
 
@@ -29,8 +29,7 @@ pub struct Caller {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Want {
     pub page: PageRef,
-    /// The key of the page's record.
-    pub key: String,
+    pub record: Record,
     pub ask: Ask,
     /// Who gets the answer: more than one when a later save took the place of an earlier one.
     pub callers: Vec<Caller>,
@@ -52,6 +51,7 @@ struct Asked {
 struct Going {
     request: RequestId,
     page: PageRef,
+    record: Record,
     text: Vec<u8>,
     sent: usize,
     /// A part was sent and hasn't arrived.
@@ -75,7 +75,7 @@ impl HostAsks {
             .rfind(|other| other.page == want.page);
         // Not past a load, which would find what was saved after it.
         if let Some(last) =
-            last.filter(|last| last.is_save() && want.is_save() && last.key == want.key)
+            last.filter(|last| last.is_save() && want.is_save() && last.record == want.record)
         {
             last.ask = want.ask;
             last.callers.extend(want.callers);
@@ -116,6 +116,7 @@ impl HostAsks {
             self.going = Some(Going {
                 request,
                 page: want.page,
+                record: want.record,
                 text,
                 sent: 0,
                 under_way: false,
@@ -160,6 +161,16 @@ impl HostAsks {
         Some(asked.callers)
     }
 
+    /// Drops what pages that `ended` names still want, and the rest of a text of theirs: their views
+    /// are gone, so nobody is told. What was sent counts until the host answers it, which it does
+    /// for a text that isn't whole too, since the page may not save it. Says whether there was any.
+    pub fn retire(&mut self, ended: impl Fn(&PageRef, &Record) -> bool) -> bool {
+        let waited = self.waiting.len();
+        self.waiting.retain(|want| !ended(&want.page, &want.record));
+        let cut = self.going.take_if(|one| ended(&one.page, &one.record));
+        cut.is_some() || self.waiting.len() < waited
+    }
+
     /// When something that waits only for the time may go.
     pub fn due(&self) -> Option<Instant> {
         let rest = |want: &Want| self.rests.get(&want.page).filter(|_| want.is_save());
@@ -187,7 +198,10 @@ mod tests {
     fn want(panel: &str, call: u64, ask: Ask) -> Want {
         Want {
             page: page(panel),
-            key: "key".to_owned(),
+            record: Record {
+                key: "key".to_owned(),
+                edition: None,
+            },
             ask,
             callers: vec![caller(call)],
         }
@@ -319,6 +333,30 @@ mod tests {
             asks.part().unwrap();
             asks.answered(RequestId(2)).unwrap();
         }
+    }
+
+    #[test]
+    fn what_a_page_that_ended_wants_goes_nowhere() {
+        let now = Instant::now();
+        let mut asks = HostAsks::default();
+        let long = "x".repeat(PAGE_SAVE_PART + 1);
+        asks.want(want("p", 1, save(&long)));
+        go(&mut asks, now, 1).unwrap();
+        asks.part().unwrap();
+        asks.want(want("p", 2, Ask::Load));
+        asks.want(want("q", 3, save("3")));
+        let ended = |of: &PageRef, record: &Record| *of == page("p") && record.key == "key";
+        assert!(asks.retire(ended));
+        assert!(!asks.retire(ended), "nothing is left");
+        asks.arrived(RequestId(1));
+        assert_eq!(asks.part(), None, "the rest stays here");
+        assert_eq!(
+            asks.next(now),
+            None,
+            "the host still has the one that was cut"
+        );
+        assert_eq!(asks.answered(RequestId(1)), Some(vec![caller(1)]));
+        assert_eq!(go(&mut asks, now, 2).unwrap().page, page("q"));
     }
 
     #[test]

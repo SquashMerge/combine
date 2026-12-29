@@ -11,6 +11,8 @@ import {
 } from '../model/webPanel';
 import type { PageTile, WebPages } from '../panels/webPages';
 import { ConfirmDialog } from './ConfirmDialog';
+import { InsteadOfPage, PluginApproval, PluginName, PluginPageAside, type PluginPageActions } from './PluginPage';
+import { shownError } from '../panels/dataPanelView';
 import './webPage.css';
 
 export interface WebPageProps {
@@ -22,6 +24,8 @@ export interface WebPageProps {
   onFocusTile: () => void;
   onModal?: ((open: boolean) => void) | undefined;
   openUrlPort?: OpenUrlPort | undefined;
+  /** Set for a plugin's page, which is approved with its panel. */
+  plugin?: PluginPageActions;
 }
 
 const OFFERS: Record<Exclude<PageOffer, null>, string> = { load: 'Load', reload: 'Reload', retry: 'Try again' };
@@ -310,7 +314,7 @@ export function PageConsole({ lines }: { lines: readonly PageConsoleLine[] }) {
   );
 }
 
-export const WebPage = memo(function WebPage({ pages, page, summary, host, onFocusTile, openUrlPort, onModal }: WebPageProps) {
+export const WebPage = memo(function WebPage({ pages, page, summary, host, onFocusTile, openUrlPort, onModal, plugin }: WebPageProps) {
   const { hostId, space, panel } = page;
   const view = useSyncExternalStore(pages.subscribe, () => pages.view(page));
   const { hole, tile } = usePageHole(pages, page, onFocusTile);
@@ -318,7 +322,6 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
   const [clearing, setClearing] = useState(false);
   useModal(clearing, onModal);
   const ref: PageRef = { hostId, space, panel };
-
 
   const info = summary.page ?? null;
   const here = view.tile === null || view.tile === tile.current;
@@ -330,11 +333,15 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
     if (what === 'load') pages.load(ref);
     else pages.reload(ref);
   };
+  // Why a plugin's page can't be opened yet is said of its panel.
+  const waits = plugin !== undefined && host.connected && view.phase.type === 'waiting' && summary.error !== null;
   const body = !here ? (
     <div className="web-words" role="status">
       <p>This page is shown in another tile.</p>
       <button type="button" onClick={() => tile.current !== null && pages.showHere(ref, tile.current)}>Show here</button>
     </div>
+  ) : face.type === 'card' && plugin !== undefined ? (
+    <PluginApproval summary={summary} connected={host.connected} onReviewApprove={plugin.onReviewApprove} />
   ) : face.type === 'card' ? (
     <ApprovalCard
       summary={summary}
@@ -347,7 +354,11 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
     <div className="web-words" role="status">
       <p className={face.type === 'words' && view.phase.type === 'loading' ? 'web-loading' : undefined}>{face.text}</p>
       {face.detail !== null && <p className="web-detail">{face.detail}</p>}
+      {face.detail === null && waits && <p className="web-detail">{shownError(summary.error?.message ?? '')}</p>}
       {face.offer !== null && <button type="button" onClick={() => offer(face.offer!)}>{OFFERS[face.offer]}</button>}
+      {plugin !== undefined && view.phase.type === 'failed' && (
+        <InsteadOfPage summary={summary} problem={view.phase.problem} actions={plugin} />
+      )}
     </div>
   ) : null;
 
@@ -363,7 +374,8 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
         {agent !== null && (
           <button type="button" className="web-agent-stop" title="The agent leaves the page to you" onClick={() => pages.stopAgent(ref)}>Stop</button>
         )}
-        {agent === null && <span className="web-by">{madeBy(summary.createdBy, info)}</span>}
+        {agent === null && (plugin === undefined ? <span className="web-by">{madeBy(summary.createdBy, info)}</span>
+          : <PluginName reference={summary.plugin?.reference ?? ''} />)}
         {agent === null && info !== null && (
           <button type="button" className="web-reach" data-any={anySite(hosts) ? 'true' : undefined} aria-expanded={sites}
             title="The sites this page may reach" onClick={() => setSites(!sites)}>{sitesInShort(hosts)}</button>
@@ -371,12 +383,12 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
         <WebMenu label="Page actions" text="⋯" items={[
           { label: 'Reload', act: () => pages.reload(ref) },
           { label: 'Stop the page', act: () => pages.stop(ref) },
-          {
+          ...(plugin !== undefined ? [] : [{
             label: 'Stop allowing this page',
             disabled: !host.connected || info === null || info.ask !== null,
             title: host.connected ? undefined : `${host.name} isn't connected`,
             act: () => pages.decide(ref, { type: 'revoke' }),
-          },
+          }]),
           { label: 'Clear page data…', act: () => setClearing(true) },
         ]} />
       </div>
@@ -391,6 +403,7 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
       {here && view.phase.type === 'loaded' && info !== null && info.problem !== null && (
         <div className="web-row" role="status"><span>The page&apos;s files can&apos;t be used, so it stays as it was: {info.problem}</span></div>
       )}
+      {here && plugin !== undefined && view.phase.type === 'loaded' && <PluginPageAside summary={summary} host={host} unsettled={view.unsettled} />}
       {here && <PageLink pages={pages} page={ref} link={view.link} openUrlPort={openUrlPort} />}
       {here && face.type !== 'card' && view.problem !== null && (
         <div className="web-row" role="alert"><span>{view.problem}</span></div>

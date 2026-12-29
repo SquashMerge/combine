@@ -489,14 +489,19 @@ impl Drives {
             ..Place::default()
         };
         let copy = match driven {
-            DrivenPage::Panel { version, key, .. } => {
+            DrivenPage::Panel {
+                version,
+                key,
+                edition,
+                ..
+            } => {
                 let changed = PageChanged {
                     space: page.space.clone(),
                     panel: page.panel.clone(),
                     version: Some(version.clone()),
                     allowed: true,
                     key: Some(key),
-                    edition: None,
+                    edition,
                     problem: false,
                 };
                 // The host's own word, before whatever it says next.
@@ -885,7 +890,8 @@ impl Drives {
             | PageState::Pressed
             | PageState::Left
             | PageState::Decided { .. }
-            | PageState::Driven { .. } => None,
+            | PageState::Driven { .. }
+            | PageState::Unsettled { .. } => None,
         }
     }
 

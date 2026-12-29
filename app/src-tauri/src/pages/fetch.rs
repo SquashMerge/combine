@@ -9,7 +9,7 @@ use combine_protocol::{
     ErrorCode, HostId, PageData, PageFileInfo, PageFiles, PageHosts, PageProblem, RequestId,
 };
 
-use super::address::{page_version, sha256_hex, PageRef};
+use super::address::{page_version, sha256_hex, PageRef, Record};
 use super::cache::{is_hash, FileCache};
 use super::serve::PageFolder;
 
@@ -19,6 +19,9 @@ pub const READS_MAX: usize = 8;
 const FILES_MAX: usize = 500;
 const FILE_MAX_BYTES: u64 = 10_000_000;
 const PAGE_MAX_BYTES: u64 = 20_000_000;
+
+/// Why a plugin's page that comes with a site isn't opened.
+pub const PLUGIN_SITES: &str = "the host named sites for a plugin's page, which may reach none";
 
 /// What to ask a host for next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,19 +43,21 @@ pub enum Fetched {
     Listed {
         page: PageRef,
         version: String,
-        /// Its record's key: which page this is, of all that were at the panel.
-        key: String,
+        /// Which page this is, of all that were at the panel.
+        record: Record,
         hosts: PageHosts,
     },
     Whole {
         page: PageRef,
         version: String,
-        key: String,
+        record: Record,
         hosts: PageHosts,
         files: PageFolder,
     },
     /// The page is at another version, or not known yet. The host says which by itself.
     Stale(PageRef),
+    /// The host can't say just now whether a plugin's page may run.
+    Unsettled(PageRef),
     /// The host doesn't let the version load.
     Refused(PageRef),
     /// The page is at the version, which may load, but its files on the host aren't it now.
@@ -70,13 +75,15 @@ pub enum Fetched {
 struct Load {
     serial: u64,
     version: String,
+    /// It is a plugin's page.
+    plugin: bool,
     /// Whether the version's list was asked for.
     asked: bool,
     listed: Option<Listed>,
 }
 
 struct Listed {
-    key: String,
+    record: Record,
     hosts: PageHosts,
     files: Vec<PageFileInfo>,
     got: BTreeMap<String, Arc<[u8]>>,
@@ -106,6 +113,9 @@ fn check(list: &PageFiles, page: &PageRef, version: &str) -> Result<PageHosts, S
         return Err("the host answered for another page or version".to_owned());
     }
     let hosts = PageHosts::parse(&list.hosts).map_err(|error| error.to_string())?;
+    if list.edition.is_some() && !list.hosts.is_empty() {
+        return Err(PLUGIN_SITES.to_owned());
+    }
     let total = list
         .files
         .iter()
@@ -144,13 +154,14 @@ fn check(list: &PageFiles, page: &PageRef, version: &str) -> Result<PageHosts, S
 
 impl Fetches {
     /// Starts to get `version` of a page, in place of any other version on its way.
-    pub fn start(&mut self, page: &PageRef, version: &str) {
+    pub fn start(&mut self, page: &PageRef, version: &str, plugin: bool) {
         self.serial += 1;
         self.loads.insert(
             page.clone(),
             Load {
                 serial: self.serial,
                 version: version.to_owned(),
+                plugin,
                 asked: false,
                 listed: None,
             },
@@ -242,9 +253,15 @@ impl Fetches {
     /// A version's list came. What the cache has of it isn't asked for.
     pub fn listed(&mut self, host: &HostId, list: PageFiles, cache: &FileCache) -> Option<Fetched> {
         let pending = self.pending.remove(&(host.clone(), list.request.0))?;
-        let version = self.load_of(&pending)?.version.clone();
+        let load = self.load_of(&pending)?;
+        let (version, plugin) = (load.version.clone(), load.plugin);
         if pending.file.is_some() {
             return self.fail(pending.page, "the host sent a list in place of a file");
+        }
+        if list.edition.is_some() != plugin {
+            // Another kind of page is at the panel now, which the host tells by itself.
+            self.loads.remove(&pending.page);
+            return Some(Fetched::Stale(pending.page));
         }
         let hosts = match check(&list, &pending.page, &version) {
             Ok(hosts) => hosts,
@@ -267,9 +284,13 @@ impl Fetches {
                 None => queue.push_back(file.clone()),
             }
         }
+        let record = Record {
+            key: list.key,
+            edition: list.edition,
+        };
         let load = self.load_of(&pending)?;
         load.listed = Some(Listed {
-            key: list.key.clone(),
+            record: record.clone(),
             hosts: hosts.clone(),
             files: list.files,
             got,
@@ -278,7 +299,7 @@ impl Fetches {
         Some(Fetched::Listed {
             page: pending.page,
             version,
-            key: list.key,
+            record,
             hosts,
         })
     }
@@ -291,12 +312,12 @@ impl Fetches {
             .iter()
             .map(|file| Some((file.path.clone(), Arc::clone(listed.got.get(&file.hash)?))))
             .collect::<Option<BTreeMap<_, _>>>()?;
-        let (key, hosts) = (listed.key.clone(), listed.hosts.clone());
+        let (record, hosts) = (listed.record.clone(), listed.hosts.clone());
         let load = self.loads.remove(page)?;
         Some(Fetched::Whole {
             page: page.clone(),
             version: load.version,
-            key,
+            record,
             hosts,
             files: PageFolder(files),
         })
@@ -375,9 +396,20 @@ impl Fetches {
         message: &str,
     ) -> Option<Fetched> {
         let pending = self.pending.remove(&(host.clone(), request.0))?;
-        self.load_of(&pending)?;
+        let plugin = self.load_of(&pending)?.plugin;
         let page = pending.page;
         match code {
+            // Whether a plugin's page may run can also be unknown, for as long as it takes. A file
+            // of it that isn't the approved one stays so until the plugin is installed again.
+            ErrorCode::InvalidRequest if plugin => {
+                self.loads.remove(&page);
+                Some(Fetched::Unsettled(page))
+            }
+            ErrorCode::PageProblem if plugin => self.fail(page, message),
+            ErrorCode::NotSupported if plugin => {
+                self.loads.remove(&page);
+                Some(Fetched::Refused(page))
+            }
             // A host that just started knows no panels yet; it lists them when it does. A problem
             // told so, of a file, names no page, so it isn't a word on whether it may run.
             ErrorCode::VersionChanged
@@ -521,7 +553,7 @@ mod tests {
         let mut rig = Rig::new();
         let p = page("p");
         let files = [("a.js", "same"), ("b.js", "same"), ("index.html", "hello")];
-        rig.fetches.start(&p, &version(&files));
+        rig.fetches.start(&p, &version(&files), false);
         let sent = rig.send();
         assert!(matches!(&sent[..], [(1, Ask::Version { .. })]));
         assert!(matches!(rig.list(1, &files), Some(Fetched::Listed { .. })));
@@ -535,7 +567,7 @@ mod tests {
         assert_eq!(whole[2], ("index.html".to_owned(), "hello".to_owned()));
 
         let files = [("a.js", "same"), ("empty", ""), ("index.html", "hello")];
-        rig.fetches.start(&p, &version(&files));
+        rig.fetches.start(&p, &version(&files), false);
         rig.send();
         rig.list(4, &files);
         let sent = rig.send();
@@ -543,7 +575,7 @@ mod tests {
         assert_eq!(texts(rig.part(5, 0, 0, "")).len(), 3);
 
         let files = [("index.html", "hello")];
-        rig.fetches.start(&p, &version(&files));
+        rig.fetches.start(&p, &version(&files), false);
         rig.send();
         rig.list(6, &files);
         assert!(rig.send().is_empty());
@@ -557,14 +589,14 @@ mod tests {
         let names: Vec<String> = (0..12).map(|n| format!("f{n}")).collect();
         let mut files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
         files.push(("index.html", "x"));
-        rig.fetches.start(&page("p"), &version(&files));
+        rig.fetches.start(&page("p"), &version(&files), false);
         rig.send();
         rig.list(1, &files);
         assert_eq!(rig.send().len(), READS_MAX);
         // Another version takes its place. The reads under way still count, and what they bring
         // is dropped.
         let other = [("index.html", "y")];
-        rig.fetches.start(&page("p"), &version(&other));
+        rig.fetches.start(&page("p"), &version(&other), false);
         assert_eq!(rig.send().len(), 1);
         rig.list(10, &other);
         assert!(rig.send().is_empty());
@@ -583,7 +615,7 @@ mod tests {
         let index = [("index.html", "hello")];
         for (offset, size, text) in [(1, 5, "hell"), (0, 6, "hello"), (0, 5, "jello"), (0, 5, "")] {
             let mut rig = Rig::new();
-            rig.fetches.start(&page("p"), &version(&index));
+            rig.fetches.start(&page("p"), &version(&index), false);
             rig.send();
             rig.list(1, &index);
             rig.send();
@@ -591,7 +623,8 @@ mod tests {
             assert!(matches!(failed, Some(Fetched::Failed { .. })), "{text}");
         }
         let mut rig = Rig::new();
-        rig.fetches.start(&page("p"), &version(&[("a.js", "")]));
+        rig.fetches
+            .start(&page("p"), &version(&[("a.js", "")]), false);
         rig.send();
         assert!(matches!(
             rig.list(1, &[("a.js", "")]),
@@ -604,14 +637,14 @@ mod tests {
             (ErrorCode::InvalidRequest, Fetched::Stale(page("p"))),
             (ErrorCode::PageProblem, Fetched::Stale(page("p"))),
         ] {
-            rig.fetches.start(&page("p"), "v");
+            rig.fetches.start(&page("p"), "v", false);
             let (request, _) = rig.send()[0];
             let host = rig.host.clone();
             let said = rig.fetches.error(&host, RequestId(request), code, "m");
             assert_eq!(said, Some(refused));
         }
         for (version, right) in [("v", true), ("w", false)] {
-            rig.fetches.start(&page("p"), "v");
+            rig.fetches.start(&page("p"), "v", false);
             let (request, _) = rig.send()[0];
             let told = PageProblem {
                 request: RequestId(request),
@@ -635,7 +668,7 @@ mod tests {
     fn a_lost_connection_drops_every_part() {
         let mut rig = Rig::new();
         let files = [("a.js", "whole"), ("index.html", "hello")];
-        rig.fetches.start(&page("p"), &version(&files));
+        rig.fetches.start(&page("p"), &version(&files), false);
         rig.send();
         rig.list(1, &files);
         rig.send();
@@ -644,7 +677,7 @@ mod tests {
         let host = rig.host.clone();
         assert_eq!(rig.fetches.disconnected(&host), [page("p")]);
         assert_eq!(rig.part(3, 2, 5, "llo"), None);
-        rig.fetches.start(&page("p"), &version(&files));
+        rig.fetches.start(&page("p"), &version(&files), false);
         let (request, _) = rig.send()[0];
         rig.list(request, &files);
         let sent = rig.send();
@@ -683,7 +716,7 @@ mod tests {
         let files = [("a.js", "same"), ("index.html", "hello")];
         for (what, change) in changes {
             let mut rig = Rig::new();
-            rig.fetches.start(&page("p"), &version(&files));
+            rig.fetches.start(&page("p"), &version(&files), false);
             rig.send();
             let mut list = list_of(1, &files);
             change(&mut list);
@@ -704,7 +737,7 @@ mod tests {
                     rig.cache.put(&hash, text.as_bytes()).unwrap();
                 }
             }
-            rig.fetches.start(&page("p"), &version(&files));
+            rig.fetches.start(&page("p"), &version(&files), false);
             rig.send();
             let mut list = list_of(1, &files);
             list.files[at].size += 1;
@@ -717,11 +750,11 @@ mod tests {
     fn an_answer_of_the_wrong_kind_fails() {
         let files = [("index.html", "hello")];
         let mut rig = Rig::new();
-        rig.fetches.start(&page("p"), &version(&files));
+        rig.fetches.start(&page("p"), &version(&files), false);
         rig.send();
         let said = rig.part(1, 0, 5, "hello");
         assert!(matches!(said, Some(Fetched::Failed { .. })));
-        rig.fetches.start(&page("p"), &version(&files));
+        rig.fetches.start(&page("p"), &version(&files), false);
         rig.send();
         rig.list(2, &files);
         rig.send();

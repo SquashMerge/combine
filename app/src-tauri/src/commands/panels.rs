@@ -380,6 +380,16 @@ pub struct IpcPageSummary {
     pub changed: Vec<String>,
     pub changed_more: DecimalU64,
     pub problem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<IpcPagePlugin>,
+}
+
+/// What is a plugin's page alone. Which install it is of stays here, as its data's name does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPagePlugin {
+    /// The plugin's panel type to offer where pages can't be shown, as its manifest names it.
+    pub without_pages: Option<String>,
 }
 
 impl From<PageSummary> for IpcPageSummary {
@@ -396,6 +406,9 @@ impl From<PageSummary> for IpcPageSummary {
             changed: shown(page.changed),
             changed_more: DecimalU64(page.changed_more),
             problem: page.problem.map(|problem| panel_error_text(&problem)),
+            plugin: page.plugin.map(|plugin| IpcPagePlugin {
+                without_pages: plugin.without_pages,
+            }),
         }
     }
 }
@@ -2541,8 +2554,8 @@ mod tests {
     use std::sync::Arc;
 
     use combine_protocol::{
-        ColumnKind, Kind, KindDefinition, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-        PanelReopened, ParamSource, PluginHome, RequestId, ResultColumn, SettingSaved,
+        ColumnKind, Kind, KindDefinition, PagePlugin, PanelApproved, PanelClosed, PanelCreated,
+        PanelPinned, PanelReopened, ParamSource, PluginHome, RequestId, ResultColumn, SettingSaved,
     };
     use serde_json::{json, Value};
 
@@ -4050,8 +4063,19 @@ mod tests {
             problem: Some("index.html is missing".to_string()),
             ..made.clone()
         };
+        let plugins = PageSummary {
+            hosts: Vec::new(),
+            ask: Some(PageAskReason::Panel),
+            plugin: Some(Box::new(PagePlugin {
+                edition: "secret".to_string(),
+                selects: Vec::new(),
+                follows: Vec::new(),
+                without_pages: Some("list".to_string()),
+            })),
+            ..made.clone()
+        };
         assert_eq!(
-            json!([entry(made), entry(asks)]),
+            json!([entry(made), entry(asks), entry(plugins)]),
             fixture("ipc-contract.json")["webPanels"]
         );
     }

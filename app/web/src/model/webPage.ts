@@ -72,6 +72,8 @@ export type PageEvent =
   | { type: 'decided'; problem: string | null }
   /** The agent that uses the page, by its terminal's name, or none any more. */
   | { type: 'driven'; agent: string | null }
+  /** Whether the host can't say just now if the plugin's page shown may run. It stays as it was. */
+  | { type: 'unsettled'; unsettled: boolean }
   /** Of an app URL's page only. */
   | { type: 'app'; app: AppState };
 
@@ -156,6 +158,9 @@ function parseEvent(value: unknown): PageEvent {
     case 'hangs':
       if (typeof event['hangs'] !== 'boolean') throw new ModelError('web page hangs must be a boolean');
       return { type, hangs: event['hangs'] };
+    case 'unsettled':
+      if (typeof event['unsettled'] !== 'boolean') throw new ModelError('web page unsettled must be a boolean');
+      return { type, unsettled: event['unsettled'] };
     case 'decided':
       return { type, problem: event['problem'] === null ? null : text(event['problem'], 'web page decision') };
     case 'app':

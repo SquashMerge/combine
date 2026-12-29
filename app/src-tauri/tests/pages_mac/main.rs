@@ -34,6 +34,8 @@ mod own;
 #[path = "../support/pages/mod.rs"]
 mod pages;
 #[cfg(target_os = "macos")]
+mod plugin;
+#[cfg(target_os = "macos")]
 mod reach;
 #[cfg(target_os = "macos")]
 mod steps;
@@ -62,7 +64,9 @@ mod harness {
     use combined::testing::ShortTempDir;
 
     use super::app::App;
-    use super::{apps, cases, drives, hidden_apps, own, reach, steps, through, whole_way, window};
+    use super::{
+        apps, cases, drives, hidden_apps, own, plugin, reach, steps, through, whole_way, window,
+    };
 
     /// What makes this program an app of its own to macOS, and one without a Dock icon.
     #[used]
@@ -72,7 +76,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 47] = [
+    const CASES: [(&str, Case); 48] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -110,6 +114,10 @@ mod harness {
         ("only_named_sites", reach::only_named_sites),
         ("a_socket_isnt_sent_on", reach::a_socket_isnt_sent_on),
         ("nothing_is_sent_on", reach::nothing_is_sent_on),
+        (
+            "a_plugin_page_reaches_nothing",
+            plugin::a_plugin_page_reaches_nothing,
+        ),
         ("in_its_place", window::in_its_place),
         ("never_takes_the_keyboard", window::never_takes_the_keyboard),
         ("revoked_means_gone", window::revoked_means_gone),

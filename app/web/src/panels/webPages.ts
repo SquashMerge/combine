@@ -39,6 +39,8 @@ export interface PageView {
   /** A newer version is here and waits, for a reload or until the page isn't used. */
   newer: boolean;
   hangs: boolean;
+  /** The host can't say just now whether the plugin's page may run, so it stays as it was. */
+  unsettled: boolean;
   lines: readonly PageConsoleLine[];
   /** The address of the link pressed last; only the user opens it. */
   link: string | null;
@@ -58,7 +60,7 @@ export interface PageView {
 }
 
 export const NO_PAGE: PageView = {
-  phase: { type: 'waiting' }, drawn: false, tile: null, newer: false, hangs: false, lines: [], link: null, deciding: false,
+  phase: { type: 'waiting' }, drawn: false, tile: null, newer: false, hangs: false, unsettled: false, lines: [], link: null, deciding: false,
   problem: null, cleared: false, notCleared: null, at: null, sites: null, agent: null,
 };
 
@@ -365,7 +367,7 @@ export class WebPages {
     page.grant = this.grants.get(pageKey(page.ref));
     page.asked = null;
     page.told = { place: '', visible: false };
-    this.set(page, { phase: { type: 'waiting' }, drawn: false, newer: false, hangs: false, lines: [], link: null, at: null, deciding: false, problem: null, cleared: false, notCleared: null, sites: null, agent: null });
+    this.set(page, { phase: { type: 'waiting' }, drawn: false, newer: false, hangs: false, unsettled: false, lines: [], link: null, at: null, deciding: false, problem: null, cleared: false, notCleared: null, sites: null, agent: null });
     this.send(this.port.open(this.named(page), this.placeOf(page)?.place ?? NOWHERE, false));
   }
 
@@ -374,7 +376,7 @@ export class WebPages {
     page.open = false;
     this.notSlow(page);
     this.driven(page, null, 0);
-    this.set(page, { phase: { type: 'idle', why }, drawn: false, newer: false, hangs: false, link: null, lines: [], at: null, sites: null, agent: null });
+    this.set(page, { phase: { type: 'idle', why }, drawn: false, newer: false, hangs: false, unsettled: false, link: null, lines: [], at: null, sites: null, agent: null });
     this.placeAll();
   }
 
@@ -453,6 +455,9 @@ export class WebPages {
         return;
       case 'hangs':
         this.set(page, { hangs: event.hangs });
+        return;
+      case 'unsettled':
+        this.set(page, { unsettled: event.unsettled });
         return;
       case 'console':
         this.set(page, { lines: [...page.view.lines, event.line].slice(-LINES_MAX) });
