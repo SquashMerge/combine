@@ -70,7 +70,7 @@ pub fn settings(also: &[&str], needed: &[&str]) -> Result<Settings, String> {
             };
             sys::webkit_settings_set_feature_enabled(raw, feature, glib::ffi::GFALSE);
             let is_on = sys::webkit_settings_get_feature_enabled(raw, feature);
-            switches.seen(name, is_on != glib::ffi::GFALSE);
+            switches.seen(name, Some(is_on != glib::ffi::GFALSE));
         }
         sys::webkit_feature_list_unref(all);
     }
