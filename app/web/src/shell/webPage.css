@@ -273,8 +273,10 @@ html[data-web-hole] .layout,
     max-width: max-content;
   }
 
-  /* Empty without an agent, it still holds the row open. */
+  /* Empty without an agent, it still holds the row open, also while nothing else is in it: a plugin's
+     page that is listed without its sites yet. */
   .web-head > .web-by[role="status"] {
+    display: block;
     order: 3;
     min-height: 24px;
     line-height: 24px;

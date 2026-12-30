@@ -685,6 +685,10 @@ describe('a narrow tile', () => {
     }
   });
 
+  it('keeps the second row over a web page open when nothing is in it', () => {
+    expect(declarations('.web-head > .web-by[role="status"]')).toMatchObject({ display: 'block', 'min-height': '24px' });
+  });
+
   it('puts the choice of terminals under the name', () => {
     expect(declarations('.terminal-panel__title')).toMatchObject({ 'flex-wrap': 'wrap', 'min-width': '0' });
     expect(declarations('.terminal-panel__switcher')['max-width']).toBe('100%');
