@@ -122,10 +122,12 @@ pub fn an_agent_uses_its_copy(app: &App, _: &Net, dir: &Path) {
         json!("Ada éA|two\nlines|l|2026-12-27|hunter2|bold")
     );
 
-    // Down, and by a wheel's event, which a page can refuse.
+    // Down, and by a wheel's event, which a page can refuse. WebKit scrolls without asking the page
+    // until it has drawn it with the listener.
     app.js(
         &copy,
-        "scrollTo(0, 0); addEventListener('wheel', (event) => { window.wheel = [event.isTrusted, event.deltaY]; });",
+        "scrollTo(0, 0); addEventListener('wheel', (event) => { window.wheel = [event.isTrusted, event.deltaY]; });
+        for (let n = 0; n < 2; n++) await new Promise(requestAnimationFrame);",
     );
     let (dx, dy, at) = (0, 300, None);
     runs.done(5, TEST, vec![PageStep::Scroll { dx, dy, at }, wait(400)]);
