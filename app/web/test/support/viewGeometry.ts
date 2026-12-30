@@ -155,7 +155,7 @@ export function geometry({ observe = true, height = HEIGHT, width = 640, size = 
     dimensions, observers, disconnect,
     notify: () => act(() => {
       for (const [notify, targets] of observers) {
-        const entries = [...targets].map((target) => ({ target })) as ResizeObserverEntry[];
+        const entries = [...targets].map((target) => ({ target, contentRect: target.getBoundingClientRect() })) as ResizeObserverEntry[];
         notify(entries, {} as ResizeObserver);
       }
     }),

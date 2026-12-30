@@ -19,6 +19,7 @@ import { type HeldDetail, holdDetailActivations, MemoryPanelPort } from '../supp
 import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemoryQuitPort } from '../support/memoryQuitPort';
+import { MemorySpawnPort } from '../support/memorySpawnPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { reviewed, REVIEWED, thread, unplaced } from '../support/reviewThreads';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
@@ -108,7 +109,7 @@ const tile = (id: string, panels: string[]): LayoutNode => ({ type: 'tile', id, 
 const MAIN = { id: 'main', name: 'Main', root: tile('t1', ['prs']) };
 const REVIEW = { id: 'lt-1', name: 'Review', root: tile('t2', ['spare']) };
 
-async function mount(sizes?: Parameters<typeof layOut>[0]) {
+async function mount(sizes?: Parameters<typeof layOut>[0], spawn?: MemorySpawnPort) {
   layout = layOut(sizes);
   const daemon = new Daemon();
   const owners = holdDetailActivations(daemon);
@@ -131,6 +132,7 @@ async function mount(sizes?: Parameters<typeof layOut>[0]) {
     ...defaultClientState(), lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 }, spaces: { [PATH]: emptySpaceState(PATH) },
   };
   render(<App terminalPort={new MemoryTerminalPort()} port={hosts} promptPort={prompts} quitPort={quit} pluginManagementPort={plugins}
+    {...(spawn === undefined ? {} : { spawnPort: spawn })}
     clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, state]]))} layoutPort={layouts} panelPort={daemon} />);
   await flush();
   let layoutRevision = 0;
@@ -502,6 +504,32 @@ describe('77: quitting', () => {
     await click(button('Keep open'));
     expect(document.activeElement).toBe(terminal);
     expect(left()).toHaveLength(1);
+  });
+
+  it('lets nothing in a menu under it be pressed, also once a refused pick could be made again', async () => {
+    const spawn = new MemorySpawnPort();
+    const app = await mount(undefined, spawn);
+    await leave(app);
+    await app.go('beta');
+    await app.go('alpha');
+    spawn.deferSpawn();
+    await click(button('Add terminal'));
+    // As a browser: what is inert hears no press.
+    const press = async () => {
+      const item = document.querySelector<HTMLElement>('.spawn-menu [role="menuitem"]')!;
+      if (item.closest('[inert]') === null) await click(item);
+    };
+    await press();
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    await ask(app);
+    await act(async () => spawn.rejectSpawn('no'));
+    expect(screen.getByText("Couldn't add the terminal: no")).toBeTruthy();
+    await press();
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    expect(asks()).not.toBeNull();
+    await click(button('Keep open'));
+    await press();
+    expect(spawn.spawnCalls()).toHaveLength(2);
   });
 
   it('has every key and all of the page under it to itself, also with the focus nowhere', async () => {
