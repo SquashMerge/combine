@@ -13,7 +13,7 @@ use combine_protocol::{PageAt, PageStep, PAGE_STEPS_WAIT_MAX_MS};
 use serde_json::{json, Value};
 
 use super::address::PageRef;
-use super::engine::{Input, Key, Script, ViewId};
+use super::engine::{Input, Key, NotMade, Script, ViewId};
 use super::hold::{Hold, HoldEnd};
 #[cfg(all(target_os = "linux", feature = "linux-pages"))]
 use super::linux::input::refused;
@@ -34,6 +34,13 @@ pub const ANSWER_MAX: usize = 512 * 1024;
 /// Why no step is made in a page that may still have the user's clipboard.
 const UNGUARDED: &str = "the page's clipboard couldn't be protected, so nothing was done";
 
+/// Why a step stops in the middle, or before it began.
+const REPLACED: &str =
+    "the page went to another document meanwhile, and nothing was done in that one";
+/// Why some keys are refused.
+pub const CLIPBOARD: &str =
+    "that key is for the clipboard, which is the user's alone: no page gets it from an agent";
+
 /// Whether a [`Script::Guard`] asks for the guard, and not for its end.
 pub fn guards(call: &str) -> bool {
     serde_json::from_str::<Value>(call).is_ok_and(|call| call["on"] == json!(true))
@@ -42,6 +49,11 @@ pub fn guards(call: &str) -> bool {
 /// An engine's answer to a [`Script::Guard`] it can't do.
 pub fn unguarded() -> String {
     json!({ "error": UNGUARDED }).to_string()
+}
+
+/// An engine's answer to a [`Script::Change`] for another document than the one that was guarded.
+pub fn replaced() -> String {
+    json!({ "error": REPLACED }).to_string()
 }
 
 /// Why no page gets this key from an agent, if so. On macOS the clipboard's keys are Command's.
@@ -171,7 +183,13 @@ impl Held {
         if what == "read" {
             args["numbers"] = json!(numbers());
         }
-        let answer = self.script(Script::Find(args.to_string()))?;
+        let looks = matches!(what, "read" | "says");
+        let args = args.to_string();
+        let answer = self.script(if looks {
+            Script::Find(args)
+        } else {
+            Script::Change(args)
+        })?;
         let answer = answer.and_then(|text| serde_json::from_str::<Value>(&text).ok());
         let mut answer = answer.ok_or_else(|| step("the page couldn't be looked into"))?;
         match answer["error"].as_str() {
@@ -199,6 +217,15 @@ impl Held {
     }
 
     fn input(&self, input: Input) -> Result<(), Trouble> {
+        self.make(input)?.map_err(|why| match why {
+            NotMade::No => step("this system takes no such event"),
+            NotMade::Replaced => step(REPLACED),
+            NotMade::Clipboard => step(CLIPBOARD),
+        })
+    }
+
+    /// Makes an event. The inner error says why there is none, though the agent still may.
+    fn make(&self, input: Input) -> Result<Result<(), NotMade>, Trouble> {
         self.may()?;
         let (tell, answered) = mpsc::channel();
         let made = Box::new(move |made| {
@@ -206,15 +233,16 @@ impl Held {
         });
         let hold = Arc::clone(&self.hold);
         self.pages.input(self.view, input, hold, made);
-        if !self.answer(&answered)? {
-            // It ended between the question above and the event, or this system takes no such one.
-            return Err(self
-                .hold
-                .ended()
-                .map_or_else(|| step("this system takes no such event"), Trouble::Ended));
+        let made = self.answer(&answered)?;
+        if made.is_err() {
+            // It may have ended between the question above and the event.
+            return match self.hold.ended() {
+                Some(why) => Err(why.into()),
+                None => Ok(made),
+            };
         }
         self.hold.wait(BETWEEN)?;
-        Ok(())
+        Ok(made)
     }
 
     fn point(&self, what: &str, at: Option<&PageAt>) -> Result<(f64, f64), Trouble> {
@@ -239,7 +267,11 @@ impl Held {
 
     fn key(&self, key: &Key) -> Result<(), Trouble> {
         self.input(Input::KeyDown(key.clone()))?;
-        self.input(Input::KeyUp(key.clone()))
+        match self.make(Input::KeyUp(key.clone()))? {
+            // The key itself led there, such as Enter on a link. The new document gets nothing of it.
+            Ok(()) | Err(NotMade::Replaced) => Ok(()),
+            Err(_) => Err(step("this system takes no such event")),
+        }
     }
 
     /// Does one step. `waited` is how long the steps before it waited.
@@ -562,13 +594,14 @@ mod tests {
                     let may = may(hold.as_ref(), format!("guard {what}"));
                     answer(may.then(|| "{}".to_owned()));
                 }
-                Need::Script(_, Script::Find(_), hold, answer) => {
+                Need::Script(_, Script::Find(_) | Script::Change(_), hold, answer) => {
                     let may = may(hold.as_ref(), "find".to_owned());
                     let found = r#"{"ok":{"x":1.0,"y":2.0,"empty":true}}"#;
                     answer(may.then(|| found.to_owned()));
                 }
                 Need::Input(_, input, hold, made) => {
-                    made(may(Some(&hold), format!("{input:?}")));
+                    let may = may(Some(&hold), format!("{input:?}"));
+                    made(may.then_some(()).ok_or(NotMade::No));
                 }
                 _ => {}
             }
@@ -669,7 +702,7 @@ mod tests {
         let told = Arc::clone(&asked);
         let held = Held {
             pages: PagesHandle::new(move |need| match need {
-                Need::Script(_, Script::Find(call), _, answer) => {
+                Need::Script(_, Script::Change(call), _, answer) => {
                     *told.lock().unwrap() = serde_json::from_str(&call).unwrap();
                     answer(Some(r#"{"ok":{}}"#.to_owned()));
                 }

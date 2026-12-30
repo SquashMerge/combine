@@ -674,6 +674,26 @@ const REWRITES: &str = r#"<!doctype html><title>rewrites</title><button>Begin</b
   else document.querySelector("button").onclick = () => setTimeout(begin, 0);
 </script>"#;
 
+fn screen() -> gtk::gdk::Screen {
+    gtk::gdk::Screen::default().expect("a screen")
+}
+
+/// Sets GTK up as a user of Emacs's keys may have it, with two keys of their own.
+fn others_keys() -> (gtk::Settings, gtk::CssProvider) {
+    let settings = gtk::Settings::default().expect("GTK's settings");
+    settings.set_gtk_key_theme_name(Some("Emacs"));
+    let own = gtk::CssProvider::new();
+    let keys = br#"@binding-set own {
+        bind "<ctrl>j" { "copy-clipboard" () };
+        bind "<ctrl>u" { "cut-clipboard" () };
+      }
+      textview { -gtk-key-bindings: own, gtk-emacs-text-entry; }"#;
+    own.load_from_data(keys).expect("the keys");
+    let priority = gtk::STYLE_PROVIDER_PRIORITY_USER;
+    gtk::StyleContext::add_provider_for_screen(&screen(), &own, priority);
+    (settings, own)
+}
+
 /// Nothing an agent does gives a page what the user copied, not even one that hears of a paste
 /// before the shield does: no key of the agent's makes one, and the engine lets no script.
 pub fn no_step_pastes(app: &App, _: &Net, dir: &Path) {
@@ -716,6 +736,17 @@ pub fn no_step_pastes(app: &App, _: &Net, dir: &Path) {
                 assert_eq!(report.steps_done, Some(0), "{key}");
                 assert!(report.problem.expect("why").contains("clipboard"), "{key}");
             }
+            // Others are for the clipboard with GTK's Emacs keys, or as the user has them.
+            runs.done(run + 3, target, vec![hit("Control+y")]);
+            let (settings, own) = others_keys();
+            for key in ["Control+y", "Control+j", "Control+u"] {
+                let report = runs.acted(run + 4, target, vec![hit(key)]);
+                assert_eq!(report.steps_done, Some(0), "{key}");
+                assert!(report.problem.expect("why").contains("clipboard"), "{key}");
+            }
+            runs.done(run + 5, target, vec![hit("Control+a")]);
+            settings.set_gtk_key_theme_name(None);
+            gtk::StyleContext::remove_provider_for_screen(&screen(), &own);
             assert_eq!(app.js(view, "return got"), refused);
             assert_eq!(clipboard(app), MARKER);
         }

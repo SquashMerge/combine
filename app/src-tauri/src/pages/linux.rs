@@ -62,8 +62,8 @@ use self::scroll::Scroll;
 use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
 use super::engine::{
-    AppContent, AppEngine, Engine, EngineEvent, Go, Input, NotSupported, OpenError, PageContent,
-    PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
+    AppContent, AppEngine, Engine, EngineEvent, Go, Input, InputMade, NotMade, NotSupported,
+    OpenError, PageContent, PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
 use super::hold::Hold;
 use super::links::Home;
@@ -390,21 +390,31 @@ impl Engine for LinuxEngine {
                 return answer(None);
             };
             match &script {
-                Script::Find(_) => scripts::run(&web, &script, answer),
+                Script::Change(_) if !shield.is_guarded() => answer(Some(steps::replaced())),
+                Script::Find(_) | Script::Change(_) => scripts::run(&web, &script, answer),
                 Script::Guard(call) if !steps::guards(call) => {
                     shield.release();
                     scripts::run(&web, &script, answer);
                 }
-                Script::Guard(_) => shield.hold(move |safe| {
-                    if !safe {
-                        return answer(Some(steps::unguarded()));
-                    }
-                    if may() {
-                        scripts::run(&web, &script, answer);
-                    } else {
-                        answer(None);
-                    }
-                }),
+                Script::Guard(_) => {
+                    let own = Rc::clone(&shield);
+                    shield.hold(move |safe| {
+                        if !safe {
+                            return answer(Some(steps::unguarded()));
+                        }
+                        if !may() {
+                            return answer(None);
+                        }
+                        // The next document may be the one that answers. It counts as not guarded.
+                        let document = own.document();
+                        scripts::run(&web, &script, move |said| {
+                            if said.is_some() && may() {
+                                own.guards(document);
+                            }
+                            answer(said);
+                        });
+                    });
+                }
             }
         });
     }
@@ -416,19 +426,14 @@ impl Engine for LinuxEngine {
         });
     }
 
-    fn input(
-        &self,
-        view: ViewId,
-        input: Input,
-        hold: Arc<Hold>,
-        made: Box<dyn FnOnce(bool) + Send>,
-    ) {
+    fn input(&self, view: ViewId, input: Input, hold: Arc<Hold>, made: InputMade) {
         self.run_for(view, move |shared| {
             // The user's own events come on this thread too, so none can be between these two.
-            let native = shared.native(view).filter(|_| hold.ended().is_none());
-            match native {
-                Some(native) => input::make(&native, &shared.stage.keyboard, &input, made),
-                None => made(false),
+            let found = shared.native(view).zip(shared.shield(view));
+            match found.filter(|_| hold.ended().is_none()) {
+                Some((_, shield)) if !shield.is_guarded() => made(Err(NotMade::Replaced)),
+                Some((native, _)) => input::make(&native, &shared.stage.keyboard, &input, made),
+                None => made(Err(NotMade::No)),
             }
         });
     }

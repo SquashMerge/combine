@@ -33,6 +33,9 @@ pub struct Shield {
     /// Who waits for the frames, by a number.
     waits: RefCell<Vec<(u64, Safe)>>,
     last: Cell<u64>,
+    /// How many documents the view had, and which of them our script has guarded.
+    document: Cell<u64>,
+    guarded: Cell<Option<u64>>,
 }
 
 impl Shield {
@@ -57,6 +60,8 @@ impl Shield {
             frames: RefCell::new(Frames::new(copy)),
             waits: RefCell::default(),
             last: Cell::default(),
+            document: Cell::default(),
+            guarded: Cell::default(),
         });
         let own = Rc::downgrade(&this);
         let signal = format!("script-message-with-reply-received::{HANDLER}");
@@ -76,6 +81,7 @@ impl Shield {
         web.connect_load_changed(move |_, event| {
             if let Some(own) = own.upgrade().filter(|_| event == LoadEvent::Committed) {
                 answer(own.view, &own.reports, (), || {
+                    own.document.set(own.document.get() + 1);
                     own.frames.borrow_mut().renewed();
                 });
             }
@@ -99,6 +105,21 @@ impl Shield {
 
     pub fn is_safe(&self) -> bool {
         self.frames.borrow().is_safe()
+    }
+
+    /// The document that is there, by its number.
+    pub fn document(&self) -> u64 {
+        self.document.get()
+    }
+
+    /// Our script says that it guards the page. It was sent to `document`.
+    pub fn guards(&self, document: u64) {
+        self.guarded.set(Some(document));
+    }
+
+    /// Whether the document that is there is the one that was guarded.
+    pub fn is_guarded(&self) -> bool {
+        self.guarded.get() == Some(self.document.get())
     }
 
     /// An agent uses the page. `then` hears once every frame is on, or that one isn't in time.
@@ -128,6 +149,7 @@ impl Shield {
 
     /// The page is the user's again.
     pub fn release(&self) {
+        self.guarded.set(None);
         let answers = self.frames.borrow_mut().hold(false);
         give(answers);
         for (_, then) in self.waits.take() {

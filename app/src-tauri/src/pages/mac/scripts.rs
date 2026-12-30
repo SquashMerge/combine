@@ -29,7 +29,7 @@ fn world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
 /// Runs a script as the body of a function that gets what it is told as `call`.
 pub fn run(web: &WKWebView, script: &Script, answer: ScriptAnswer, mtm: MainThreadMarker) {
     let (body, call, world) = match script {
-        Script::Find(call) => (FIND, call, world(mtm)),
+        Script::Find(call) | Script::Change(call) => (FIND, call, world(mtm)),
         // SAFETY: on the main thread.
         Script::Guard(call) => (GUARD, call, unsafe { WKContentWorld::pageWorld(mtm) }),
     };
