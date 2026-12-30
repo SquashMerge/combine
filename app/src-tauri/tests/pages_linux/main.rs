@@ -14,6 +14,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod apps;
+#[cfg(target_os = "linux")]
 mod cases;
 #[cfg(target_os = "linux")]
 mod clipboard;
@@ -63,14 +65,15 @@ mod harness {
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
     use super::{
-        cases, clipboard, drives, ending, own, plugin, reach, sandbox, steps, whole_way, window,
+        apps, cases, clipboard, drives, ending, own, plugin, reach, sandbox, steps, whole_way,
+        window,
     };
 
     const HOME: &str = "PAGES_LINUX_HOME";
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 65] = [
+    const CASES: [(&str, Case); 78] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
@@ -234,6 +237,43 @@ mod harness {
         ("revoked_means_gone", cases::revoked_means_gone),
         ("a_panic_ends_the_page", cases::a_panic_ends_the_page),
         ("the_end_of_a_page", ending::the_end_of_a_page),
+        (
+            "a_running_app_with_hot_reload",
+            apps::a_running_app_with_hot_reload,
+        ),
+        (
+            "an_apps_address_is_its_own",
+            apps::an_apps_address_is_its_own,
+        ),
+        (
+            "an_app_stays_at_its_origin",
+            apps::an_app_stays_at_its_origin,
+        ),
+        ("no_filter_no_app", apps::no_filter_no_app),
+        ("a_self_signed_app_says_so", apps::a_self_signed_app_says_so),
+        (
+            "go_answers_for_its_own_load",
+            apps::go_answers_for_its_own_load,
+        ),
+        (
+            "an_app_is_refused_the_same",
+            apps::an_app_is_refused_the_same,
+        ),
+        ("a_hidden_page_of_an_app", apps::a_hidden_page_of_an_app),
+        (
+            "a_hidden_page_through_the_forward",
+            apps::a_hidden_page_through_the_forward,
+        ),
+        (
+            "an_idle_hidden_page_frees_its_ports",
+            apps::an_idle_hidden_page_frees_its_ports,
+        ),
+        ("an_app_of_another_host", apps::an_app_of_another_host),
+        ("two_apps_on_one_port", apps::two_apps_on_one_port),
+        (
+            "a_port_goes_to_another_host",
+            apps::a_port_goes_to_another_host,
+        ),
         (
             "one_combine_has_the_pages",
             cases::one_combine_has_the_pages,

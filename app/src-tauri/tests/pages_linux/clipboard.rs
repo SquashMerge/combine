@@ -889,7 +889,7 @@ pub fn the_clipboard_is_the_users(app: &App, _: &Net, dir: &Path) {
     let copies = rig.copies_drawn(&dir, Times::default(), |dir, queue| {
         let mut needs = needs(dir);
         needs.copy_off.push("NoSuchSwitch");
-        Box::new(engine(app, needs, queue))
+        Box::new(engine(app, needs, queue.engine()))
     });
     rig.put("p", &[], &[("index.html", "<title>p</title>")]);
     ask(&rig, 1, 9, "p", USUAL);

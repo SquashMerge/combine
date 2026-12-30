@@ -776,7 +776,7 @@ pub fn a_click_as_an_agent_takes_the_page_counts(app: &App, _: &Net, dir: &Path)
     const ALONE: Duration = Duration::from_secs(30);
     let key = PageKey::new(&page_ref("p"), "key");
     let queue = PagesQueue::default();
-    let engine = engine(app, needs(dir), &queue);
+    let engine = engine(app, needs(dir), queue.engine());
     let view = ViewId(1);
     let text: Arc<[u8]> = Arc::from(&b"<h1>one</h1>"[..]);
     let content = PageContent {

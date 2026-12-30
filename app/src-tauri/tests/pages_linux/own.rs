@@ -475,7 +475,7 @@ pub fn a_page_saves_and_loads(app: &App, _: &Net, dir: &Path) {
 /// The engine's part: a copy that an agent asks for comes with the rest of agents' work.
 pub fn a_copy_saves_nowhere(app: &App, _: &Net, dir: &Path) {
     let queue = PagesQueue::default();
-    let engine = engine(app, needs(dir), &queue);
+    let engine = engine(app, needs(dir), queue.engine());
     let place = Place {
         width: 300.0,
         height: 200.0,

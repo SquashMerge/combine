@@ -342,7 +342,7 @@ pub fn each_layer_alone(app: &App, net: &Net, dir: &Path) {
     let sites = PageHosts::parse(&named.map(str::to_owned)).expect("the sites");
     let own = key("p");
     // Ways that only the switches stop aren't the layers' to stop.
-    let switched = || enforce::settings(&[]).expect("the settings");
+    let switched = || enforce::settings(&enforce::PAST_THE_RULES, &[]).expect("the settings");
     let filter = || Rules {
         settings: Some(switched()),
         filter: Some(rule_list(&own, &sites)),
@@ -583,7 +583,7 @@ pub fn what_is_switched_off(app: &App, _: &Net, dir: &Path) {
         close(view);
         kind.as_str().unwrap_or_default().to_owned()
     };
-    let ours = || Some(enforce::settings(&[]).expect("the settings"));
+    let ours = || Some(enforce::settings(&enforce::PAST_THE_RULES, &[]).expect("the settings"));
 
     let built = kind(None, "WebTransport");
     let on = with_feature("WebTransport").map(|on| kind(Some(on), "WebTransport"));

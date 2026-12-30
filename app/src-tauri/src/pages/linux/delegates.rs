@@ -29,7 +29,7 @@ use super::super::service::EngineReports;
 use super::border::answer;
 use super::check::Check;
 
-const NO_DOWNLOAD: &str = "A page can't download files.";
+pub const NO_DOWNLOAD: &str = "A page can't download files.";
 
 /// A page's way to say something, in the calls WebKit makes for it.
 #[derive(Clone)]
@@ -47,13 +47,13 @@ impl Voice {
         self.reports.send(EngineEvent::View(self.view, event));
     }
 
-    fn refuse(&self, what: &str) {
+    pub fn refuse(&self, what: &str) {
         self.say(refused(what));
     }
 }
 
 /// Past what a link may have, one address is as good as another.
-fn target(action: Option<&NavigationAction>) -> String {
+pub fn target(action: Option<&NavigationAction>) -> String {
     let address = action.and_then(|action| action.request()?.uri());
     cut(
         address.map(String::from).unwrap_or_default(),
@@ -97,14 +97,19 @@ fn decide(
     judge(home, &load)
 }
 
-/// Whether a load only gave way or was refused here, which is no failure.
-pub fn is_no_failure(error: &glib::Error) -> bool {
-    // What a filter blocks, which the crate has no name for.
-    const BLOCKED: i32 = 104;
-    matches!(
-        error.kind::<PolicyError>(),
-        Some(PolicyError::FrameLoadInterruptedByPolicyChange | PolicyError::__Unknown(BLOCKED))
-    ) || error.matches(NetworkError::Cancelled)
+/// Whether a filter blocked it. The crate has no name for that, and `kind` calls it `Failed`.
+pub fn is_blocked(error: &glib::Error) -> bool {
+    error.matches(PolicyError::__Unknown(104))
+}
+
+/// Whether it was refused here.
+pub fn is_refused(error: &glib::Error) -> bool {
+    is_blocked(error) || error.matches(PolicyError::FrameLoadInterruptedByPolicyChange)
+}
+
+/// Whether it only gave way to another load.
+pub fn is_cancelled(error: &glib::Error) -> bool {
+    error.matches(NetworkError::Cancelled)
 }
 
 fn permission(request: &PermissionRequest) -> &'static str {
@@ -142,9 +147,9 @@ fn dialog(dialog: &ScriptDialog) -> Option<String> {
     Some(format!("A page can't show dialogs: {kind}({message:?})"))
 }
 
-/// Refuses everything that a page of `home` asks for. The address of the check is one of its own that
-/// it may not go to once that is over.
-pub fn refuse(view: &WebView, context: &WebContext, home: Home, check: Rc<Check>, voice: &Voice) {
+/// Keeps a page at the files of `home`. The address of the check is one of its own that it may not go
+/// to once that is over.
+pub fn stay(view: &WebView, home: Home, check: Rc<Check>, voice: &Voice) {
     let own = voice.clone();
     view.connect_decide_policy(move |_, decision, kind| {
         let nowhere = || Some(refused("A page can't go to an address that isn't told."));
@@ -170,6 +175,10 @@ pub fn refuse(view: &WebView, context: &WebContext, home: Home, check: Rc<Check>
         });
         None
     });
+}
+
+/// Refuses everything else that a page asks for.
+pub fn refuse(view: &WebView, context: &WebContext, voice: &Voice) {
     let own = voice.clone();
     context.connect_download_started(move |_, download| {
         own.answer((), || download.cancel());
@@ -261,4 +270,21 @@ pub fn no_files(view: &WebView, voice: &Voice) {
     });
     let own = voice.clone();
     view.connect_drag_end(move |view, _| own.answer((), || view.drag_dest_unset()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blocked_load_is_told_from_the_others() {
+        let error = |code: i32| glib::Error::new(PolicyError::__Unknown(code), "x");
+        assert!(is_blocked(&error(104)) && is_refused(&error(104)));
+        assert!(is_refused(&error(102)) && !is_blocked(&error(102)));
+        assert!(!is_blocked(&error(199)) && !is_refused(&error(199)));
+        assert!(is_cancelled(&glib::Error::new(
+            NetworkError::Cancelled,
+            "x"
+        )));
+    }
 }
