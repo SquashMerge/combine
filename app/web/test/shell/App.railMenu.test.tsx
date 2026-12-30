@@ -1203,11 +1203,11 @@ describe('renaming from the rail', () => {
         expect(document.activeElement).toBe(field());
       });
 
-      it('has to be let go on the name it was pressed on, and leaves the row alone all the same', async () => {
+      it('has to be let go on what it was pressed on, and leaves the row alone all the same', async () => {
         const build = term('hc:t2', 'build', 'running', 'sp2');
         await mount({ [ALPHA]: [claude], [BETA]: [build], [GAMMA]: [] }, herdrs);
         lay();
-        for (const [down, up] of [['.name', '.command'], ['.command', '.command'], ['.command', '.name']] as const) {
+        for (const [down, up, renames] of [['.name', '.command', false], ['.command', '.name', false], ['.command', '.command', true]] as const) {
           await click(spaceName(ALPHA), 1);
           await click(spaceName(BETA), 1);
           const button = termRow('hc:t2').querySelector('.terminal-entry')!;
@@ -1220,8 +1220,15 @@ describe('renaming from the rail', () => {
             fireEvent.doubleClick(button, { detail: 2 });
           });
           expect(seen, `${down} to ${up}`).not.toHaveBeenCalled();
-          noField();
+          expect(spaceRow(BETA).querySelector('.space-row .rail-name') !== null, `${down} to ${up}`).toBe(renames);
+          if (renames) await key('Escape');
         }
+        // Between two rows.
+        await click(spaceName(ALPHA), 1);
+        await click(spaceName(BETA), 1);
+        await click(spaceRow(BETA).parentElement!, 2);
+        expect(spaceRow(BETA).contains(field())).toBe(true);
+        await key('Escape');
         // Nor on what is blank beside the list.
         await click(spaceName(ALPHA), 1);
         await click(spaceName(BETA), 1);
