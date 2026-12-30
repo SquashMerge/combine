@@ -561,30 +561,40 @@ pub fn an_agents_input_counts_in_its_copy_alone(app: &App, _: &Net, dir: &Path) 
          setInterval(() => combine.selection.set('picked', 'own')
            .then(() => heard.push('yes'), (error) => heard.push(error.code)), 200);",
     );
-    let hears = |key: &str, run: u64, steps: u32| {
+    let hears = |step: PageStep, run: u64, steps: u32| {
         app.wait(GESTURE + SOON);
         app.js(&own, "heard.length = 0");
-        let (target, all) = (TEST, vec![hit(key)]);
+        let (target, all) = (TEST, vec![step]);
         ask_for(&rig, run, 9, "items", PageTask::Act { target, steps: all });
         let report = copies.report(app, run).0;
-        assert_eq!(report.steps_done, Some(steps), "{key}: {report:?}");
+        assert_eq!(report.steps_done, Some(steps), "{report:?}");
         app.wait(GESTURE);
-        app.js(&own, "return heard")
+        let heard = app.js(&own, "return heard");
+        let heard = heard.as_array().expect("answers");
+        assert!(heard.len() > 1, "{heard:?}");
+        let yes = json!("yes");
+        assert!(heard.iter().all(|one| *one == yes || one == "no_gesture"));
+        heard.contains(&yes)
     };
     let (settings, keys) = others_keys();
-    let refused = hears("Control+y", 6, 0);
+    let refused = hears(hit("Control+y"), 6, 0);
     settings.set_gtk_key_theme_name(None);
     gtk::StyleContext::remove_provider_for_screen(&screen(), &keys);
-    let refused = refused.as_array().expect("answers");
-    assert!(refused.len() > 1, "{refused:?}");
-    assert!(refused.iter().all(|one| one == "no_gesture"), "{refused:?}");
-    let given = hears("b", 7, 1);
-    assert!(
-        given
-            .as_array()
-            .is_some_and(|all| all.contains(&json!("yes"))),
-        "{given}"
+    assert!(!refused);
+    assert!(hears(hit("b"), 7, 1));
+    // Nor does a text that the field doesn't take any more when it comes.
+    assert!(hears(write("c"), 8, 1));
+    let written = "const field = document.querySelector('input'); return field.value;";
+    let before = app.js(&own, written);
+    app.js(
+        &own,
+        "const field = document.querySelector('input');
+         field.onselect = () => { field.readOnly = true; };",
     );
+    let at = None;
+    let (text, clear) = ("d".to_owned(), true);
+    assert!(!hears(PageStep::Type { at, text, clear }, 9, 1));
+    assert_eq!(app.js(&own, written), before);
     // The user's page has heard of none of it.
     assert_eq!(app.js(&page, has), json!([["a"], 7]));
 }

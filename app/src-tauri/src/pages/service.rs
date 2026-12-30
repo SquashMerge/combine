@@ -3585,28 +3585,26 @@ mod tests {
 
     #[test]
     fn a_crashed_page_waits_and_needs_no_host_to_start_again() {
-        let mut rig = Rig::new();
-        let view = rig.shown("one", &[]);
-        rig.disconnect();
-        rig.view(view, ViewEvent::Crashed);
-        assert_eq!(rig.state(), PageState::Crashed);
-        assert_eq!(rig.call(), Call::Close(view));
-        rig.service.reload(page("p"), 1);
-        let (view, _) = rig.opened();
-        assert_eq!(rig.state(), loading(&version("one", &[]), &[]));
         let text = "no rules".to_owned();
-        let refused = ViewEvent::NotOpened(OpenError::NotEnforced(text.clone()));
-        rig.view(view, refused);
-        let problem = Problem::NotEnforced { text };
-        assert_eq!(rig.state(), PageState::Failed { problem });
-        assert_eq!(rig.call(), Call::Close(view));
-
-        rig.service.reload(page("p"), 1);
-        let (view, _) = rig.opened();
-        assert_eq!(rig.state(), loading(&version("one", &[]), &[]));
-        rig.view(view, ViewEvent::NotOpened(OpenError::Slow));
-        let problem = Problem::Slow;
-        assert_eq!(rig.state(), PageState::Failed { problem });
+        for (error, problem) in [
+            (
+                OpenError::NotEnforced(text.clone()),
+                Problem::NotEnforced { text },
+            ),
+            (OpenError::Slow, Problem::Slow),
+        ] {
+            let mut rig = Rig::new();
+            let view = rig.shown("one", &[]);
+            rig.disconnect();
+            rig.view(view, ViewEvent::Crashed);
+            assert_eq!(rig.state(), PageState::Crashed);
+            assert_eq!(rig.call(), Call::Close(view));
+            rig.service.reload(page("p"), 1);
+            let (view, _) = rig.opened();
+            assert_eq!(rig.state(), loading(&version("one", &[]), &[]));
+            rig.view(view, ViewEvent::NotOpened(error));
+            assert_eq!(rig.state(), PageState::Failed { problem });
+        }
     }
 
     #[test]

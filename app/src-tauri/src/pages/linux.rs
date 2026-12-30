@@ -748,6 +748,9 @@ impl Shared {
             (*rev, told.into())
         };
         let gestures = Gestures::of(view);
+        if content.is_copy() {
+            scripts::count(&own, gestures.clone());
+        }
         let calls = calls::give(
             gestures.clone(),
             content.saves,
@@ -846,8 +849,10 @@ impl Shared {
                             shared.check_of(view).filter(|check| !check.has_passed())
                         {
                             let time = shared.needs.check_time;
-                            check.begin(Instant::now() + time);
-                            return shared.limit(view, time);
+                            if check.begin(Instant::now(), time) {
+                                shared.limit(view, time);
+                            }
+                            return;
                         }
                         // What was pressed was in the document before.
                         if let Some(gestures) = shared.gestures(view) {

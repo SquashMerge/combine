@@ -327,12 +327,8 @@ pub fn make(
         Input::Click { x, y } => point(view, *x, *y, &[ButtonPress, ButtonRelease], gestures),
         Input::KeyDown(pressed) => return made(key(view, keyboard, KeyPress, pressed, gestures)),
         Input::KeyUp(pressed) => return made(key(view, keyboard, KeyRelease, pressed, None)),
-        Input::Text(text) => {
-            if let Some(gestures) = gestures {
-                gestures.made();
-            }
-            return scripts::write(view, text, made);
-        }
+        // It counts by `scripts::count`, since only the page's process knows if it takes a text.
+        Input::Text(text) => return scripts::write(view, text, made),
         Input::Scroll { x, y, dx, dy } => scroll(view, *x, *y, *dx, *dy),
     };
     made(done.then_some(()).ok_or(NotMade::No));
