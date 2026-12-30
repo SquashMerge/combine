@@ -25,6 +25,7 @@ import {
 } from '../model/hosts';
 import type { HostId, TermId } from '../model/ids';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
+import { herdrIdsOf } from '../model/spaceManagement';
 import { type ActionSession, type TerminalActionKind, actionSessionOf } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
@@ -342,7 +343,7 @@ function HostSection({
           const waiting = waitingIn?.get(id) ?? 0;
           const row: NamedRow = {
             space: space.key, terminal: null, session: actionSessionOf(host),
-            herdr: JSON.stringify([...new Set(space.terminals.map((each) => each.herdrSpace))].sort()),
+            herdr: JSON.stringify(herdrIdsOf(space).sort()),
           };
           const parts =
             live && host.hostId !== null
