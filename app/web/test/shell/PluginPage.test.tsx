@@ -63,7 +63,7 @@ describe('where pages cannot be shown', () => {
   it('an_unenforced_page_offers_the_other_panel', () => {
     render(tile(panel()));
     say({ type: 'failed', problem: NOT_ENFORCED });
-    expect(screen.getByText("This Mac can't keep the page off the internet, so it wasn't opened.")).toBeTruthy();
+    expect(screen.getByText("Combine can't keep the page off the internet here, so it wasn't opened.")).toBeTruthy();
     expect(screen.getByText('no content rules')).toBeTruthy();
     expect(button('Try again')).toBeTruthy();
     fireEvent.click(button('Show "Layers" instead'));

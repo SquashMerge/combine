@@ -20,7 +20,7 @@ use combine_protocol::{
 use super::address::{PageRef, Record};
 use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
 use super::console::{cut, Console, ConsoleLine, Level};
-use super::engine::{Picture, Place};
+use super::engine::{Picture, Place, TOO_SLOW};
 use super::hold::{Hold, HoldEnd};
 #[cfg(all(target_os = "linux", feature = "linux-pages"))]
 use super::linux::scheme::desktop_is_light;
@@ -911,6 +911,9 @@ impl Drives {
             PageState::Failed {
                 problem: Problem::NotEnforced { text } | Problem::Page { text },
             } => self.fail(&mut state, at, &text),
+            PageState::Failed {
+                problem: Problem::Slow,
+            } => self.fail(&mut state, at, TOO_SLOW),
             PageState::Crashed => self.fail(&mut state, at, "the page crashed"),
             // The page shown isn't one that may run any more: it was revoked, or replaced, or may
             // reach fewer sites.

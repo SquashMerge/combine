@@ -40,6 +40,7 @@
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"failed","problem":{"type":"not_supported","why":{"type":"platform"}}}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"failed","problem":{"type":"not_supported","why":{"type":"system","needs":14,"has":13}}}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"failed","problem":{"type":"not_enforced","text":"no rules"}}},
+    {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"failed","problem":{"type":"slow"}}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"failed","problem":{"type":"page","text":"no file"}}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"title","title":"Board"}},
     {"hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","space":"/work","panel":"board","opened":3,"event":{"type":"console","line":{"level":"refused","text":"no","source":"a.js","line":3}}},

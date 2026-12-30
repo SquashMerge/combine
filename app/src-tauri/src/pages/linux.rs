@@ -80,7 +80,10 @@ use super::steps;
 /// Runs a function on the main thread, after those given before it.
 pub type OnMain = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send>;
 
-/// How long the check that the rules are in force may take. A busy computer needs some seconds.
+/// How long a page's process may take to start. A busy computer has needed more than 15 seconds.
+const START_TIME: Duration = Duration::from_secs(45);
+
+/// How long the check that the rules are in force may take from then on.
 const CHECK_TIME: Duration = Duration::from_secs(15);
 
 /// Found in a program that was built with this module, which none that is given out may be.
@@ -102,7 +105,8 @@ pub struct Needs {
     pub copy_off: Vec<&'static str>,
     /// Called as the engine says that a page loaded. The tests have it fail there.
     pub loaded: fn(),
-    /// How long the check before a page may take, the start of its process included.
+    /// How long the start of a page's process may take, and how long the check before a page then.
+    pub start_time: Duration,
     pub check_time: Duration,
 }
 
@@ -118,6 +122,7 @@ impl Needs {
             rules,
             pages,
             loaded: || {},
+            start_time: START_TIME,
             check_time: CHECK_TIME,
         }
     }
@@ -661,9 +666,18 @@ impl Shared {
             entry.native = Some(native);
         }
         web.load_uri(&check::address(&content.key));
+        self.limit(view, self.needs.start_time);
+    }
+
+    /// Ends the view after `time`, if its check is late then.
+    fn limit(self: &Rc<Self>, view: ViewId, time: Duration) {
         let shared = Rc::downgrade(self);
-        glib::timeout_add_local_once(self.needs.check_time, move || {
-            if let Some(shared) = shared.upgrade() {
+        glib::timeout_add_local_once(time, move || {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let check = shared.check_of(view);
+            if check.is_some_and(|check| check.is_late(Instant::now())) {
                 shared.checked(view, Err("nothing answered".to_owned()));
             }
         });
@@ -706,7 +720,7 @@ impl Shared {
         let (data, context) = context(&folder).map_err(OpenError::Engine)?;
         let check = Rc::new(Check::new(
             &content.key,
-            Instant::now() + self.needs.check_time,
+            Instant::now() + self.needs.start_time,
         ));
         files::serve(
             &context,
@@ -828,8 +842,12 @@ impl Shared {
                         if !home.owns(&at) {
                             own.say(ViewEvent::Strayed);
                         }
-                        if shared.is_checking(view) {
-                            return;
+                        if let Some(check) =
+                            shared.check_of(view).filter(|check| !check.has_passed())
+                        {
+                            let time = shared.needs.check_time;
+                            check.begin(Instant::now() + time);
+                            return shared.limit(view, time);
                         }
                         // What was pressed was in the document before.
                         if let Some(gestures) = shared.gestures(view) {
@@ -910,7 +928,7 @@ impl Shared {
     /// The check failed, from now on. The view ends once it has done with what it says now.
     fn checked_later(self: &Rc<Self>, view: ViewId, why: String) {
         if let Some(check) = self.check_of(view) {
-            check.fail(why.clone());
+            check.fail(&why);
         }
         let shared = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
@@ -926,9 +944,8 @@ impl Shared {
             let Some(check) = self.check_of(view).filter(|check| !check.has_passed()) else {
                 return;
             };
-            if let Err(why) = check.end(said, Instant::now()) {
-                let text = format!("the page's rules couldn't be checked: {why}");
-                return self.not_opened(view, OpenError::NotEnforced(text));
+            if let Err(error) = check.end(said, Instant::now()) {
+                return self.not_opened(view, error);
             }
             let first = {
                 let views = self.views.borrow();

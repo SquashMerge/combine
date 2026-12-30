@@ -241,7 +241,8 @@ pub type Rig<'a> = super::pages::rig::Rig<'a, App>;
 
 pub fn needs(dir: &Path) -> Needs {
     Needs {
-        check_time: Duration::from_secs(45),
+        start_time: PATIENCE / 2,
+        check_time: PATIENCE / 3,
         ..Needs::new(dir.join("pages"), dir.join("rules"))
     }
 }

@@ -46,6 +46,8 @@ export interface PageConsoleLine {
 export type PageProblem =
   | { type: 'not_supported'; why: { type: 'platform' } | { type: 'system'; needs: number; has: number } }
   | { type: 'not_enforced'; text: string }
+  /** It took too long to start, so it wasn't loaded. */
+  | { type: 'slow' }
   | { type: 'page'; text: string };
 
 /** Every text in these comes from the page or its host, and is drawn as plain text only. */
@@ -130,6 +132,7 @@ function parseProblem(value: unknown): PageProblem {
   if (type === 'not_enforced' || type === 'page') {
     return { type, text: text(problem['text'], 'web page problem text') };
   }
+  if (type === 'slow') return { type };
   if (type === 'not_supported') {
     const why = asRecord(problem['why'], 'web page support');
     if (why['type'] === 'platform') return { type, why: { type: 'platform' } };
