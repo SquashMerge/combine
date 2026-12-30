@@ -5,15 +5,19 @@
 //! keyboard's keeper is told of each, and gives it to nobody else.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use gtk::gdk::keys::constants as names;
 use gtk::gdk::{self, ffi, EventType, ModifierType};
 use gtk::glib;
+use gtk::glib::signal::signal_stop_emission_by_name;
+use gtk::glib::subclass::SignalId;
 use gtk::glib::translate::{from_glib_full, IntoGlib, ToGlibPtr};
 use gtk::prelude::*;
 use webkit2gtk::WebView;
 
-use super::super::engine::{Input, Key};
+use super::super::engine::{Input, InputMade, Key, NotMade};
+use super::super::steps::CLIPBOARD;
 use super::keyboard::{is_shortcut, Keyboard};
 use super::scripts;
 
@@ -61,7 +65,7 @@ pub fn refused(key: &Key) -> Option<String> {
     let small = typed.to_ascii_lowercase();
     let cuts = key.shift && !key.control && key.code == 117;
     if cuts || (key.control && matches!(small, 'c' | 'v' | 'x')) {
-        return Some("that key is for the clipboard, which is the user's alone: no page gets it from an agent".to_owned());
+        return Some(CLIPBOARD.to_owned());
     }
     let mut held = ModifierType::empty();
     for (on, one) in modifiers(key) {
@@ -89,10 +93,12 @@ fn time() -> u32 {
     // By the clock that WebKit takes an event's time for, in its size.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let now = (glib::monotonic_time() / 1000) as u32;
-    let time = if now == LAST.get() {
-        now.wrapping_add(1)
-    } else {
+    // It starts again after 49 days, so later is what is less than half of that ahead.
+    let next = LAST.get().wrapping_add(1);
+    let time = if now.wrapping_sub(next) < u32::MAX / 2 {
         now
+    } else {
+        next
     };
     LAST.set(time);
     time
@@ -169,13 +175,65 @@ fn point(view: &WebView, x: f64, y: f64, kinds: &[EventType]) -> bool {
     true
 }
 
-fn key(view: &WebView, keyboard: &Keyboard, kind: EventType, key: &Key) -> bool {
+/// What GTK does in a text field for a key, by its signals, and whether each has an answer.
+const DOES: [(&str, bool); 15] = [
+    ("copy-clipboard", false),
+    ("cut-clipboard", false),
+    ("paste-clipboard", false),
+    ("backspace", false),
+    ("delete-from-cursor", false),
+    ("insert-at-cursor", false),
+    ("insert-emoji", false),
+    ("move-cursor", false),
+    ("move-viewport", false),
+    ("select-all", false),
+    ("set-anchor", false),
+    ("toggle-cursor-visible", false),
+    ("toggle-overwrite", false),
+    ("popup-menu", true),
+    ("show-help", true),
+];
+
+/// Whether a key is for the clipboard as GTK has it, which the user may have changed: its Emacs keys
+/// paste with Control+Y. WebKit asks GTK the same way, by a text view that nobody sees. Nothing is
+/// done here: each signal is stopped before GTK does what it says.
+fn is_for_the_clipboard(event: &gdk::EventKey) -> bool {
+    let field = gtk::TextView::new();
+    let found = Rc::new(Cell::new(false));
+    for (name, answers) in DOES {
+        // Some came with a later GTK 3.
+        if SignalId::lookup(name, gtk::TextView::static_type()).is_none() {
+            continue;
+        }
+        let found = Rc::clone(&found);
+        field.connect_local(name, false, move |values| {
+            if name.ends_with("-clipboard") {
+                found.set(true);
+            }
+            if let Some(Ok(field)) = values.first().map(glib::Value::get::<gtk::TextView>) {
+                signal_stop_emission_by_name(&field, name);
+            }
+            answers.then(|| true.to_value())
+        });
+    }
+    let object: &gtk::glib::Object = field.upcast_ref();
+    // SAFETY: both are there for the call, on the thread of GTK, which only reads the event.
+    unsafe {
+        gtk::ffi::gtk_bindings_activate_event(
+            object.to_glib_none().0,
+            event.to_glib_none().0.cast_mut(),
+        );
+    }
+    found.get()
+}
+
+fn key(view: &WebView, keyboard: &Keyboard, kind: EventType, key: &Key) -> Result<(), NotMade> {
     // `steps.rs` says why; here it is made certain that none is ever made.
     if refused(key).is_some() {
-        return false;
+        return Err(NotMade::No);
     }
     let (Some(window), Some(keyval)) = (view.window(), keyval(key)) else {
-        return false;
+        return Err(NotMade::No);
     };
     let mut held = ModifierType::empty();
     for (on, one) in modifiers(key) {
@@ -200,11 +258,14 @@ fn key(view: &WebView, keyboard: &Keyboard, kind: EventType, key: &Key) -> bool 
         key.hardware_keycode = u16::try_from(code).unwrap_or(0);
     });
     let Some(pressed) = made.downcast_ref::<gdk::EventKey>() else {
-        return false;
+        return Err(NotMade::No);
     };
+    if kind == EventType::KeyPress && is_for_the_clipboard(pressed) {
+        return Err(NotMade::Clipboard);
+    }
     keyboard.made(view, pressed);
     hand(view, &made);
-    true
+    Ok(())
 }
 
 fn scroll(view: &WebView, x: f64, y: f64, dx: i32, dy: i32) -> bool {
@@ -228,23 +289,18 @@ fn scroll(view: &WebView, x: f64, y: f64, dx: i32, dy: i32) -> bool {
     true
 }
 
-/// Makes an event for a page. `made` gets false when it couldn't be made.
-pub fn make(
-    view: &WebView,
-    keyboard: &Keyboard,
-    input: &Input,
-    made: Box<dyn FnOnce(bool) + Send>,
-) {
+/// Makes an event for a page. `made` hears why, when it couldn't be made.
+pub fn make(view: &WebView, keyboard: &Keyboard, input: &Input, made: InputMade) {
     use EventType::{ButtonPress, ButtonRelease, KeyPress, KeyRelease, MotionNotify};
     let done = match input {
         Input::Move { x, y } => point(view, *x, *y, &[MotionNotify]),
         Input::Click { x, y } => point(view, *x, *y, &[ButtonPress, ButtonRelease]),
-        Input::KeyDown(pressed) => key(view, keyboard, KeyPress, pressed),
-        Input::KeyUp(pressed) => key(view, keyboard, KeyRelease, pressed),
+        Input::KeyDown(pressed) => return made(key(view, keyboard, KeyPress, pressed)),
+        Input::KeyUp(pressed) => return made(key(view, keyboard, KeyRelease, pressed)),
         Input::Text(text) => return scripts::write(view, text, made),
         Input::Scroll { x, y, dx, dy } => scroll(view, *x, *y, *dx, *dy),
     };
-    made(done);
+    made(done.then_some(()).ok_or(NotMade::No));
 }
 
 #[cfg(test)]

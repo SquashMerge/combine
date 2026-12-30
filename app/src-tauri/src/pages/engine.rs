@@ -259,9 +259,25 @@ pub struct Key {
 pub enum Script {
     /// In a world of its own, which the page's scripts can't get at.
     Find(String),
+    /// The same, for what changes something in the page. An engine that knows which document was
+    /// guarded last does it in no other.
+    Change(String),
     /// Among the page's own scripts.
     Guard(String),
 }
+
+/// Why an event wasn't made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotMade {
+    /// The system takes no such one, or the agent may do nothing any more.
+    No,
+    /// The page has another document than the one that was guarded.
+    Replaced,
+    /// The key is for the clipboard, as the user has set up their system.
+    Clipboard,
+}
+
+pub type InputMade = Box<dyn FnOnce(Result<(), NotMade>) + Send>;
 
 /// Gets what a script gave, or None. It may never come, when the page ends or hangs.
 pub type ScriptAnswer = Box<dyn FnOnce(Option<String>) + Send>;
@@ -328,8 +344,8 @@ pub trait Engine: Send {
     }
     /// Hands the page an event, unless its hold has ended by then. It reaches that page alone and
     /// moves the keyboard nowhere. `made` gets whether it was handed over.
-    fn input(&self, _: ViewId, _: Input, _: Arc<Hold>, made: Box<dyn FnOnce(bool) + Send>) {
-        made(false);
+    fn input(&self, _: ViewId, _: Input, _: Arc<Hold>, made: InputMade) {
+        made(Err(NotMade::No));
     }
     /// Deletes a store with all its data. It fails while a view, or what is left of one, uses it.
     fn delete(&self, store: StoreId);

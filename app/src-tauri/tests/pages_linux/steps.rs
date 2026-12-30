@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use combine_app::pages::address::{PageKey, StoreId};
 use combine_app::pages::drive::Times;
-use combine_app::pages::engine::{Engine, PageContent, Place, Script, ViewId};
+use combine_app::pages::engine::{Engine, Input, NotMade, PageContent, Place, Script, ViewId};
 use combine_app::pages::hold::{Hold, HoldEnd};
 use combine_app::pages::needs::Approved;
 use combine_app::pages::sdk::{Feed, Saves};
 use combine_app::pages::serve::PageFolder;
 use combine_app::pages::service::{PageState, PagesQueue};
+use combine_app::pages::steps::parse_key;
 use combine_protocol::{
     PageAt, PageEnd, PageHosts, PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
 };
@@ -962,15 +963,139 @@ pub fn user_takes_over(app: &App, _: &Net, dir: &Path) {
     }
 }
 
+/// Freezes what the guard changes first, or later: then it has to take back what it changed before.
+const FROZEN: [&str; 2] = ["Document", "HTMLElement"];
+
 /// Our script can't take the page's way to the clipboard from one that froze it, so nothing is done
 /// there, and the agent is told why.
 pub fn a_page_that_cant_be_guarded_gets_no_step(app: &App, _: &Net, dir: &Path) {
+    for what in FROZEN {
+        let dir = dir.join(what);
+        let rig = Rig::new(app, &dir);
+        let copies = &rig.copies(&dir, Times::default());
+        let page = format!(
+            "<title>frozen</title><button onclick='window.hit = true'>Count</button>
+            <script>Object.freeze({what}.prototype)</script>"
+        );
+        rig.put("p", &[], &[("index.html", &page)]);
+        let shown = rig.shown("p");
+        ask(&rig, 1, 9, "p", USUAL);
+        copies.report(app, 1);
+        let runs = Runs {
+            app,
+            rig: &rig,
+            copies,
+        };
+        for (run, target, view) in [(2, TEST, copy(app)), (3, SHOWN, shown)] {
+            let report = runs.acted(run, target, vec![press("Count")]);
+            assert_eq!(report.steps_done, Some(0), "{target:?}");
+            let problem = report.problem.expect("a reason");
+            assert!(problem.contains("couldn't be protected"), "{problem}");
+            assert_eq!(app.js(&view, "return window.hit ?? null"), json!(null));
+            let native = "return `${document.execCommand}`.includes('native code')";
+            assert_eq!(app.js(&view, native), json!(true), "{what}, {target:?}");
+        }
+    }
+}
+
+#[track_caller]
+fn came<T>(app: &App, told: &mpsc::Receiver<T>) -> T {
+    let mut answer = None;
+    let is_there = app.until(|| {
+        answer = told.try_recv().ok();
+        answer.is_some()
+    });
+    assert!(is_there, "no answer");
+    answer.expect("an answer")
+}
+
+/// A step belongs to the document that was guarded for it. One that took its place gets nothing.
+pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
     let rig = Rig::new(app, dir);
     let copies = &rig.copies(dir, Times::default());
-    let page = "<title>frozen</title><button onclick='window.hit = true'>Count</button>
-        <script>Object.freeze(Document.prototype)</script>";
-    rig.put("p", &[], &[("index.html", page)]);
+    let page = |name: &str| {
+        format!(
+            "<title>{name}</title><body style='margin: 0' onkeydown='window.hit = event.key'
+              onpointerdown='window.hit = 1'><input autofocus
+              onkeydown='if (event.key === \"Enter\") location.href = \"index.html\"'>
+            <select><option>a<option>b</select> <a href='two.html'>Go</a>"
+        )
+    };
+    let files = [("index.html", page("one")), ("two.html", page("two"))];
+    let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+    rig.put("p", &[], &files);
     let shown = rig.shown("p");
+    let is_at = |name: &str| {
+        assert!(app.until(|| app.js(&shown, "return document.title") == json!(name)));
+        assert!(app.until(|| app.js(&shown, "return document.readyState") == json!("complete")));
+    };
+    let got = "return [window.hit ?? null, document.querySelector('input').value,
+        document.querySelector('select').value]";
+
+    let (pages, hold) = (rig.service.handle(), Arc::new(Hold::default()));
+    let approved = Approved::Page {
+        key: rig.host_page("p").key,
+        hosts: PageHosts::default(),
+    };
+    let agent = Some(("agent 9".to_owned(), Duration::ZERO));
+    let used = pages.use_page(page_ref("p"), approved, Arc::clone(&hold), agent);
+    let used = used.recv_timeout(Duration::from_secs(5));
+    let view = used.expect("an answer").expect("the page").view;
+    let runs_script = |script: Script| {
+        let (tell, told) = mpsc::channel();
+        let answer = Box::new(move |answer: Option<String>| tell.send(answer).unwrap());
+        pages.script(view, script, Some(Arc::clone(&hold)), answer);
+        came(app, &told).expect("an answer")
+    };
+    let guards = || {
+        let said = runs_script(Script::Guard(json!({ "on": true }).to_string()));
+        assert_eq!(said, "{}");
+    };
+    let makes = |input: Input| {
+        let (tell, told) = mpsc::channel();
+        let made = Box::new(move |made| tell.send(made).unwrap());
+        pages.input(view, input, Arc::clone(&hold), made);
+        came(app, &told)
+    };
+    let (x, y) = (300.0, 200.0);
+    let all = || {
+        let key = parse_key("z").expect("a key");
+        [
+            Input::Move { x, y },
+            Input::Click { x, y },
+            Input::Scroll { x, y, dx: 0, dy: 9 },
+            Input::KeyDown(key),
+            Input::Text("words".to_owned()),
+        ]
+    };
+    let choose = || {
+        let call = json!({ "what": "choose", "text": "a", "value": "b", "until": u64::MAX });
+        runs_script(Script::Change(call.to_string()))
+    };
+    for input in all() {
+        assert_eq!(makes(input), Err(NotMade::Replaced), "it isn't guarded yet");
+    }
+    guards();
+    app.js(
+        &shown,
+        "setTimeout(() => { location.href = 'two.html' }, 0)",
+    );
+    is_at("two");
+    for input in all() {
+        assert_eq!(makes(input.clone()), Err(NotMade::Replaced), "{input:?}");
+    }
+    assert!(choose().contains("another document"));
+    app.wait(Duration::from_millis(300));
+    assert_eq!(app.js(&shown, got), json!([null, "", "a"]));
+    // Once it is guarded, they come.
+    guards();
+    for input in all() {
+        assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
+    }
+    assert!(app.until(|| app.js(&shown, got)[0] != json!(null)));
+    pages.unuse(page_ref("p"), hold);
+
+    // In a run: a click on a link before a text, and a key that leads elsewhere.
     ask(&rig, 1, 9, "p", USUAL);
     copies.report(app, 1);
     let runs = Runs {
@@ -978,13 +1103,22 @@ pub fn a_page_that_cant_be_guarded_gets_no_step(app: &App, _: &Net, dir: &Path) 
         rig: &rig,
         copies,
     };
-    for (run, target, view) in [(2, TEST, copy(app)), (3, SHOWN, shown)] {
-        let report = runs.acted(run, target, vec![press("Count")]);
-        assert_eq!(report.steps_done, Some(0), "{target:?}");
-        let problem = report.problem.expect("a reason");
-        assert!(problem.contains("couldn't be protected"), "{problem}");
-        assert_eq!(app.js(&view, "return window.hit ?? null"), json!(null));
-    }
+    let copy = copy(app);
+    let text = PageStep::Type {
+        text: "words".to_owned(),
+        at: Some(PageAt::Text {
+            text: "Go".to_owned(),
+        }),
+        clear: false,
+    };
+    let report = runs.acted(2, TEST, vec![text]);
+    assert_eq!(report.steps_done, Some(0), "{report:?}");
+    assert!(app.until(|| app.js(&copy, "return document.title") == json!("two")));
+    app.wait(Duration::from_millis(300));
+    assert_eq!(app.js(&copy, got), json!([null, "", "a"]));
+    app.js(&copy, "document.querySelector('input').focus()");
+    runs.done(3, TEST, vec![hit("Enter")]);
+    assert!(app.until(|| app.js(&copy, "return document.title") == json!("one")));
 }
 
 /// A newer version of the files loads neither under an agent's steps in the user's page, nor under

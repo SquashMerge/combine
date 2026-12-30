@@ -62,8 +62,8 @@ use self::title::Title;
 use super::address::{StoreId, SCHEME};
 use super::console::{ConsoleLine, CONSOLE_SCRIPT, HANDLER};
 use super::engine::{
-    Engine, EngineEvent, Input, NotSupported, OpenError, PageContent, PictureTaken, Place, Rested,
-    Script, ScriptAnswer, ViewEvent, ViewId,
+    Engine, EngineEvent, Input, InputMade, NotMade, NotSupported, OpenError, PageContent,
+    PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
 use super::hold::Hold;
 use super::links::Home;
@@ -434,18 +434,13 @@ impl Engine for MacEngine {
         });
     }
 
-    fn input(
-        &self,
-        view: ViewId,
-        input: Input,
-        hold: Arc<Hold>,
-        made: Box<dyn FnOnce(bool) + Send>,
-    ) {
+    fn input(&self, view: ViewId, input: Input, hold: Arc<Hold>, made: InputMade) {
         self.run_for(view, move |shared, mtm| {
             // The user's own events come on this thread too, so none can be between these two.
             let web = shared.state.get(mtm).web(view);
             let web = web.filter(|_| hold.ended().is_none());
-            made(web.is_some_and(|web| input::make(&web, &input)));
+            let done = web.is_some_and(|web| input::make(&web, &input));
+            made(done.then_some(()).ok_or(NotMade::No));
         });
     }
 

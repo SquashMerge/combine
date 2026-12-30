@@ -9,7 +9,7 @@ use combine_protocol::{AppUrl, PageHosts};
 
 use super::address::PageRef;
 use super::console::{Console, ConsoleLine};
-use super::engine::{Engine, Input, PictureTaken, Script, ScriptAnswer, ViewId};
+use super::engine::{Engine, Input, InputMade, PictureTaken, Script, ScriptAnswer, ViewId};
 use super::hold::Hold;
 
 /// The longest a run waits to hear what its page said.
@@ -98,7 +98,7 @@ pub(super) enum Need {
     /// To another path of an app. Dropped unanswered when the page is gone.
     Go(PageRef, ViewId, String, Sender<Result<(), String>>),
     Script(ViewId, Script, Option<Arc<Hold>>, ScriptAnswer),
-    Input(ViewId, Input, Arc<Hold>, Box<dyn FnOnce(bool) + Send>),
+    Input(ViewId, Input, Arc<Hold>, InputMade),
     Picture(ViewId, PictureTaken),
 }
 
@@ -169,13 +169,7 @@ impl PagesHandle {
         (self.0)(Need::Script(view, script, hold, answer));
     }
 
-    pub fn input(
-        &self,
-        view: ViewId,
-        input: Input,
-        hold: Arc<Hold>,
-        made: Box<dyn FnOnce(bool) + Send>,
-    ) {
+    pub fn input(&self, view: ViewId, input: Input, hold: Arc<Hold>, made: InputMade) {
         (self.0)(Need::Input(view, input, hold, made));
     }
 

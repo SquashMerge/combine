@@ -970,28 +970,38 @@ pub fn user_takes_over(app: &App, dir: &Path) {
     }
 }
 
+/// Freezes what the guard changes first, or later: then it has to take back what it changed before.
+const FROZEN: [&str; 2] = ["Document", "HTMLElement"];
+
 /// Our script can't take the page's way to the clipboard from one that froze it, so nothing is done
 /// there, and the agent is told why.
 pub fn a_page_that_cant_be_guarded_gets_no_step(app: &App, dir: &Path) {
-    let rig = Rig::new(app, dir);
-    let copies = &rig.copies(dir, Times::default());
-    let page = "<title>frozen</title><button onclick='window.hit = true'>Count</button>
-        <script>Object.freeze(Document.prototype)</script>";
-    rig.put("p", &[], &[("index.html", page)]);
-    let shown = rig.shown("p");
-    ask(&rig, 1, 9, "p", USUAL);
-    copies.report(app, 1);
-    let runs = Runs {
-        app,
-        rig: &rig,
-        copies,
-    };
-    for (run, target, view) in [(2, TEST, copy(app)), (3, SHOWN, shown)] {
-        let report = runs.acted(run, target, vec![press("Count")]);
-        assert_eq!(report.steps_done, Some(0), "{target:?}");
-        let problem = report.problem.expect("a reason");
-        assert!(problem.contains("couldn't be protected"), "{problem}");
-        assert_eq!(app.js(&view, "return window.hit ?? null"), json!(null));
+    for what in FROZEN {
+        let dir = dir.join(what);
+        let rig = Rig::new(app, &dir);
+        let copies = &rig.copies(&dir, Times::default());
+        let page = format!(
+            "<title>frozen</title><button onclick='window.hit = true'>Count</button>
+            <script>Object.freeze({what}.prototype)</script>"
+        );
+        rig.put("p", &[], &[("index.html", &page)]);
+        let shown = rig.shown("p");
+        ask(&rig, 1, 9, "p", USUAL);
+        copies.report(app, 1);
+        let runs = Runs {
+            app,
+            rig: &rig,
+            copies,
+        };
+        for (run, target, view) in [(2, TEST, copy(app)), (3, SHOWN, shown)] {
+            let report = runs.acted(run, target, vec![press("Count")]);
+            assert_eq!(report.steps_done, Some(0), "{target:?}");
+            let problem = report.problem.expect("a reason");
+            assert!(problem.contains("couldn't be protected"), "{problem}");
+            assert_eq!(app.js(&view, "return window.hit ?? null"), json!(null));
+            let native = "return `${document.execCommand}`.includes('native code')";
+            assert_eq!(app.js(&view, native), json!(true), "{what}, {target:?}");
+        }
     }
 }
 
