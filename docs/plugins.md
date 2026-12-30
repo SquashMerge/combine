@@ -404,6 +404,40 @@ draw();
 
 Install it with `combine plugin install layers`, add the panel **Layers** to a tile and approve it. The layers are written into the loaders here, so this works on any host. In a plugin of your own the loaders read them from a source: name it in `capabilities`, as in [`plugin.json`](#pluginjson) above, call it with `ctx.cli.run` or `ctx.mcp.call` ([What `ctx` provides](#what-ctx-provides)), and have the user [approve it](#3-approve-sources-and-panels).
 
+### With React
+
+Combine builds nothing, and a page can't load React from a site. Bundle it into the page's script yourself, with any bundler, and install the plugin with the result. Keep the sources and `node_modules` outside the plugin's folder. The page above needs only another `app.jsx`:
+
+```jsx
+import { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+
+function Layers() {
+  const [{ value, error }, setData] = useState(combine.data);
+  useEffect(() => {
+    const changed = () => setData(combine.data);
+    combine.addEventListener("data", changed);
+    changed();
+    return () => combine.removeEventListener("data", changed);
+  }, []);
+  return (
+    <>
+      <p role="status">{error?.message}</p>
+      <ul>{value?.layers.map(({ id, name }) => <li key={id}>{name}</li>)}</ul>
+    </>
+  );
+}
+
+createRoot(document.querySelector("#layers")).render(<Layers />);
+```
+
+In a folder beside `layers`, this puts React and your code into one file of about 220 KB, which replaces the example's `app.js`:
+
+```sh
+npm install react react-dom esbuild
+npx esbuild app.jsx --bundle --minify --jsx=automatic --outfile=../layers/pages/tree/app.js
+```
+
 ### The fields
 
 A panel type has exactly one of `kind`, `produces` and `page`. With `page`:
@@ -434,7 +468,7 @@ Your scripts find `window.combine`, with nothing to load:
 
 ### Only after a click or a key
 
-`selection.set` and `ask` work only within a second after the user clicked in the page or pressed a key in it. So does a refresh at once. Call them straight from your event handler, not after a slow `await`: a click or a key elsewhere in Combine ends the second early. A page can't select or ask by itself, for example when it loads or from a timer. A touch on a touchscreen doesn't count as a click yet.
+`selection.set` and `ask` work only within a second after the user clicked in the page or pressed a key in it. So does a refresh at once. Call them straight from your event handler, not after a slow `await`: a click or a key elsewhere in Combine, or another window that takes the keyboard, ends the second early. A page can't select or ask by itself, for example when it loads or from a timer. A touch on a touchscreen doesn't count as a click yet.
 
 One click can set two keys, but it gives only one `ask`, and nothing after that. Scrolling, moving the pointer and holding a key down don't count.
 
