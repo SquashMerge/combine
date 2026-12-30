@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -106,10 +107,23 @@ class Core:
         if self.socket.exists():
             fail("a herdr-core is there already")
         subprocess.run(["herdr-core", "server", "start"], check=True, cwd=project, **said)
-        self.id, self.pid = self.status()
+        if not self.is_there():
+            fail("the herdr-core didn't start")
+        self.id, _ = self.status()
+
+    def is_there(self):
+        """Whether it answers, or does within 30 s: what holds its terminals starts it again when it dies."""
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            with socket.socket(socket.AF_UNIX) as line, contextlib.suppress(OSError):
+                line.connect(str(self.socket))
+                return True
+            time.sleep(0.2)
+        return False
 
     def status(self):
-        """Its id and process. That one has this check's home folder, which the default core never has."""
+        """Its id and process. That one has this check's home folder, which the default core never has.
+        Only for one that is there: when none answers, the question itself starts a core."""
         told = subprocess.run(
             ["herdr-core", "server", "status", "--json"], check=True, env=self.env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, timeout=30,
@@ -121,14 +135,18 @@ class Core:
         return core, pid
 
     def stop(self):
-        if self.status() != (self.id, self.pid):
+        if not self.is_there():
+            print("check_page: the herdr-core had ended already", file=sys.stderr)
+            return
+        core, pid = self.status()
+        if core != self.id:
             fail("another herdr-core answers than the one started")
         subprocess.run(
             ["herdr-core", "server", "stop"], check=True, env=self.env, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, timeout=60,
         )
         end = time.monotonic() + 30
-        while self.socket.exists() or is_alive(self.pid):
+        while self.socket.exists() or is_alive(pid):
             if time.monotonic() > end:
                 fail("the herdr-core didn't stop")
             time.sleep(0.2)
@@ -196,8 +214,8 @@ def check(work, archive, sandbox, app):
     }
     daemon = {"version": 1, "herdr_core_socket": str(run / "herdr-core/check.sock")}
     (home / ".config/combine/daemon.json").write_text(json.dumps(daemon))
-    socket = home / "Library/Application Support/com.squashmerge.combined/combined.sock"
-    hosts = {"version": 1, "hosts": [{"name": "here", "socket": str(socket)}]}
+    door = home / "Library/Application Support/com.squashmerge.combined/combined.sock"
+    hosts = {"version": 1, "hosts": [{"name": "here", "socket": str(door)}]}
     (home / ".local/share/com.squashmerge.combine/hosts.json").write_text(json.dumps(hosts))
     subprocess.run(["git", "init", "-q", project], check=True, env=env)
     log = (work / "log").open("wb")
@@ -210,7 +228,7 @@ def check(work, archive, sandbox, app):
         app = subprocess.Popen(["xvfb-run", "-a", "dbus-run-session", "--", *app], start_new_session=True, **said)
         started.append(app)
         end = time.monotonic() + WITHIN
-        while not socket.exists():
+        while not door.exists():
             if time.monotonic() > end:
                 fail("the daemon didn't start")
             time.sleep(0.2)
