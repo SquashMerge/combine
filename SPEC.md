@@ -1,10 +1,14 @@
-# Combine — Spec (rev 252)
+# Combine — Spec (rev 253)
 
 Updated 2026-12-29
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 252 (#314: what the walk through the app on Linux found):**
+
+- **A letterboxed terminal that is larger than its tile shows its start,** the first line and the beginning of every line, where it was centred and cut on all sides (Terminal panel behavior).
 
 **Changes from rev 251 (#314: renaming):**
 
@@ -4705,7 +4709,7 @@ Lifetime is separate from content: a pinned diagram is persistent static content
   - **AppKit exceptions.** Each AppKit call (`changeCount`, `types`, `dataForType:`) runs in an autorelease pool behind an Objective-C exception boundary. An exception unwinding into Rust would abort the app; caught, it is an unreadable clipboard, and Ctrl+V sends ^V.
   - **macOS's paste alert.** Reading the type list isn't reading the clipboard; reading an image's data is. On a macOS that asks before an app reads the general pasteboard on its own (`NSPasteboard.accessBehavior`, from macOS 15.4), that read may show the system's paste alert, and the user's answer for Combine is kept in System Settings. A read held by the alert past 500 ms makes that key press a ^V.
   - **herdr's client.** herdr documents Ctrl+V as an image-paste key only for its remote client: `keys.remote_image_paste`, `"ctrl+v"` by default and active only under `herdr --remote`, stages the local clipboard's image on the remote host and pastes its path, and an empty value turns it off. Local herdr clients pass Ctrl+V through, so that Vim's block-visual Ctrl+V works while the clipboard holds an image (herdr 0.9.5's changelog and default config). Combine treats every host like herdr's remote client, a daemon on the same Mac included, and has no setting for the key. herdr documents nothing about text on the clipboard; Combine sends ^V for it, as above.
-- Resizing the tile resizes the PTY only when this attachment holds ownership; otherwise the panel letterboxes at the owner's size, centred on a muted background. The owner sends the fit size, debounced 100 ms, with the current generation, and xterm resizes only when a `resized` is applied. A shown instance this panel will own waits, unseen, for that `resized` to the fit size (Showing at the final size, above). When `ordered_resizes` is false the header shows the warning and nothing else changes. A font change measures the cell again first; the new cell refits as a container resize does.
+- Resizing the tile resizes the PTY only when this attachment holds ownership; otherwise the panel letterboxes at the owner's size, or at the last one when it has no owner, centred on a muted background. In a direction in which that size is larger than the tile it starts at the tile's edge, so that the first line and the start of every line show. The owner sends the fit size, debounced 100 ms, with the current generation, and xterm resizes only when a `resized` is applied. A shown instance this panel will own waits, unseen, for that `resized` to the fit size (Showing at the final size, above). When `ordered_resizes` is false the header shows the warning and nothing else changes. A font change measures the cell again first; the new cell refits as a container resize does.
 
 ### Local changes (`combine@1/changes`)
 

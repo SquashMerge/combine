@@ -32,6 +32,7 @@ const LOADED: PageEvent[] = [{ type: 'loading', version: '' }, { type: 'loaded',
 interface Scene { urls: AppUrlEntry[]; events?: PageEvent[]; problem?: string; away?: boolean; empty?: boolean }
 const SCENES: Record<string, Scene> = {
   loaded: { urls: [SHOP, ADMIN], events: [...LOADED, { type: 'console', line: { level: 'log', text: '[vite] connected.', source: null, line: null } }] },
+  unsandboxed: { urls: [SHOP, ADMIN], events: [LOADED[0]!, { type: 'loaded', version: '', unsandboxed: true }, LOADED[2]!] },
   link: { urls: [SHOP, ADMIN], events: [...LOADED, { type: 'link', address: `https://docs.example.com/${'a-long-path/'.repeat(9)}` }] },
   first: { urls: [{ ...SHOP, allowed: false }, ADMIN] },
   nobody: { urls: [SHOP], events: [app({ type: 'nobody_answers' })] },

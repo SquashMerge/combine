@@ -172,7 +172,9 @@ button[aria-disabled="true"] {
   font-weight: 600;
 }
 
-.button-primary:hover:not(:disabled) {
+/* What is filled keeps its fill under the pointer: its text is the ink of that fill. `button` makes the
+   selector weigh as much as the rule for every button above, which would else give it `--raised`. */
+button.button-primary:hover:not(:disabled) {
   background: var(--amber);
 }
 
@@ -626,7 +628,8 @@ div.terminal-entry > .state {
   margin: 4px 0 0 28px;
 }
 
-nav[aria-label="Spaces"] button[aria-current="true"] {
+nav[aria-label="Spaces"] button[aria-current="true"],
+nav[aria-label="Spaces"] button[aria-current="true"]:hover {
   background: var(--purple);
   color: var(--ink);
   font-weight: 600;

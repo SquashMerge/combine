@@ -33,7 +33,18 @@
   gap: 8px;
 }
 
+/* In a narrow tile the choice of terminals goes under the name. */
+.terminal-panel__title {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
 .terminal-panel__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-display);
   font-weight: 700;
   font-size: 14px;
@@ -73,6 +84,7 @@
 }
 
 .terminal-panel__switcher {
+  max-width: 100%;
   height: 28px;
   border: 1px solid var(--control-border);
   border-radius: 8px;

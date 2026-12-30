@@ -432,6 +432,13 @@ describe('palette and panel header', () => {
     });
   });
 
+  // Centred by the flex box itself, a terminal larger than its tile would lose its first lines.
+  it('centres a terminal that is smaller than its tile, and shows the start of a larger one', () => {
+    expect(declarations('.terminal-view__viewport')).toMatchObject({ flex: 'none', margin: 'auto' });
+    expect(declarations('.terminal-view')).toMatchObject({ display: 'flex', overflow: 'hidden' });
+    expect(Object.keys(declarations('.terminal-view')).filter((name) => /^(align|justify|place)-/.test(name))).toEqual([]);
+  });
+
   it('keeps a held instance unseen but in place, so it paints and can take the focus (#311)', () => {
     expect(declarations('.terminal-view[data-held="true"] .terminal-view__viewport')).toEqual({ opacity: '0' });
   });
@@ -659,6 +666,20 @@ describe('About', () => {
   it('has its own width over that of the popups it shares a frame with, whichever sheet comes last', () => {
     expect(declarations('.detail-modal.about-dialog').width).toBe('min(640px, 100%)');
     expect(rules.some((r) => r.selector === '.about-dialog')).toBe(false);
+  });
+});
+
+describe('a narrow tile', () => {
+  it('keeps the menu of a web page in it: what stands before the menu gives way', () => {
+    expect(declarations('.web-menu').flex).toBe('none');
+    for (const part of ['.web-title', '.web-by', '.web-head .web-reach']) {
+      expect(declarations(part), part).toMatchObject({ overflow: 'hidden', flex: expect.stringMatching(/^[01] 1 /) as string });
+    }
+  });
+
+  it('puts the choice of terminals under the name', () => {
+    expect(declarations('.terminal-panel__title')).toMatchObject({ 'flex-wrap': 'wrap', 'min-width': '0' });
+    expect(declarations('.terminal-panel__switcher')['max-width']).toBe('100%');
   });
 });
 
