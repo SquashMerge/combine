@@ -72,6 +72,37 @@ describe('a question over the app', () => {
     }
   });
 
+  it('gives the focus back to the first opener when one question takes the place of another', () => {
+    const { rerender } = render(<Page />);
+    const opener = screen.getByRole('button', { name: 'In a tile' });
+    opener.focus();
+    rerender(<Page first />);
+    rerender(<Page second />);
+    expect(document.activeElement).toBe(screen.getByRole('alertdialog', { name: 'two' }).querySelector('button'));
+    rerender(<Page first />);
+    rerender(<Page />);
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('gives the focus back to the first opener when a question over the page takes the place of one', () => {
+    const Swap = ({ show, from }: { show: 'none' | 'one' | 'over'; from: Element | null }) => (
+      <div>
+        <button type="button">Opener</button>
+        {show === 'one' && question('one')}
+        {show === 'over' && (
+          <ConfirmDialog title="over" text="Really?" confirmLabel="Yes" over={{ from }} onConfirm={() => undefined} onCancel={() => undefined} />
+        )}
+      </div>
+    );
+    const { rerender } = render(<Swap show="none" from={null} />);
+    const opener = screen.getByRole('button', { name: 'Opener' });
+    opener.focus();
+    rerender(<Swap show="one" from={null} />);
+    rerender(<Swap show="over" from={document.activeElement} />);
+    rerender(<Swap show="none" from={null} />);
+    expect(document.activeElement).toBe(opener);
+  });
+
   it('keeps a question over the whole page on top of one that opens later', () => {
     const over = { from: null };
     const Both = ({ later }: { later: boolean }) => (

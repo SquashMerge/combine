@@ -167,6 +167,11 @@ describe.each(PRESET_NAMES)('%s', (name) => {
       const line = opaqueOver({ ...rgb(variables['--lavender']), a: 255 * LINK_LINE }, rgb(variables[surface]));
       expect(contrastRatio(line, rgb(variables[surface])), surface).toBeGreaterThanOrEqual(3);
     }
+    // A chosen row is tinted, and its links have the whole colour (styles.test.ts).
+    for (const surface of ['--surface', '--raised']) {
+      const row = opaqueOver(rgb(variables['--selection']), rgb(variables[surface]));
+      expect(contrastRatio(rgb(variables['--lavender']), row), `--selection on ${surface}`).toBeGreaterThanOrEqual(3);
+    }
   });
 
   it('keeps the six series distinct and at 3:1 on the surface', () => {
