@@ -474,8 +474,10 @@ impl Engine for MacEngine {
             let state = shared.state.get(mtm);
             let web = state.web(view).filter(|_| hold.ended().is_none());
             let copy = state.gestures_of_copy(view);
-            let done = web.is_some_and(|web| input::make(&web, &input, copy.as_ref()));
-            made(done.then_some(()).ok_or(NotMade::No));
+            match web {
+                Some(web) => input::make(&web, &input, copy.as_ref(), made),
+                None => made(Err(NotMade::No)),
+            }
         });
     }
 
@@ -797,6 +799,9 @@ impl Shared {
         };
         let reports = self.reports.clone();
         let gestures = Gestures::of(view);
+        if content.is_copy() {
+            scripts::count(&controller, gestures.clone(), mtm);
+        }
         let own = Own {
             sdk: Sdk::give(
                 content.saves,

@@ -398,4 +398,46 @@ pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
         users
     );
     assert_eq!(js(app, &other, "return window.did ?? null"), json!(null));
+
+    // A text counts there as the field takes it, and one that it doesn't take any more when it comes
+    // counts for nothing. The page asks all the time, so it would tell.
+    app.js(
+        &own,
+        "window.heard = [];
+         document.querySelector('input').focus();
+         setInterval(() => combine.selection.set('picked', 'own')
+           .then(() => heard.push('yes'), (error) => heard.push(error.code)), 200);",
+    );
+    let hears = |text: &str, run: u64, steps: u32| {
+        old();
+        app.js(&own, "heard.length = 0");
+        let step = PageStep::Type {
+            text: text.to_owned(),
+            at: None,
+            clear: true,
+        };
+        let (target, all) = (PageTarget::Test, vec![step]);
+        ask_for(&rig, run, 9, "items", PageTask::Act { target, steps: all });
+        let report = copies.report(app, run).0;
+        assert_eq!(report.steps_done, Some(steps), "{report:?}");
+        app.wait(GESTURE);
+        let heard = app.js(&own, "return heard");
+        let heard = heard.as_array().expect("answers");
+        assert!(heard.len() > 1, "{heard:?}");
+        assert!(heard.iter().all(|one| *one == yes || *one == no));
+        (heard.contains(&json!(yes)), report.problem)
+    };
+    let written = "return document.querySelector('input').value";
+    assert_eq!(hears("c", 4, 1), (true, None));
+    assert_eq!(app.js(&own, written), json!("c"));
+    app.js(
+        &own,
+        "const field = document.querySelector('input');
+         field.onselect = () => { field.readOnly = true; };",
+    );
+    let (counted, problem) = hears("d", 5, 0);
+    assert!(!counted);
+    let problem = problem.expect("a reason");
+    assert!(problem.contains("didn't take the text"), "{problem}");
+    assert_eq!(app.js(&own, written), json!("c"));
 }

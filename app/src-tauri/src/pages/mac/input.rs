@@ -13,11 +13,12 @@ use std::ptr::{null_mut, NonNull};
 use objc2::rc::Retained;
 use objc2::{class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSScreen};
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSProcessInfo, NSRange, NSString};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSProcessInfo, NSString};
 use objc2_web_kit::WKWebView;
 
-use super::super::engine::{Input, Key};
+use super::super::engine::{Input, InputMade, Key, NotMade};
 use super::super::gesture::Gestures;
+use super::scripts;
 
 /// How many of the keys made last are remembered.
 const REMEMBERED: usize = 64;
@@ -90,7 +91,14 @@ fn in_window(web: &WKWebView, x: f64, y: f64) -> NSPoint {
     web.convertPoint_toView(NSPoint::new(x, y), None)
 }
 
-fn mouse(web: &WKWebView, kind: NSEventType, x: f64, y: f64, pressure: f32) -> bool {
+/// Hands an event of the mouse to a page. A press counts in `gestures`, if there are any.
+fn mouse(
+    web: &WKWebView,
+    kind: NSEventType,
+    (x, y): (f64, f64),
+    pressure: f32,
+    gestures: Option<&Gestures>,
+) -> bool {
     let Some(window) = web.window() else {
         return false;
     };
@@ -106,6 +114,9 @@ fn mouse(web: &WKWebView, kind: NSEventType, x: f64, y: f64, pressure: f32) -> b
         pressure,
     );
     let Some(event) = event else { return false };
+    if let Some(gestures) = gestures {
+        gestures.made();
+    }
     match kind {
         NSEventType::LeftMouseDown => web.mouseDown(&event),
         NSEventType::LeftMouseUp => web.mouseUp(&event),
@@ -114,7 +125,8 @@ fn mouse(web: &WKWebView, kind: NSEventType, x: f64, y: f64, pressure: f32) -> b
     true
 }
 
-fn key(web: &WKWebView, kind: NSEventType, key: &Key) -> bool {
+/// Hands a key to a page. It counts in `gestures`, if there are any.
+fn key(web: &WKWebView, kind: NSEventType, key: &Key, gestures: Option<&Gestures>) -> bool {
     let Some(window) = web.window() else {
         return false;
     };
@@ -148,26 +160,15 @@ fn key(web: &WKWebView, kind: NSEventType, key: &Key) -> bool {
         key.code,
     );
     let Some(event) = event else { return false };
+    if let Some(gestures) = gestures {
+        gestures.made();
+    }
     if kind == NSEventType::KeyDown {
         web.keyDown(&event);
         // WebKit hides the pointer while someone types, which is the user's here.
         NSCursor::setHiddenUntilMouseMoves(false);
     } else {
         web.keyUp(&event);
-    }
-    true
-}
-
-/// Writes at the cursor of the page's field, as an input method does.
-fn text(web: &WKWebView, text: &str) -> bool {
-    if !web.respondsToSelector(sel!(insertText:replacementRange:)) {
-        return false;
-    }
-    let nowhere = NSRange::new(usize::MAX >> 1, 0);
-    let text = NSString::from_str(text);
-    // SAFETY: a method of `NSTextInputClient`, which the view has, with its types.
-    unsafe {
-        let _: () = msg_send![web, insertText: &*text, replacementRange: nowhere];
     }
     true
 }
@@ -207,24 +208,22 @@ fn scroll(web: &WKWebView, x: f64, y: f64, dx: i32, dy: i32) -> bool {
     true
 }
 
-/// Makes an event for a page. False when it couldn't be made. In an agent's copy, whose `gestures`
-/// these are, a click and what is typed count as the user's do in theirs. In the page the user has
-/// open they never do.
-pub fn make(web: &WKWebView, input: &Input, gestures: Option<&Gestures>) -> bool {
-    if let (Some(gestures), Input::Click { .. } | Input::KeyDown(_) | Input::Text(_)) =
-        (gestures, input)
-    {
-        gestures.made();
-    }
-    match input {
-        Input::Move { x, y } => mouse(web, NSEventType::MouseMoved, *x, *y, 0.0),
+/// Makes an event for a page. `made` hears why, when it couldn't be made. In an agent's copy, whose
+/// `gestures` these are, a click and what is typed count as the user's do in theirs, from just before
+/// the page gets them: one that it doesn't get counts for nothing. In the page the user has open they
+/// never do.
+pub fn make(web: &WKWebView, input: &Input, gestures: Option<&Gestures>, made: InputMade) {
+    let done = match input {
+        Input::Move { x, y } => mouse(web, NSEventType::MouseMoved, (*x, *y), 0.0, None),
         Input::Click { x, y } => {
-            mouse(web, NSEventType::LeftMouseDown, *x, *y, 1.0)
-                && mouse(web, NSEventType::LeftMouseUp, *x, *y, 0.0)
+            mouse(web, NSEventType::LeftMouseDown, (*x, *y), 1.0, gestures)
+                && mouse(web, NSEventType::LeftMouseUp, (*x, *y), 0.0, None)
         }
-        Input::KeyDown(pressed) => key(web, NSEventType::KeyDown, pressed),
-        Input::KeyUp(pressed) => key(web, NSEventType::KeyUp, pressed),
-        Input::Text(typed) => text(web, typed),
+        Input::KeyDown(pressed) => key(web, NSEventType::KeyDown, pressed, gestures),
+        Input::KeyUp(pressed) => key(web, NSEventType::KeyUp, pressed, None),
+        // It counts by `scripts::count`, since only the page's process knows if it takes a text.
+        Input::Text(text) => return scripts::write(web, text, made, web.mtm()),
         Input::Scroll { x, y, dx, dy } => scroll(web, *x, *y, *dx, *dy),
-    }
+    };
+    made(done.then_some(()).ok_or(NotMade::No));
 }
