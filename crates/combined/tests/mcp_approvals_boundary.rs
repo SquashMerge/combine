@@ -409,12 +409,12 @@ fn tools_cannot_change_mcp_approvals(era: Era) {
         backend,
     );
     let terminal = rig.spawn_terminal();
-    rig.control.set_agent(
+    rig.set_agent(
         &terminal,
-        Some(AgentStatus {
+        AgentStatus {
             app: Some(APP.to_owned()),
             ..AgentStatus::new(AgentState::Working)
-        }),
+        },
     );
     let mut wire = McpWire::open(&rig, terminal_caller(&rig, &terminal), era);
     assert!(

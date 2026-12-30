@@ -415,12 +415,12 @@ fn list_event_topics_lists_a_prefix_subscriber_on_a_runnable_panels_topic_only(e
         ..wire_options()
     };
     let mut world = World::start_on(era, backend, options);
-    world.rig.control.set_agent(
+    world.rig.set_agent(
         &world.terminal,
-        Some(AgentStatus {
+        AgentStatus {
             app: Some(APP.to_owned()),
             ..AgentStatus::new(AgentState::Working)
-        }),
+        },
     );
     let mut agent = McpWire::open(
         &world.rig,
@@ -472,12 +472,12 @@ fn plugin_declarations_add_typed_rows_but_prefixes_never_register_names(era: Era
     }"#), ("l.js", LOADER)]);
     world.approved("watcher", "listener@1/watch", 0);
     world.finish_and_settle(0, "watcher");
-    world.rig.control.set_agent(
+    world.rig.set_agent(
         &world.terminal,
-        Some(AgentStatus {
+        AgentStatus {
             app: Some(APP.to_owned()),
             ..AgentStatus::new(AgentState::Working)
-        }),
+        },
     );
     let mut subscriber = McpWire::open(
         &world.rig,

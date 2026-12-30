@@ -2063,8 +2063,7 @@ fn prompt_delivery_keeps_historical_loader_source_and_does_not_self_filter_its_p
         app: Some(APP.into()),
         ..AgentStatus::new(state)
     };
-    rig.control
-        .set_agent(&terminal, Some(agent(AgentState::Blocked)));
+    rig.set_agent(&terminal, agent(AgentState::Blocked));
     let mut mcp = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Legacy);
     mcp.wait_loaded();
     let subscribed = mcp.tool("subscribe_events", json!({"topics":["plugin/build/*"]}));
