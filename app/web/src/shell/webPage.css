@@ -198,9 +198,11 @@ html[data-web-hole] .layout,
   font-size: 12px;
 }
 
+/* Two of them and the menu are wider than a narrow tile, which would cut the menu off. */
 .web-head .web-reach {
   display: block;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 50%;
   min-height: 24px;
   padding: 0 8px;

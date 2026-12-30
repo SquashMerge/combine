@@ -1,8 +1,6 @@
 .terminal-view {
   position: relative;
   display: flex;
-  align-items: center;
-  justify-content: center;
   width: 100%;
   height: 100%;
   overflow: hidden;
@@ -13,8 +11,11 @@
   background: var(--chrome);
 }
 
+/* Centred by its margins, which are nothing where the terminal is larger than the tile: its first line
+   and the start of every line then show, and what is over is cut at the right and below. */
 .terminal-view__viewport {
   flex: none;
+  margin: auto;
   overflow: hidden;
 }
 
