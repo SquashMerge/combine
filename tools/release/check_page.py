@@ -99,54 +99,67 @@ def end_all(program, how):
 
 
 class Core:
-    """The herdr-core of this check. It is asked and stopped by its socket's path alone."""
+    """The herdr-core of this check. It is asked and stopped over its socket, since hc's own commands
+    start a core when none answers."""
 
     def __init__(self, env, project, said):
-        self.socket = Path(env["XDG_RUNTIME_DIR"]) / "herdr-core/check.sock"
-        self.env, self.home = {**env, "HC_SOCKET": str(self.socket)}, env["HOME"]
+        self.socket, self.home = Path(env["XDG_RUNTIME_DIR"]) / "herdr-core/check.sock", env["HOME"]
         if self.socket.exists():
             fail("a herdr-core is there already")
         subprocess.run(["herdr-core", "server", "start"], check=True, cwd=project, **said)
-        if not self.is_there():
-            fail("the herdr-core didn't start")
-        self.id, _ = self.status()
+        with self.line() as line:
+            if not line:
+                fail("the herdr-core didn't start")
+            self.id, self.pid = self.status(line)
 
-    def is_there(self):
-        """Whether it answers, or does within 30 s: what holds its terminals starts it again when it dies."""
+    @contextlib.contextmanager
+    def line(self):
+        """A connection to it, or None when it takes none for 30 s: what holds its terminals starts it again
+        when it dies."""
         end = time.monotonic() + 30
-        while time.monotonic() < end:
-            with socket.socket(socket.AF_UNIX) as line, contextlib.suppress(OSError):
-                line.connect(str(self.socket))
-                return True
+        while True:
+            with socket.socket(socket.AF_UNIX) as line:
+                line.settimeout(60)
+                try:
+                    line.connect(str(self.socket))
+                except OSError:
+                    if time.monotonic() > end:
+                        yield None
+                        return
+                else:
+                    with line.makefile("rw") as both:
+                        yield both
+                    return
             time.sleep(0.2)
-        return False
 
-    def status(self):
-        """Its id and process. That one has this check's home folder, which the default core never has.
-        Only for one that is there: when none answers, the question itself starts a core."""
-        told = subprocess.run(
-            ["herdr-core", "server", "status", "--json"], check=True, env=self.env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, timeout=30,
-        )
-        status = json.loads(told.stdout)
+    @staticmethod
+    def ask(line, method):
+        line.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}) + "\n")
+        line.flush()
+        answer = json.loads(line.readline() or "{}")
+        if "result" not in answer:
+            fail(f"the herdr-core doesn't answer {method}: {answer}")
+        return answer["result"]
+
+    def status(self, line):
+        """Its id and process. That one has this check's home folder, which the default core never has."""
+        status = self.ask(line, "server.status")
         core, pid = status["core"]["id"], status["pid"]
         if not core or f"HOME={self.home}".encode() not in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
             fail("the herdr-core that answers isn't this check's")
         return core, pid
 
     def stop(self):
-        if not self.is_there():
-            print("check_page: the herdr-core had ended already", file=sys.stderr)
-            return
-        core, pid = self.status()
-        if core != self.id:
-            fail("another herdr-core answers than the one started")
-        subprocess.run(
-            ["herdr-core", "server", "stop"], check=True, env=self.env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, timeout=60,
-        )
+        with self.line() as line:
+            if line:
+                core, self.pid = self.status(line)
+                if core != self.id:
+                    fail("another herdr-core answers than the one started")
+                self.ask(line, "server.stop")
+            else:
+                print("check_page: the herdr-core had ended already", file=sys.stderr)
         end = time.monotonic() + 30
-        while self.socket.exists() or is_alive(pid):
+        while (line and self.socket.exists()) or is_alive(self.pid):
             if time.monotonic() > end:
                 fail("the herdr-core didn't stop")
             time.sleep(0.2)
