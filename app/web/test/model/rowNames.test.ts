@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
-import { isOnlyCut, nameFault } from '../../src/model/rowNames';
+import { isListedAs, isOnlyCut, nameFault } from '../../src/model/rowNames';
 import { isManagementWrite, parseManagementResult } from '../../src/model/spaceManagement';
 
 describe('nameFault', () => {
@@ -32,6 +32,15 @@ describe('a listed name that was cut', () => {
       expect(nameFault('later… y', of, 'later…')).toBeNull();
     }
     expect(isOnlyCut('later', 'later…')).toBe(false);
+  });
+
+  it('is known by the start of the whole one', () => {
+    for (const [name, listed] of [['x'.repeat(200), cut], ['a  b\u202e c', 'a b c'], ['Build', 'Build']] as const) {
+      expect(isListedAs(name, listed), name).toBe(true);
+    }
+    for (const [name, listed] of [[`y${'x'.repeat(99)}`, cut], ['later on', 'later…'], ['Build', 'Bui']] as const) {
+      expect(isListedAs(name, listed), name).toBe(false);
+    }
   });
 });
 

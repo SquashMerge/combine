@@ -826,8 +826,11 @@ impl Peer {
             .or_else(|| said.strip_prefix(old)?.strip_prefix(WHERE_SEPARATOR))
             .or_else(|| said.split_once(WHERE_SEPARATOR).map(|(_, tab)| tab))
             .unwrap_or("");
-        // One whose tab no place can hold goes without: an empty label is taken away.
-        let new = place(name, tab).unwrap_or_default();
+        // A tab no place can hold is left out: the space's name counts. An empty label, for a name
+        // that shows as nothing, is taken away.
+        let new = place(name, tab)
+            .or_else(|| place(name, ""))
+            .unwrap_or_default();
         if new == said {
             return true;
         }

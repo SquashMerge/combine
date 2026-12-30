@@ -41,10 +41,8 @@ export interface RailActions {
   /** Whether this app can rename a space, and why this one can't be now. */
   renamingSpace: (space: SpaceKey) => { reason: string | null } | null;
   onRename?: ((row: RailRow, session: ActionSession | null) => void) | undefined;
-  /** The row whose name is being edited. */
-  renamed: RailRow | null;
-  /** The name a space was given when not all of it was told, while its row may show either one. */
-  givenName: (space: SpaceKey, shown: string) => string | null;
+  /** The row whose name is being edited; `given` is the name a space was given when not all of it was told. */
+  renamed: (RailRow & { given: string | null }) | null;
   /** `text` is null when nothing is to be sent. */
   onRenamed: (row: RailRow, text: string | null, how: RenameEnd) => void;
   /** Why the row's last rename came to nothing, or did only a part. */
@@ -163,17 +161,18 @@ const faultId = ({ space, terminal }: RailRow): string => `rename-fault:${spaceK
 /** The name of a row while it is edited, in its place. */
 export function RailNameField({ row, name, actions }: { row: RailRow; name: string; actions: RailActions }) {
   const of = row.terminal === null ? 'space' : 'terminal';
-  const given = row.terminal === null ? actions.givenName(row.space, name) : null;
+  // As the field opened: the list may name the row anew while it is edited.
+  const [{ given, listed }] = useState({ given: actions.renamed?.given ?? null, listed: name });
   return (
     <RenameField
       className="rail-name"
-      name={given ?? name}
+      name={given ?? listed}
       again={given !== null}
       {...FIELD[of]}
-      fault={(text) => nameFault(text, of, given === null ? name : '')}
+      fault={(text) => nameFault(text, of, given === null ? listed : '')}
       onFault={(message) => actions.onRenameFault(row, message)}
       describedBy={actions.renameFault(row) !== null ? faultId(row) : undefined}
-      onDone={(text, how) => actions.onRenamed(row, text !== null && given === null && isOnlyCut(text, name) ? null : text, how)}
+      onDone={(text, how) => actions.onRenamed(row, text !== null && given === null && isOnlyCut(text, listed) ? null : text, how)}
     />
   );
 }
