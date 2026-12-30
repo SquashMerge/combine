@@ -64,6 +64,7 @@ mod harness {
     use super::app::App;
     use super::net::Net;
     use super::pages::program::{asked, print_result, run};
+    use super::reach::forget;
     use super::{
         apps, cases, clipboard, drives, ending, own, plugin, reach, sandbox, steps, whole_way,
         window,
@@ -337,6 +338,7 @@ mod harness {
             let dir = home.join(name);
             std::fs::create_dir_all(&dir).expect("a folder");
             app.clear();
+            forget(&app, &net);
             case(&app, &net, &dir);
         });
         if failed > 0 {
