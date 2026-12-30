@@ -45,7 +45,7 @@ async function mount(rows: Rows, spaces: ManagedSpace[] | null = []) {
   const port = {
     hostsChanged: () => undefined,
     request: (_: unknown, op: ManagementOp) => {
-      if (op.type === 'inventory' && spaces !== null) return Promise.resolve({ type: 'inventory', spaces } as ManagementResult);
+      if (op.type === 'inventory' && spaces !== null) return Promise.resolve({ type: 'inventory', spaces: [...spaces] } as ManagementResult);
       return new Promise<ManagementResult>((resolve, reject) => asked.push({
         op,
         answer: (result) => act(async () => resolve(result as ManagementResult)),
@@ -809,6 +809,62 @@ describe('renaming from the rail', () => {
     }
   });
 
+  describe.each(['menu, answered', 'menu, waiting', 'double click', 'palette, answered', 'palette, waiting'] as const)('from the %s', (way) => {
+    const inventory = (...spaces: ManagedSpace[]) => ({ type: 'inventory', spaces });
+    it.each([
+      ['its own', 'sp1', inventory(sp1), null],
+      ['only another one in the folder', 'sp1', inventory(herdr('sp9', ALPHA)), 'Its row stands for another herdr space now'],
+      ['none', 'sp1', inventory(), 'herdr has no space for it'],
+      ['no answer', 'sp1', { type: 'refused', code: 'busy', message: 'It is busy.' }, 'It is busy.'],
+      ['one, and the row named none', undefined, inventory(sp1), null],
+      ['none, and the row named none', undefined, inventory(), 'herdr has no space for it'],
+    ])('names a space only when it is the one the row stood for: the host has %s', async (_, named, reply, reason) => {
+      const { herdrSpace: _named, ...bare } = claude;
+      const { asked } = await mount({ [ALPHA]: [named === undefined ? bare : { ...bare, herdrSpace: named }] }, null);
+      let read = 0;
+      const answer = async () => {
+        for (; read < asked.length; read += 1) if (asked[read]!.op.type === 'inventory') await asked[read]!.answer(reply);
+      };
+      const answered = way.endsWith('answered');
+      const known = answered && reply.type === 'inventory';
+      if (way.startsWith('menu')) {
+        await rightClick(nameOf(ALPHA));
+        if (answered) await answer();
+        // What the host has said by then dims the entry, with the reason.
+        if (known && reason !== null) {
+          expect(entries()[1]).toContain(`(Rename…${reason}`);
+          return;
+        }
+        await pick('Rename…');
+      } else if (way.startsWith('palette')) {
+        await act(async () => { fireEvent.keyDown(window, { key: 'k', metaKey: true }); });
+        if (answered) await answer();
+        const option = screen.getAllByRole('option').find((each) => each.querySelector('.label')?.textContent === 'Rename space…')!;
+        await act(async () => { fireEvent.click(option, { detail: 1 }); });
+      } else {
+        const name = nameOf(ALPHA).querySelector('.space-name')!;
+        await act(async () => {
+          for (const detail of [1, 2]) {
+            fireEvent.mouseDown(name, { button: 0, detail });
+            fireEvent.pointerUp(name, { button: 0 });
+            fireEvent.click(name, { detail });
+          }
+          fireEvent.doubleClick(name, { detail: 2 });
+        });
+      }
+      const opened = screen.queryByRole('textbox', { name: 'Space name' }) !== null;
+      expect(opened).toBe(!known || reason === null);
+      if (opened) {
+        await type('New');
+        await key('Enter');
+      }
+      await answer();
+      expect(asked.filter((each) => each.op.type !== 'inventory').map((each) => each.op))
+        .toEqual(reason === null ? [{ type: 'rename', space: 'sp1', name: 'New' }] : []);
+      if (reason !== null) expect(screen.getByRole('alert').textContent).toContain(reason);
+    });
+  });
+
   it('is bound by the first answer when the row names no herdr space', async () => {
     const { asked, show } = await mount({ [ALPHA]: [] }, null);
     await rightClick(nameOf(ALPHA));
@@ -1439,6 +1495,14 @@ describe('renaming from the rail', () => {
       noField();
       // From the name to the command beside it: the click and the double click are the button's.
       const button = name().closest('button')!;
+      await click(name(), 1);
+      await act(async () => {
+        fireEvent.mouseDown(name(), { button: 0, detail: 2, clientX: 25 });
+        fireEvent.pointerUp(name(), { button: 0, clientX: 50 });
+        fireEvent.click(name(), { detail: 2 });
+        fireEvent.doubleClick(name(), { detail: 2 });
+      });
+      noField();
       await click(name(), 1);
       await act(async () => {
         fireEvent.mouseDown(name(), { button: 0, detail: 2 });

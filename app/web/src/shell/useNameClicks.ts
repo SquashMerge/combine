@@ -115,8 +115,9 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
     const onPointerMove = (event: Pointed): void => {
       if (second.current !== null && far(placeOf(event), second.current.at)) second.current = null;
     };
-    const onPointerUp = (event: Event): void => {
+    const onPointerUp = (event: Pointed): void => {
       const { current } = claim;
+      onPointerMove(event);
       // Let go on something else: the browser may still make a double click, on what holds both places.
       if (partAt(event.target) !== second.current?.on) second.current = null;
       if (current === null) return;

@@ -104,7 +104,7 @@ import {
 import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
 import { guideUrl } from '../model/setup';
 import {
-  ManagementFailure, type ManagedSpace, type ManagementTarget, managementTarget, managementTargetIsCurrent, type SpaceEnd, herdrIdsOf, spaceEnd, standsForAnother,
+  ManagementFailure, type ManagedSpace, type ManagementTarget, managementTarget, managementTargetIsCurrent, ANOTHER_SPACE, herdrIdsOf, nameTarget, spaceEnd, standsForAnother,
 } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
@@ -323,7 +323,8 @@ const RECONNECTED = 'Its host has reconnected';
 type HerdrRead = { target: ManagementTarget; spaces: readonly ManagedSpace[] } | string;
 
 interface Settled {
-  own: SpaceEnd | string;
+  read: HerdrRead;
+  target: ReturnType<typeof nameTarget>;
   /** The name the space was given before, when not all of it may have got that. */
   given: string | null;
 }
@@ -339,19 +340,6 @@ interface EditedRow extends RailRow {
   given: string | null | undefined;
 }
 const untoldKey = (session: ActionSession, herdr: string): string => JSON.stringify([sessionKey(session), herdr]);
-
-const ANOTHER = 'Its row stands for another herdr space now';
-/** What a row that named `began` may name while the edit of `own` goes on. */
-function boundTo(own: Settled['own'] | undefined, began: readonly string[]): readonly string[] {
-  if (typeof own !== 'object' || own.kind !== 'close') return began;
-  return began.includes(own.space.id) ? [own.space.id] : [...began, own.space.id];
-}
-
-/** Why the space of a row can't be renamed, by what herdr has for it, or null. */
-function unrenamable({ kind }: SpaceEnd): string | null {
-  if (kind === 'close') return null;
-  return kind === 'several' ? 'Several herdr spaces share its folder' : 'herdr has no space for it, so it has its folder’s name';
-}
 
 /** What a menu of the rail asked for in a space that was not in view: done once the host watches it. */
 type RailRequest = { space: SpaceKey } & (
@@ -3065,7 +3053,8 @@ export function App({
     if (managementTarget(host) === null) return { reason: NOT_SENT };
     if (anew || herdrSpaces === null || snapshot === null || !managementTargetIsCurrent(snapshot, herdrSpaces.target)
         || herdrSpaces.target.hostId !== space.hostId) return { reason: null };
-    return { reason: unrenamable(spaceEnd(host, row, herdrSpaces.spaces)) };
+    const target = nameTarget(host, row, herdrSpaces.spaces, herdrIdsOf(row));
+    return { reason: 'reason' in target ? target.reason : null };
   };
 
   // The row whose name is edited. What is renamed is settled as the field opens: later the row may stand
@@ -3098,34 +3087,37 @@ export function App({
     if (session !== null && (asked === null || !sameSession(session, asked))) return;
     const began = herdrIdsOf(listed);
     const settle = (read: HerdrRead): Settled => {
-      if (typeof read === 'string') return { own: read, given: null };
-      const own = spaceEnd(host, listed, read.spaces);
-      const before = asked !== null && own.kind === 'close' ? untold.current.get(untoldKey(asked, own.space.id)) : undefined;
+      if (typeof read === 'string') return { read, target: { reason: read }, given: null };
+      const target = nameTarget(host, listed, read.spaces, began);
+      const before = asked !== null && 'space' in target ? untold.current.get(untoldKey(asked, target.space.id)) : undefined;
       const given = before !== undefined && (listed.name === before.shown || isListedAs(before.name, listed.name)) ? before.name : null;
-      return { own, given };
+      return { read, target, given };
     };
+    const refuse = (reason: string): void => sayAtRow(row, `Can't rename it: ${reason}`);
     const known = !anew && herdrSpaces !== null && herdrSpaces.target.hostId === row.space.hostId
       && managementTargetIsCurrent(current, herdrSpaces.target) ? settle(herdrSpaces) : null;
-    // Enter waits for the answer that is under way. By then its own space may be gone, and another have the folder.
-    const settled = known !== null ? Promise.resolve(known) : readHerdrSpaces(row.space, anew).then(settle).then((then): Settled =>
-      (typeof then.own === 'object' && then.own.kind === 'close' && began.length > 0 && !began.includes(then.own.space.id)
-        ? { own: ANOTHER, given: null } : then));
-    const edit: EditedRow = { ...row, session: asked, herdr: boundTo(known?.own, began), settled, given: known?.given };
+    if (known !== null && 'reason' in known.target) {
+      refuse(known.target.reason);
+      return;
+    }
+    // Enter waits for the answer that is under way.
+    const settled = known !== null ? Promise.resolve(known) : readHerdrSpaces(row.space, anew).then(settle);
+    const herdr = known !== null && 'space' in known.target ? [known.target.space.id] : began;
+    const edit: EditedRow = { ...row, session: asked, herdr, settled, given: known?.given };
     setEditedRow(edit);
-    if (known === null) {
-      void settled.then(({ own, given }) => {
-        if (!mounted.current || editedNow.current !== edit) return;
-        const reason = typeof own !== 'string' ? unrenamable(own) : own === ANOTHER ? own : null;
-        if (reason === null) {
-          setEditedRow({ ...edit, herdr: boundTo(own, began), given });
-          return;
-        }
+    if (known !== null) return;
+    void settled.then(({ read, target, given }) => {
+      if (!mounted.current || editedNow.current !== edit) return;
+      if ('space' in target) setEditedRow({ ...edit, herdr: [target.space.id], given });
+      // What went wrong with the question is said on Enter.
+      else if (typeof read === 'string') setEditedRow({ ...edit, given });
+      else {
         // Rename… would have been dimmed, had the host said so before.
         if (document.activeElement?.classList.contains('rail-name') === true) focusRow.current = row;
         setEditedRow(null);
-        sayAtRow(row, `Can't rename it: ${reason}`);
-      });
-    }
+        refuse(target.reason);
+      }
+    });
   };
   const rowElement = ({ space, terminal }: RailRow): HTMLElement | null => {
     if (terminal === null) return spaceButton(space);
@@ -3134,11 +3126,12 @@ export function App({
       .find((each) => each.dataset['termId'] === terminal)?.querySelector<HTMLElement>('button.terminal-entry') ?? null;
   };
   /** Without `typed` the name it was given before is sent again, if there is one. */
-  const renameSpace = async ({ space, session, herdr, settled }: EditedRow, typed: string | undefined): Promise<void> => {
+  const renameSpace = async ({ space, session, settled }: EditedRow, typed: string | undefined): Promise<void> => {
     const say = (message: string): void => {
       if (mounted.current) sayAtRow({ space, terminal: null }, message);
     };
-    const { own, given } = await settled ?? { own: NOT_SENT, given: null };
+    const answer = await settled;
+    const given = answer?.given ?? null;
     const name = typed ?? given;
     if (name === null) return;
     const current = currentHosts()?.hosts.find((host) => host.hostId === space.hostId);
@@ -3147,13 +3140,14 @@ export function App({
       say(`Couldn't rename it: ${target === null ? NOT_SENT : RECONNECTED}`);
       return;
     }
-    if (typeof own === 'string' || own.kind !== 'close') {
-      say(`Couldn't rename it: ${typeof own === 'string' ? own : unrenamable(own) ?? NOT_SENT}`);
-      return;
-    }
     const row = current?.spaces.find((entry) => sameSpace(entry.key, space));
-    if (row !== undefined && standsForAnother(row, boundTo(own, herdr))) {
-      say(`Couldn't rename it: ${ANOTHER}`);
+    let own = answer?.target ?? { reason: NOT_SENT };
+    // The row may have changed while Enter waited.
+    if ('space' in own && answer !== null && typeof answer.read !== 'string' && current !== undefined && row !== undefined) {
+      own = nameTarget(current, row, answer.read.spaces, [own.space.id]);
+    }
+    if ('reason' in own) {
+      say(`Couldn't rename it: ${own.reason}`);
       return;
     }
     const key = untoldKey(session, own.space.id);
@@ -3210,7 +3204,7 @@ export function App({
     if (there && same && !(terminal === null && standsForAnother(listed, editedRow.herdr))) return;
     setEditedRow(null);
     if (there) {
-      const reason = same ? ANOTHER : now !== null ? RECONNECTED : host !== undefined && !isConnected(host) ? `${host.name} isn't connected` : NOT_SENT;
+      const reason = same ? ANOTHER_SPACE : now !== null ? RECONNECTED : host !== undefined && !isConnected(host) ? `${host.name} isn't connected` : NOT_SENT;
       sayAtRow(editedRow, `Couldn't rename it: ${reason}`);
     }
     // The field still has the focus: its row gets it once it is back.
