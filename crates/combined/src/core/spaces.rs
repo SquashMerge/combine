@@ -18,8 +18,8 @@ struct Entry {
     /// The root of the folder it started in, located the first time it was seen and never
     /// again: where a terminal in no group stays.
     first: Root,
-    /// Its group's key.
-    group: Option<String>,
+    /// Its group, as listed.
+    group: Option<TermGroup>,
     /// For a terminal in a group, the foreground folder its root was located from, and that
     /// root. Located again only when the folder changes.
     foreground: Option<(String, Root)>,
@@ -28,6 +28,20 @@ struct Entry {
 }
 
 impl Entry {
+    fn key(&self) -> Option<&str> {
+        self.group.as_ref().map(|group| group.key.as_str())
+    }
+
+    /// Its group for a terminal that joins it, with the space's name if this one gives any.
+    fn spawn_group(&self) -> Option<TermGroup> {
+        let group = self.group.clone()?;
+        Some(TermGroup {
+            space_name: group.space_name.filter(|_| self.space_name.is_some()),
+            tab_name: None,
+            ..group
+        })
+    }
+
     /// The root this terminal votes for in its group.
     fn group_root(&self) -> &Root {
         self.foreground
@@ -46,7 +60,7 @@ pub struct Spaces {
     placed: Vec<SpaceId>,
     spaces: Vec<Space>,
     /// Each grouped space's spawn group: the group a terminal started in the space joins.
-    groups: BTreeMap<SpaceId, String>,
+    groups: BTreeMap<SpaceId, TermGroup>,
 }
 
 impl Spaces {
@@ -101,9 +115,10 @@ impl Spaces {
     /// space's others; `None` for a space none of whose terminals is in a group with a usable
     /// key. In a space holding several groups, it is the group of the terminal that names the
     /// space (the first, in list order, whose group names a space), else the first terminal in
-    /// a group, in list order.
-    pub fn spawn_group(&self, space: &SpaceId) -> Option<&str> {
-        self.groups.get(space).map(String::as_str)
+    /// a group, in list order. Its `space_name` is what that terminal says, so the new one says
+    /// it too and the space keeps its name when it is the last.
+    pub fn spawn_group(&self, space: &SpaceId) -> Option<&TermGroup> {
+        self.groups.get(space)
     }
 
     /// The spaces that hold terminals, sorted by ID. Each space's terminals keep list order.
@@ -114,7 +129,7 @@ impl Spaces {
     /// Takes in what `info` says now: its group, the name the group gives its space and, in a
     /// group, its foreground folder.
     fn update(&self, mut entry: Entry, info: &TermInfo) -> Entry {
-        entry.group = info.group.as_ref().map(|group| group.key.clone());
+        entry.group = info.group.clone();
         entry.space_name = group_space_name(info);
         entry.foreground = match (&entry.group, info.foreground_cwd.as_deref()) {
             (Some(_), Some(cwd)) => match entry.foreground.take() {
@@ -132,7 +147,7 @@ impl Spaces {
         // list order on a tie.
         let mut votes: BTreeMap<&str, Vec<(&Root, usize)>> = BTreeMap::new();
         for entry in &self.entries {
-            let Some(group) = entry.group.as_deref() else {
+            let Some(group) = entry.key() else {
                 continue;
             };
             let tally = votes.entry(group).or_default();
@@ -157,9 +172,10 @@ impl Spaces {
 
         let mut placed = Vec::with_capacity(self.entries.len());
         // Each space, the name its first naming terminal gives it, and its spawn group.
-        let mut grouped: BTreeMap<&SpaceId, (Space, Option<&str>, Option<&str>)> = BTreeMap::new();
+        let mut grouped: BTreeMap<&SpaceId, (Space, Option<&str>, Option<&Entry>)> =
+            BTreeMap::new();
         for entry in &self.entries {
-            let (id, kind) = match entry.group.as_deref() {
+            let (id, kind) = match entry.key() {
                 Some(group) => folders[group],
                 None => &entry.first,
             };
@@ -175,9 +191,9 @@ impl Spaces {
             });
             space.terminals.push(entry.terminal.clone());
             let usable = entry
-                .group
-                .as_deref()
-                .filter(|key| TermGroup::usable_key(key));
+                .key()
+                .filter(|key| TermGroup::usable_key(key))
+                .map(|_| entry);
             if name.is_none() && entry.space_name.is_some() {
                 *name = entry.space_name.as_deref();
                 if usable.is_some() {
@@ -189,7 +205,7 @@ impl Spaces {
         }
         let groups = grouped
             .values()
-            .filter_map(|(space, _, group)| group.map(|key| (space.id.clone(), key.to_string())))
+            .filter_map(|(space, _, entry)| Some((space.id.clone(), (*entry)?.spawn_group()?)))
             .collect();
         let spaces = grouped
             .into_values()

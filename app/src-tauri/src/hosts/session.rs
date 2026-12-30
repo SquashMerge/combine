@@ -654,6 +654,12 @@ impl SessionPhase for LivePhase {
                                 TerminalActionReply::Removed(removed),
                             );
                         }
+                        DaemonMessage::TerminalRenamed(renamed) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::Renamed(renamed),
+                            );
+                        }
                         DaemonMessage::PromptSent(sent) => {
                             events.terminal_action_reply(
                                 host_id,

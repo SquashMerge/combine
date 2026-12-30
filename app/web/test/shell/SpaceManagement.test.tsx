@@ -237,7 +237,11 @@ it('creates from a typed folder without Browse', async () => {
   expect(screen.getByRole('alert').textContent).toContain('Enter an absolute folder path');
   text('space-name', ' ');
   click('Create');
-  expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toContainEqual(expect.stringContaining('Enter a name'));
+  const alerts = () => screen.getAllByRole('alert').map((alert) => alert.textContent);
+  expect(alerts()).toContainEqual(expect.stringContaining('A space needs a name'));
+  text('space-name', 'a / b');
+  click('Create');
+  expect(alerts()).toContainEqual(expect.stringContaining('can’t hold “ / ”'));
   text('space-name', 'Build');
   expect(calls).toHaveLength(0);
   text('space-folder', '/missing');
@@ -314,7 +318,7 @@ it('drops what was wrong with the name once the folder gives one', async () => {
   click('Browse');
   await result(await call(1, { type: 'browse', path: '/' }), directory('/', [{ name: 'src', path: '/src' }]));
   click('Create');
-  expect(screen.getByRole('alert').textContent).toContain('Enter a name');
+  expect(screen.getByRole('alert').textContent).toContain('A space needs a name');
   click('src');
   await result(await call(2, { type: 'browse', path: '/src' }), directory('/src', []));
   expect(value('space-name')).toBe('src');
@@ -374,7 +378,7 @@ it('browses from / when the host does not know its home folder, without a word o
   expect([value('space-folder'), value('space-name')]).toEqual(['/', '']);
   expect(rows()).toEqual(['work']);
   click('Create');
-  expect(screen.getByRole('alert').textContent).toContain('Enter a name');
+  expect(screen.getByRole('alert').textContent).toContain('A space needs a name');
   // Another user's home is no path to browse.
   text('space-folder', '~ada');
   click('Browse');

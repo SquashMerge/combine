@@ -185,6 +185,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::PanelReopened(_)
             | DaemonMessage::TerminalEnded(_)
             | DaemonMessage::TerminalRemoved(_)
+            | DaemonMessage::TerminalRenamed(_)
             | DaemonMessage::PromptSent(_)
             | DaemonMessage::PanelThreadDone(_)
             | DaemonMessage::PanelThread(_)

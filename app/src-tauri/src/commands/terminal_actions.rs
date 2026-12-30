@@ -7,7 +7,7 @@
 
 use combine_protocol::{
     ActOnItem, AnswerQuestion, ClientMessage, EndSubscription, EndTerminal, ErrorCode, HostId,
-    ItemAction, PromptOutcome, RemoveTerminal, RequestId, SendPrompt, TermId,
+    ItemAction, PromptOutcome, RemoveTerminal, RenameTerminal, RequestId, SendPrompt, TermId,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -19,7 +19,7 @@ use crate::hosts::outbound::RequestKind;
 use crate::hosts::service::HostsService;
 use crate::hosts::terminal_actions::TerminalActionReply;
 
-/// The event the webview listens on for every answer to an end or remove request, every
+/// The event the webview listens on for every answer to an end, remove or rename request, every
 /// refusal and the disconnect.
 pub const TERMINAL_ACTIONS_EVENT: &str = "terminal-actions";
 
@@ -38,6 +38,12 @@ pub enum IpcTerminalActionEvent {
         terminal: String,
     },
     Removed {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        terminal: String,
+    },
+    Renamed {
         host_id: String,
         request: DecimalU64,
         space: String,
@@ -96,6 +102,12 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
             request: removed.request.into(),
             space: removed.space,
             terminal: removed.terminal.0,
+        },
+        TerminalActionReply::Renamed(renamed) => IpcTerminalActionEvent::Renamed {
+            host_id,
+            request: renamed.request.into(),
+            space: renamed.space,
+            terminal: renamed.terminal.0,
         },
         TerminalActionReply::PromptSent(sent) => IpcTerminalActionEvent::PromptSent {
             host_id,
@@ -164,6 +176,21 @@ fn remove_message(space: String, terminal: String) -> impl FnOnce(RequestId) -> 
             request,
             space,
             terminal: TermId(terminal),
+        })
+    }
+}
+
+fn rename_message(
+    space: String,
+    terminal: String,
+    name: String,
+) -> impl FnOnce(RequestId) -> ClientMessage {
+    move |request| {
+        ClientMessage::RenameTerminal(RenameTerminal {
+            request,
+            space,
+            terminal: TermId(terminal),
+            name,
         })
     }
 }
@@ -294,6 +321,25 @@ pub fn remove_terminal(
     )
 }
 
+/// Asks a host to give a terminal this name, or with an empty one to take its own away, on the same
+/// terms as `end_terminal`.
+#[tauri::command]
+pub fn rename_terminal(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    terminal: String,
+    name: String,
+    expected: ExpectedSession,
+) -> Result<DecimalU64, String> {
+    act(
+        &service,
+        host_id,
+        &expected,
+        rename_message(space, terminal, name),
+    )
+}
+
 /// Asks a host to type `text` into an agent's terminal as one prompt and submit it, on the same
 /// terms as `end_terminal`. The answer arrives as a `terminal-actions` event: `prompt_sent` with
 /// its outcome, or a refusal.
@@ -375,7 +421,7 @@ mod tests {
 
     use combine_protocol::{
         ImagePasted, ItemSet, PromptSent, QuestionAnswered, RequestId, SubscriptionEnded,
-        TerminalEnded, TerminalRemoved,
+        TerminalEnded, TerminalRemoved, TerminalRenamed,
     };
     use serde_json::json;
 
@@ -400,6 +446,10 @@ mod tests {
         assert_eq!(
             contract["commands"]["removeTerminal"],
             stringify!(remove_terminal)
+        );
+        assert_eq!(
+            contract["commands"]["renameTerminal"],
+            stringify!(rename_terminal)
         );
         assert_eq!(contract["commands"]["sendPrompt"], stringify!(send_prompt));
         assert_eq!(
@@ -435,6 +485,17 @@ mod tests {
                     &host,
                     TerminalActionReply::Removed(TerminalRemoved {
                         request: RequestId(9_007_199_254_740_995),
+                        space: "/work".to_string(),
+                        terminal: TermId("hc:t12".to_string()),
+                    }),
+                ),
+            ),
+            (
+                "renamed",
+                reply_event(
+                    &host,
+                    TerminalActionReply::Renamed(TerminalRenamed {
+                        request: RequestId(9_007_199_254_740_996),
                         space: "/work".to_string(),
                         terminal: TermId("hc:t12".to_string()),
                     }),
@@ -530,6 +591,7 @@ mod tests {
                 "prompt_sent",
                 "question_answered",
                 "removed",
+                "renamed",
                 "subscription_ended"
             ]
         );
@@ -572,6 +634,24 @@ mod tests {
                     terminal: TermId("hc:t2".to_string()),
                 }
             )))
+        );
+    }
+
+    #[test]
+    fn rename_builds_its_request() {
+        let named = rename_message(
+            "/work".to_string(),
+            "hc:t1".to_string(),
+            "Build".to_string(),
+        );
+        assert_eq!(
+            named(RequestId(7)),
+            ClientMessage::RenameTerminal(RenameTerminal {
+                request: RequestId(7),
+                space: "/work".to_string(),
+                terminal: TermId("hc:t1".to_string()),
+                name: "Build".to_string(),
+            })
         );
     }
 
@@ -804,6 +884,7 @@ mod tests {
                     end_subscription,
                     end_terminal,
                     remove_terminal,
+                    rename_terminal,
                     send_prompt
                 ])
                 .build(mock_context(noop_assets()))
@@ -847,6 +928,7 @@ mod tests {
                     "end_subscription",
                     "end_terminal",
                     "remove_terminal",
+                    "rename_terminal",
                     "send_prompt"
                 ]
             );

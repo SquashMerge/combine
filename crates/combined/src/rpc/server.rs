@@ -27,8 +27,8 @@ use combine_protocol::{
     PanelManifest, PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome,
     PanelReopened, PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement,
     PluginManagementResult, PluginOp, PluginOutcome, PluginRefusalCode, PluginReview, PluginTarget,
-    RecordsJson, RemoveTerminal, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestId,
-    RequestPage, RequestPanelRefresh, SessionInfo, SpaceManagement, SpaceManagementOp,
+    RecordsJson, RemoveTerminal, RenameTerminal, RenderStatus, Renderer, ReopenPanel, ReportRender,
+    RequestId, RequestPage, RequestPanelRefresh, SessionInfo, SpaceManagement, SpaceManagementOp,
     SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, SpacePlugins,
     SubscriptionDelivery, TermId, WireMessage,
 };
@@ -229,7 +229,7 @@ struct ConnState {
     layout_stale: bool,
     /// Replies to `list_templates` and `spawn_terminal`, in the order they arose.
     spawn_out: VecDeque<DaemonMessage>,
-    /// Replies to `end_terminal` and `remove_terminal`, in the order they arose.
+    /// Replies to `end_terminal`, `remove_terminal` and `rename_terminal`, in the order they arose.
     terminal_out: VecDeque<DaemonMessage>,
     management: ManagementConnection,
     /// Its replies share `management`'s queue and unread count.
@@ -450,9 +450,11 @@ fn management_access(op: &SpaceManagementOp) -> ManagementAccess {
         | InspectSpace { .. }
         | CheckEndRecovery { .. }
         | PreviewEndRecovery { .. } => ManagementAccess::Authorize,
-        Create { .. } | Close { .. } | StartShell { .. } | ConfirmEndRecovery { .. } => {
-            ManagementAccess::Mutate
-        }
+        Create { .. }
+        | Rename { .. }
+        | Close { .. }
+        | StartShell { .. }
+        | ConfirmEndRecovery { .. } => ManagementAccess::Mutate,
     }
 }
 
@@ -4115,6 +4117,18 @@ impl Server {
                         terminal,
                         TerminalAction::Remove,
                     ),
+                    ClientMessage::RenameTerminal(RenameTerminal {
+                        request,
+                        space,
+                        terminal,
+                        name,
+                    }) => self.terminal_action(
+                        conn,
+                        request,
+                        SpaceId(space),
+                        terminal,
+                        TerminalAction::Rename(name),
+                    ),
                     ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
                     ClientMessage::SendPanelRequest(send) => self.send_panel_request(conn, send),
                     ClientMessage::SavePanelDraft(save) => self.save_panel_draft(conn, save),
@@ -7129,7 +7143,7 @@ impl Server {
         }
     }
 
-    /// Decides an `end_terminal` or `remove_terminal` from what the daemon knows now. The
+    /// Decides an `end_terminal`, `remove_terminal` or `rename_terminal` from what the daemon knows now. The
     /// terminal must be in the list's own record of that space, which is the space the
     /// connection watches.
     fn terminal_action(
@@ -7154,7 +7168,7 @@ impl Server {
             .request(conn, request, space, terminal, action, facts);
     }
 
-    /// Starts the backend calls end and remove asked for, not awaited; their outcomes arrive as
+    /// Starts the backend calls end, remove and rename asked for, not awaited; their outcomes arrive as
     /// `Wake::TerminalAction`. Space management has its own confirmation and backend path.
     fn pump_terminal_actions(&mut self) {
         for effect in self.terminal_actions.take_effects() {
@@ -7168,6 +7182,15 @@ impl Server {
                 ActionEffect::Remove { ticket, terminal } => {
                     self.terminal_calls.push(Box::pin(async move {
                         (ticket, backend.remove(&terminal).await)
+                    }));
+                }
+                ActionEffect::Rename {
+                    ticket,
+                    terminal,
+                    name,
+                } => {
+                    self.terminal_calls.push(Box::pin(async move {
+                        (ticket, backend.rename(&terminal, name.as_deref()).await)
                     }));
                 }
             }

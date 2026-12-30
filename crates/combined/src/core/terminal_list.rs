@@ -12,7 +12,8 @@ use super::event_bus::{BuiltIn, BuiltInNote, StatusChange};
 use super::names::{seen_name, terminal_name};
 use super::spaces::Spaces;
 use crate::model::{
-    AgentKind, AgentState, AgentStatus, RootKind, Space, SpaceId, TermEvent, TermInfo, TermState,
+    AgentKind, AgentState, AgentStatus, RootKind, Space, SpaceId, TermEvent, TermGroup, TermInfo,
+    TermState,
 };
 use crate::ports::GitProbe;
 
@@ -324,8 +325,8 @@ impl TerminalList {
 
     /// The group a terminal started in `space` joins, if the space's terminals are in one
     /// (`Spaces::spawn_group`).
-    pub fn space_group(&self, space: &SpaceId) -> Option<String> {
-        self.spaces.spawn_group(space).map(str::to_string)
+    pub fn space_group(&self, space: &SpaceId) -> Option<TermGroup> {
+        self.spaces.spawn_group(space).cloned()
     }
 
     /// The IDs of the listed spaces, sorted.

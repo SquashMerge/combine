@@ -342,6 +342,8 @@ fn space_management_requests_reject_unknown_and_invalid_fields() {
         r#"{"type":"inventory","space":"sp1"}"#,
         r#"{"type":"browse"}"#,
         r#"{"type":"create","folder":"/work","name":"Project","argv":[]}"#,
+        r#"{"type":"rename","space":"sp1"}"#,
+        r#"{"type":"rename","space":"sp1","name":null}"#,
         r#"{"type":"preview_close","space":null}"#,
         r#"{"type":"close","space":"sp1","offer":3,"terminals":[]}"#,
         r#"{"type":"close","space":"sp1","offer":-1}"#,

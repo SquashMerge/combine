@@ -18,7 +18,9 @@ use super::{
     FakePutAnswer, FakeSendAnswer, Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START,
     LATE_DATA, LATE_RESIZED,
 };
-use crate::model::{AgentStatus, Foreground, SpawnSpec, TermEvent, TermGroup, TermInfo, TermState};
+use crate::model::{
+    AgentStatus, Foreground, SpawnSpec, TermEvent, TermGroup, TermInfo, TermState, NAME_LABEL,
+};
 use crate::ports::{
     AttachEvent, AttachOptions, BackendError, BackendResult, Capabilities, CursorRow, Half,
 };
@@ -357,14 +359,13 @@ impl World {
         let address = format!("t{}", self.next_address);
         self.next_address += 1;
         // As a manager's adapter does: a usable group key puts the new terminal in that group,
-        // with no names until the manager gives it some.
+        // with the space's name the others give it.
         let group = spec
             .group
-            .filter(|key| TermGroup::usable_key(key))
-            .map(|key| TermGroup {
-                key,
-                space_name: None,
+            .filter(|group| TermGroup::usable_key(&group.key))
+            .map(|group| TermGroup {
                 tab_name: None,
+                ..group
             });
         let terminal = Terminal {
             address: address.clone(),
@@ -461,6 +462,25 @@ impl World {
                 id: term_id(address),
             },
         );
+        Ok(())
+    }
+
+    /// As herdr-core: an empty label is no label. A `Changed` follows.
+    pub(crate) fn rename(&mut self, address: &str, name: Option<&str>) -> BackendResult<()> {
+        self.calls.push(FakeCall::Rename {
+            term: term_id(address),
+            name: name.map(str::to_owned),
+        });
+        let index = self
+            .index(address)
+            .ok_or_else(|| BackendError::UnknownTerminal(term_id(address)))?;
+        let labels = &mut self.terminals[index].labels;
+        match name {
+            Some(name) => labels.insert(NAME_LABEL.to_owned(), name.to_owned()),
+            None => labels.remove(NAME_LABEL),
+        };
+        let info = self.terminals[index].info();
+        self.raise(address, TermEvent::Changed(info));
         Ok(())
     }
 

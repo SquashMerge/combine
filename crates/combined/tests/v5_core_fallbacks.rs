@@ -11,7 +11,8 @@ use combined::model::Millis;
 use combined::ports::Capabilities;
 
 const PANEL: &str = "panel requests are answered by the server, not by core";
-const TERMINAL_ACTION: &str = "end and remove requests are answered by the server, not by core";
+const TERMINAL_ACTION: &str =
+    "end, remove and rename requests are answered by the server, not by core";
 
 fn core() -> Core {
     let capabilities = Capabilities {
@@ -272,7 +273,7 @@ fn core_leaves_the_mcp_channel_to_the_server() {
 }
 
 #[test]
-fn v10_end_and_remove_get_invalid_request_from_core() {
+fn end_remove_and_rename_get_invalid_request_from_core() {
     let end = wire::ClientMessage::EndTerminal(wire::EndTerminal {
         request: wire::RequestId(17),
         space: "/work/repo".to_string(),
@@ -283,13 +284,24 @@ fn v10_end_and_remove_get_invalid_request_from_core() {
         space: "/work/repo".to_string(),
         terminal: wire::TermId("fake:t1".to_string()),
     });
+    let rename = wire::ClientMessage::RenameTerminal(wire::RenameTerminal {
+        request: wire::RequestId(52),
+        space: "/work/repo".to_string(),
+        terminal: wire::TermId("fake:t1".to_string()),
+        name: "Build".to_string(),
+    });
     let mut core = core();
     let connection = core.connect();
     core.client_message(connection, end, Millis(0));
     core.client_message(connection, remove, Millis(0));
+    core.client_message(connection, rename, Millis(0));
     assert_eq!(
         core.pull(connection, usize::MAX, Millis(0)),
-        vec![error(TERMINAL_ACTION, 17), error(TERMINAL_ACTION, 18)]
+        vec![
+            error(TERMINAL_ACTION, 17),
+            error(TERMINAL_ACTION, 18),
+            error(TERMINAL_ACTION, 52)
+        ]
     );
     assert!(core.take_effects().is_empty());
 }

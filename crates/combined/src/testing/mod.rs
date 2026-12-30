@@ -215,6 +215,10 @@ pub enum FakeCall {
     Remove {
         term: TermId,
     },
+    Rename {
+        term: TermId,
+        name: Option<String>,
+    },
     Attach {
         att: FakeAttachmentRef,
         term: TermId,

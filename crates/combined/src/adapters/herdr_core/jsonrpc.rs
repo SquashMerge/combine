@@ -11,7 +11,9 @@ use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 use super::PREFIX;
-use crate::model::{Foreground, SpawnSpec, TermGroup, TermInfo, TermState, GROUP_KEY_MAX_BYTES};
+use crate::model::{
+    plain_name, Foreground, SpawnSpec, TermGroup, TermInfo, TermState, GROUP_KEY_MAX_BYTES,
+};
 use crate::ports::{AttachEvent, BackendError};
 
 /// The protocol generation this client speaks.
@@ -329,7 +331,7 @@ pub(super) const HERDR_SPACE_LABEL: &str = "herdr.space";
 /// herdr's `"<space name> / <tab name>"`.
 pub(super) const WHERE_LABEL: &str = "where";
 /// What splits `where`'s space part from its tab part: its first occurrence only.
-const WHERE_SEPARATOR: &str = " / ";
+pub(super) const WHERE_SEPARATOR: &str = " / ";
 /// The longest `herdr.space` or `where` label read; a longer one counts as absent.
 pub(super) const GROUP_LABEL_MAX_BYTES: usize = GROUP_KEY_MAX_BYTES;
 
@@ -494,22 +496,35 @@ pub(super) fn run_params(spec: &SpawnSpec) -> Value {
 }
 
 /// The labels a new terminal starts with: the spec's own, and for a spec with a usable group,
-/// `herdr.space` set to its key. The herdr app shows a terminal carrying `herdr.space` as a
-/// new tab of that herdr space, and the label makes it the group's again when it's listed. A
-/// `herdr.space` the spec already has (from a template's own `labels`) is kept as written, and
-/// no `herdr.tab` is written: herdr picks the tab.
+/// `herdr.space` set to its key, and `where` when the group names its space. The herdr app shows
+/// a terminal carrying `herdr.space` as a new tab of that herdr space, and the label makes it the
+/// group's again when it's listed. A `herdr.space` or `where` the spec already has (from a
+/// template's own `labels`) is kept as written, and no `herdr.tab` is written: herdr picks the
+/// tab.
 fn run_labels(spec: &SpawnSpec) -> BTreeMap<String, String> {
     let mut labels = spec.labels.clone();
-    if let Some(key) = spec
+    let group = spec
         .group
-        .as_deref()
-        .filter(|key| TermGroup::usable_key(key))
-    {
-        labels
-            .entry(HERDR_SPACE_LABEL.to_string())
-            .or_insert_with(|| key.to_string());
+        .as_ref()
+        .filter(|group| TermGroup::usable_key(&group.key));
+    let Some(group) = group.filter(|_| !labels.contains_key(HERDR_SPACE_LABEL)) else {
+        return labels;
+    };
+    labels.insert(HERDR_SPACE_LABEL.to_string(), group.key.clone());
+    if let Some(place) = group.space_name.as_deref().and_then(|name| place(name, "")) {
+        labels.entry(WHERE_LABEL.to_string()).or_insert(place);
     }
     labels
+}
+
+/// The `where` of a terminal in `tab` of `space`, as the herdr app writes it. `tab` is empty for
+/// a terminal that has no tab yet: the app gives it one, and until then its name is its
+/// program's. `None` for a blank space name, for a label too long to be read, and for control
+/// characters: the terminal then goes without, as nothing may fail over its place.
+pub(super) fn place(space: &str, tab: &str) -> Option<String> {
+    let place = format!("{space}{WHERE_SEPARATOR}{tab}");
+    let fits = place.len() <= GROUP_LABEL_MAX_BYTES && !place.contains(char::is_control);
+    (fits && !plain_name(space).is_empty()).then_some(place)
 }
 
 /// The address `terminal.run` started.
@@ -891,7 +906,7 @@ mod tests {
     /// label reads back as the same group.
     #[test]
     fn run_params_write_the_group_as_herdr_space() {
-        let spec = |labels: &[(&str, &str)], group: Option<String>| SpawnSpec {
+        let spec = |labels: &[(&str, &str)], group: Option<TermGroup>| SpawnSpec {
             argv: vec!["claude".to_string()],
             cwd: "/work/app".to_string(),
             env: BTreeMap::new(),
@@ -904,7 +919,15 @@ mod tests {
             group,
         };
 
-        let params = run_params(&spec(&[("name", "Dev")], Some("sp1".to_string())));
+        let group = |key: &str, name: Option<&str>| {
+            Some(TermGroup {
+                key: key.to_string(),
+                space_name: name.map(str::to_string),
+                tab_name: Some("not read".to_string()),
+            })
+        };
+
+        let params = run_params(&spec(&[("name", "Dev")], group("sp1", None)));
         assert_eq!(
             params["labels"],
             json!({"name": "Dev", "herdr.space": "sp1"})
@@ -914,7 +937,7 @@ mod tests {
             serde_json::from_value(params["labels"].clone()).unwrap();
         assert_eq!(group_of(&written).map(|g| g.key), Some("sp1".to_string()));
 
-        let params = run_params(&spec(&[("herdr.space", "own")], Some("sp1".to_string())));
+        let params = run_params(&spec(&[("herdr.space", "own")], group("sp1", Some("demo"))));
         assert_eq!(params["labels"], json!({"herdr.space": "own"}));
 
         assert_eq!(
@@ -924,14 +947,14 @@ mod tests {
         let over = "s".repeat(GROUP_LABEL_MAX_BYTES + 1);
         for bad in [over, " \t\u{7}".to_string(), String::new()] {
             assert_eq!(
-                run_params(&spec(&[], Some(bad.clone())))["labels"],
+                run_params(&spec(&[], group(&bad, Some("demo"))))["labels"],
                 json!({}),
                 "key {bad:?}"
             );
         }
         let at_bound = "s".repeat(GROUP_LABEL_MAX_BYTES);
         assert_eq!(
-            run_params(&spec(&[], Some(at_bound.clone())))["labels"],
+            run_params(&spec(&[], group(&at_bound, None)))["labels"],
             json!({"herdr.space": at_bound})
         );
     }
@@ -1004,5 +1027,41 @@ mod tests {
         assert_eq!(wire["bg"], Value::Null);
         assert_eq!(wire["cursor"], json!("#aabbcc"));
         assert_eq!(wire["cell"], Value::Null);
+    }
+
+    /// With the space's name, the new terminal says it in its `where`, so the space keeps it
+    /// when no other says it any more. The tab part is empty and names nothing. A template's own
+    /// `where` stays, and one that couldn't be read back isn't written.
+    #[test]
+    fn run_params_say_the_name_of_the_space() {
+        let labels = |own: &[(&str, &str)], name: &str| {
+            let own = own.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            run_params(&SpawnSpec {
+                argv: Vec::new(),
+                cwd: "/work/app".to_string(),
+                env: BTreeMap::new(),
+                labels: own.collect(),
+                cols: 80,
+                rows: 24,
+                group: Some(TermGroup {
+                    key: "sp1".to_string(),
+                    space_name: Some(name.to_string()),
+                    tab_name: None,
+                }),
+            })["labels"]
+                .clone()
+        };
+        let written = labels(&[], "My app");
+        assert_eq!(written, json!({"herdr.space": "sp1", "where": "My app / "}));
+        let group = group_of(&serde_json::from_value(written).unwrap()).unwrap();
+        assert_eq!(group.space_name.as_deref(), Some("My app"));
+        assert_eq!(group.tab_name.as_deref(), Some(""));
+        assert_eq!(
+            labels(&[("where", "Own / one")], "My app"),
+            json!({"herdr.space": "sp1", "where": "Own / one"})
+        );
+        for bad in [" \u{7}", &"x".repeat(GROUP_LABEL_MAX_BYTES)] {
+            assert_eq!(labels(&[], bad), json!({"herdr.space": "sp1"}));
+        }
     }
 }

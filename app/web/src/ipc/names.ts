@@ -61,6 +61,7 @@ export const SAVE_PANEL_DRAFT_COMMAND = 'save_panel_draft';
 export const TERMINAL_ACTIONS_EVENT = 'terminal-actions';
 export const END_TERMINAL_COMMAND = 'end_terminal';
 export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';
+export const RENAME_TERMINAL_COMMAND = 'rename_terminal';
 export const SEND_PROMPT_COMMAND = 'send_prompt';
 export const END_SUBSCRIPTION_COMMAND = 'end_subscription';
 export const ACT_ON_ITEM_COMMAND = 'act_on_item';

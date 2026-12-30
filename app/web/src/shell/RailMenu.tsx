@@ -1,11 +1,13 @@
 import { type MouseEvent, useEffect, useRef, useState } from 'react';
 import { Menu, MenuItem, MenuSeparator } from '../controls/Menu';
 import { dropClick } from '../controls/dropClick';
-import type { SpaceKey } from '../model/space';
+import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
+import { nameFault } from '../model/rowNames';
 import type { TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
 import type { CloseOpener } from './closeQuestion';
+import { type RenameEnd, RenameField } from './RenameField';
 
 /** One thing a row of the rail can do. What does not apply to the row is left out by the row. */
 export interface RailEntry {
@@ -18,6 +20,15 @@ export interface RailEntry {
   onPick: (event: MouseEvent<HTMLElement>) => void;
 }
 
+/** A row of the rail: a terminal's, or with null the space's own. */
+export interface RailRow {
+  space: SpaceKey;
+  terminal: TermId | null;
+}
+
+export const sameRow = (a: RailRow | null, space: SpaceKey, terminal: TermId | null): boolean =>
+  a !== null && a.terminal === terminal && sameSpace(a.space, space);
+
 /** What the app does for the menus of the rail's rows. */
 export interface RailActions {
   /** The menu of a space's row opens: only then is its host asked anything. */
@@ -27,6 +38,16 @@ export interface RailActions {
   /** `opener` gets the focus back; `key` says that a key picked it, which may still be held. */
   onCloseSpace: (space: SpaceKey, opener: HTMLElement | null, key: boolean) => void;
   onAddTerminal?: ((space: SpaceKey) => void) | undefined;
+  /** Whether this app can rename a space, and why this one can't be now. */
+  renamingSpace: (space: SpaceKey) => { reason: string | null } | null;
+  onRename?: ((row: RailRow, session: ActionSession | null) => void) | undefined;
+  /** The row whose name is being edited. */
+  renamed: RailRow | null;
+  /** `text` is null when nothing is to be sent. */
+  onRenamed: (row: RailRow, text: string | null, how: RenameEnd) => void;
+  /** Why the last rename came to nothing, or did only a part. */
+  renameFault: (RailRow & { message: string }) | null;
+  onRenameFault: (row: RailRow, message: string | null) => void;
   /** Why a terminal of the space in view can't be shown in the focused tile, or null. */
   tileRefusal: (terminal: TermId) => string | null;
   onShowInFocusedTile: (space: SpaceKey, terminal: TermId) => void;
@@ -65,7 +86,10 @@ export function RailMenu({ label, session = null, entries, onOpen }: {
   useEffect(() => {
     const row = button.current?.parentElement;
     if (row == null) return;
+    // A name being edited has the menu and the keys of a text field.
+    const inField = (event: Event): boolean => event.target instanceof HTMLInputElement;
     const onContextMenu = (event: globalThis.MouseEvent): void => {
+      if (inField(event)) return;
       event.preventDefault();
       // A key asks for it as well, and then there is no pointer to be at.
       const pointed = event.button === 2 || event.ctrlKey;
@@ -73,6 +97,7 @@ export function RailMenu({ label, session = null, entries, onOpen }: {
       latest.current(pointed ? 'list' : 'item', pointed ? { x: event.clientX, y: event.clientY } : null);
     };
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (inField(event)) return;
       if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -80,6 +105,7 @@ export function RailMenu({ label, session = null, entries, onOpen }: {
     };
     // The press of a right click leaves the focus where it is, as in a terminal.
     const onMouseDown = (event: globalThis.MouseEvent): void => {
+      if (inField(event)) return;
       if (event.button === 2 || (event.button === 0 && event.ctrlKey)) event.preventDefault();
     };
     row.addEventListener('contextmenu', onContextMenu);
@@ -121,5 +147,44 @@ export function RailMenu({ label, session = null, entries, onOpen }: {
         ])}
       </Menu>
     </>
+  );
+}
+
+const FIELD = {
+  space: { label: 'Space name', title: 'Enter keeps the name and Escape cancels.' },
+  terminal: { label: 'Terminal name', title: 'Enter keeps the name and Escape cancels. An empty name goes back to the one it had without yours.' },
+} as const;
+
+const faultId = ({ space, terminal }: RailRow): string => `rename-fault:${spaceKeyId(space)}:${terminal ?? ''}`;
+
+/** The name of a row while it is edited, in its place. */
+export function RailNameField({ row, name, actions }: { row: RailRow; name: string; actions: RailActions }) {
+  const of = row.terminal === null ? 'space' : 'terminal';
+  return (
+    <RenameField
+      className="rail-name"
+      name={name}
+      {...FIELD[of]}
+      fault={(text) => nameFault(text, of)}
+      onFault={(message) => actions.onRenameFault(row, message)}
+      describedBy={sameRow(actions.renameFault, row.space, row.terminal) ? faultId(row) : undefined}
+      onDone={(text, how) => actions.onRenamed(row, text, how)}
+    />
+  );
+}
+
+/** What became of the row's rename, under the row, until it is dismissed or another begins. */
+export function RailNameFault({ row, actions }: { row: RailRow; actions: RailActions | undefined }) {
+  const fault = actions?.renameFault ?? null;
+  if (actions === undefined || fault === null || !sameRow(fault, row.space, row.terminal)) return null;
+  return (
+    <p className="rail-name-fault" role="alert" id={faultId(row)}>
+      <span>{fault.message}</span>
+      {!sameRow(actions.renamed, row.space, row.terminal) && (
+        <button type="button" className="popup-close" aria-label="Dismiss" title="Dismiss" onClick={() => actions.onRenameFault(row, null)}>
+          <span aria-hidden="true">×</span>
+        </button>
+      )}
+    </p>
   );
 }

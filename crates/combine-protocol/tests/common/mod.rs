@@ -558,6 +558,18 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "rename_terminal",
+            ClientMessage::RenameTerminal(RenameTerminal {
+                request: RequestId(52),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+                name: s("Build"),
+            }),
+            control_frame(
+                r#"{"type":"rename_terminal","request":52,"space":"/Users/me/src/trellis","terminal":"hc:t8","name":"Build"}"#,
+            ),
+        ),
+        (
             "end_subscription",
             ClientMessage::EndSubscription(EndSubscription {
                 request: RequestId(51),
@@ -1336,6 +1348,17 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"terminal_removed","request":18,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
+            "terminal_renamed",
+            DaemonMessage::TerminalRenamed(TerminalRenamed {
+                request: RequestId(52),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+            }),
+            control_frame(
+                r#"{"type":"terminal_renamed","request":52,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
             ),
         ),
         (

@@ -40,6 +40,13 @@ describe('parseTerminalActionEvent', () => {
       kind: 'removed',
       request: '9007199254740995',
     });
+    expect(parseTerminalActionEvent(fixture['renamed'])).toEqual({
+      kind: 'renamed',
+      hostId: 'host-1',
+      request: '9007199254740996',
+      space: '/work',
+      terminal: 'hc:t12',
+    });
     expect(parseTerminalActionEvent(fixture['error'])).toEqual({
       kind: 'error',
       hostId: 'host-1',
@@ -142,7 +149,7 @@ describe('parseTerminalActionEvent', () => {
       expect(message).not.toContain(secret);
     }
     expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
-      'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "question_answered", "error" or "disconnected"',
+      'terminal action event.kind must be "ended", "removed", "renamed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "question_answered", "error" or "disconnected"',
     );
   });
 });

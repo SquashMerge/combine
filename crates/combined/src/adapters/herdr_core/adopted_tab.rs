@@ -1271,7 +1271,11 @@ mod tests {
                 labels,
                 cols: 92,
                 rows: 27,
-                group: group.map(str::to_owned),
+                group: group.map(|key| TermGroup {
+                    key: key.to_owned(),
+                    space_name: None,
+                    tab_name: None,
+                }),
             };
             let mut wire_labels = spec.labels.clone();
             if let Some(group) = group {

@@ -1,30 +1,37 @@
-//! End and remove: a client's `end_terminal` and `remove_terminal`. The server reports what it
+//! End, remove and rename: a client's `end_terminal`, `remove_terminal` and `rename_terminal`. The server reports what it
 //! knows; this decides and says what to run. No I/O.
 
 use std::collections::BTreeMap;
 
 use combine_protocol::{
     DaemonMessage, ErrorCode, ErrorMessage, RequestId, TermId, TerminalEnded, TerminalRemoved,
+    TerminalRenamed,
 };
 
 use crate::core::effects::ConnectionId;
 use crate::model::{SpaceId, TermState};
 use crate::ports::{BackendError, BackendResult};
 
-/// How many end and remove requests one connection may have waiting for the backend.
+/// How many end, remove and rename requests one connection may have waiting for the backend.
 pub const MAX_TERMINAL_ACTIONS_IN_FLIGHT: usize = 4;
+
+/// As for a new space's name.
+const NAME_MAX_BYTES: usize = 256;
 
 const UNKNOWN_SPACE: &str = "the host lists no such space";
 const NOT_WATCHED: &str = "the connection isn't watching that space";
 const NOT_LISTED: &str = "the space lists no such terminal";
 const STILL_RUNNING: &str = "the terminal is still running; end it first";
+const BAD_NAME: &str = "a name has at most 256 bytes and no control characters";
 const REMOTE: &str = "the terminal is another machine's";
 
 /// What a client asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalAction {
     End,
     Remove,
+    /// An empty name takes the terminal's own away.
+    Rename(String),
 }
 
 /// Names one request's backend call while the caller runs it. It never goes on the wire.
@@ -42,12 +49,19 @@ pub enum ActionEffect {
         ticket: ActionTicket,
         terminal: TermId,
     },
+    Rename {
+        ticket: ActionTicket,
+        terminal: TermId,
+        name: Option<String>,
+    },
 }
 
 impl ActionEffect {
     fn ticket(&self) -> ActionTicket {
         match self {
-            ActionEffect::Kill { ticket, .. } | ActionEffect::Remove { ticket, .. } => *ticket,
+            ActionEffect::Kill { ticket, .. }
+            | ActionEffect::Remove { ticket, .. }
+            | ActionEffect::Rename { ticket, .. } => *ticket,
         }
     }
 }
@@ -106,7 +120,7 @@ impl TerminalActions {
     ) {
         if self.in_flight(conn) >= MAX_TERMINAL_ACTIONS_IN_FLIGHT {
             let message = format!(
-                "too many end and remove requests in flight; the limit is {MAX_TERMINAL_ACTIONS_IN_FLIGHT}"
+                "too many end, remove and rename requests in flight; the limit is {MAX_TERMINAL_ACTIONS_IN_FLIGHT}"
             );
             self.refuse(conn, request, ErrorCode::InvalidRequest, message);
             return;
@@ -139,7 +153,7 @@ impl TerminalActions {
             return;
         };
         let exited = matches!(state, TermState::Exited { .. });
-        match action {
+        match &action {
             TerminalAction::End if exited => {
                 self.replies.push((
                     conn,
@@ -160,12 +174,23 @@ impl TerminalActions {
                 );
                 return;
             }
+            TerminalAction::Rename(name)
+                if name.trim().len() > NAME_MAX_BYTES || name.chars().any(char::is_control) =>
+            {
+                self.refuse(
+                    conn,
+                    request,
+                    ErrorCode::InvalidRequest,
+                    BAD_NAME.to_owned(),
+                );
+                return;
+            }
             _ => {}
         }
         let ticket = ActionTicket(self.next_ticket);
         self.next_ticket += 1;
         *self.in_flight.entry(conn).or_insert(0) += 1;
-        self.effects.push(match action {
+        self.effects.push(match &action {
             TerminalAction::End => ActionEffect::Kill {
                 ticket,
                 terminal: terminal.clone(),
@@ -173,6 +198,11 @@ impl TerminalActions {
             TerminalAction::Remove => ActionEffect::Remove {
                 ticket,
                 terminal: terminal.clone(),
+            },
+            TerminalAction::Rename(name) => ActionEffect::Rename {
+                ticket,
+                terminal: terminal.clone(),
+                name: Some(name.trim().to_owned()).filter(|name| !name.is_empty()),
             },
         });
         self.tickets.insert(
@@ -221,6 +251,16 @@ impl TerminalActions {
                     terminal,
                 })
             }
+            (TerminalAction::Rename(_), Ok(())) => {
+                DaemonMessage::TerminalRenamed(TerminalRenamed {
+                    request,
+                    space: space.0,
+                    terminal,
+                })
+            }
+            (TerminalAction::Rename(_), Err(BackendError::UnknownTerminal(_))) => {
+                error(request, ErrorCode::UnknownTerminal, NOT_LISTED.to_owned())
+            }
             (_, Err(BackendError::RemoteTerminal(_))) => {
                 error(request, ErrorCode::RemoteTerminal, REMOTE.to_owned())
             }
@@ -236,6 +276,11 @@ impl TerminalActions {
                 request,
                 ErrorCode::Internal,
                 format!("couldn't remove the terminal: {failure}"),
+            ),
+            (TerminalAction::Rename(_), Err(failure)) => error(
+                request,
+                ErrorCode::Internal,
+                format!("couldn't rename the terminal: {failure}"),
             ),
         };
         self.replies.push((conn, reply));

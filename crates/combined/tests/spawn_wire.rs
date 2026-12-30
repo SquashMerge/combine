@@ -721,7 +721,11 @@ fn spawn_into_a_herdr_space_joins_its_group() {
             labels: BTreeMap::new(),
             cols: 80,
             rows: 24,
-            group: Some("sp1".to_string()),
+            group: Some(TermGroup {
+                key: "sp1".to_string(),
+                space_name: Some("app".to_string()),
+                tab_name: None,
+            }),
         }
     );
 
@@ -738,8 +742,30 @@ fn spawn_into_a_herdr_space_joins_its_group() {
     let spawned = spawned_and_listed(&client, &rig, 3);
     assert_eq!(spawned.space, rig.name());
     let spec = rig.control.spawn_specs().pop().unwrap();
-    assert_eq!(spec.group.as_deref(), Some("sp1"));
+    assert_eq!(spec.group.map(|group| group.key).as_deref(), Some("sp1"));
     assert_eq!(spec.labels, map(&[("name", "Agent")]));
+}
+
+/// Without the herdr app nobody writes a name on the added terminal: it says the space's itself,
+/// so the space is still listed by it when the first terminal is gone.
+#[test]
+fn a_space_keeps_its_name_when_its_first_terminal_is_gone() {
+    let (rig, _store) = Rig::in_memory();
+    let first = seeded(&rig);
+    rig.control
+        .set_group(&first, Some(herdr_group("sp1", "My app", "main")));
+    let mut client = rig.client();
+    await_space(&mut client, &rig, "My app", 1);
+
+    rig.spawn(&mut client, 2, SpawnSource::Shell);
+    let spawned = spawned_and_listed(&client, &rig, 2);
+    futures::executor::block_on(rig.backend.kill(&first)).unwrap();
+    futures::executor::block_on(rig.backend.remove(&first)).unwrap();
+    let mut other = rig.client();
+    assert_eq!(
+        await_space(&mut other, &rig, "My app", 1),
+        [spawned.terminal]
+    );
 }
 
 /// A Combine space of several herdr spaces spawns into the one that names it, not merely the
@@ -778,7 +804,7 @@ fn spawn_into_a_space_of_several_groups_joins_the_naming_one() {
     rig.spawn(&mut client, 2, SpawnSource::Shell);
     expect_spawned(&client, 2);
     let spec = rig.control.spawn_specs().pop().unwrap();
-    assert_eq!(spec.group.as_deref(), Some("sp1"));
+    assert_eq!(spec.group.map(|group| group.key).as_deref(), Some("sp1"));
 }
 
 /// Group keys are untrusted: a blank or over-long one never reaches a new terminal, which
@@ -939,6 +965,6 @@ fn a_template_at_the_space_root_joins_the_space_group() {
     assert_eq!(spawned.space, rig.name());
     let spec = rig.control.spawn_specs().pop().unwrap();
     assert_eq!(spec.cwd, rig.name());
-    assert_eq!(spec.group.as_deref(), Some("sp1"));
+    assert_eq!(spec.group.map(|group| group.key).as_deref(), Some("sp1"));
     assert_eq!(spec.labels, map(&[("name", "Agent")]));
 }

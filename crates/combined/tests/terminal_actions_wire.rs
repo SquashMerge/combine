@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, EndTerminal, ErrorCode, RemoveTerminal, RequestId, TermId,
-    TerminalState, Terminals, WatchLayout, WatchTerminals,
+    ClientMessage, DaemonMessage, EndTerminal, ErrorCode, RemoveTerminal, RenameTerminal,
+    RequestId, TermId, TerminalState, Terminals, WatchLayout, WatchTerminals,
 };
 use combined::core::LayoutTiming;
 use combined::model::SpawnSpec;
@@ -237,6 +237,9 @@ fn reply(client: &mut Client, request: u64) -> DaemonMessage {
                     DaemonMessage::TerminalRemoved(done) => {
                         assert_eq!(done.request, RequestId(request))
                     }
+                    DaemonMessage::TerminalRenamed(done) => {
+                        assert_eq!(done.request, RequestId(request))
+                    }
                     DaemonMessage::Error(error) => {
                         assert_eq!(error.request, Some(RequestId(request)))
                     }
@@ -310,6 +313,42 @@ fn remove_takes_an_exited_terminal_off_every_watching_clients_list() {
         state_in(push, &env.t2).is_none() && !push.spaces.iter().any(|space| space.id == env.space)
     });
     assert!(last.spaces.iter().all(|space| space.id != env.space));
+}
+
+#[test]
+fn a_new_name_reaches_every_list_and_an_empty_one_brings_the_old_one_back() {
+    let env = Env::new();
+    let mut a = env.client(true);
+    let mut b = env.client(false);
+    let name_in = |push: &Terminals| {
+        push.terminals
+            .iter()
+            .find(|known| known.id == env.t1)
+            .map(|known| known.name.clone())
+    };
+    let old = name_in(&wait_terminals(&mut a, |_| true)).unwrap();
+    for (request, name, shown) in [(5, " Build ", "Build"), (6, "", old.as_str())] {
+        a.send(&ClientMessage::RenameTerminal(RenameTerminal {
+            request: RequestId(request),
+            space: env.space.clone(),
+            terminal: env.t1.clone(),
+            name: name.to_owned(),
+        }));
+        match reply(&mut a, request) {
+            DaemonMessage::TerminalRenamed(done) => assert_eq!(done.terminal, env.t1),
+            other => panic!("expected terminal_renamed, got {other:?}"),
+        }
+        for client in [&mut a, &mut b] {
+            wait_terminals(client, |push| name_in(push).as_deref() == Some(shown));
+        }
+    }
+    b.send(&ClientMessage::RenameTerminal(RenameTerminal {
+        request: RequestId(7),
+        space: env.space.clone(),
+        terminal: env.t1.clone(),
+        name: "x".to_owned(),
+    }));
+    expect_error(&mut b, 7, ErrorCode::InvalidRequest);
 }
 
 #[test]

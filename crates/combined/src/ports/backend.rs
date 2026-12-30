@@ -81,7 +81,7 @@ pub fn space_management_refused(code: SpaceManagementRefusalCode) -> SpaceManage
         LayoutMissing => "The host has no layout document.",
         LayoutUnreadable => "The host's layout document could not be used.",
         InvalidDirectory => "Choose an existing, readable absolute directory on the host.",
-        InvalidName => "Enter a name of 1–256 bytes without control characters.",
+        InvalidName => "Enter a name of 1–256 bytes without control characters and without \" / \".",
         UnknownSpace => "The space is no longer in the layout.",
         AmbiguousOwnership => "The current terminal ownership could not be verified.",
         UnverifiedDependencies => "Could not verify every terminal that would end. Check parent links and linked machines on this host.",
@@ -280,6 +280,13 @@ pub trait TerminalBackend: Send + Sync {
     /// Takes an exited terminal off the backend's list; the watch then reports it Lost.
     /// Err(StillRunning) while its program runs; Ok when the backend no longer has it.
     async fn remove(&self, id: &TermId) -> BackendResult<()>;
+    /// Sets the terminal's own name, or takes it away with `None`; the watch then reports the
+    /// change.
+    async fn rename(&self, _id: &TermId, _name: Option<&str>) -> BackendResult<()> {
+        Err(BackendError::InvalidRequest(
+            "this terminal backend can't rename a terminal".into(),
+        ))
+    }
     /// Whether this backend implements host-level space management at all. Its live
     /// capabilities and pin must still be checked on each operation.
     fn supports_space_management(&self) -> bool {

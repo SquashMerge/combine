@@ -33,7 +33,7 @@ import { connectionShape, describeConnection } from './connectionText';
 import type { CloseOpener } from './closeQuestion';
 import { moveSpace, sortSpaces } from './order';
 import { useSpaceDrag } from './useSpaceDrag';
-import { type RailActions, type RailEntry, RailMenu } from './RailMenu';
+import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
 import { noRepeat } from './trackerParts';
 import logoUrl from './combine-icon-small.svg';
@@ -237,9 +237,13 @@ function HostSection({
       if (move(key.path, to)) moved.current = spaceButton(key.path);
     };
     const closing = actions.closing(key);
+    const renaming = actions.renamingSpace(key);
     return [
       ...(onAddTerminal === undefined ? [] : [
         { id: 'add', label: 'Add terminal…', reason: away, onPick: () => onAddTerminal(key) }]),
+      ...(renaming === null ? [] : [{
+        id: 'rename', label: 'Rename…', reason: away ?? renaming.reason, onPick: () => actions.onRename?.({ space: key, terminal: null }, null),
+      }]),
       ...(waiting === 0 || onShowWaiting === undefined ? [] : [
         { id: 'waiting', label: `Waiting for you (${waiting})`, onPick: () => onShowWaiting(key, spaceButton(key.path) ?? document.body) }]),
       ...(onSelectTerminal === undefined ? [] : [{
@@ -340,6 +344,7 @@ function HostSection({
             onSelectTerminal !== undefined &&
             (allSpaces ||
               disclosure.opened.has(id) ||
+              (actions?.renamed != null && actions.renamed.terminal !== null && sameSpace(actions.renamed.space, space.key)) ||
               (isSelected && !disclosure.closed.has(id)));
           const dropAt = drag?.target ?? null;
           const drop =
@@ -366,6 +371,9 @@ function HostSection({
                     <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
                   </button>
                 )}
+                {actions !== undefined && sameRow(actions.renamed, space.key, null) ? (
+                  <RailNameField row={{ space: space.key, terminal: null }} name={name} actions={actions} />
+                ) : (
                 <button
                   type="button"
                   className="space-button"
@@ -378,11 +386,16 @@ function HostSection({
                   onClick={(event) => {
                     if (!swallowClick(event)) onSelect(space.key);
                   }}
-                  onKeyDown={(event) => moveByKey(event, path)}
+                  onKeyDown={(event) => {
+                    // The Enter that ended a rename may still be held.
+                    noRepeat(event);
+                    moveByKey(event, path);
+                  }}
                 >
                   <span className="space-name">{name}</span>
                   {readOnly && <span className="read-only">read-only</span>}
                 </button>
+                )}
                 {actions !== undefined && (
                   <RailMenu label={name} entries={() => entriesOf(space, index, expanded, waiting)} onOpen={() => actions.onSpaceMenu(space.key)} />
                 )}
@@ -407,6 +420,7 @@ function HostSection({
                 )}
                 {isSelected && addTerminal}
               </div>
+              <RailNameFault row={{ space: space.key, terminal: null }} actions={actions} />
               {expanded && onSelectTerminal !== undefined && (
                 <TerminalList
                   host={host}

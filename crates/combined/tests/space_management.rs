@@ -44,6 +44,7 @@ const METHODS: &[&str] = &[
     "terminal.list",
     "terminal.run",
     "terminal.kill",
+    "terminal.label",
     "events.subscribe",
     "terminal.attach",
 ];
@@ -185,6 +186,22 @@ impl Core {
                 record["state"] = json!("finished");
                 self.effects.push(("terminal.kill", params));
                 record.clone().into()
+            }
+            "terminal.label" => {
+                let params = request.params();
+                let Some(record) = self
+                    .terminals
+                    .iter_mut()
+                    .find(|term| term["address"] == params["terminal"])
+                else {
+                    return FrameReply::Error(-32000, "not_found");
+                };
+                for (key, value) in params["labels"].as_object().unwrap() {
+                    record["labels"][key] = value.clone();
+                }
+                let answer = record.clone();
+                self.effects.push(("terminal.label", params));
+                answer.into()
             }
             _ => panic!("unexpected peer request: {request:?}"),
         }
@@ -508,7 +525,9 @@ fn create_cas_before_shell() {
     assert_eq!(
         core.effects[1].1,
         json!({
-            "cwd": rig.folder(), "labels": { "herdr.space": space.id }, "no_parent": true,
+            "cwd": rig.folder(), "no_parent": true, "labels": {
+                "herdr.space": space.id, "where": format!("{} / ", long_space_name().trim()),
+            },
         })
     );
     assert!(core
@@ -1491,6 +1510,7 @@ fn start_shell_requires_fresh_empty_offer() {
                         && space.folder == stored && terminal.0 == "hc:shell1"));
             assert_eq!(rig.effect_methods(), ["terminal.run"]);
             rig.update(|core| {
+                // The name has a line break, so the shell goes without a `where`.
                 assert_eq!(
                     core.effects[0].1,
                     json!({
@@ -2257,4 +2277,230 @@ fn strict_facts_and_encoded_reply_limits() {
         |(i, entry)| entry.name == format!("child-{i:03}") && entry.path.ends_with(&entry.name)
     ));
     assert!(frame(directory).is_ok());
+}
+
+fn rename(id: &str, name: &str) -> Op {
+    Op::Rename {
+        space: id.into(),
+        name: name.into(),
+    }
+}
+
+/// A terminal of the space that says it is in `place`.
+fn placed(id: &str, space: &str, place: Option<&str>) -> Value {
+    let mut record = record(id, Some(space), 1, "/work");
+    if let Some(place) = place {
+        record["labels"]["where"] = json!(place);
+    }
+    record
+}
+
+fn places(rig: &Rig) -> Vec<Value> {
+    rig.update(|core| {
+        let place = |term: &Value| term["labels"]["where"].clone();
+        core.terminals.iter().map(place).collect()
+    })
+}
+
+#[test]
+fn a_rename_changes_the_name_alone_and_then_where_its_terminals_say_they_are() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    let before = r#"{"opaque":1e0,"spaces":[ {"x":[1e2],"id":"sp1","name" : "a / b","folder":"/work","tabs":[{"id":"tb1","name":"Shell / 3","root":{"id":"p","type":"block","content":{"terminal":"t1"}}}]},{"id":"sp2","name":"a / b","folder":"/work","tabs":[]}],"after":18446744073709551617}"#;
+    rig.update(|core| {
+        core.document = before.into();
+        core.terminals = vec![
+            placed("t1", "sp1", Some("a / b / Shell / 2")),
+            placed("t2", "sp1", Some("older / Tests")),
+            placed("t3", "sp1", None),
+            placed("t4", "sp2", Some("a / b / Shell")),
+        ];
+    });
+    let Reply::Renamed { space } = call(&mut client, 3, rename("sp1", "  Neu \"1\" ")) else {
+        panic!("expected renamed");
+    };
+    assert_eq!(
+        (space.id.as_str(), space.name.as_str()),
+        ("sp1", "Neu \"1\"")
+    );
+    let after = before.replacen(r#""a / b""#, r#""Neu \"1\"""#, 1);
+    assert_eq!(rig.update(|core| core.document.clone()), after);
+    assert_eq!(
+        places(&rig),
+        [
+            json!("Neu \"1\" / Shell / 3"),
+            json!("Neu \"1\" / Tests"),
+            json!("Neu \"1\" / "),
+            json!("a / b / Shell")
+        ]
+    );
+    assert_eq!(
+        rig.effect_methods(),
+        [
+            "doc.set",
+            "terminal.label",
+            "terminal.label",
+            "terminal.label"
+        ]
+    );
+    // The same name again writes nothing.
+    assert!(matches!(
+        call(&mut client, 4, rename("sp1", "Neu \"1\"")),
+        Reply::Renamed { .. }
+    ));
+    assert_eq!(rig.effect_methods().len(), 4);
+}
+
+#[test]
+fn a_terminal_that_went_to_another_space_meanwhile_keeps_its_place() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    rig.layout(
+        vec![
+            space("sp1", "/work", vec![tab("tb1", "t1"), tab("tb2", "t2")]),
+            space("sp2", "/other", vec![tab("tb3", "t3")]),
+        ],
+        vec![
+            placed("t1", "sp1", Some("sp1 / Shell")),
+            placed("t2", "sp1", Some("sp1 / Tests")),
+            // Its label still names the old space; the document says where it is.
+            placed("t3", "sp1", Some("sp1 / Moved")),
+        ],
+    );
+    // Moved after the name was written, before its terminals are listed.
+    rig.next("terminal.list", |core, request| {
+        core.terminals[1] = placed("t2", "sp2", Some("sp2 / Tests"));
+        core.respond(request)
+    });
+    assert!(matches!(
+        call(&mut client, 3, rename("sp1", "New")),
+        Reply::Renamed { .. }
+    ));
+    assert_eq!(places(&rig), ["New / 1", "sp2 / Tests", "sp1 / Moved"]);
+}
+
+#[test]
+fn a_rename_counts_when_the_places_cannot_be_written() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    let set = |rig: &Rig| {
+        rig.layout(
+            vec![space("sp1", "/work", vec![tab("tb1", "t1")])],
+            vec![
+                placed("t1", "sp1", Some("sp1 / Shell")),
+                placed("t2", "sp1", Some("sp1 / Tests")),
+            ],
+        );
+    };
+    set(&rig);
+    rig.next("terminal.label", |_, _| {
+        FrameReply::Error(-32000, "unavailable")
+    });
+    let Reply::RenameIncomplete { space, message } = call(&mut client, 3, rename("sp1", "New"))
+    else {
+        panic!("expected rename_incomplete");
+    };
+    assert_eq!(space.name, "New");
+    assert!(message.contains("may show the old name"), "{message}");
+    // The others are still told, and nothing is taken back.
+    assert_eq!(places(&rig), ["sp1 / Shell", "New / Tests"]);
+    assert!(rig.update(|core| core.document.contains(r#""name":"New""#)));
+
+    // One that is gone needs no place.
+    set(&rig);
+    rig.next("terminal.label", |_, _| {
+        FrameReply::Error(-32000, "not_found")
+    });
+    assert!(matches!(
+        call(&mut client, 4, rename("sp1", "Newer")),
+        Reply::Renamed { .. }
+    ));
+}
+
+#[test]
+fn a_rename_names_terminals_that_say_nothing_of_where_they_are() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    let mut named = tab("tb2", "t2");
+    named["name"] = json!("Tests");
+    let mut unnamed = tab("tb1", "t1");
+    unnamed.as_object_mut().unwrap().remove("name");
+    rig.layout(
+        vec![space("sp1", "/work", vec![unnamed, named])],
+        vec![
+            placed("t1", "sp1", None),
+            placed("t2", "sp1", None),
+            placed("t3", "sp1", None),
+        ],
+    );
+    assert!(matches!(
+        call(&mut client, 3, rename("sp1", "New")),
+        Reply::Renamed { .. }
+    ));
+    // The first tab has no name, so it goes by its number; the last has no tab.
+    assert_eq!(places(&rig), ["New / 1", "New / Tests", "New / "]);
+}
+
+#[test]
+fn a_rename_says_so_when_a_place_would_be_too_long_to_read() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    let mut long = tab("tb1", "t1");
+    long["name"] = json!("x".repeat(1024));
+    rig.layout(
+        vec![space("sp1", "/work", vec![long])],
+        vec![placed("t1", "sp1", None)],
+    );
+    assert!(matches!(
+        call(&mut client, 3, rename("sp1", "New")),
+        Reply::RenameIncomplete { .. }
+    ));
+    assert_eq!(rig.effect_methods(), ["doc.set"]);
+}
+
+#[test]
+fn a_new_space_refuses_a_name_its_terminals_could_not_say() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    for name in ["a / b", "a /"] {
+        let create = Op::Create {
+            folder: rig.folder().into(),
+            name: name.into(),
+        };
+        refused(call(&mut client, 3, create), Code::InvalidName);
+    }
+    assert!(rig.effect_methods().is_empty());
+}
+
+#[test]
+fn a_rename_is_tried_again_after_a_conflict_and_refused_without_effect() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    rig.layout(vec![space("sp1", "/work", vec![])], vec![]);
+    for name in ["", " ", "a / b", "a /", "a\nb", &"x".repeat(257)] {
+        refused(call(&mut client, 3, rename("sp1", name)), Code::InvalidName);
+    }
+    refused(
+        call(&mut client, 4, rename("sp9", "New")),
+        Code::UnknownSpace,
+    );
+    assert!(rig.effect_methods().is_empty());
+
+    rig.next("doc.set", |core, _| {
+        core.version += 1;
+        core.document = core.document.replace("/work", "/moved");
+        FrameReply::Error(-32000, "conflict")
+    });
+    let Reply::Renamed { space } = call(&mut client, 5, rename("sp1", "a/b")) else {
+        panic!("expected renamed");
+    };
+    assert_eq!(
+        (space.name.as_str(), space.folder.as_str()),
+        ("a/b", "/moved")
+    );
+    rig.next("doc.set", |_, _| FrameReply::Disconnect);
+    assert!(matches!(
+        call(&mut client, 6, rename("sp1", "New")),
+        Reply::CommitUnknown { .. }
+    ));
 }

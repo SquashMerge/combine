@@ -20,7 +20,8 @@ use tokio::time::{sleep, timeout_at, Instant};
 use super::adopted_tab::visit_membership;
 use super::connection::Connection;
 use super::jsonrpc::{
-    address_of, is_remote, raw_object, raw_response, term_id, RpcError, HERDR_SPACE_LABEL,
+    address_of, is_remote, place, raw_object, raw_response, term_id, RpcError, HERDR_SPACE_LABEL,
+    WHERE_LABEL, WHERE_SEPARATOR,
 };
 use super::Env;
 use crate::model::{folder_name, plain_name, NAME_LABEL_MAX_BYTES};
@@ -121,6 +122,7 @@ impl Manager<'_> {
                 }
             }
             Op::Create { folder, name } => self.create(folder, name, deadline).await?,
+            Op::Rename { space, name } => self.rename(&space, &name, deadline).await?,
             Op::PreviewClose { space } => return self.preview(&space, work.offer, deadline).await,
             Op::Close { space, .. } => {
                 let proof = take_proof(work.proof, &space, Refusal::StalePreview)?;
@@ -197,7 +199,7 @@ impl Manager<'_> {
         deadline: Instant,
     ) -> Result<Reply, Refusal> {
         let name = name.trim();
-        if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        if !name_fits(name) {
             return Err(Refusal::InvalidName);
         }
         let space = ManagedSpace {
@@ -220,12 +222,108 @@ impl Manager<'_> {
             shell_receipt_fits(&space, true)?;
             let updated = layout.append(&entry)?;
             match peer.set(document.version, &updated).await? {
-                Cas::Acknowledged => return Ok(self.run_shell(space, true).await),
+                Cas::Acknowledged => return Ok(self.run_shell(space, name, true).await),
                 Cas::Unknown => return Ok(commit_unknown(space)),
                 Cas::Conflict => backoff(attempt, deadline).await?,
             }
         }
         unreachable!("the final conflict exhausts the retry budget")
+    }
+
+    /// Renames the entry, then says the new name in the `where` of its terminals, as the herdr app
+    /// does when it reads the document. Without the app nobody else would.
+    async fn rename(&self, id: &str, name: &str, deadline: Instant) -> Result<Reply, Refusal> {
+        let name = name.trim();
+        if !name_fits(name) {
+            return Err(Refusal::InvalidName);
+        }
+        for attempt in 0..=BACKOFF.len() {
+            let peer = self.open(deadline).await?;
+            let document = peer.document().await?;
+            let layout = document.layout()?;
+            let entry = layout.find(id)?;
+            let space = ManagedSpace {
+                name: plain_name(name),
+                ..entry.space.clone()
+            };
+            fits(rename_incomplete(space.clone()))?;
+            let (old, updated) = layout.rename(entry, name)?;
+            let cas = if old == name {
+                Cas::Acknowledged
+            } else {
+                peer.set(document.version, &updated).await?
+            };
+            match cas {
+                Cas::Acknowledged => {
+                    return Ok(if self.relabel(&layout, id, &old, name).await {
+                        Reply::Renamed { space }
+                    } else {
+                        rename_incomplete(space)
+                    });
+                }
+                Cas::Unknown => return Ok(commit_unknown(space)),
+                Cas::Conflict => backoff(attempt, deadline).await?,
+            }
+        }
+        unreachable!("the final conflict exhausts the retry budget")
+    }
+
+    /// Whether the space's terminals now say its new name, also those that said nothing of where
+    /// they are. The tab is the document's; a terminal it has no tab for keeps the one it says.
+    async fn relabel(&self, layout: &Layout<'_>, id: &str, old: &str, name: &str) -> bool {
+        #[derive(Deserialize)]
+        struct List {
+            terminals: Vec<Record>,
+        }
+        #[derive(Deserialize)]
+        struct Record {
+            address: String,
+            #[serde(default)]
+            labels: BTreeMap<String, String>,
+        }
+
+        let Ok(peer) = self.open(Instant::now() + PHASE).await else {
+            return false;
+        };
+        let Ok(reply) = peer.terminals().await else {
+            return false;
+        };
+        let Ok(list) = serde_json::from_str::<List>(reply.get()) else {
+            return false;
+        };
+        let mut all = true;
+        for Record { address, labels } in list.terminals {
+            let here = labels
+                .get(HERDR_SPACE_LABEL)
+                .is_some_and(|space| space == id)
+                && layout.owners.get(&address).is_none_or(|owner| owner == id);
+            if !here || is_remote(&address) {
+                continue;
+            }
+            let said = labels.get(WHERE_LABEL).map_or("", String::as_str);
+            // The old name may hold a separator of its own.
+            let tab = layout
+                .tabs
+                .get(&address)
+                .map(String::as_str)
+                .or_else(|| said.strip_prefix(old)?.strip_prefix(WHERE_SEPARATOR))
+                .or_else(|| said.split_once(WHERE_SEPARATOR).map(|(_, tab)| tab))
+                .unwrap_or("");
+            let Some(new) = place(name, tab) else {
+                all = false;
+                continue;
+            };
+            if new == said {
+                continue;
+            }
+            let params = json!({ "terminal": address, "labels": { WHERE_LABEL: new } });
+            all &= match peer.call("terminal.label", params).await {
+                Ok(_) => true,
+                Err(CallFailure::Refused(error)) => is_error(&error, -32000, "not_found"),
+                Err(_) => false,
+            };
+        }
+        all
     }
 
     async fn preview(
@@ -305,13 +403,14 @@ impl Manager<'_> {
         }
         shell_receipt_fits(&proof.space, false)?;
         self.check_directory(&proof.space.folder, deadline).await?;
-        Ok(self.run_shell(proof.space, false).await)
+        let name = entry.name.clone();
+        Ok(self.run_shell(proof.space, &name, false).await)
     }
 
-    async fn run_shell(&self, space: ManagedSpace, create: bool) -> Reply {
+    async fn run_shell(&self, space: ManagedSpace, name: &str, create: bool) -> Reply {
         let result = match self.open(Instant::now() + SHELL_PHASE).await {
             Err(_) => Err(ShellOutcome::NotStarted),
-            Ok(peer) => peer.run_shell(&space).await,
+            Ok(peer) => peer.run_shell(&space, name).await,
         };
         match result {
             Ok(terminal) if create => Reply::Created { space, terminal },
@@ -531,6 +630,25 @@ fn commit_unknown(space: ManagedSpace) -> Reply {
     }
 }
 
+/// Whether the user may give a space this name, trimmed. The space must be told from the tab in
+/// `<space> / <tab>`.
+fn name_fits(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.chars().any(char::is_control)
+        && format!("{name}{WHERE_SEPARATOR}")
+            .split_once(WHERE_SEPARATOR)
+            .is_some_and(|(space, _)| space == name)
+}
+
+fn rename_incomplete(space: ManagedSpace) -> Reply {
+    Reply::RenameIncomplete {
+        space,
+        message: "The space was renamed, but not all its terminals were told, so the list may show the old name. Rename it again to correct that."
+            .into(),
+    }
+}
+
 fn shell_incomplete(space: ManagedSpace, create: bool, shell: ShellOutcome) -> Reply {
     let message = match shell {
         ShellOutcome::NotStarted => "The host did not start a shell.",
@@ -722,15 +840,23 @@ impl Peer {
         }
     }
 
-    async fn run_shell(&self, space: &ManagedSpace) -> Result<TermId, ShellOutcome> {
+    /// `name` is the space's as the document has it, which the shell says in its `where`.
+    async fn run_shell(&self, space: &ManagedSpace, name: &str) -> Result<TermId, ShellOutcome> {
         #[derive(Deserialize)]
         struct Started {
             address: String,
             reason: Option<String>,
         }
-        let reply = self.call("terminal.run", json!({
-            "cwd": space.folder, "labels": { HERDR_SPACE_LABEL: space.id }, "no_parent": true,
-        })).await;
+        let mut labels = BTreeMap::from([(HERDR_SPACE_LABEL, space.id.clone())]);
+        labels.extend(place(name, "").map(|place| (WHERE_LABEL, place)));
+        let reply = self
+            .call(
+                "terminal.run",
+                json!({
+                    "cwd": space.folder, "labels": labels, "no_parent": true,
+                }),
+            )
+            .await;
         match reply {
             Ok(reply) => raw_object::<Started>(&reply)
                 .filter(|started| {
@@ -810,10 +936,14 @@ struct Layout<'a> {
     array: &'a RawValue,
     spaces: Vec<Entry<'a>>,
     owners: BTreeMap<String, String>,
+    /// Each terminal's tab, as the herdr app calls it: its name, else its number in the space.
+    tabs: BTreeMap<String, String>,
 }
 
 struct Entry<'a> {
     raw: &'a RawValue,
+    /// As the document has it; `space.name` is it made plain.
+    name: String,
     space: ManagedSpace,
 }
 
@@ -835,6 +965,8 @@ impl Document {
         #[derive(Deserialize)]
         struct Tab<'a> {
             id: String,
+            #[serde(borrow, default)]
+            name: Option<&'a RawValue>,
             #[serde(borrow)]
             root: &'a RawValue,
         }
@@ -849,6 +981,7 @@ impl Document {
         let entries: Vec<&RawValue> = serde_json::from_str(array.get()).map_err(|_| invalid)?;
         let mut spaces = Vec::with_capacity(entries.len());
         let mut owners = BTreeMap::new();
+        let mut names = BTreeMap::new();
         let mut seen_spaces = HashSet::new();
         let mut seen_tabs = HashSet::new();
         for raw in entries {
@@ -861,14 +994,20 @@ impl Document {
             if !local_id(&id) || !seen_spaces.insert(id.clone()) || folder.contains('\0') {
                 return Err(invalid);
             }
-            for tab in tabs {
+            for (at, tab) in tabs.into_iter().enumerate() {
                 let tab: Tab<'_> = raw_object(tab).ok_or(invalid)?;
-                if !tab_id(&tab.id) || !seen_tabs.insert(tab.id) {
+                if !tab_id(&tab.id) || !seen_tabs.insert(tab.id.clone()) {
                     return Err(invalid);
                 }
+                let called = tab
+                    .name
+                    .and_then(|name| serde_json::from_str::<String>(name.get()).ok())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| (at + 1).to_string());
                 let mut unsafe_ownership = false;
                 visit_membership(tab.root, |terminal| {
                     if let Some(terminal) = terminal {
+                        names.insert(terminal.to_owned(), called.clone());
                         unsafe_ownership |= !local_id(terminal)
                             || owners.insert(terminal.to_owned(), id.clone()).is_some();
                     }
@@ -885,6 +1024,7 @@ impl Document {
                     name: plain_name(&name),
                     folder,
                 },
+                name,
             });
         }
         Ok(Layout {
@@ -892,6 +1032,7 @@ impl Document {
             array,
             spaces,
             owners,
+            tabs: names,
         })
     }
 }
@@ -1001,6 +1142,26 @@ impl Layout<'_> {
                 .map(|entry| entry.raw.get())
                 .chain([entry]),
         )
+    }
+
+    /// The entry's name as it is, and the document with the new one in its place.
+    fn rename(&self, entry: &Entry<'_>, name: &str) -> Result<(String, Box<RawValue>), Refusal> {
+        #[derive(Deserialize)]
+        struct Named<'a> {
+            #[serde(borrow)]
+            name: &'a RawValue,
+        }
+        let invalid = Refusal::LayoutUnreadable;
+        let token = raw_object::<Named>(entry.raw).ok_or(invalid)?.name.get();
+        let old = serde_json::from_str(token).map_err(|_| invalid)?;
+        let doc = self.raw.get();
+        let at = token.as_ptr() as usize - doc.as_ptr() as usize;
+        let new = serde_json::to_string(name).map_err(|_| invalid)?;
+        let updated = [&doc[..at], &new, &doc[at + token.len()..]].concat();
+        if updated.len() > DOCUMENT_LIMIT {
+            return Err(Refusal::Limit);
+        }
+        Ok((old, RawValue::from_string(updated).map_err(|_| invalid)?))
     }
 
     fn remove(&self, id: &str) -> Result<Box<RawValue>, Refusal> {

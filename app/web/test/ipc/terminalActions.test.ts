@@ -72,7 +72,9 @@ describe('createTauriTerminalActionPort', () => {
                 ? 'item_set'
                 : command === 'answer_question'
                   ? 'question_answered'
-                : 'removed';
+                  : command === 'rename_terminal'
+                    ? 'renamed'
+                    : 'removed';
       queueMicrotask(() => reply({ ...fixture[kind], request: '6' }));
       return '6';
     });
@@ -90,6 +92,9 @@ describe('createTauriTerminalActionPort', () => {
       } else if (command === 'answer_question') {
         const a = spec.args as { hostId: HostId; space: string; panel: string; question: DecimalU64; asking: number; terminal: TermId; text: string; expected: typeof SESSION };
         await port.answerQuestion(a.hostId, a.space, a.panel, a.question, a.asking, a.terminal, a.text, a.expected);
+      } else if (command === 'rename_terminal') {
+        const a = spec.args as { hostId: HostId; space: string; terminal: TermId; name: string; expected: typeof SESSION };
+        await port.renameTerminal(a.hostId, a.space, a.terminal, a.name, a.expected);
       } else {
         const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
         const call = command === 'end_terminal' ? port.endTerminal : port.removeTerminal;
@@ -103,6 +108,7 @@ describe('createTauriTerminalActionPort', () => {
       'end_subscription',
       'end_terminal',
       'remove_terminal',
+      'rename_terminal',
       'send_prompt',
     ]);
   });

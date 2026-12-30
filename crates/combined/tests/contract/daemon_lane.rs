@@ -18,7 +18,7 @@ use combine_protocol::{
     SpawnTerminal, TermId, Terminals, WatchLayout, WatchTerminals, MAX_IMAGE_CHUNK,
 };
 use combined::model::Foreground;
-use combined::ports::{Blocked, PromptOutcome};
+use combined::ports::{BackendError, Blocked, PromptOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
@@ -481,7 +481,12 @@ pub fn space_management(
         (2, after_empty.value.get())
     );
     let recovered_address = terminal.0.strip_prefix("hc:").unwrap();
-    let recovered = managed_shell(target, recovered_address, &folder, "empty-start")?;
+    let recovered = managed_shell(
+        target,
+        recovered_address,
+        &folder,
+        ("empty-start", "empty-start"),
+    )?;
     let created_ms = recovered["created_ms"].as_u64().unwrap();
     assert!(matches!(
         manage(
@@ -588,7 +593,7 @@ pub fn space_management(
         target,
         terminal.0.strip_prefix("hc:").unwrap(),
         &folder,
-        &space.id,
+        (&space.id, "Lane shell"),
     )?;
     expected["spaces"].as_array_mut().unwrap().push(json!({
         "id": space.id, "name": space.name, "folder": folder, "tabs": [],
@@ -616,6 +621,44 @@ pub fn space_management(
         .iter()
         .any(|row| row.id == folder && row.terminals.contains(&terminal)));
     let address = terminal.0.strip_prefix("hc:").unwrap();
+    // As the herdr app labels it. The neighbour's own terminal says nothing of where it is.
+    target.pinned_probe(
+        "terminal.label",
+        json!({"terminal": address, "labels": {"where": "Lane shell / Tab / 1"}}),
+    )?;
+    let rename = |name: &str| Op::Rename {
+        space: space.id.clone(),
+        name: name.into(),
+    };
+    assert!(matches!(
+        manage(&mut bridge, rename("a / b"))?,
+        Reply::Refused {
+            code: SpaceManagementRefusalCode::InvalidName,
+            ..
+        },
+    ));
+    assert_eq!(read_layout(target)?.version, 4);
+    let Reply::Renamed { space: renamed } = manage(&mut bridge, rename("Lane \"two\""))? else {
+        return Err("the space was not renamed".into());
+    };
+    assert_eq!(
+        (&renamed.id, &renamed.name[..]),
+        (&space.id, "Lane \"two\"")
+    );
+    expected["spaces"][1]["name"] = json!("Lane \"two\"");
+    let after_rename = read_layout(target)?;
+    assert_eq!(after_rename.version, 5);
+    assert_eq!(
+        serde_json::from_str::<Value>(after_rename.value.get()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        terminal_record(target, address)?["labels"],
+        json!({"herdr.space": space.id, "where": "Lane \"two\" / Tab / 1"})
+    );
+    assert!(terminal_record(target, &neighbor)?["labels"]
+        .get("where")
+        .is_none());
     let child = target.seed_grouped_child(&folder, "neighbor", Some(address), false)?;
     let Reply::EndRecoveryPreview {
         offer, dependents, ..
@@ -660,7 +703,7 @@ pub fn space_management(
         terminal_record(target, &child).is_ok_and(|row| row["state"] == "finished")
     }));
     assert_eq!(terminal_record(target, &neighbor)?["state"], "live");
-    assert_eq!(read_layout(target)?.version, 4);
+    assert_eq!(read_layout(target)?.version, 5);
     drop(bridge);
     daemon.terminate();
     require_clean_exit("daemon", daemon.wait_exit())
@@ -710,7 +753,7 @@ pub fn first_space(target: &mut HerdrCoreTarget, scratch: &ShortTempDir) -> Resu
             return Err(format!("no space on an unwritten document: {result:?}"));
         };
         let address = terminal.0.strip_prefix("hc:").unwrap();
-        managed_shell(target, address, folder, &space.id)?;
+        managed_shell(target, address, folder, (&space.id, "First"))?;
         expected.push(json!({"id": space.id, "name": "First", "folder": folder, "tabs": []}));
         let written = read_layout(target)?;
         assert_eq!(written.version, request);
@@ -750,7 +793,7 @@ fn managed_shell(
     target: &HerdrCoreTarget,
     address: &str,
     folder: &str,
-    space: &str,
+    (space, name): (&str, &str),
 ) -> Result<Value, String> {
     let raw = target.pinned_probe("terminal.list", json!({"all": true}))?;
     let list: Value = serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
@@ -764,7 +807,10 @@ fn managed_shell(
     let shell = matching[0];
     assert_eq!(shell["address"], address);
     assert_eq!(shell["cwd"], folder);
-    assert_eq!(shell["labels"], json!({"herdr.space": space}));
+    assert_eq!(
+        shell["labels"],
+        json!({"herdr.space": space, "where": format!("{name} / ")})
+    );
     assert_eq!(shell["parent"], Value::Null);
     assert_eq!(shell["status"], Value::Null);
     assert!(
@@ -774,6 +820,33 @@ fn managed_shell(
         "{shell}"
     );
     Ok(shell.clone())
+}
+
+/// The adapter's `rename` sets a terminal's `name` label, and takes it away again.
+fn rename_sets_and_removes_the_label(
+    target: &HerdrCoreTarget,
+    term: &TermId,
+) -> Result<(), String> {
+    let backend = target.backend();
+    let address = term.0.strip_prefix("hc:").ok_or("not an hc terminal")?;
+    let before = terminal_record(target, address)?["labels"].clone();
+    for name in [Some("Lane name"), None] {
+        HerdrCoreTarget::block_on(backend.rename(term, name))
+            .map_err(|error| format!("rename: {error}"))?;
+        let mut expected = before.clone();
+        if let Some(name) = name {
+            expected["name"] = json!(name);
+        }
+        let after = terminal_record(target, address)?["labels"].clone();
+        if after != expected {
+            return Err(format!("after rename to {name:?} the labels are {after}"));
+        }
+    }
+    let gone = TermId("hc:t999999".into());
+    match HerdrCoreTarget::block_on(backend.rename(&gone, Some("x"))) {
+        Err(BackendError::UnknownTerminal(id)) if id == gone => Ok(()),
+        other => Err(format!("renaming no terminal answered {other:?}")),
+    }
 }
 
 pub fn name_adopted_tabs(
@@ -1794,7 +1867,9 @@ pub fn foreground_names_the_program(
             foreground.argv, stand_in.argv
         ));
     }
-    HerdrCoreTarget::block_on(target.backend().kill(&stand_in.term))
+    rename_sets_and_removes_the_label(target, &stand_in.term)?;
+    let backend = target.backend();
+    HerdrCoreTarget::block_on(backend.kill(&stand_in.term))
         .map_err(|error| format!("kill: {error}"))
 }
 
