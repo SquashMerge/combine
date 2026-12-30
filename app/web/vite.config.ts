@@ -10,8 +10,10 @@ export default defineConfig({
     environment: 'jsdom',
     include: ['test/**/*.test.ts', 'test/**/*.test.tsx'],
     setupFiles: ['test/setup.ts'],
-    // The App suites mount the whole shell in jsdom. On a loaded machine (the self-hosted
-    // runner shares the host with other projects' builds) the 5 s default is too tight.
-    testTimeout: 15_000,
+    // Only there for a test that hangs. The App suites mount the whole shell in jsdom, and on a machine
+    // busy with other projects' builds (the self-hosted runner's too) a sound one can take over 15 s.
+    // One that is cut off goes on in the background and takes the rest of its file with it: its `act`
+    // overlaps with theirs, and React then renders nothing more there.
+    testTimeout: 60_000,
   },
 });
