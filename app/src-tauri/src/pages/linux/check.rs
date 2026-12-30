@@ -5,7 +5,7 @@
 //! the filter that made the difference.
 
 use std::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -89,9 +89,15 @@ impl Check {
         }
     }
 
-    /// Its document is there, so the page's process has started. From here on it has until then.
-    pub fn begin(&self, until: Instant) {
-        self.until.set(until);
+    /// Its document is there at `now`, so the page's process has started, and from here on it has
+    /// `time`. False when that came too late: a busy main loop may tell it before the timer.
+    pub fn begin(&self, now: Instant, time: Duration) -> bool {
+        if self.is_late(now) {
+            self.over(OpenError::Slow);
+            return false;
+        }
+        self.until.set(now + time);
+        true
     }
 
     /// Whether its time is over at `now`.
@@ -163,8 +169,6 @@ impl Check {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use combine_protocol::HostId;
 
     use super::super::super::address::PageRef;
@@ -251,13 +255,21 @@ mod tests {
 
     #[test]
     fn its_time_starts_again_once_its_document_is_there() {
-        let rig = Rig::new().asked();
-        rig.check.begin(rig.start + Duration::from_secs(29));
-        assert!(!rig.check.is_late(rig.start + Duration::from_secs(28)));
+        let begins = |after| {
+            let rig = Rig::new().asked();
+            let now = rig.start + Duration::from_secs(after);
+            let begun = rig.check.begin(now, Duration::from_secs(15));
+            (rig, begun)
+        };
+        let (rig, begun) = begins(14);
+        assert!(begun && !rig.check.is_late(rig.start + Duration::from_secs(28)));
         assert_eq!(rig.end(rig.good(), 28), Ok(()));
-        let rig = Rig::new().asked();
-        rig.check.begin(rig.start + Duration::from_secs(29));
+        let (rig, _) = begins(14);
         assert_eq!(rig.end(rig.good(), 29), Err(OpenError::Slow));
+        // The document came too late, and is told before the timer: nothing opens the page then.
+        let (rig, begun) = begins(15);
+        assert!(!begun && rig.check.is_late(rig.start + Duration::from_secs(15)));
+        assert_eq!(rig.end(rig.good(), 16), Err(OpenError::Slow));
         // That the rules don't hold is the worse of the two.
         let rig = Rig::new().asked();
         assert!(rig.check.hears(&blocked_address()));

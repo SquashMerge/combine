@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use gtk::gio;
 use gtk::glib::VariantDict;
-use webkit2gtk::{WebView, WebViewExt};
+use webkit2gtk::{UserContentManager, UserContentManagerExt, WebView, WebViewExt};
 
 use super::super::engine::{InputMade, NotMade, Script};
+use super::super::gesture::Gestures;
 use super::super::steps::{AGENT_WORLD, ANSWER_MAX, FIND, GUARD, GUARD_ON};
 use super::border::caught;
 use super::clipboard::Shield;
@@ -15,15 +16,31 @@ use super::text;
 /// How often a page is guarded anew for one event, when frames come all the time.
 const GUARDS_MAX: u8 = 3;
 
-/// Writes at the cursor of the document that has the focus, as an input method does.
+/// Hears that a text is about to go into an agent's copy.
+const WRITES: &str = "combineWrites";
+
+/// Writes at the cursor of the document that has the focus, as an input method does. In an agent's
+/// copy it says so just before, if that document takes a text there.
 const WRITE: &str = "
   const at = (here) => {
     let inner = null;
     try { inner = here.activeElement?.contentDocument ?? null; } catch { /* another site's */ }
     return inner === null ? here : at(inner);
   };
-  at(document).execCommand('insertText', false, text);
+  const to = at(document);
+  if (to.queryCommandEnabled('insertText')) window.webkit?.messageHandlers?.combineWrites?.postMessage('');
+  to.execCommand('insertText', false, text);
 ";
+
+/// Has a text that goes into an agent's copy count there as the user's. What the page asks as it
+/// gets the text comes after the word of it, so that counts already. To be called before the view
+/// loads anything.
+pub fn count(content: &UserContentManager, gestures: Gestures) {
+    content.connect_script_message_received(Some(WRITES), move |_, _| {
+        caught(|| gestures.made());
+    });
+    content.register_script_message_handler_in_world(WRITES, AGENT_WORLD);
+}
 
 /// Writes a text into the page. `made` hears when the page couldn't be asked.
 pub fn write(web: &WebView, text: &str, made: InputMade) {
