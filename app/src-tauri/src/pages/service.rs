@@ -932,7 +932,10 @@ impl Worker {
             Message::Picture(page, opened, taken) => {
                 let view = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
                 match view.map(|view| view.id) {
-                    Some(id) => self.engine.picture(id, taken),
+                    Some(id) => {
+                        self.hear(id);
+                        self.engine.picture(id, taken);
+                    }
                     None => taken(None),
                 }
             }
@@ -1202,8 +1205,8 @@ impl Worker {
         }));
     }
 
-    /// Hears at once what a view said so far. An agent's run counts from there, and its report has
-    /// all of it.
+    /// Hears at once what a view said so far. An agent's run counts from there, and its report, or
+    /// that of a check, has all of it.
     fn hear(&mut self, view: ViewId) {
         for event in self.queue.said_by(view) {
             self.take(event.into());
@@ -3556,6 +3559,33 @@ mod tests {
         let texts: Vec<&str> = lines.lines.iter().map(|line| &*line.text).collect();
         assert_eq!(texts, ["since", "last"]);
         assert_eq!(lines.title.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn what_a_page_said_before_its_picture_is_told_before_it() {
+        let mut rig = Rig::new();
+        let view = rig.shown("one", &[]);
+        let says = |text: &str| {
+            let line = ConsoleLine::new(Level::Log, text.to_owned(), None, None);
+            rig.view(view, ViewEvent::Console(line));
+        };
+        // The thread stands still at the first line, and again at the picture.
+        let waits = rig.held.lock().unwrap();
+        says("before");
+        says("just before");
+        let (tell, taken) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let told = Box::new(move |_| {
+            let _ = tell.send(());
+            let _ = goes.recv();
+        });
+        rig.service.picture(page("p"), 1, told);
+        drop(waits);
+        taken.recv_timeout(CLEAR_WAIT).unwrap();
+        let lines = rig.events.try_iter().map(|event| event.event);
+        let lines = lines.filter(|event| matches!(event, PageState::Console { .. }));
+        assert_eq!(lines.count(), 2);
+        drop(go);
     }
 
     #[test]
