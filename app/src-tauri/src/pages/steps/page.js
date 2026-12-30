@@ -394,10 +394,10 @@ function givenByName(text) {
   throw new Error('no list, date, time, colour, slider or field has that name: call page_read for their names and numbers');
 }
 const TYPED = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
+const takesText = (el) => el?.isContentEditable || el?.localName === 'textarea' || (el?.localName === 'input' && TYPED.includes(el.type));
 function writable() {
   const el = focusedHere();
-  const takes = el?.isContentEditable || el?.localName === 'textarea' || (el?.localName === 'input' && TYPED.includes(el.type));
-  if (!takes) throw new Error('no field has the cursor: name the field, or click it first');
+  if (!takesText(el)) throw new Error('no field has the cursor: name the field, or click it first');
   if (el.matches('input[list]')) throw new Error(PICKER);
   if (el.disabled || el.readOnly) throw new Error("the field can't be written in");
   return el;
@@ -421,8 +421,17 @@ const DOES = {
       width: innerWidth, height: innerHeight, scroll_y: Math.round(root.scrollTop), scroll_height: root.scrollHeight };
   },
   locate: (to) => locate(to),
-  press(to) { const point = locate(to); pressed(deepest(point.x, point.y)); return point; },
-  writable({ clear }) {
+  press(to) {
+    const point = locate(to), hit = deepest(point.x, point.y);
+    pressed(hit);
+    // By the time the button is let go, the cursor is where the click put it.
+    known.landed = false;
+    (hit.el?.ownerDocument.defaultView ?? window).addEventListener('mouseup', () => { known.landed = true; }, { capture: true, once: true });
+    return point;
+  },
+  writable({ clear, waits }) {
+    // The click before it may still be on its way, with the cursor in another field.
+    if (waits && !(known.landed && takesText(focused()))) return { waits: true };
     const el = writable();
     if (clear) {
       if (el.isContentEditable) el.ownerDocument.getSelection().selectAllChildren(el);

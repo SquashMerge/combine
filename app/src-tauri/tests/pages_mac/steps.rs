@@ -306,6 +306,11 @@ pub fn a_text_is_taken_or_not(app: &App, dir: &Path) {
     runs::a_text_is_taken_or_not(app, &rig, &rig.copies(dir, Times::default()));
 }
 
+pub fn a_text_waits_for_its_click(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_waits_for_its_click(app, &rig, &rig.copies(dir, Times::default()));
+}
+
 /// The names of what a read lists, in its order.
 fn names(report: &PageReport) -> Vec<&str> {
     let controls = &report.view.as_ref().expect("a view").controls;

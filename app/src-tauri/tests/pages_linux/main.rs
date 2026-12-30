@@ -75,7 +75,7 @@ mod harness {
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 80] = [
+    const CASES: [(&str, Case); 81] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
@@ -192,6 +192,10 @@ mod harness {
             steps::steps_that_cant_be_done_say_so,
         ),
         ("a_text_is_taken_or_not", steps::a_text_is_taken_or_not),
+        (
+            "a_text_waits_for_its_click",
+            steps::a_text_waits_for_its_click,
+        ),
         (
             "what_is_in_sight_goes_first",
             steps::what_is_in_sight_goes_first,

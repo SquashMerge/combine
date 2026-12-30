@@ -343,6 +343,52 @@ const FIELDS: &str = r#"<!doctype html><title>fields</title>
       frame.contentDocument.getElementById("host").shadowRoot.querySelector("input")].map((one) => one.value);
   </script>"#;
 
+/// Fields that get the cursor late: the first of the pointer's events keeps the page busy, so that
+/// the click itself waits, and the last field is given the cursor by the page.
+const LATE: &str = r#"<!doctype html><title>late</title>
+  <input aria-label="First" value="a"> <input aria-label="Second" value="b">
+  <button>Write here</button> <input id="own" value="c"> <button>No field</button>
+  <script>
+    const [first, second, own] = document.querySelectorAll("input");
+    second.addEventListener("mousemove", () => {
+      for (const until = Date.now() + 500; Date.now() < until;);
+    });
+    document.querySelector("button").onclick = () => setTimeout(() => own.focus(), 500);
+    window.values = () => [first, second, own].map((one) => one.value);
+  </script>"#;
+
+/// A text waits until the click before it has put the cursor in its field.
+pub fn a_text_waits_for_its_click<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copies) {
+    const TEST: PageTarget = PageTarget::Test;
+    rig.put("p", &[], &[("index.html", LATE)]);
+    ask(rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let copy = app.views().remove(0);
+    let runs = Runs { app, rig, copies };
+    let typed = |on: &str| PageStep::Type {
+        text: "x".to_owned(),
+        at: Some(PageAt::Text {
+            text: on.to_owned(),
+        }),
+        clear: true,
+    };
+    runs.done(
+        2,
+        TEST,
+        vec![typed("First"), typed("Second"), typed("Write here")],
+    );
+    let values = "return values()";
+    assert_eq!(app.js(&copy, values), json!(["x", "x", "x"]));
+
+    let report = runs.acted(3, TEST, vec![typed("No field")]);
+    let problem = report.problem.expect("a reason");
+    assert!(
+        problem.starts_with("step 1: no field has the cursor"),
+        "{problem}"
+    );
+    assert_eq!(app.js(&copy, values), json!(["x", "x", "x"]));
+}
+
 /// A text goes into the field that was looked at, wherever that is, and the agent hears when none of
 /// it did, or when only the page knows.
 pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copies) {

@@ -106,6 +106,8 @@ const LOOK: Duration = Duration::from_millis(20);
 /// Between two events, as WebKit needs them, and after a step, for what the page does then.
 const BETWEEN: Duration = Duration::from_millis(25);
 const AFTER: Duration = Duration::from_millis(60);
+/// How long the click of a text's step may take to put the cursor in a field.
+const LANDS_WITHIN: Duration = Duration::from_secs(2);
 /// How often a page is asked for a text that is waited for.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
@@ -315,6 +317,22 @@ impl Held {
         }
     }
 
+    /// Finds the field with the cursor, and selects what is in it when it is to be cleared. After a
+    /// click it waits until that has landed and the cursor is in a field, for a while.
+    fn field(&self, clear: bool, clicked: bool) -> Result<Value, Trouble> {
+        let until = Instant::now() + LANDS_WITHIN;
+        loop {
+            if clicked {
+                self.hold.wait(AFTER)?;
+            }
+            let waits = clicked && Instant::now() < until;
+            let field = self.ask("writable", json!({ "clear": clear, "waits": waits }))?;
+            if field["waits"] != json!(true) {
+                return Ok(field);
+            }
+        }
+    }
+
     /// Writes a text. True when the page dealt with it itself.
     fn write(&self, text: &str) -> Result<bool, Trouble> {
         match self.make(Input::Text(text.to_owned()))? {
@@ -336,9 +354,8 @@ impl Held {
             PageStep::Type { text, at, clear } => {
                 if let Some(at) = at {
                     self.click(at)?;
-                    self.hold.wait(AFTER)?;
                 }
-                let field = self.ask("writable", json!({ "clear": clear }))?;
+                let field = self.field(*clear, at.is_some())?;
                 if !text.is_empty() {
                     by_page = self.write(text)?;
                 } else if *clear && field["empty"] == json!(false) {
@@ -784,6 +801,64 @@ mod tests {
             (&asked["text"], &asked["value"]),
             (&json!("Size"), &json!("b"))
         );
+    }
+
+    #[test]
+    fn a_text_waits_for_its_click_and_not_for_ever() {
+        let typed = |lands_at: Option<usize>, at: Option<PageAt>| {
+            let written = Arc::new(Mutex::new(false));
+            let (wrote, looks) = (Arc::clone(&written), Mutex::new(0));
+            let held = Held {
+                pages: PagesHandle::new(move |need| match need {
+                    Need::Script(_, Script::Change(call), _, answer) => {
+                        let call: Value = serde_json::from_str(&call).unwrap();
+                        let mut looks = looks.lock().unwrap();
+                        *looks += usize::from(call["what"] == json!("writable"));
+                        let landed = lands_at.is_some_and(|at| *looks >= at);
+                        answer(Some(match (call["what"].as_str(), landed) {
+                            (Some("press"), _) => r#"{"ok":{"x":1.0,"y":2.0}}"#.to_owned(),
+                            (_, true) => r#"{"ok":{"empty":true}}"#.to_owned(),
+                            _ if call["waits"] == json!(true) => {
+                                r#"{"ok":{"waits":true}}"#.to_owned()
+                            }
+                            _ => r#"{"error":"no field"}"#.to_owned(),
+                        }));
+                    }
+                    Need::Script(_, _, _, answer) => answer(Some("{}".to_owned())),
+                    Need::Input(_, input, _, made) => {
+                        if matches!(input, Input::Text(_)) {
+                            *wrote.lock().unwrap() = true;
+                        }
+                        made(Ok(()));
+                    }
+                    _ => {}
+                }),
+                page: super::super::testing::page("p"),
+                view: ViewId(1),
+                hold: Arc::new(Hold::default()),
+                until: Instant::now() + Duration::from_secs(60),
+            };
+            let step = PageStep::Type {
+                text: "a".to_owned(),
+                at,
+                clear: false,
+            };
+            let began = Instant::now();
+            let done = held.act(&step, &mut Duration::default());
+            let written = *written.lock().unwrap();
+            (done, written, began.elapsed())
+        };
+        let at = || Some(PageAt::Control { control: 1 });
+        let (done, written, _) = typed(Some(4), at());
+        assert_eq!((done, written), (Ok(false), true));
+        let no_field = Err(Trouble::Step("no field".to_owned()));
+        let (done, written, took) = typed(None, at());
+        assert_eq!((done, written), (no_field.clone(), false));
+        assert!(took >= LANDS_WITHIN, "{took:?}");
+        // Without a click there is nothing to wait for.
+        let (done, written, took) = typed(None, None);
+        assert_eq!((done, written), (no_field, false));
+        assert!(took < LANDS_WITHIN, "{took:?}");
     }
 
     #[test]
