@@ -65,10 +65,12 @@ class Agent:
         return not result.get("isError"), result["content"][0]["text"]
 
 
-def until_done(agent, app, name, **arguments):
-    """Calls a tool until it does it: the daemon has to find the project, and the app the daemon."""
+def until_done(agent, app, name, before=lambda: None, **arguments):
+    """Calls a tool until it does it: the daemon has to find the project, and the app the daemon.
+    `before` is called ahead of each try."""
     end = time.monotonic() + WITHIN
     while True:
+        before()
         done, text = agent.tool(name, **arguments)
         if done:
             return json.loads(text)
@@ -85,19 +87,88 @@ def end_all(program, how):
         os.killpg(program.pid, how)
 
 
-def page_processes():
-    """The processes that draw a page or Combine's own, and whether each has files of its own."""
-    ours = os.readlink("/proc/self/ns/mnt")
-    found = []
+class Core:
+    """The herdr-core of this check. It is asked and stopped by its socket's path alone."""
+
+    def __init__(self, env, project, said):
+        self.socket = Path(env["XDG_RUNTIME_DIR"]) / "herdr-core/check.sock"
+        self.env, self.home = {**env, "HC_SOCKET": str(self.socket)}, env["HOME"]
+        if self.socket.exists():
+            fail("a herdr-core is there already")
+        subprocess.run(["herdr-core", "server", "start"], check=True, cwd=project, **said)
+        self.id, self.pid = self.status()
+
+    def status(self):
+        """Its id and process. That one has this check's home folder, which the default core never has."""
+        told = subprocess.run(
+            ["herdr-core", "server", "status", "--json"], check=True, env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, timeout=30,
+        )
+        status = json.loads(told.stdout)
+        core, pid = status["core"]["id"], status["pid"]
+        if not core or f"HOME={self.home}".encode() not in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+            fail("the herdr-core that answers isn't this check's")
+        return core, pid
+
+    def stop(self):
+        if self.status() != (self.id, self.pid):
+            fail("another herdr-core answers than the one started")
+        subprocess.run(
+            ["herdr-core", "server", "stop"], check=True, env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, timeout=60,
+        )
+        end = time.monotonic() + 30
+        while self.socket.exists() or is_alive(self.pid):
+            if time.monotonic() > end:
+                fail("the herdr-core didn't stop")
+            time.sleep(0.2)
+
+
+def stat(pid):
+    """A process's name, state and parent."""
+    # A name can have spaces and brackets.
+    name, rest = Path(f"/proc/{pid}/stat").read_text().split("(", 1)[1].rsplit(")", 1)
+    state, parent = rest.split()[:2]
+    return name, state, int(parent)
+
+
+def is_alive(pid):
+    try:
+        return stat(pid)[1] != "Z"
+    except OSError:
+        return False
+
+
+def page_processes(app):
+    """The processes below the app that draw a page or Combine's own."""
+    all_of_them = {}
     for entry in Path("/proc").iterdir():
-        try:
-            if not entry.name.isdigit() or not (entry / "comm").read_text().startswith("WebKitWebProc"):
-                continue
-            found.append((entry, os.readlink(entry / "ns/mnt") != ours))
-        except OSError:
-            # It ended meanwhile.
-            continue
-    return found
+        # One may end meanwhile.
+        with contextlib.suppress(OSError):
+            if entry.name.isdigit():
+                all_of_them[int(entry.name)] = stat(entry.name)
+
+    def is_below(pid):
+        while pid in all_of_them:
+            pid = all_of_them[pid][2]
+            if pid == app.pid:
+                return True
+        return False
+
+    return {pid for pid, (name, _, _) in all_of_them.items() if name.startswith("WebKitWebProc") and is_below(pid)}
+
+
+def look_at(pid, sandbox, home):
+    """Whether a page's process has the sandbox, or none."""
+    has = os.readlink(f"/proc/{pid}/ns/mnt") != os.readlink("/proc/self/ns/mnt")
+    if has != sandbox:
+        fail(f"the sandbox is {'on' if has else 'off'}")
+    if has:
+        root = Path(f"/proc/{pid}/root")
+        if not (root / "usr").exists():
+            fail("what the page's process sees can't be looked at")
+        if (root / str(home / ".config").lstrip("/")).exists():
+            fail("the page's process sees the home folder")
 
 
 def check(work, archive, sandbox, app):
@@ -113,15 +184,15 @@ def check(work, archive, sandbox, app):
         "LIBGL_ALWAYS_SOFTWARE": "1",
         "PATH": f"{programs}:{programs / 'herdr-core'}:{os.environ['PATH']}",
     }
-    core = {"version": 1, "herdr_core_socket": str(run / "herdr-core/check.sock")}
-    (home / ".config/combine/daemon.json").write_text(json.dumps(core))
+    daemon = {"version": 1, "herdr_core_socket": str(run / "herdr-core/check.sock")}
+    (home / ".config/combine/daemon.json").write_text(json.dumps(daemon))
     socket = home / "Library/Application Support/com.squashmerge.combined/combined.sock"
     hosts = {"version": 1, "hosts": [{"name": "here", "socket": str(socket)}]}
     (home / ".local/share/com.squashmerge.combine/hosts.json").write_text(json.dumps(hosts))
     subprocess.run(["git", "init", "-q", project], check=True, env=env)
     log = (work / "log").open("wb")
     said = {"env": env, "stdin": subprocess.DEVNULL, "stdout": log, "stderr": log}
-    subprocess.run(["herdr-core", "server", "start"], check=True, cwd=project, **said)
+    core = Core(env, project, said)
     started = []
     try:
         subprocess.run(["herdr-core", "run", "--bg", "sh"], check=True, cwd=project, **said)
@@ -137,21 +208,26 @@ def check(work, archive, sandbox, app):
         started.append(agent.shim)
         until_done(agent, app, "list_panels")
         until_done(agent, app, "create_panel", renderer="web", id="checked", content=PAGE, hosts=[], placement="main")
-        report = until_done(agent, app, "page_check", panel="checked")
+        # The copy that is checked gets a process of its own, so it is new since the call. It is still there after.
+        # Combine's own page has to be there before, or it would be new too.
+        while not page_processes(app):
+            if time.monotonic() > end:
+                fail("Combine's own page has no process below the app")
+            time.sleep(0.2)
+        before = set()
+
+        def look():
+            before.clear()
+            before.update(page_processes(app))
+
+        report = until_done(agent, app, "page_check", before=look, panel="checked")
         if report.get("loaded") is not True or "the page runs, and kept yes" not in json.dumps(report):
             fail(f"the page didn't load: {report}")
-        # The agent's copy of the page is still there.
-        found = page_processes()
-        with_sandbox = [entry for entry, other in found if other]
-        if sandbox != bool(with_sandbox):
-            fail(f"the sandbox is {'on' if with_sandbox else 'off'}")
-        for entry in with_sandbox:
-            if not (entry / "root/usr").exists():
-                fail("what the page's process sees can't be looked at")
-            if (entry / "root" / str(home / ".config").lstrip("/")).exists():
-                fail("the page's process sees the home folder")
-        if len(found) < 2:
-            fail("Combine's own page and the checked one have a process each")
+        copies = page_processes(app) - before
+        if not copies:
+            fail("the checked page has no process of its own")
+        for pid in copies:
+            look_at(pid, sandbox, home)
         if app.poll() is not None:
             fail(f"the app ended with {app.returncode}")
     except BaseException:
@@ -166,8 +242,8 @@ def check(work, archive, sandbox, app):
                 program.wait(30)
             except subprocess.TimeoutExpired:
                 end_all(program, signal.SIGKILL)
-        subprocess.run(["herdr-core", "server", "stop"], check=False, **said)
         log.close()
+        core.stop()
 
 
 def main():
@@ -176,10 +252,9 @@ def main():
     archive, sandbox, *app = sys.argv[1:]
     # Short, for the sockets' sake.
     work = Path(tempfile.mkdtemp(prefix="cp.", dir="/tmp"))
-    try:
-        check(work, os.path.realpath(archive), sandbox == "on", app)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    # If it fails, the folder stays: its herdr-core may still run.
+    check(work, os.path.realpath(archive), sandbox == "on", app)
+    shutil.rmtree(work, ignore_errors=True)
     print(f"check_page: {app[0]} loads a page, sandbox {sandbox}")
 
 

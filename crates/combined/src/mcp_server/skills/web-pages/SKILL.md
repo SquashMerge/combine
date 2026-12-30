@@ -55,7 +55,7 @@ page_read {"panel": "panel-3", "target": "test", "visible": true, "text": false}
 page_act {"panel": "panel-3", "target": "test", "steps": [{"do": "type", "control": 4, "text": "Ada", "clear": true}, {"do": "click", "on": "Save"}, {"do": "wait", "text": "Saved"}]}
 ```
 
-- `target` "test" is your own hidden copy, as the last `page_check` left it. Test there, also what deletes things. It ends after 10 minutes without use, that of an app on another machine after 2, since it takes ports on the user's Mac.
+- `target` "test" is your own hidden copy, as the last `page_check` left it. Test there, also what deletes things. It ends after 10 minutes without use, that of an app on another machine after 2, since it takes ports on the user's computer.
 - Your copy stays the version you checked. `newer_version` in an answer says that the page's files are newer than what you used: call `page_check` again after a change.
 - `target` "shown" is the page the user has open and in sight. Only to show the user something they asked to see: tell them first, do it in few steps, and never test there. Combine says beside the page that you use it. What you make it save is saved for real.
 - `ended` and `ended_because` say what ended the steps early. When `ended` is `user_took_over` or `stopped`, the user took the page back. Leave it to them and ask before you use it again.
