@@ -86,7 +86,7 @@ pub fn judge_window(app: &AppAddress, to: String) -> Option<ViewEvent> {
 }
 
 /// Offers a site an app leads to, or refuses what it was.
-fn elsewhere(to: String, what: &str) -> ViewEvent {
+pub fn elsewhere(to: String, what: &str) -> ViewEvent {
     if to.starts_with("https://") || to.starts_with("http://") {
         ViewEvent::LinkPressed(to)
     } else {

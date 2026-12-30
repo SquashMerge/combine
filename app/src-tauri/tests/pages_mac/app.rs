@@ -12,15 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use combine_app::pages::address::{PageRef, Record, StoreId};
-use combine_app::pages::apps::{AppsQueue, AppsService, Ways};
-use combine_app::pages::drive::{CopySlot, Drives, Times};
-use combine_app::pages::fetch::Ask;
+use combine_app::pages::address::StoreId;
+use combine_app::pages::drive::Times;
+use combine_app::pages::engine::AppEngine;
 use combine_app::pages::mac::{MacEngine, Needs};
-use combine_app::pages::results::{Pull, Refresh};
-use combine_app::pages::sdk;
-use combine_app::pages::service::{Decision, Link, PageState, PagesDirs, PagesQueue, PagesService};
-use combine_protocol::{HostId, RequestId};
+use combine_app::pages::service::{EngineReports, PageState, PagesQueue};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -348,29 +344,6 @@ pub fn store(id: StoreId, mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore>
     })
 }
 
-/// A host that is never asked for a page.
-struct NoHost;
-impl Link for NoHost {
-    fn ask(&self, _: &Ask) -> Option<RequestId> {
-        None
-    }
-    fn decide(&self, _: &PageRef, _: &Decision) -> Option<RequestId> {
-        None
-    }
-    fn data(&self, _: &PageRef, _: u64, _: &Record, _: &sdk::Ask) -> Option<RequestId> {
-        None
-    }
-    fn result(&self, _: &PageRef, _: &Pull) -> Option<RequestId> {
-        None
-    }
-    fn refresh(&self, _: &PageRef, _: &Refresh) -> Option<RequestId> {
-        None
-    }
-    fn part(&self, _: &HostId, _: u64, _: RequestId, _: Vec<u8>) -> bool {
-        false
-    }
-}
-
 impl Turns for App {
     fn until(&self, done: impl FnMut() -> bool) -> bool {
         App::until(self, done)
@@ -380,44 +353,13 @@ impl Turns for App {
 /// The pages of one run of the app, with its folders.
 pub type Rig<'a> = super::pages::rig::Rig<'a, App>;
 
-/// Lets agents have hidden pages of apps, one for each of `queues`, by the ways `way` gives. They
-/// hold ports of this Mac if `opens_ports`.
-pub fn hidden_apps(
-    app: &App,
-    dir: &Path,
-    drives: &Drives,
-    queues: Vec<AppsQueue>,
-    way: impl Fn(&AppsQueue) -> Box<dyn Ways>,
-    opens_ports: bool,
-    times: Times,
-) -> Copies {
-    let slots = queues.into_iter().enumerate().map(|(slot, queue)| {
-        let dir = dir.join(format!("hidden-{slot}"));
-        let engine = |reports, rules: &str| {
-            let needs = Needs::new(rules_dir(&dir.join(rules)));
-            let main = app.main_view().into_super();
-            Box::new(MacEngine::new(main, needs, reports, app.call(), app.mtm))
-        };
-        let pages = PagesQueue::default();
-        let hosts = pages.hosts();
-        let dirs = PagesDirs {
-            cache: dir.join("files"),
-            stores: None,
-        };
-        let drawn = engine(pages.engine(), "pages");
-        let sink = Box::new(drives.sink(slot));
-        let service = PagesService::start(pages, &dirs, Box::new(NoHost), sink, drawn);
-        let (ways, drawn) = (way(&queue), engine(queue.engine(), "apps"));
-        let sink = Box::new(drives.sink(slot));
-        CopySlot {
-            service,
-            hosts,
-            apps: Some(AppsService::start(queue, None, ways, sink, drawn)),
-        }
-    });
-    let slots: Vec<CopySlot> = slots.collect();
-    let shown = slots[0].service.handle();
-    Copies::start(drives, slots, shown, opens_ports, times)
+/// Makes engines for the tabs and the hidden pages of apps.
+pub fn draws(app: &App) -> impl Fn(&Path, EngineReports) -> Box<dyn AppEngine> + '_ {
+    move |dir, reports| {
+        let main = app.main_view().into_super();
+        let needs = Needs::new(rules_dir(dir));
+        Box::new(MacEngine::new(main, needs, reports, app.call(), app.mtm))
+    }
 }
 
 impl<'a> Rig<'a> {

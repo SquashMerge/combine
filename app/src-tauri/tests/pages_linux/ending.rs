@@ -384,7 +384,7 @@ fn through_the_engine(app: &App, dir: &Path) {
         loaded: || LOADED.set(LOADED.get() + 1),
         ..needs(&dir)
     };
-    let engine = engine(app, counts, &queue);
+    let engine = engine(app, counts, queue.engine());
     let place = Place {
         x: 0.0,
         y: 0.0,

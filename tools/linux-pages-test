@@ -38,14 +38,15 @@ die() {
 }
 
 # What differs with the way to the screen, and nothing else: a page's place, its keyboard, the
-# clipboard, what is refused with a press, and what counts as the user's input in a plugin's page. The
-# sandbox has to let a page's process to the screen.
+# clipboard, what is refused with a press, what counts as the user's input in a plugin's page, and the
+# two of an app's page that the rest rests on. The sandbox has to let a page's process to the screen.
 on_wayland='in_its_place never_takes_the_keyboard a_held_key_ends_with_its_page crash_and_hang nothing_by_default
   the_shield_is_in_every_frame the_shield_comes_back no_step_pastes
   the_clipboard_is_the_users user_takes_over an_agents_keys_reach_that_page_alone
   a_copy_never_takes_the_keyboard a_plugin_page_reaches_nothing
   a_plugin_page_draws_its_data what_counts_as_the_users_input input_is_noted_before_the_page_hears_it
-  a_filled_box_gets_the_keyboard an_agents_input_counts_in_its_copy_alone sandbox_on'
+  a_filled_box_gets_the_keyboard an_agents_input_counts_in_its_copy_alone sandbox_on
+  an_app_stays_at_its_origin go_answers_for_its_own_load'
 
 # --- Second part: as root, in the namespaces.
 if [ "${1-}" = --inside ]; then

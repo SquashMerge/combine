@@ -8,8 +8,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use combine_app::pages::drive::Times;
+use combine_app::pages::engine::AppEngine;
 use combine_app::pages::linux::{LinuxEngine, Needs};
-use combine_app::pages::service::{PageState, PagesQueue};
+use combine_app::pages::service::{EngineReports, PageState, PagesQueue};
 use gtk::glib::MainContext;
 use gtk::prelude::*;
 use serde_json::Value;
@@ -18,6 +19,7 @@ use webkit2gtk::{
     WebView, WebViewExt,
 };
 
+use super::pages::apps::Views;
 use super::pages::host::key;
 use super::pages::rig::Turns;
 use super::pages::runs::Copies;
@@ -103,9 +105,16 @@ impl App {
 
     /// The view of a test copy, which is in no window that can be seen.
     pub fn hidden(&self) -> Option<WebView> {
+        self.all_hidden().into_iter().next()
+    }
+
+    /// The views of all the copies.
+    pub fn all_hidden(&self) -> Vec<WebView> {
         let all = gtk::Window::list_toplevels().into_iter();
-        let mut copies = all.filter_map(|one| one.downcast::<gtk::OffscreenWindow>().ok());
-        copies.find_map(|copy| copy.child()?.downcast().ok())
+        let copies = all.filter_map(|one| one.downcast::<gtk::OffscreenWindow>().ok());
+        copies
+            .filter_map(|copy| copy.child()?.downcast().ok())
+            .collect()
     }
 
     /// Ends what a case that failed left behind, so that the next ones don't fail by it.
@@ -236,6 +245,22 @@ fn patient(mut times: Times) -> Times {
     times
 }
 
+impl Views for App {
+    type View = WebView;
+    fn views(&self) -> Vec<WebView> {
+        let mut views = self.all_hidden();
+        views.extend(App::views(self));
+        views
+    }
+    fn wait(&self, time: Duration) {
+        App::wait(self, time);
+    }
+    #[track_caller]
+    fn js(&self, view: &WebView, body: &str) -> Value {
+        App::js(self, view, body)
+    }
+}
+
 /// The pages of one run of the app, with its folders.
 pub type Rig<'a> = super::pages::rig::Rig<'a, App>;
 
@@ -247,11 +272,16 @@ pub fn needs(dir: &Path) -> Needs {
     }
 }
 
-pub fn engine(app: &App, needs: Needs, queue: &PagesQueue) -> LinuxEngine {
+pub fn engine(app: &App, needs: Needs, reports: EngineReports) -> LinuxEngine {
     let on_main = Box::new(|call: Box<dyn FnOnce() + Send>| {
         gtk::glib::idle_add_once(call);
     });
-    LinuxEngine::new(&app.main, needs, queue.engine(), on_main).expect("an engine")
+    LinuxEngine::new(&app.main, needs, reports, on_main).expect("an engine")
+}
+
+/// Makes engines for the tabs and the hidden pages of apps.
+pub fn draws(app: &App) -> impl Fn(&Path, EngineReports) -> Box<dyn AppEngine> + '_ {
+    |dir, reports| Box::new(engine(app, needs(dir), reports))
 }
 
 impl<'a> Rig<'a> {
@@ -261,14 +291,14 @@ impl<'a> Rig<'a> {
 
     pub fn with(app: &'a App, dir: &Path, needs: Needs) -> Rig<'a> {
         let queue = PagesQueue::default();
-        let engine = engine(app, needs, &queue);
+        let engine = engine(app, needs, queue.engine());
         Rig::start(app, dir, queue, Box::new(engine))
     }
 
     /// Lets agents have test copies of the host's pages. Gives what the app tells the host.
     pub fn copies(&self, dir: &Path, times: Times) -> Copies {
         self.copies_drawn(dir, patient(times), |dir, queue| {
-            Box::new(engine(self.app, needs(dir), queue))
+            Box::new(engine(self.app, needs(dir), queue.engine()))
         })
     }
 

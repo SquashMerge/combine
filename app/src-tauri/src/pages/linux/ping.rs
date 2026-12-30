@@ -11,7 +11,6 @@ use gtk::prelude::*;
 use webkit2gtk::{WebView, WebViewExt};
 
 use super::super::engine::ViewEvent;
-use super::check::Check;
 use super::delegates::Voice;
 
 const EVERY: Duration = Duration::from_millis(500);
@@ -65,15 +64,15 @@ impl Answers {
 pub struct Ping(RefCell<Option<SourceId>>);
 
 impl Ping {
-    /// The page is asked once its check has passed, and while it is shown.
-    pub fn start(web: &WebView, check: Rc<Check>, voice: Voice) -> Ping {
+    /// The page is asked once `is_there` says that it opened, and while it is shown.
+    pub fn start(web: &WebView, is_there: impl Fn() -> bool + 'static, voice: Voice) -> Ping {
         let answers = Rc::<Answers>::default();
         let web = web.downgrade();
         Ping(RefCell::new(Some(glib::timeout_add_local(
             EVERY,
             move || {
                 if let Some(web) = web.upgrade() {
-                    voice.answer((), || turn(&web, &check, &answers, &voice));
+                    voice.answer((), || turn(&web, is_there(), &answers, &voice));
                 }
                 ControlFlow::Continue
             },
@@ -81,8 +80,8 @@ impl Ping {
     }
 }
 
-fn turn(web: &WebView, check: &Check, answers: &Rc<Answers>, voice: &Voice) {
-    match answers.turn(check.has_passed() && web.is_visible()) {
+fn turn(web: &WebView, is_there: bool, answers: &Rc<Answers>, voice: &Voice) {
+    match answers.turn(is_there && web.is_visible()) {
         Turn::Wait => {}
         Turn::Hangs => voice.say(ViewEvent::Hangs(true)),
         Turn::Ask => {

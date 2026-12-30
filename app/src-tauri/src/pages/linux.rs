@@ -5,9 +5,8 @@
 //!
 //! GTK's objects live on the main thread. The [`Engine`] calls come from any thread and are carried
 //! out there, in order.
-//!
-//! App URLs are still to come.
 
+mod apps;
 mod border;
 mod calls;
 pub mod check;
@@ -16,6 +15,7 @@ mod delegates;
 pub mod ending;
 pub mod enforce;
 mod files;
+mod going;
 pub mod input;
 mod keyboard;
 mod messages;
@@ -38,16 +38,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use combine_protocol::{PageHosts, PageScheme};
+use combine_protocol::{AppAddress, PageHosts, PageScheme};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use javascriptcore::{Value, ValueExt};
 use webkit2gtk::{
     CookieAcceptPolicy, CookieManagerExt, CookiePersistentStorage, LoadEvent, SecurityManagerExt,
-    UserContentManager, WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager,
-    WebsiteDataManagerExt,
+    Settings, UserContentManager, WebContext, WebContextExt, WebView, WebViewExt,
+    WebsiteDataManager, WebsiteDataManagerExt,
 };
 
+use self::apps::App;
 use self::border::{answer, caught};
 use self::calls::Answered;
 use self::check::Check;
@@ -64,14 +65,14 @@ use self::scroll::Scroll;
 use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
 use super::engine::{
-    AppContent, AppEngine, Engine, EngineEvent, Go, Input, InputMade, NotMade, NotSupported,
-    OpenError, PageContent, PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
+    Engine, EngineEvent, Input, InputMade, NotMade, NotSupported, OpenError, PageContent,
+    PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
 use super::gesture::Gestures;
 use super::hold::Hold;
 use super::links::Home;
 use super::results::News;
-use super::rules::{policy, rule_list};
+use super::rules::{app_rule_list, policy, rule_list};
 use super::scroll::Left;
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
@@ -97,6 +98,8 @@ pub struct Needs {
     pub features_off: Vec<&'static str>,
     /// The engine's list of what a page may reach. Without one it has no filter.
     pub rule_list: fn(&PageKey, &PageHosts) -> Option<String>,
+    /// The same for an app URL's page: what may take its place.
+    pub app_rule_list: fn(&AppAddress) -> Option<String>,
     /// Where the engine compiles that list. Emptied when the engine is made.
     pub rules: PathBuf,
     /// Has a folder for each page's data, by its store, and one for each test copy.
@@ -119,6 +122,7 @@ impl Needs {
             // The page may write there at a click without asking anybody.
             copy_off: vec!["AsyncClipboardAPI"],
             rule_list: |key, hosts| Some(rule_list(key, hosts)),
+            app_rule_list: |app| Some(app_rule_list(app)),
             rules,
             pages,
             loaded: || {},
@@ -157,13 +161,9 @@ struct Entry {
 
 struct Native {
     view: WebView,
-    check: Rc<Check>,
-    key: PageKey,
-    /// What the page asked and waits for.
-    calls: Rc<Calls<Answered>>,
+    whose: Whose,
     /// The user's input in it, and in an agent's copy the agent's.
     gestures: Gestures,
-    scroll: Scroll,
     shield: Rc<Shield>,
     store: Option<StoreId>,
     /// None when it can't be told which processes there are. Then it is never known to be gone.
@@ -172,6 +172,59 @@ struct Native {
     _ping: Option<Ping>,
     /// An agent's test copy, which nobody sees.
     copy: Option<Copy>,
+}
+
+enum Whose {
+    /// A web panel's page.
+    Panel(OfPanel),
+    /// An app URL's.
+    App(Rc<App>),
+}
+
+struct OfPanel {
+    check: Rc<Check>,
+    key: PageKey,
+    /// What the page asked and waits for.
+    calls: Rc<Calls<Answered>>,
+    scroll: Scroll,
+}
+
+impl Native {
+    fn of_panel(&self) -> Option<&OfPanel> {
+        match &self.whose {
+            Whose::Panel(own) => Some(own),
+            Whose::App(_) => None,
+        }
+    }
+}
+
+/// Where a page keeps its data, with what the engine has for it.
+struct DataPlace {
+    folder: PathBuf,
+    followed: Option<Followed>,
+    data: WebsiteDataManager,
+    context: WebContext,
+}
+
+impl DataPlace {
+    fn view(&self, content: &UserContentManager, settings: &Settings) -> WebView {
+        WebView::builder()
+            .web_context(&self.context)
+            .user_content_manager(content)
+            .settings(settings)
+            .build()
+    }
+}
+
+/// A view that isn't in its place yet.
+struct Made {
+    web: WebView,
+    kept: DataPlace,
+    whose: Whose,
+    gestures: Gestures,
+    shield: Rc<Shield>,
+    /// None for a test copy.
+    store: Option<StoreId>,
 }
 
 struct Copy {
@@ -383,7 +436,8 @@ impl Engine for LinuxEngine {
             let natives = views.values().filter_map(|entry| entry.native.as_ref());
             // A test copy stays as it was checked.
             let shown = natives.filter(|native| native.copy.is_none());
-            let calls: Vec<_> = shown.map(|native| Rc::clone(&native.calls)).collect();
+            let own = shown.filter_map(Native::of_panel);
+            let calls: Vec<_> = own.map(|own| Rc::clone(&own.calls)).collect();
             drop(views);
             for calls in calls {
                 calls.theme((rev, told.as_str().into()));
@@ -496,19 +550,6 @@ impl Engine for LinuxEngine {
     }
 }
 
-impl AppEngine for LinuxEngine {
-    fn open_app(&self, view: ViewId, _: AppContent, _: Place, _: bool) {
-        self.run_for(view, move |shared| {
-            let text = "App URLs don't open on Linux yet.".to_owned();
-            shared.say(view, ViewEvent::NotOpened(OpenError::Engine(text)));
-        });
-    }
-
-    fn go(&self, _: ViewId, _: Go) {}
-
-    fn lead(&self, _: ViewId, _: String, _: u64) {}
-}
-
 /// Makes a folder for a test copy, which no other has or had since they were last cleared away.
 fn copy_folder(copies: &Path) -> io::Result<PathBuf> {
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -584,7 +625,8 @@ impl Shared {
 
     fn calls(&self, view: ViewId) -> Option<Rc<Calls<Answered>>> {
         let views = self.views.borrow();
-        Some(Rc::clone(&views.get(&view)?.native.as_ref()?.calls))
+        let own = views.get(&view)?.native.as_ref()?.of_panel()?;
+        Some(Rc::clone(&own.calls))
     }
 
     fn shield(&self, view: ViewId) -> Option<Rc<Shield>> {
@@ -595,7 +637,7 @@ impl Shared {
     fn scroll(&self, view: ViewId) -> Option<(WebView, Scroll)> {
         let views = self.views.borrow();
         let native = views.get(&view)?.native.as_ref()?;
-        Some((native.view.clone(), native.scroll.clone()))
+        Some((native.view.clone(), native.of_panel()?.scroll.clone()))
     }
 
     fn is_used(&self, view: ViewId, long: Duration) -> bool {
@@ -637,7 +679,7 @@ impl Shared {
         let mut views = self.views.borrow_mut();
         let entry = views.get_mut(&view)?;
         if let Some(native) = &entry.native {
-            return Some((Rc::clone(&native.calls), news));
+            return native.of_panel().map(|own| (Rc::clone(&own.calls), news));
         }
         *in_entry(entry) = Some(news);
         None
@@ -699,31 +741,19 @@ impl Shared {
         place: Place,
         visible: bool,
     ) -> Result<Native, OpenError> {
-        let mut off = self.needs.features_off.clone();
+        let mut needed = self.needs.features_off.clone();
         if content.is_copy() {
-            off.extend(&self.needs.copy_off);
+            needed.extend(&self.needs.copy_off);
         }
-        let settings = enforce::settings(&off).map_err(OpenError::NotEnforced)?;
-        let no_folder =
-            |error: io::Error| OpenError::Engine(format!("the page's data can't be kept: {error}"));
-        let folder = match content.store {
-            Some(store) => {
-                let folder = owner::folder_of(&self.needs.pages, store);
-                std::fs::create_dir_all(&folder).map(|()| folder)
-            }
-            None => copy_folder(&owner::copies(&self.needs.pages)),
-        };
-        let folder = folder.map_err(no_folder)?;
-        let followed = ending::follow(&folder)
-            .map_err(|error| eprintln!("a page's end won't be noticed: {error}"))
-            .ok();
-        let (data, context) = context(&folder).map_err(OpenError::Engine)?;
+        let settings = enforce::settings(&enforce::PAST_THE_RULES, &needed);
+        let settings = settings.map_err(OpenError::NotEnforced)?;
+        let kept = self.keep(content.store)?;
         let check = Rc::new(Check::new(
             &content.key,
             Instant::now() + self.needs.start_time,
         ));
         files::serve(
-            &context,
+            &kept.context,
             view,
             content.files.clone(),
             content.key.clone(),
@@ -762,34 +792,67 @@ impl Shared {
         let before = self.left.borrow_mut().take(view);
         let scroll = Scroll::follow(view, before, &own, self.reports.clone());
         let shield = Shield::give(view, content.is_copy(), &own, self.reports.clone());
-        let web = WebView::builder()
-            .web_context(&context)
-            .user_content_manager(&own)
-            .settings(&settings)
-            .build();
-        if let Some(followed) = &followed {
-            followed.holds(&web);
-            followed.holds(&context);
-            followed.holds(&data);
-        }
+        let web = kept.view(&own, &settings);
         let voice = Voice {
             view,
             reports: self.reports.clone(),
         };
         let home = Home::Page(content.key.clone());
-        delegates::refuse(&web, &context, home, Rc::clone(&check), &voice);
-        delegates::no_files(&web, &voice);
-        let (stage, is_copy) = (Rc::downgrade(&self.stage), content.is_copy());
-        delegates::no_lists(&web, &voice, move |web| {
+        delegates::stay(&web, home, Rc::clone(&check), &voice);
+        self.follow_loads(&web, &content.key, &voice);
+        title::follow(&web, &voice);
+        let passed = Rc::clone(&check);
+        let whose = Whose::Panel(OfPanel {
+            check,
+            key: content.key.clone(),
+            calls,
+            scroll,
+        });
+        let made = Made {
+            web,
+            kept,
+            whose,
+            gestures,
+            shield,
+            store: content.store,
+        };
+        Ok(self.made(made, &voice, place, visible, move || passed.has_passed()))
+    }
+
+    /// Puts a view in its place, and gives it what every page has. `is_there` says when it opened.
+    fn made(
+        self: &Rc<Self>,
+        made: Made,
+        voice: &Voice,
+        place: Place,
+        visible: bool,
+        is_there: impl Fn() -> bool + 'static,
+    ) -> Native {
+        let Made {
+            web,
+            kept,
+            whose,
+            gestures,
+            shield,
+            store,
+        } = made;
+        if let Some(followed) = &kept.followed {
+            followed.holds(&web);
+            followed.holds(&kept.context);
+            followed.holds(&kept.data);
+        }
+        delegates::refuse(&web, &kept.context, voice);
+        delegates::no_files(&web, voice);
+        let (stage, is_copy) = (Rc::downgrade(&self.stage), store.is_none());
+        delegates::no_lists(&web, voice, move |web| {
             is_copy
                 || stage
                     .upgrade()
                     .is_some_and(|stage| stage.keyboard.is_held(web))
         });
-        self.follow_loads(&web, &content.key, &voice);
-        title::follow(&web, &voice);
         shield.follow(&web);
-        let copy = content.is_copy().then(|| {
+        let folder = kept.folder;
+        let copy = is_copy.then(|| {
             let window = gtk::OffscreenWindow::new();
             #[allow(clippy::cast_possible_truncation)]
             window.set_default_size(place.width.round() as i32, place.height.round() as i32);
@@ -807,22 +870,43 @@ impl Shared {
         }
         let ping = copy
             .is_none()
-            .then(|| Ping::start(&web, Rc::clone(&check), voice));
-        if let Some(store) = content.store {
+            .then(|| Ping::start(&web, is_there, voice.clone()));
+        if let Some(store) = store {
             *self.in_use.borrow_mut().entry(store).or_default() += 1;
         }
-        Ok(Native {
+        Native {
             view: web,
-            check,
-            key: content.key.clone(),
-            calls,
+            whose,
             gestures,
-            scroll,
             shield,
-            store: content.store,
-            followed,
+            store,
+            followed: kept.followed,
             _ping: ping,
             copy,
+        }
+    }
+
+    /// The folder of a store, or a new one for a copy, and what the engine has for it.
+    fn keep(&self, store: Option<StoreId>) -> Result<DataPlace, OpenError> {
+        let no_folder =
+            |error: io::Error| OpenError::Engine(format!("the page's data can't be kept: {error}"));
+        let folder = match store {
+            Some(store) => {
+                let folder = owner::folder_of(&self.needs.pages, store);
+                std::fs::create_dir_all(&folder).map(|()| folder)
+            }
+            None => copy_folder(&owner::copies(&self.needs.pages)),
+        };
+        let folder = folder.map_err(no_folder)?;
+        let followed = ending::follow(&folder)
+            .map_err(|error| eprintln!("a page's end won't be noticed: {error}"))
+            .ok();
+        let (data, context) = context(&folder).map_err(OpenError::Engine)?;
+        Ok(DataPlace {
+            folder,
+            followed,
+            data,
+            context,
         })
     }
 
@@ -882,7 +966,7 @@ impl Shared {
                 };
                 if shared.is_checking(view) {
                     shared.checked_later(view, error.message().to_owned());
-                } else if !delegates::is_no_failure(error) {
+                } else if !delegates::is_refused(error) && !delegates::is_cancelled(error) {
                     own.say(ViewEvent::Failed(error.message().to_owned()));
                 }
             });
@@ -902,7 +986,8 @@ impl Shared {
 
     fn check_of(&self, view: ViewId) -> Option<Rc<Check>> {
         let views = self.views.borrow();
-        Some(Rc::clone(&views.get(&view)?.native.as_ref()?.check))
+        let own = views.get(&view)?.native.as_ref()?.of_panel()?;
+        Some(Rc::clone(&own.check))
     }
 
     fn is_checking(&self, view: ViewId) -> bool {
@@ -955,7 +1040,10 @@ impl Shared {
             let first = {
                 let views = self.views.borrow();
                 let native = views.get(&view).and_then(|entry| entry.native.as_ref());
-                native.map(|native| (native.view.clone(), format!("{}/", native.key.origin())))
+                native.and_then(|native| {
+                    let first = format!("{}/", native.of_panel()?.key.origin());
+                    Some((native.view.clone(), first))
+                })
             };
             if let Some((web, first)) = first {
                 web.load_uri(&first);
@@ -994,16 +1082,17 @@ impl Shared {
         self.ending.borrow_mut().insert(view, false);
         let Native {
             view: web,
-            calls,
-            scroll,
+            whose,
             store,
             followed,
             copy,
             ..
         } = native;
-        calls.end();
-        if copy.is_none() {
-            self.left.borrow_mut().put(view, scroll.spots());
+        if let Whose::Panel(own) = whose {
+            own.calls.end();
+            if copy.is_none() {
+                self.left.borrow_mut().put(view, own.scroll.spots());
+            }
         }
         if let Some(followed) = &followed {
             followed.look();

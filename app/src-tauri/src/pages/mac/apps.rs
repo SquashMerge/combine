@@ -110,8 +110,9 @@ impl Shared {
             };
             config.setWebsiteDataStore(&store);
             // What shows something of the system is off as in any page. Where the engine can't be
-            // told, its asking is still refused. The network is the app's, WebRTC included.
-            let _ = enforce::switch_off(&config.preferences(), &[]);
+            // told, its asking is still refused. The network is the app's, WebRTC included, but no
+            // connection is made to another site as its link is pressed.
+            let _ = enforce::switch_off(&config.preferences(), &["LinkPreconnect"]);
             config
         };
         self.listen(view, &config, mtm);

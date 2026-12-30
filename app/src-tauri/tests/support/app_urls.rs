@@ -94,6 +94,22 @@ pub type Ports = BTreeMap<u16, u16>;
 struct ToHosts {
     outbound: Arc<OnceLock<Arc<Outbound>>>,
     ports: Ports,
+    host: HostId,
+    strangers: Strangers,
+}
+
+/// What another host was told, which the test plays itself. It is asked for a way with the number
+/// that this gives.
+#[derive(Clone, Default)]
+pub struct Strangers(Arc<Mutex<Vec<ClientMessage>>>);
+
+impl Strangers {
+    pub const ASKED: RequestId = RequestId(9);
+
+    #[allow(dead_code)]
+    pub fn told(&self) -> Vec<ClientMessage> {
+        self.0.lock().unwrap().clone()
+    }
 }
 
 impl Hosts for ToHosts {
@@ -101,6 +117,9 @@ impl Hosts for ToHosts {
         false
     }
     fn start(&self, host: &HostId, session: u64, space: &str, app: &AppUrl) -> Option<RequestId> {
+        if *host != self.host {
+            return Some(Strangers::ASKED);
+        }
         let message = |request| {
             ClientMessage::StartForward(StartForward {
                 request,
@@ -114,6 +133,10 @@ impl Hosts for ToHosts {
         asked.ok()
     }
     fn send(&self, host: &HostId, session: u64, message: ClientMessage) -> bool {
+        if *host != self.host {
+            self.strangers.0.lock().unwrap().push(message);
+            return true;
+        }
         let message = match message {
             ClientMessage::OpenStream(mut open) => {
                 open.port = self.ports[&open.port];
@@ -185,6 +208,11 @@ pub struct Client {
     pub service: HostsService,
     pub ways: Arc<ForwardService>,
     pub lists: Receiver<AppUrls>,
+    /// For what another host says.
+    #[allow(dead_code)]
+    pub reports: HostReports,
+    #[allow(dead_code)]
+    pub strangers: Strangers,
     host: HostId,
     space: String,
     ports: Ports,
@@ -194,6 +222,7 @@ impl Client {
     /// Connects to a daemon that runs, and watches its project's space.
     pub fn new(scratch: &ScratchDir, daemon: &PanelDaemon, ports: Ports, news: WaySink) -> Client {
         let queue = ForwardQueue::default();
+        let (reports, strangers) = (queue.hosts(), Strangers::default());
         let (lists_tx, lists) = mpsc::channel();
         let sink = Arc::new(ToWays {
             ways: queue.hosts(),
@@ -203,6 +232,8 @@ impl Client {
         let hosts = ToHosts {
             outbound: Arc::clone(&outbound),
             ports: ports.clone(),
+            host: daemon.host_id.clone(),
+            strangers: strangers.clone(),
         };
         let ways = Arc::new(ForwardService::start(queue, Arc::new(hosts), news));
         let service = connect(scratch, daemon, sink);
@@ -212,6 +243,8 @@ impl Client {
             service,
             ways,
             lists,
+            reports,
+            strangers,
             host: daemon.host_id.clone(),
             space: daemon.space().0,
             ports,

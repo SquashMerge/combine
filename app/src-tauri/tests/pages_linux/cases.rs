@@ -316,6 +316,22 @@ fn an_old_check_opens_nothing(app: &App, net: &Net, dir: &Path) {
     assert_eq!(app.views().len(), 1);
 }
 
+/// Asks for each device, and whatever else the system has.
+pub const DEVICES: &str = r#"return {
+             camera: await tried(() => navigator.mediaDevices.getUserMedia({ video: true }).then(() => "yes")),
+             microphone: await tried(() => navigator.mediaDevices.getUserMedia({ audio: true }).then(() => "yes")),
+             screen: await tried(() => navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => "yes")),
+             location: await Promise.race([tried(() => new Promise((yes, no) =>
+               navigator.geolocation.getCurrentPosition(() => yes("yes"), (e) => no(e.message)))),
+               wait(1000).then(() => "no answer")]),
+             fullscreen: await tried(() => document.body.requestFullscreen().then(() => "yes")),
+             share: await tried(() => navigator.share({ url: "https://a.named.test/" }).then(() => "yes")),
+             passkey: await tried(() => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } }).then(() => "yes")),
+             awake: await tried(() => navigator.wakeLock.request("screen").then(() => "yes")),
+             speaks: typeof speechSynthesis === "undefined" ? "no" : "yes",
+             listens: typeof webkitSpeechRecognition === "undefined" ? "no" : "yes",
+           };"#;
+
 pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
     let rig = Rig::new(app, dir);
     let files = [
@@ -385,27 +401,15 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
     refused(&rig, "p", "notifications");
 
     // Devices. A page may not even have the call for some.
-    let devices = run(r#"return {
-             camera: await tried(() => navigator.mediaDevices.getUserMedia({ video: true }).then(() => "yes")),
-             microphone: await tried(() => navigator.mediaDevices.getUserMedia({ audio: true }).then(() => "yes")),
-             screen: await tried(() => navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => "yes")),
-             location: await Promise.race([tried(() => new Promise((yes, no) =>
-               navigator.geolocation.getCurrentPosition(() => yes("yes"), (e) => no(e.message)))),
-               wait(1000).then(() => "no answer")]),
-             fullscreen: await tried(() => document.body.requestFullscreen().then(() => "yes")),
-             share: await tried(() => navigator.share({ url: "https://a.named.test/" }).then(() => "yes")),
-             passkey: await tried(() => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } }).then(() => "yes")),
-             awake: await tried(() => navigator.wakeLock.request("screen").then(() => "yes")),
-             speaks: typeof speechSynthesis === "undefined" ? "no" : "yes",
-             listens: typeof webkitSpeechRecognition === "undefined" ? "no" : "yes",
-           };"#);
+    let devices = run(DEVICES);
     for (device, said) in devices.as_object().expect("an object") {
         let said = said.as_str().unwrap_or_default();
         assert!(said.starts_with("no"), "{device}: {said}");
     }
     refused(&rig, "p", "location");
 
-    pressed_by_the_user(app, &rig, &page);
+    let link = || drop(rig.event("p", |state| matches!(state, PageState::Link { .. })));
+    pressed_by_the_user(app, &page, &|what| refused(&rig, "p", what), &link);
 
     assert_eq!(app.windows(), before, "a window opened");
     // Through all of it the page stayed where it was.
@@ -417,7 +421,7 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
 }
 
 /// What the engine only asks for when a real hand did it.
-fn pressed_by_the_user(app: &App, rig: &Rig<'_>, page: &WebView) {
+pub fn pressed_by_the_user(app: &App, page: &WebView, refused: &dyn Fn(&str), link: &dyn Fn()) {
     let show = |html: &str| {
         let style = "position:fixed;inset:0;width:300px;height:200px;margin:0";
         js(
@@ -432,9 +436,9 @@ fn pressed_by_the_user(app: &App, rig: &Rig<'_>, page: &WebView) {
         app.press(page, 60, 60);
     };
     show("<input type=file style='STYLE'>");
-    refused(rig, "p", "pick files");
+    refused("pick files");
     show("<input type=color style='STYLE'>");
-    refused(rig, "p", "colour");
+    refused("colour");
     for kind in ["date", "time", "datetime-local"] {
         show(&format!("<input type={kind} style='STYLE'>"));
         app.wait(Duration::from_millis(200));
@@ -447,9 +451,9 @@ fn pressed_by_the_user(app: &App, rig: &Rig<'_>, page: &WebView) {
         "return [said, document.fullscreenElement === null || !document.fullscreenElement];";
     assert_eq!(js(app, page, whole)[1], json!(true));
     show("<button style='STYLE' onclick='document.body.requestPointerLock()'>");
-    refused(rig, "p", "pointer");
+    refused("pointer");
     show("<a href='https://a.named.test/' style='STYLE;display:block'>link</a>");
-    rig.event("p", |state| matches!(state, PageState::Link { .. }));
+    link();
     // The menu of the other button.
     app.user(&["click", "3"]);
     app.wait(Duration::from_millis(300));

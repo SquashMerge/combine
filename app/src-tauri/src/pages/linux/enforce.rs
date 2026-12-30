@@ -13,10 +13,9 @@ use webkit2gtk_sys as sys;
 
 use super::border::caught;
 
-/// Features that connect past both kinds of rules, show something of the system over the page, or
-/// that the engine grants without a question. Off where the engine has them; the names differ by
-/// version.
-const OFF: [&str; 15] = [
+/// Features that connect past both kinds of rules. Off for a page that is held to its sites, where
+/// the engine has them; the names differ by version.
+pub const PAST_THE_RULES: [&str; 8] = [
     "LinkPreconnect",
     "WebSocket",
     "LinkPreconnectEarlyHints",
@@ -25,6 +24,11 @@ const OFF: [&str; 15] = [
     "SpeculationRulesPrefetch",
     "WebTransport",
     "PeerConnection",
+];
+
+/// Features that show something of the system over the page, or that the engine grants without a
+/// question. Off for every page.
+const OFF: [&str; 7] = [
     "ScreenWakeLockAPI",
     "SpeechRecognition",
     "SpeechSynthesisAPI",
@@ -34,10 +38,11 @@ const OFF: [&str; 15] = [
     "PrivateClickMeasurement",
 ];
 
-/// The settings of a page's view. An error when one of `needed` isn't there, or one that has to be
-/// off stays on.
-pub fn settings(needed: &[&str]) -> Result<Settings, String> {
+/// The settings of a page's view, with `also` off besides. An error when one of `needed` isn't
+/// there, or one that has to be off stays on.
+pub fn settings(also: &[&str], needed: &[&str]) -> Result<Settings, String> {
     let settings = Settings::new();
+    // Off by itself in this engine, for an app's page too.
     settings.set_enable_webrtc(false);
     settings.set_enable_media_stream(false);
     settings.set_enable_developer_extras(false);
@@ -62,7 +67,7 @@ pub fn settings(needed: &[&str]) -> Result<Settings, String> {
             let Some(name) = name
                 .to_str()
                 .ok()
-                .filter(|name| OFF.contains(name) || needed.contains(name))
+                .filter(|name| OFF.contains(name) || also.contains(name) || needed.contains(name))
             else {
                 continue;
             };

@@ -2,7 +2,7 @@
 //! header of every file, and a list of rules the engine checks each request against. Each alone
 //! lets something out (SPEC, Security model, Web pages), so a page gets both or isn't opened.
 
-use combine_protocol::PageHosts;
+use combine_protocol::{AppAddress, PageHosts};
 use serde_json::{json, Value};
 
 use super::address::PageKey;
@@ -70,6 +70,24 @@ pub fn rule_list(key: &PageKey, hosts: &PageHosts) -> String {
         "action": { "type": "block" },
     }));
     Value::Array(rules).to_string()
+}
+
+/// The rules that hold an app's page to its origin, for an engine that asks about no load whether it
+/// is a frame's: nothing else may take the page's place. What it loads in itself isn't limited.
+pub fn app_rule_list(app: &AppAddress) -> String {
+    let mut origin = app.origin();
+    for sign in [".", "[", "]"] {
+        origin = origin.replace(sign, &format!("\\{sign}"));
+    }
+    let rules = [
+        json!({
+            "trigger": { "url-filter": ".*", "resource-type": ["top-document"] },
+            "action": { "type": "block" },
+        }),
+        allow(&format!("^{origin}/")),
+        allow("^about:blank"),
+    ];
+    Value::from(rules.to_vec()).to_string()
 }
 
 #[cfg(test)]
@@ -193,5 +211,48 @@ mod tests {
         assert!(policy(&key(), &PageHosts::Any).contains(" https://* "));
         assert!(!policy(&key(), &PageHosts::Any).contains("wss:"));
         assert!(!policy(&key(), &PageHosts::default()).contains("https:"));
+    }
+
+    #[test]
+    fn an_apps_page_has_only_its_origin_in_its_place() {
+        let passes = |app: &str, url: &str| {
+            let app = AppAddress::parse(app).unwrap();
+            let rules: Vec<Value> = serde_json::from_str(&app_rule_list(&app)).unwrap();
+            assert_eq!(
+                rules[0]["trigger"]["resource-type"],
+                json!(["top-document"])
+            );
+            assert_eq!(rules[0]["action"]["type"], "block");
+            rules[1..].iter().any(|rule| {
+                assert_eq!(rule["action"]["type"], "ignore-previous-rules");
+                let pattern = rule["trigger"]["url-filter"].as_str().unwrap();
+                let pattern = RegexBuilder::new(pattern).case_insensitive(true).build();
+                pattern.unwrap().is_match(url)
+            })
+        };
+        for (app, own) in [
+            (
+                "http://localhost:3000/shop",
+                "http://localhost:3000/cart?a#b",
+            ),
+            ("http://localhost/", "http://localhost/"),
+            ("https://127.0.0.1:8443/", "https://127.0.0.1:8443/a"),
+            ("http://[::1]:3000/", "http://[::1]:3000/"),
+        ] {
+            assert!(passes(app, own), "{own}");
+            assert!(passes(app, "about:blank"));
+        }
+        for other in [
+            "http://localhost:30000/",
+            "http://localhost:3000@example.com/",
+            "https://localhost:3000/",
+            "http://127.0.0.1:3000/",
+            "blob:http://localhost:3000/x",
+            "data:text/html,x",
+            "combine-page://check/",
+        ] {
+            assert!(!passes("http://localhost:3000/", other), "{other}");
+        }
+        assert!(!passes("http://127.0.0.1/", "http://127x0.0.1/"));
     }
 }
