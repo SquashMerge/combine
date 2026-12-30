@@ -316,6 +316,16 @@ pub fn a_text_goes_by_no_other_click(app: &App, dir: &Path) {
     runs::a_text_goes_by_no_other_click(app, &rig, &rig.copies(dir, Times::default()));
 }
 
+pub fn a_text_goes_where_its_click_led(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_goes_where_its_click_led(app, &rig, &rig.copies(dir, Times::default()));
+}
+
+pub fn a_text_stays_with_its_field(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_stays_with_its_field(app, &rig, || rig.shown("p"));
+}
+
 /// The names of what a read lists, in its order.
 fn names(report: &PageReport) -> Vec<&str> {
     let controls = &report.view.as_ref().expect("a view").controls;

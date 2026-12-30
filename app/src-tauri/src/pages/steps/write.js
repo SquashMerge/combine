@@ -1,14 +1,18 @@
 // Writes a text at the cursor, as an input method does. In an agent's copy it tells the app just before.
+// Without a text it takes away what is selected.
 // Says `took`, `none` when nothing there takes the text or has room for any of it, or `itself` when
-// the page dealt with it and nothing changed, so whether it took the text can't be told. `replaced`
-// is for a document that came after the one where the field was looked for.
+// the page dealt with it and nothing changed, so whether it took the text can't be told. `moved` is
+// for a cursor that has left the field that `page.js` found, and `replaced` for a document that came
+// after that one.
 // `walk.js` comes before it.
-if (!globalThis.combineKnown?.looked) return 'replaced';
-const el = focused();
-const to = el?.ownerDocument;
+const field = globalThis.combineKnown?.field;
+if (!field) return 'replaced';
+const { el, from: to } = field;
+if (focused() !== el || el.ownerDocument !== to) return 'moved';
 // By the engine's own, which an element of that name in the page would hide.
 const ask = (what, ...more) => Document.prototype[what].call(to, ...more);
-if (!to || !ask('queryCommandEnabled', 'insertText')) return 'none';
+const does = text === '' ? 'delete' : 'insertText';
+if (!ask('queryCommandEnabled', does)) return 'none';
 const now = () => {
   const plain = typeof el.value === 'string';
   const held = plain ? el.value : el.innerHTML;
@@ -25,7 +29,7 @@ const hears = (event) => { if (event.type === 'input') came ||= Boolean(event.da
 const page = to.defaultView;
 for (const type of ['beforeinput', 'input']) page.addEventListener(type, hears, true);
 window.webkit?.messageHandlers?.combineWrites?.postMessage('');
-ask('execCommand', 'insertText', false, text);
+ask('execCommand', does, false, text);
 for (const type of ['beforeinput', 'input']) page.removeEventListener(type, hears, true);
 const after = now();
 if (after.some((one, n) => one !== before[n])) return 'took';

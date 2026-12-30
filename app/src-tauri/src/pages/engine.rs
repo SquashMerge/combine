@@ -309,6 +309,8 @@ pub enum NotMade {
     Clipboard,
     /// Nothing in the page takes a text where the cursor is, or has room for any of it.
     NotTaken,
+    /// The cursor has left the field that the text is for.
+    Moved,
     /// The page got the text and dealt with it itself. Nothing changed at the cursor, so whether it
     /// took the text can't be told.
     ByPage,

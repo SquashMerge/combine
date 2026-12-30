@@ -45,6 +45,7 @@ pub fn wrote(said: Option<&str>) -> Result<(), NotMade> {
     match said {
         Some("took") => Ok(()),
         Some("itself") => Err(NotMade::ByPage),
+        Some("moved") => Err(NotMade::Moved),
         Some("replaced") => Err(NotMade::Replaced),
         Some(_) => Err(NotMade::NotTaken),
         None => Err(NotMade::No),
@@ -65,6 +66,7 @@ const REPLACED: &str =
 /// Why a text isn't written, though a field had the cursor just before.
 const NOT_TAKEN: &str =
     "the page didn't take the text: what has the cursor can't be written in now, or has no room";
+const MOVED: &str = "the cursor left the field before the text came, so nothing was written";
 /// What the agent hears of a text that the page dealt with itself. The step counts.
 pub const BY_PAGE: &str = "the page handled the text itself, so look at what came of it";
 /// Why some keys are refused.
@@ -270,6 +272,7 @@ impl Held {
             NotMade::Unguarded => step(UNGUARDED),
             NotMade::Clipboard => step(CLIPBOARD),
             NotMade::NotTaken => step(NOT_TAKEN),
+            NotMade::Moved => step(MOVED),
             NotMade::ByPage => step(BY_PAGE),
         })
     }
@@ -368,7 +371,8 @@ impl Held {
         }
     }
 
-    /// Writes a text. True when the page dealt with it itself.
+    /// Writes a text into the field that was found, or without one takes away what is selected there.
+    /// True when the page dealt with it itself.
     fn write(&self, text: &str) -> Result<bool, Trouble> {
         match self.make(Input::Text(text.to_owned()))? {
             Err(NotMade::ByPage) => Ok(true),
@@ -392,10 +396,8 @@ impl Held {
             PageStep::Type { text, at, clear } => {
                 let press = at.as_ref().map(|at| self.click(at)).transpose()?;
                 let field = self.field(*clear, press)?;
-                if !text.is_empty() {
+                if !text.is_empty() || (*clear && field["empty"] == json!(false)) {
                     by_page = self.write(text)?;
-                } else if *clear && field["empty"] == json!(false) {
-                    self.key(&parse_key("Backspace").map_err(Trouble::Step)?)?;
                 }
             }
             PageStep::Key { key } => {

@@ -13,23 +13,28 @@ const PICKERS = 'select:not([multiple]):not([size]),input[list],' + ['color', 'd
 const OFF = 'button:disabled,input:disabled,select:disabled,textarea:disabled,[aria-disabled=true]';
 const PICKER = 'this opens a menu or a picker of the system, which agents don\'t use: give its value with a choose step';
 const OTHER = 'this is a part of another site in the page, which can\'t be used';
-const known = globalThis.combineKnown ??= { numbers: new WeakMap(), elements: new Map() };
+const known = globalThis.combineKnown ??= { numbers: new WeakMap(), elements: new Map(), leads: new WeakMap() };
 // The first of the numbers that this call may give: no other call has them, in any document.
 let next = numbers;
 
 // A cut may go through an emoji, and half of one is no text that can be told.
 const first = (text, max) => text.slice(0, max).toWellFormed();
 const cut = (text, max) => { const s = String(text ?? '').replace(/\s+/g, ' ').trim(); return s.length > max ? first(s, max) + '…' : s.toWellFormed(); };
+/** Where a frame draws its document, and how large it draws a point of it. */
+function drawnBy(frame) {
+  const { left, top, width, height } = frame.getBoundingClientRect(), { paddingLeft, paddingTop } = styleOf(frame);
+  const across = width / frame.offsetWidth || 1, down = height / frame.offsetHeight || 1;
+  return { left: left + (frame.clientLeft + parseFloat(paddingLeft)) * across, top: top + (frame.clientTop + parseFloat(paddingTop)) * down, across, down };
+}
 /** Where an element is in the main frame's terms. */
 function box(el) {
-  const { left, top, width, height } = el.getBoundingClientRect();
-  const at = { left, top, width, height };
+  let { left, top, width, height } = el.getBoundingClientRect();
   for (let frame = el.ownerDocument.defaultView?.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
-    const outer = frame.getBoundingClientRect();
-    at.left += outer.left + frame.clientLeft;
-    at.top += outer.top + frame.clientTop;
+    const by = drawnBy(frame);
+    left = by.left + left * by.across; width *= by.across;
+    top = by.top + top * by.down; height *= by.down;
   }
-  return at;
+  return { left, top, width, height };
 }
 /** Whether nothing hides the frames a document is in. What is in it doesn't know of them. */
 const shownDocuments = new Map();
@@ -114,9 +119,7 @@ function roomOfDocument({ defaultView: { innerWidth, innerHeight, frameElement: 
   if (!frame) return whole;
   if (!visible(frame)) return { left: 0, top: 0, right: 0, bottom: 0 };
   const box = frame.getBoundingClientRect(), room = shared(box, roomOf(frame));
-  // A frame drawn smaller or larger has points of its own.
-  const x = (at) => (at - box.left) * frame.offsetWidth / box.width - frame.clientLeft;
-  const y = (at) => (at - box.top) * frame.offsetHeight / box.height - frame.clientTop;
+  const by = drawnBy(frame), x = (at) => (at - by.left) / by.across, y = (at) => (at - by.top) / by.down;
   return shared(whole, { left: x(room.left), top: y(room.top), right: x(room.right), bottom: y(room.bottom) });
 }
 /** The room of what is in `node` with a position. A box cuts off only what is placed by it. */
@@ -315,8 +318,8 @@ function deepest(x, y) {
     if (el.localName === 'iframe') {
       const doc = inside(el);
       if (doc === null) return { el, closed: true };
-      const { left, top } = el.getBoundingClientRect();
-      x -= left + el.clientLeft; y -= top + el.clientTop;
+      const { left, top, across, down } = drawnBy(el);
+      x = (x - left) / across; y = (y - top) / down;
       const next = doc.elementFromPoint(x, y);
       if (next === null) return { el };
       el = next;
@@ -371,28 +374,52 @@ function place({ control: id, text, x, y }) {
   return { point, el };
 }
 /**
- * The click that comes next. By the time its button is let go, the cursor is where it put it. Only a
- * release at its own point is its own: one of an earlier click may still be on its way.
+ * The click that comes next, on `named`, or on what is at the point. It has landed once its button
+ * went down on that and up again. Whatever else comes, such as the end of an earlier click, isn't it.
+ * The page can keep the mouse's own events from coming, but not these.
  */
-function expect(number, { el: hit, x, y }, el) {
-  const page = (hit?.ownerDocument ?? document).defaultView;
+function expect(number, { el: hit }, named) {
+  const page = (hit?.ownerDocument ?? document).defaultView, el = named ?? hit;
+  const labelled = (one) => one?.closest?.('label')?.control;
+  const isOn = (event) => {
+    const [at] = event.composedPath();
+    if (holds(el, at) || (labelled(at) && labelled(at) === el)) return true;
+    // What lets the pointer through to what is around it is still under the point.
+    const { left, top, right, bottom } = el.getBoundingClientRect(), { clientX: x, clientY: y } = event;
+    return isThere(el) && holds(at, el) && x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1;
+  };
   const click = {
     number, landed: false,
     isGone: () => page.closed || (hit !== null && hit.ownerDocument.defaultView === null),
     /** Whether what has the cursor is what was clicked. */
     hasCursor() {
       const at = focused();
-      return [el, hit, hit?.closest('label')?.control].some((one) => one && isThere(one) && holds(at, one));
+      return [el, hit, labelled(hit)].some((one) => one && isThere(one) && holds(at, one));
     },
-    end: () => page.removeEventListener('mouseup', hears, true),
+    /**
+     * Whether the click, once landed, led to the field with the cursor: that is what was clicked, is
+     * in it, or got the cursor since. It may have had it before when such a click led there already.
+     */
+    leads() {
+      const at = focused();
+      if (!click.landed || !takesText(at)) return false;
+      if (at !== before) known.leads.set(el, at);
+      return click.hasCursor() || (named !== undefined && holds(named, at)) || known.leads.get(el) === at;
+    },
+    end() { for (const type of ['pointerdown', 'pointerup']) page.removeEventListener(type, hears, true); },
   };
+  let isDown = false, before;
   const hears = (event) => {
-    const isAt = x === undefined || (Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2);
-    if (!event.isTrusted || !isAt) return;
-    click.landed = true;
-    click.end();
+    if (!event.isTrusted) return;
+    if (event.type === 'pointerdown') {
+      isDown = Boolean(el) && isOn(event);
+      before = focused();
+    } else if (isDown) {
+      click.landed = true;
+      click.end();
+    }
   };
-  page.addEventListener('mouseup', hears, true);
+  for (const type of ['pointerdown', 'pointerup']) page.addEventListener(type, hears, true);
   return click;
 }
 function focusedHere() {
@@ -458,7 +485,10 @@ const DOES = {
   landed({ press, last }) {
     const click = known.click;
     const isOver = click?.number !== press || click.landed || click.isGone() || last;
-    if (isOver && click?.number === press) click.end();
+    if (isOver && click?.number === press) {
+      click.end();
+      click.leads();
+    }
     return { yes: isOver };
   },
   writable({ clear, press, last }) {
@@ -466,17 +496,19 @@ const DOES = {
     if (press !== null) {
       const click = known.click;
       if (click?.number !== press) return { replaced: true };
-      if (!last && (click.landed ? !takesText(focused()) : !click.isGone())) return { waits: true };
+      if (!last && !click.isGone() && !click.leads()) return { waits: true };
       click.end();
       if (!click.landed && !click.hasCursor()) throw new Error("the click on it didn't come through, so nothing was written");
+      if (click.isGone()) throw new Error('its frame is gone or has another document, so nothing was written');
+      if (click.landed && takesText(focused()) && !click.leads()) throw new Error('the click on it left the cursor in another field, so nothing was written');
     }
     const el = writable();
     if (clear) {
       if (el.isContentEditable) el.ownerDocument.getSelection().selectAllChildren(el);
       else el.select();
     }
-    // For `write.js`: the text is for this document.
-    known.looked = true;
+    // For `write.js`: the text is for this field alone, as long as it is in this document.
+    known.field = { el, from: el.ownerDocument };
     return { empty: el.isContentEditable ? el.textContent === '' : el.value === '' };
   },
   key({ opens }) {
