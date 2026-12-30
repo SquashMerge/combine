@@ -164,10 +164,12 @@ END
   become_user Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$work/runtime/screen" \
     2>"$work/temp/screen.log" &
   screen=$!
-  tries=100
+  # A busy runner can take long.
+  tries=600
   while [ ! -s "$work/runtime/screen" ]; do
     tries=$((tries - 1))
-    [ "$tries" -gt 0 ] || die "no screen: $(cat "$work/temp/screen.log")"
+    kill -0 "$screen" 2>/dev/null || die "Xvfb ended: $(cat "$work/temp/screen.log")"
+    [ "$tries" -gt 0 ] || die "no screen within a minute: $(cat "$work/temp/screen.log")"
     sleep 0.1
   done
   DISPLAY=:$(cat "$work/runtime/screen")

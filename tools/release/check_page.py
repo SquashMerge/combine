@@ -19,10 +19,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 WITHIN = 180
+# An answer of `combine mcp`. The daemon gives a page check 60 s.
+ANSWER_WITHIN = 90
 PAGE = """<!doctype html><title>Checked</title><body>page<script>
 localStorage.kept = "yes";
 console.log("the page runs, and kept " + localStorage.kept);
@@ -52,12 +55,18 @@ class Agent:
 
     def ask(self, method, params):
         self.last += 1
-        self.send({"id": self.last, "method": method, "params": params})
-        for line in self.shim.stdout:
-            answer = json.loads(line)
-            if answer.get("id") == self.last:
-                return answer.get("result") or fail(answer)
-        return fail("combine mcp ended")
+        # With its program gone the wait below ends.
+        late = threading.Timer(ANSWER_WITHIN, self.shim.kill)
+        late.start()
+        try:
+            self.send({"id": self.last, "method": method, "params": params})
+            for line in self.shim.stdout:
+                answer = json.loads(line)
+                if answer.get("id") == self.last:
+                    return answer.get("result") or fail(answer)
+        finally:
+            late.cancel()
+        return fail(f"combine mcp ended, or gave no answer to {method} in {ANSWER_WITHIN} s")
 
     def tool(self, name, **arguments):
         """What a tool answers: whether it did it, and its text."""
@@ -74,6 +83,7 @@ def until_done(agent, app, name, before=lambda: None, **arguments):
         done, text = agent.tool(name, **arguments)
         if done:
             return json.loads(text)
+        print(f"check_page: {name}, asked again: {text}", file=sys.stderr, flush=True)
         if app.poll() is not None:
             fail(f"the app ended with {app.returncode}")
         if time.monotonic() > end:
