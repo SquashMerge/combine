@@ -80,7 +80,7 @@ page_act {"app": "http://localhost:3000", "target": "test", "steps": [{"do": "cl
 - Only the user adds and approves app URLs, in Combine. Ports and addresses that aren't in the list can't be used, and neither can ordinary websites.
 - `target` is "test" only: the user's own tab of an app is never yours.
 - `go` with `path` takes the page to another path of the same app. Links and redirects to other sites aren't followed. In Combine on Linux that request has the header `X-Combine-Step` with a number, which means nothing to the app.
-- `problem` says when nothing answers at the address, or when the user's Mac has no free port for it. Combine doesn't start the app: start it yourself if that is your task, or tell the user.
+- `problem` says when nothing answers at the address, or when the user's computer has no free port for it. Combine doesn't start the app: start it yourself if that is your task, or tell the user.
 
 ## When it doesn't work
 

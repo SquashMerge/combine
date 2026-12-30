@@ -85,7 +85,7 @@ export class AppUrls {
     return approved;
   }
 
-  /** Takes a URL out of the list, and deletes what its page stored on this Mac. */
+  /** Takes a URL out of the list, and deletes what its page stored on this computer. */
   async remove(hostId: HostId, space: string, shown: readonly AppUrl[], url: string): Promise<boolean> {
     const approved = await this.save(hostId, space, shown, shown.filter((one) => one.url !== url));
     await this.port.forget(hostId, space, url);
@@ -96,7 +96,7 @@ export class AppUrls {
     this.port.step(page, urlOfPanel(page.panel), step).catch((cause: unknown) => console.error('an app URL call failed', cause));
   }
 
-  /** Ends the other host's page that holds `port` of this Mac. */
+  /** Ends the other host's page that holds `port` of this computer. */
   freePort(hostId: HostId, port: number): void {
     this.pages?.stopApps(hostId, (ref) => {
       const entry = this.entry(ref);

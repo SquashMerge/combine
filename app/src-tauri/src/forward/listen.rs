@@ -14,7 +14,7 @@ const ADDRESSES: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::LOCALHOST),
     IpAddr::V6(Ipv6Addr::LOCALHOST),
 ];
-/// Something on this Mac answers or refuses at once.
+/// Something on this computer answers or refuses at once.
 const PROBE: Duration = Duration::from_millis(500);
 const NAME_LIMIT: Duration = Duration::from_secs(2);
 

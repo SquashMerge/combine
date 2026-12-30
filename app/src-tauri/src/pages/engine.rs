@@ -204,7 +204,7 @@ pub enum Go {
 pub enum LoadError {
     /// Nothing took the connection.
     NobodyAnswers,
-    /// Its certificate isn't one this Mac trusts.
+    /// Its certificate isn't one this computer trusts.
     Certificate,
     Other(String),
 }

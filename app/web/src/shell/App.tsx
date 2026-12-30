@@ -2071,7 +2071,7 @@ export function App({
     webPages.keep(selected.hostId, selected.path, new Set(panelList.panels.flatMap((panel) =>
       drawnByPage(panel) !== false ? [panel.id] : [])));
   }, [webPages, selected, panelList, layout.panels?.authoritative]);
-  // An app URL lives as long as its space has the Web tab: until then a port of this Mac is open for it.
+  // An app URL lives as long as its space has the Web tab: until then a port of this computer is open for it.
   useEffect(() => {
     if (webPages === undefined || selected === null || shownLayout === null || layout.snapshot === null) return;
     const hasWeb = shownLayout.tabs.some((tab) => tabPanels(tab).includes(WEB_TAB));

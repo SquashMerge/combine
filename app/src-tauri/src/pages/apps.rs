@@ -3,7 +3,7 @@
 //! (`service.rs`), and nothing here waits for anything else.
 //!
 //! A page is there only while its way is (`forward/`): were it left when the way closes, its next
-//! request to `localhost` could reach another program on this Mac.
+//! request to `localhost` could reach another program on this computer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -79,7 +79,7 @@ pub enum WayNews {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocked {
-    /// Another program of this Mac, or another host's app URL, has the port. It is tried again.
+    /// Another program of this computer, or another host's app URL, has the port. It is tried again.
     Taken(AppState),
     For(AppState),
 }
@@ -90,7 +90,7 @@ pub enum Blocked {
 pub enum AppState {
     /// No program answers at the address. It is tried again by itself.
     NobodyAnswers,
-    /// A program of this Mac has a port the page needs.
+    /// A program of this computer has a port the page needs.
     PortTaken {
         port: u16,
         by: Option<String>,
@@ -104,7 +104,7 @@ pub enum AppState {
         /// that host until Combine quits.
         stays: bool,
     },
-    /// This Mac lets no program have the port.
+    /// This computer lets no program have the port.
     PortNotAllowed {
         port: u16,
     },
@@ -112,7 +112,7 @@ pub enum AppState {
     Removed,
     /// It waits for the user's click.
     NotApproved,
-    /// `https` with a certificate this Mac doesn't trust.
+    /// `https` with a certificate this computer doesn't trust.
     Certificate,
     Failed {
         text: String,

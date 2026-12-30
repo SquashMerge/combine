@@ -419,8 +419,8 @@ mod tests {
         }
     }
 
-    /// Of two hosts, one of them this Mac, the second doesn't get the port while the first one's
-    /// page may be there, whether they are the user's tabs or agents' hidden pages.
+    /// Of two hosts, one of them this computer, the second doesn't get the port while the first
+    /// one's page may be there, whether they are the user's tabs or agents' hidden pages.
     #[test]
     fn a_closed_page_keeps_its_port_from_another_host_until_it_is_gone() {
         for (first, second) in [("here", "a"), ("a", "here"), ("a", "b")] {
