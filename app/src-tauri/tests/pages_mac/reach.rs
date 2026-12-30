@@ -36,7 +36,8 @@ use super::pages::ways::{
 /// How long an address that shouldn't be reached is watched. The control's take under two.
 const WATCH: Duration = Duration::from_secs(5);
 
-/// Tries WebKit makes nothing of, or that can't be noticed here, even without rules (macOS 27).
+/// Tries WebKit makes nothing of, or that can't be noticed here, even without rules (macOS 27). A
+/// `dns-prefetch` isn't among the tries: these tests see what comes to their proxy, and a look-up doesn't.
 const NEVER_NOTICED: usize = 14;
 /// Ways that must be noticed in the control, or the test sees nothing.
 const NOTICED: [&str; 14] = [

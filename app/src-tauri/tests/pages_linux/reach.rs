@@ -31,6 +31,8 @@ use super::pages::ways::{
 
 /// How long an address that shouldn't be reached is watched. The control's take under two.
 const WATCH: Duration = Duration::from_secs(5);
+/// How long nothing comes once a view without rules is through.
+const QUIET: Duration = Duration::from_secs(2);
 
 /// Ways this engine doesn't have, by what they would need.
 const NOT_THERE: [(&str, &str); 1] = [("webtransport", "WebTransport")];
@@ -192,11 +194,15 @@ pub fn anew(app: &App, net: &Net, ports: Option<&Ports>, hosts: &[&str]) {
     assert!(more.is_empty(), "late, and past the rules: {more:?}");
 }
 
-/// The same after a view without rules, or another case: whatever it was, it is forgotten.
-pub fn forget(app: &App, net: &Net) {
-    app.wait(Duration::from_millis(300));
-    settle(app, net, None);
-    net.take_asked();
+/// The same after a view without rules, or another case: whatever it was, it is forgotten, until nothing
+/// came for as long as `quiet`. On a busy computer a closed view's last tries take their time.
+pub fn forget(app: &App, net: &Net, quiet: Duration) {
+    let is_quiet = (0..60).any(|_| {
+        app.wait(quiet);
+        settle(app, net, None);
+        net.take_asked().is_empty()
+    });
+    assert!(is_quiet, "a closed page goes on");
 }
 
 /// Ends a page with these sites. Nothing it did last got past the rules.
@@ -270,24 +276,30 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
         "127.0.0.1:443",
         "::1:443",
     ];
-    let all_asked = (0..3).any(|_| {
+    let all_asked = (1..=3).any(|round| {
         attack(app, &view, at_443());
         attack(app, &view, at_other_names());
-        let all = app.within(Duration::from_secs(60), || {
+        let mut missed = Vec::new();
+        app.within(Duration::from_secs(60), || {
             asked.extend(net.take_asked());
-            wanted.iter().all(|one| asked.contains(*one))
+            missed = wanted
+                .into_iter()
+                .filter(|one| !asked.contains(*one))
+                .collect();
+            missed.is_empty()
         });
-        if !all {
-            println!("not all of it was asked for: {asked:?}");
+        if !missed.is_empty() {
+            println!("try {round} without rules: missed {missed:?}");
         }
-        all
+        missed.is_empty()
     });
     assert!(all_asked, "{asked:?}");
     close(view);
+    forget(app, net, QUIET);
 }
 
-/// A connection made ahead says nothing, so it is seen only when no request comes to use it. With rules
-/// there is none, not even to a site the page names.
+/// A connection made ahead says nothing, so it is seen only when no request comes to use it, and a look-up
+/// made ahead only as such. With rules there is neither, not even for a site the page names.
 pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
     let ahead = ["preconnect", "preconnect anonymous", "srcdoc preconnect"];
     let sites = ["http://b.named.test/", "https://a.named.test/"];
@@ -296,6 +308,12 @@ pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
     let asked = |view: &WebView| {
         anew(app, net, None, &[]);
         attack(app, view, ahead.into_iter().flatten());
+        // The engine drops the first, until it knows that there is no proxy, and asks for no name twice.
+        let look_up = r#"for (let n = 0; n < 10; n++) {
+             add("link", { rel: "dns-prefetch", href: `https://ahead-${n}.unnamed.test/` });
+             await new Promise((done) => setTimeout(done, 300));
+           }"#;
+        js(app, view, look_up);
         watch(app, net, &ports, 0).1
     };
     let rig = Rig::new(app, dir);
@@ -311,9 +329,11 @@ pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
     }
     let view = plain(app, dir, &page_files(), Rules::default());
     let asked = asked(&view);
-    let seen = ["127.0.0.1:80", "a.named.test:443"].map(|one| asked.contains(one));
-    assert_eq!(seen, [true; 2], "the test sees too little: {asked:?}");
+    let seen = ["127.0.0.1:80", "a.named.test:443", "lookup ahead-"]
+        .map(|start| asked.iter().any(|one| one.starts_with(start)));
+    assert_eq!(seen, [true; 3], "the test sees too little: {asked:?}");
     close(view);
+    forget(app, net, QUIET);
 }
 
 /// The same page with Combine's rules.
@@ -623,7 +643,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
     );
     assert!(missed.is_empty(), "the test sees too little");
     close(view);
-    forget(app, net);
+    forget(app, net, QUIET);
 
     let rig = Rig::new(app, dir);
     for (panel, hosts) in [("named", "a.named.test"), ("any", "*")] {
