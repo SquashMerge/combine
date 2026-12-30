@@ -262,7 +262,8 @@ export const isUnsandboxed = (phase: PagePhase): boolean => phase.type === 'load
 
 /** Says in the page's line that WebKit's sandbox isn't there. A press explains it. */
 export function Unsandboxed({ open, onOpen }: { open: boolean; onOpen: (open: boolean) => void }) {
-  return <button type="button" className="web-reach" aria-expanded={open} onClick={() => onOpen(!open)}>without sandbox</button>;
+  return <button type="button" className="web-reach web-unsandboxed" title="WebKit's extra sandbox isn't available here" aria-expanded={open}
+    onClick={() => onOpen(!open)}>without sandbox</button>;
 }
 
 export const WebPage = memo(function WebPage({ pages, page, summary, host, onFocusTile, openUrlPort, onModal, plugin }: WebPageProps) {
