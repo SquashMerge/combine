@@ -10,7 +10,10 @@ use combine_app::pages::drive::Times;
 use combine_app::pages::engine::{Place, ViewId, GESTURE};
 use combine_app::pages::service::PageState;
 use combine_protocol::{PageAt, PageStep, PageTarget, PageTask};
-use objc2_app_kit::{NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{
+    NSEventModifierFlags, NSEventType, NSWindow, NSWindowDidResignKeyNotification,
+};
+use objc2_foundation::NSNotificationCenter;
 use objc2_web_kit::WKWebView;
 use serde_json::json;
 
@@ -204,6 +207,15 @@ fn selects_in_copy(app: &App, own: &WKWebView) -> serde_json::Value {
     js(app, own, set)
 }
 
+/// AppKit's word that a window doesn't have the keyboard any more. No window here ever has it.
+fn lost_keyboard(window: &NSWindow) {
+    // SAFETY: the notification goes with the window it is of, as AppKit's own does.
+    unsafe {
+        NSNotificationCenter::defaultCenter()
+            .postNotificationName_object(NSWindowDidResignKeyNotification, Some(window));
+    }
+}
+
 /// Each line of the table in SPEC.md, "The user's input in a page".
 pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
     let rig = Rig::new(app, dir);
@@ -306,6 +318,14 @@ pub fn what_counts_as_the_users_input(app: &App, dir: &Path) {
         press_key(app, "k", 40, NSEventModifierFlags::Command, false);
         assert!(app.until(|| app.js(&main, "return used") == json!(1)));
         assert_eq!(says(&page), no, "that click, once Combine has the keyboard");
+        click(app, here.0, here.1);
+        // SAFETY: a plain window, which is never shown or closed.
+        let other = unsafe { NSWindow::new(app.mtm) };
+        lost_keyboard(&other);
+        assert_eq!(says(&page), yes, "a click, and another window loses it");
+        click(app, here.0, here.1);
+        lost_keyboard(&app.window);
+        assert_eq!(says(&page), no, "a click, and then another window");
 
         // It has what it selected also when it asks for nothing just then, having asked too much.
         click(app, here.0, here.1);
