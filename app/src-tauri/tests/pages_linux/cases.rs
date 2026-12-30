@@ -21,7 +21,7 @@ use super::ending::hold;
 use super::net::{Net, UNTRUSTED};
 use super::pages::host::{key, page_ref};
 use super::pages::ways::WAYS;
-use super::reach::{anew, settle};
+use super::reach::{anew, forget, settle};
 use super::window::{stand_in, types_nowhere};
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
@@ -660,8 +660,9 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
         assert!(app.until(|| app.views().len() == left), "{panel} is there");
     }
     types_nowhere(app, "a revoked page");
-    // What was under way when it ended may still come, and nothing after it.
-    anew(app, net, None, &["*"]);
+    // What was under way when it ended may still come, and nothing after it. It isn't looked at: a connection
+    // cut before it names its site is noted as one to 127.0.0.1.
+    forget(app, net, Duration::from_millis(300));
     net.take_served();
     app.wait(MOMENT);
     settle(app, net, None);
@@ -680,7 +681,7 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
         rig.revoke(&panel);
         rig.event(&panel, |state| *state == PageState::NotAllowed);
         assert!(app.until(|| app.views().is_empty()), "{panel} is there");
-        anew(app, net, None, &["*"]);
+        forget(app, net, Duration::from_millis(300));
         app.wait(Duration::from_millis(300));
         settle(app, net, None);
         assert_eq!(net.take_asked().len(), 0, "{panel} goes on");
