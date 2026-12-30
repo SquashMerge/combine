@@ -9,7 +9,7 @@ One Tauri window shows one herdr space at a time: its agent terminals plus the p
 **Changes from rev 252 (#314: what the walk through the app on Linux found):**
 
 - **A letterboxed terminal that is larger than its tile shows its start,** the first line and the beginning of every line, where it was centred and cut on all sides (Terminal panel behavior).
-- **The line over a web page wraps in a tile under 340 px,** without the globe, so that its menu and "without sandbox" stay in sight down to the narrowest tile. A web panel's line always has two rows there, so the page keeps its size when an agent starts or stops using it.
+- **The line over a web page has two rows in a tile under 340 px,** without the globe. The first holds the name, the menu and an agent's Stop; the second the sites, "without sandbox", which is never cut short, and who uses the page. A web panel always has both, so the page keeps its size when an agent starts or stops using it.
 
 **Changes from rev 251 (#314: renaming):**
 

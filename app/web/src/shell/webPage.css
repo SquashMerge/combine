@@ -222,6 +222,7 @@ html[data-web-hole] .layout,
 /* That there is no sandbox is never cut short. */
 .web-head .web-unsandboxed {
   flex: none;
+  max-width: none;
 }
 
 .web-reach[data-any="true"],
@@ -235,8 +236,10 @@ html[data-web-hole] .layout,
   padding: 0 8px;
 }
 
-/* In a tile as narrow as they get, an app's buttons, the word on the sandbox and the menu don't fit on
-   one line: the last ones take the next. The page's name is on its tab as well. */
+/* In a tile as narrow as they get, the line has room for a name and the buttons only: the menu and an
+   agent's Stop stay in the first row, which a low tile shows too, and all else is in a second one. A
+   web panel always has both, whatever stands in them: an agent that starts or stops using the page
+   changes that, and the page must keep its size. The page's name is on its tab as well. */
 @container (max-width: 340px) {
   .web-head {
     flex-wrap: wrap;
@@ -252,25 +255,7 @@ html[data-web-hole] .layout,
     flex: 1 1 0;
   }
 
-  .web-head > .web-by[data-agent="true"] {
-    flex: 1 1 70px;
-  }
-
-  .web-head > .web-by:empty {
-    flex: none;
-  }
-
-  .web-head > .web-reach {
-    max-width: 100%;
-    padding: 0 4px;
-  }
-
-  .web-head > .web-menu {
-    margin-left: auto;
-  }
-
-  /* An agent that starts or stops using a page changes what stands here, and the page must keep its
-     size: always two lines, parted by the pseudo-element. No agent uses an app. */
+  /* Parts the rows. */
   .web-line-two > .web-head::after {
     order: 1;
     flex: 0 0 100%;
@@ -278,16 +263,25 @@ html[data-web-hole] .layout,
     content: "";
   }
 
-  .web-line-two > .web-head > :is(.web-unsandboxed, .web-agent-stop, .web-menu) {
+  .web-head > .web-reach {
     order: 2;
+    padding: 0 4px;
   }
 
-  .web-line-two > .web-head > .web-title {
-    line-height: 26px;
+  .web-head > .web-reach:not(.web-unsandboxed) {
+    flex: 1 1 0;
+    max-width: max-content;
   }
 
-  .web-line-two > .web-head > .web-reach:not(.web-unsandboxed) {
-    max-width: calc(100% - 44px);
+  /* Empty without an agent, it still holds the row open. */
+  .web-head > .web-by[role="status"] {
+    order: 3;
+    min-height: 24px;
+    line-height: 24px;
+  }
+
+  .web-head > .web-by:empty {
+    flex: none;
   }
 }
 
