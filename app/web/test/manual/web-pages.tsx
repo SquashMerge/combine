@@ -31,7 +31,7 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { HOST_A, agent, space, terminal } from '../support/snapshots';
 import { trackerHost } from '../support/trackerItems';
-import { atWidths, headFaults } from './headFits';
+import { atWidths, headFaults, lowFaults } from './headFits';
 
 const QUERY = new URLSearchParams(location.search);
 const HERE = '/src/widgets';
@@ -210,6 +210,10 @@ async function checks(): Promise<void> {
     await wait();
     const faults = await headFaults(t2);
     add(`all of the page's line is in reach at every width: ${state}`, faults.length === 0, faults);
+    // The lowest tile a split allows. At 160 px the tile's own bar has three rows, and with the tabs
+    // of the pages it alone is higher than that.
+    const low = [...await lowFaults(t2, 300, 120), ...await lowFaults(t2, 160, 180)];
+    add(`the page's menu and Stop are in reach in a low tile: ${state}`, low.length === 0, low);
   }
   const pass = results.every((one) => one.pass);
   const out = document.getElementById('result')!;

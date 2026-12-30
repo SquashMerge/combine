@@ -93,7 +93,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
 
   return (
     <div className="web-page" data-panel-id={ref.panel} data-drawn={app.allowed && here && view.drawn ? 'true' : undefined}>
-      <div className="web-line">
+      <div className={unsandboxed ? 'web-line web-line-two' : 'web-line'}>
         <div className="web-head">
           {app.allowed && (
             <span className="web-steps">
