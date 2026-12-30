@@ -31,7 +31,7 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { HOST_A, agent, space, terminal } from '../support/snapshots';
 import { trackerHost } from '../support/trackerItems';
-import { headFaults } from './headFits';
+import { atWidths, headFaults } from './headFits';
 
 const QUERY = new URLSearchParams(location.search);
 const HERE = '/src/widgets';
@@ -179,11 +179,36 @@ async function checks(): Promise<void> {
   divider.setAttribute('data-dragging', 'true'); await wait();
   add('a dragged divider puts the page under', under(), under());
   divider.removeAttribute('data-dragging'); await wait(); compare('the drag ended', false);
+  // With a long site and no sandbox, where the line holds the most, and with the sandbox.
+  const t2 = document.querySelector<HTMLElement>('[data-tile-id="t2"]')!;
+  const sizes = async () => {
+    const found: string[] = [];
+    await atWidths(t2, (width) => { const { x, y, width: w, height } = rect(); found.push(`${width}: ${x} ${y} ${w} ${height}`); });
+    return found;
+  };
+  const used = () => document.querySelector('.web-by[data-agent="true"]') !== null;
+  for (const unsandboxed of [true, false]) {
+    lists.emit({ kind: 'list', nativeSession: n(1), hostId: HOST_A, request: null, list: {
+      space: HERE, panels: [panel('board', 'Release board', { hosts: unsandboxed ? ['releases.example.com'] : [] })], closedPanels: [], skipped: [], error: null,
+    } });
+    web.say('board', { type: 'loaded', version: 'v1', ...(unsandboxed ? { unsandboxed: true } : {}) });
+    await wait();
+    const before = await sizes();
+    web.say('board', { type: 'driven', agent: 'builder · fix the release board' });
+    await wait();
+    const during = used() ? await sizes() : [];
+    web.say('board', { type: 'driven', agent: null });
+    // The agent's line stays a while after its last step.
+    await wait(1700);
+    const after = used() ? [] : await sizes();
+    const moved = before.filter((one, at) => one !== during[at] || one !== after[at]);
+    add(`the page keeps its size as an agent starts and stops, ${unsandboxed ? 'without' : 'with'} sandbox`, before.length === 25 && moved.length === 0, moved);
+  }
   for (const [state, event] of [['loaded', LOADED[1]!], ['without sandbox', { type: 'loaded', version: 'v1', unsandboxed: true }],
     ['under an agent', { type: 'driven', agent: 'builder · fix the release board' }]] as const) {
     web.say('board', event);
     await wait();
-    const faults = await headFaults(document.querySelector<HTMLElement>('[data-tile-id="t2"]')!);
+    const faults = await headFaults(t2);
     add(`all of the page's line is in reach at every width: ${state}`, faults.length === 0, faults);
   }
   const pass = results.every((one) => one.pass);

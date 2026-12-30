@@ -672,6 +672,11 @@ describe('About', () => {
 
 describe('a narrow tile', () => {
   // What this comes to at every width, test/manual/web-pages.html and app-urls.html?check measure.
+  it('asks the width of the line over a page, not of the page, whose questions are fixed to the window', () => {
+    expect(declarations('.web-line')['container-type']).toBe('inline-size');
+    expect(rules.filter((r) => /\.web-(?:page|tile)$/.test(r.selector) && r.declarations['container-type'] !== undefined)).toEqual([]);
+  });
+
   it('keeps the menu of a web page in it, and the words on the sandbox whole', () => {
     expect(declarations('.web-head .web-unsandboxed').flex).toBe('none');
     expect(declarations('.web-menu').flex).toBe('none');

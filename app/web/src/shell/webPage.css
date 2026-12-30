@@ -37,7 +37,10 @@ html[data-web-hole] .layout,
   height: 100%;
 }
 
-.web-page {
+/* What the line's width is asked of. Not the page: in WebKit before October 2024 a container also
+   frames what is fixed in it, and the page's questions are to cover the window. */
+.web-line {
+  flex: none;
   container-type: inline-size;
 }
 
@@ -241,7 +244,7 @@ html[data-web-hole] .layout,
     padding: 4px 8px;
   }
 
-  .web-head > :is(.web-globe, .web-by:not([data-agent="true"])) {
+  .web-head > :is(.web-globe, .web-by:not([role="status"])) {
     display: none;
   }
 
@@ -253,6 +256,10 @@ html[data-web-hole] .layout,
     flex: 1 1 70px;
   }
 
+  .web-head > .web-by:empty {
+    flex: none;
+  }
+
   .web-head > .web-reach {
     max-width: 100%;
     padding: 0 4px;
@@ -260,6 +267,27 @@ html[data-web-hole] .layout,
 
   .web-head > .web-menu {
     margin-left: auto;
+  }
+
+  /* An agent that starts or stops using a page changes what stands here, and the page must keep its
+     size: always two lines, parted by the pseudo-element. No agent uses an app. */
+  .web-line-two > .web-head::after {
+    order: 1;
+    flex: 0 0 100%;
+    margin-top: -4px;
+    content: "";
+  }
+
+  .web-line-two > .web-head > :is(.web-unsandboxed, .web-agent-stop, .web-menu) {
+    order: 2;
+  }
+
+  .web-line-two > .web-head > .web-title {
+    line-height: 26px;
+  }
+
+  .web-line-two > .web-head > .web-reach:not(.web-unsandboxed) {
+    max-width: calc(100% - 44px);
   }
 }
 

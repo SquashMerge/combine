@@ -319,34 +319,36 @@ export const WebPage = memo(function WebPage({ pages, page, summary, host, onFoc
 
   return (
     <div className="web-page" data-panel-id={panel} data-drawn={here && view.drawn ? 'true' : undefined}>
-      <div className="web-head">
-        <Globe />
-        <span className="web-title" title={summary.title ?? panel}>{summary.title ?? panel}</span>
-        {/* In place of what stands here else, so that the page keeps its size under the agent's steps. */}
-        <span className="web-by" role="status" data-agent={agent !== null ? 'true' : undefined} title={agent ?? undefined}>
-          {agent !== null ? `${agent} is using this page` : ''}
-        </span>
-        {agent !== null && (
-          <button type="button" className="web-agent-stop" title="The agent leaves the page to you" onClick={() => pages.stopAgent(ref)}>Stop</button>
-        )}
-        {agent === null && (plugin === undefined ? <span className="web-by">{madeBy(summary.createdBy, info)}</span>
-          : <PluginName reference={summary.plugin?.reference ?? ''} />)}
-        {agent === null && info !== null && (
-          <button type="button" className="web-reach" data-any={anySite(hosts) ? 'true' : undefined} aria-expanded={sites}
-            title="The sites this page may reach" onClick={() => setSites(!sites)}>{sitesInShort(hosts)}</button>
-        )}
-        {agent === null && unsandboxed && <Unsandboxed open={sandbox} onOpen={setSandbox} />}
-        <WebMenu label="Page actions" text="⋯" items={[
-          { label: 'Reload', act: () => pages.reload(ref) },
-          { label: 'Stop the page', act: () => pages.stop(ref) },
-          ...(plugin !== undefined ? [] : [{
-            label: 'Stop allowing this page',
-            disabled: !host.connected || info === null || info.ask !== null,
-            title: host.connected ? undefined : `${host.name} isn't connected`,
-            act: () => pages.decide(ref, { type: 'revoke' }),
-          }]),
-          { label: 'Clear page data…', act: () => setClearing(true) },
-        ]} />
+      <div className="web-line web-line-two">
+        <div className="web-head">
+          <Globe />
+          <span className="web-title" title={summary.title ?? panel}>{summary.title ?? panel}</span>
+          {/* In place of what stands here else, so that the page keeps its size under the agent's steps. */}
+          <span className="web-by" role="status" data-agent={agent !== null ? 'true' : undefined} title={agent ?? undefined}>
+            {agent !== null ? `${agent} is using this page` : ''}
+          </span>
+          {agent !== null && (
+            <button type="button" className="web-agent-stop" title="The agent leaves the page to you" onClick={() => pages.stopAgent(ref)}>Stop</button>
+          )}
+          {agent === null && (plugin === undefined ? <span className="web-by">{madeBy(summary.createdBy, info)}</span>
+            : <PluginName reference={summary.plugin?.reference ?? ''} />)}
+          {agent === null && info !== null && (
+            <button type="button" className="web-reach" data-any={anySite(hosts) ? 'true' : undefined} aria-expanded={sites}
+              title="The sites this page may reach" onClick={() => setSites(!sites)}>{sitesInShort(hosts)}</button>
+          )}
+          {agent === null && unsandboxed && <Unsandboxed open={sandbox} onOpen={setSandbox} />}
+          <WebMenu label="Page actions" text="⋯" items={[
+            { label: 'Reload', act: () => pages.reload(ref) },
+            { label: 'Stop the page', act: () => pages.stop(ref) },
+            ...(plugin !== undefined ? [] : [{
+              label: 'Stop allowing this page',
+              disabled: !host.connected || info === null || info.ask !== null,
+              title: host.connected ? undefined : `${host.name} isn't connected`,
+              act: () => pages.decide(ref, { type: 'revoke' }),
+            }]),
+            { label: 'Clear page data…', act: () => setClearing(true) },
+          ]} />
+        </div>
       </div>
       {sites && <div className="web-row"><Sites hosts={hosts} /></div>}
       {sandbox && unsandboxed && (
