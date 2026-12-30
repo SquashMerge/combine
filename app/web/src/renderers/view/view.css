@@ -78,7 +78,7 @@
 }
 
 /* Where there is room for more lines, the chips take them. */
-.combine-view__fields .combine-view__chip {
+.combine-view__chip {
   margin-block-end: 2px;
 }
 
@@ -150,7 +150,10 @@
   text-underline-offset: 3px;
 }
 
-.combine-view__link-label[role="link"]:hover {
+/* The selection's tint takes from the thinner line. */
+.combine-view__link-label[role="link"]:hover,
+[aria-current="true"] .combine-view__link-label[role="link"],
+[aria-selected="true"] .combine-view__link-label[role="link"] {
   text-decoration-color: currentColor;
 }
 
@@ -174,6 +177,7 @@
 
 /* Its words on the line of the words beside it. */
 .combine-view__table :is(.combine-view__badge, .combine-view__chip) {
+  margin-block-end: 0;
   vertical-align: -5px;
 }
 

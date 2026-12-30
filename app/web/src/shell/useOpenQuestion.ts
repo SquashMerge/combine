@@ -5,8 +5,8 @@ interface Question {
   element: HTMLElement;
   /** What takes the focus while this question is the top one. */
   first: RefObject<HTMLElement | null>;
-  /** Where the focus was as it opened. */
-  opener: Element | null;
+  /** Where the focus was as it opened. Not known until its effect has run. */
+  opener: Element | null | undefined;
   /** It lies over the whole page, also over a question that opens later. */
   over: boolean;
 }
@@ -41,7 +41,7 @@ export function useOpenQuestion(
   const own = useRef<Question | null>(null);
   const closedOnTop = useRef(false);
   useLayoutEffect(() => {
-    const question: Question = { element: ref.current!, first, opener: null, over: over !== undefined };
+    const question: Question = { element: ref.current!, first, opener: over?.from, over: over !== undefined };
     own.current = question;
     const above = question.over ? -1 : questions.findIndex((other) => other.over);
     questions.splice(above === -1 ? questions.length : above, 0, question);
@@ -49,19 +49,21 @@ export function useOpenQuestion(
     return () => {
       closedOnTop.current = questions.at(-1) === question;
       questions.splice(questions.indexOf(question), 1);
-      // One opened from this question gives the focus back to where this one came from.
-      for (const other of questions) if (question.element.contains(other.opener)) other.opener = question.opener;
       hideRest();
     };
   }, []);
   // After what gives the focus back as it closes, such as the palette: that is where it was.
   useEffect(() => {
     const question = own.current!;
-    question.opener = over === undefined ? document.activeElement : over.from;
+    if (question.opener === undefined) question.opener = document.activeElement;
     if (questions.at(-1) === question) first.current?.focus();
     return () => {
       const top = questions.at(-1);
-      const { opener } = question;
+      const opener = question.opener ?? null;
+      // One that opened from this question, or in its place, gives the focus back to where this one came from.
+      for (const other of questions) {
+        if (other.opener === undefined || (other.opener !== null && question.element.contains(other.opener))) other.opener = opener;
+      }
       if (top === undefined) {
         if (opener instanceof HTMLElement) opener.focus();
       } else if (closedOnTop.current) {
