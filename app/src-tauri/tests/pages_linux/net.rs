@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,8 @@ struct Seen {
     /// How many connections are there of which it isn't known yet what they are for. One that says
     /// nothing is noted only as it ends, or after a while.
     unknown: AtomicUsize,
+    /// The test's own connections that aren't taken yet: where each comes from, and the port it is to.
+    marks: Mutex<Vec<(SocketAddr, u16)>>,
 }
 
 /// One for the program: there is one port 443.
@@ -56,7 +58,10 @@ impl Net {
             for listener in [four, six] {
                 let (noted, known) = (Arc::clone(&seen), known.clone());
                 thread::spawn(move || {
-                    for stream in listener.incoming().flatten() {
+                    while let Ok((stream, from)) = listener.accept() {
+                        if noted.is_mark(from, port) {
+                            continue;
+                        }
                         noted.unknown.fetch_add(1, Ordering::SeqCst);
                         let (noted, known) = (Arc::clone(&noted), known.clone());
                         thread::spawn(move || {
@@ -78,9 +83,29 @@ impl Net {
         std::mem::take(&mut *self.0.asked.lock().unwrap())
     }
 
-    /// Whether all that connected so far is in what was asked for.
+    /// Connects to each of the servers. They take what comes in turn, so once they took this, they have
+    /// all that came before it.
+    pub fn mark(&self) {
+        // Held, so that none is taken before it is written down.
+        let mut marks = self.0.marks.lock().unwrap();
+        for port in [80, 443] {
+            for to in [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            ] {
+                let mark = TcpStream::connect(to).expect("the site's port");
+                marks.push((mark.local_addr().expect("its address"), port));
+            }
+        }
+        let mark = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        mark.send_to(&[], (Ipv4Addr::LOCALHOST, 53))
+            .expect("the name server's port");
+        marks.push((mark.local_addr().expect("its address"), 53));
+    }
+
+    /// Whether all that came before the last mark is in what was asked for.
     pub fn knows_all(&self) -> bool {
-        self.0.unknown.load(Ordering::SeqCst) == 0
+        self.0.marks.lock().unwrap().is_empty() && self.0.unknown.load(Ordering::SeqCst) == 0
     }
 
     pub fn take_served(&self) -> Vec<String> {
@@ -95,6 +120,13 @@ impl Net {
 impl Seen {
     fn note(&self, what: String) {
         self.asked.lock().unwrap().insert(what);
+    }
+
+    /// Whether this is one of the test's own, which is then over.
+    fn is_mark(&self, from: SocketAddr, port: u16) -> bool {
+        let mut marks = self.marks.lock().unwrap();
+        let at = marks.iter().position(|mark| *mark == (from, port));
+        at.map(|at| marks.swap_remove(at)).is_some()
     }
 }
 
@@ -118,6 +150,9 @@ impl Drop for Unknown<'_> {
 fn answer_names(socket: &UdpSocket, seen: &Seen) {
     let mut bytes = [0; 1500];
     while let Ok((size, from)) = socket.recv_from(&mut bytes) {
+        if seen.is_mark(from, 53) {
+            continue;
+        }
         let question = &bytes[..size];
         let mut name = Vec::new();
         let mut at = 12;

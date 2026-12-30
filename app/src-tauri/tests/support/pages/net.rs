@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -27,6 +27,8 @@ pub struct Ports {
     /// The names of the tries whose port was connected to.
     reached: Arc<Mutex<BTreeSet<String>>>,
     all: Arc<Mutex<Vec<(TcpListener, u16, String)>>>,
+    /// How often all of them were looked at.
+    looks: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -59,10 +61,11 @@ impl Ports {
         let ports = Ports {
             reached: Arc::default(),
             all: Arc::default(),
+            looks: Arc::default(),
             stop: Arc::default(),
         };
         let (known, noted) = (Arc::clone(&ports.all), Arc::clone(&ports.reached));
-        let ended = Arc::clone(&ports.stop);
+        let (looks, ended) = (Arc::clone(&ports.looks), Arc::clone(&ports.stop));
         thread::spawn(move || {
             while !ended.load(Ordering::Relaxed) {
                 for (listener, _, name) in known.lock().unwrap().iter() {
@@ -71,10 +74,18 @@ impl Ports {
                         thread::spawn(move || answer_plainly(stream));
                     }
                 }
+                looks.fetch_add(1, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(5));
             }
         });
         ports
+    }
+
+    /// How often all ports were looked at. What connected before is noted once this is two more: the
+    /// first of them may have begun already.
+    #[allow(dead_code)]
+    pub fn looks(&self) -> u64 {
+        self.looks.load(Ordering::SeqCst)
     }
 
     /// A port on which only the try `name` could connect.
