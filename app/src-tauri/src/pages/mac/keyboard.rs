@@ -14,8 +14,11 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{msg_send, sel, ClassType, MainThreadMarker};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
-use objc2_foundation::NSString;
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView,
+    NSWindowDidResignKeyNotification,
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSString};
 use objc2_web_kit::WKWebView;
 
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
@@ -215,8 +218,37 @@ pub fn watch(app: &Retained<NSView>) {
         | NSEventMask::KeyDown;
     // SAFETY: the block gives back the event it got, or null.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &seen) };
-    // It stays for as long as the app runs.
-    std::mem::forget(monitor);
+    let left = RcBlock::new(|told: NonNull<NSNotification>| {
+        // SAFETY: a live notification, on the main thread, where AppKit posts it.
+        caught(|| went_away(unsafe { told.as_ref() }));
+    });
+    // SAFETY: the name is AppKit's, and the block takes what it is called with.
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSWindowDidResignKeyNotification),
+            None,
+            None,
+            &left,
+        )
+    };
+    // They stay for as long as the app runs.
+    std::mem::forget((monitor, observer));
+}
+
+/// Another window has the keyboard now. If it was Combine's that had it, what the user did in a page
+/// before counts no more: they are at something else.
+fn went_away(told: &NSNotification) {
+    KEYBOARD.with_borrow(|keyboard| {
+        let window = keyboard.app.as_ref().and_then(|app| app.window());
+        let (Some(window), Some(left)) = (window, told.object()) else {
+            return;
+        };
+        if std::ptr::addr_eq(Retained::as_ptr(&window), Retained::as_ptr(&left)) {
+            for page in &keyboard.pages {
+                page.gestures.elsewhere();
+            }
+        }
+    });
 }
 
 /// Looks at an event before the window gets it. False when it goes no further.

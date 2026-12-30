@@ -1,10 +1,14 @@
-# Combine — Spec (rev 255)
+# Combine — Spec (rev 256)
 
 Updated 2026-12-30
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 255 (#555: the user's input in a page, on both systems):**
+
+- **On macOS too, another window ends what the user did in a page** (Web pages, "The user's input").
 
 **Changes from rev 254 (#314: a double click renames):**
 
@@ -3772,9 +3776,9 @@ A panel is a loader (optional JS, run in the daemon) that produces data, plus a 
     - **What the page hears.** A promise that is kept once the box is filled; whether anything is sent isn't told. A refusal rejects it with a `CombineError` and is a line in the page's console. The codes are `no_gesture`, `empty` (no label), `too_large`, `busy`, `refused`, `dropped`, `unsettled`, `offline` and `copy`: in an agent's copy no box opens, and the line names the label, so the agent reads in the report what would be asked about.
   - **The user's input** (`src/pages/gesture.rs`). What a page may do only for the user needs a gesture, which the engine notes where the input arrives and reads where the page's message does, both on the main thread. It names the view, and has a number.
     - *These count:* a button pressed in the page, with its release, as one gesture; and each key pressed while the page has the keyboard. A gesture lasts 1 s (`GESTURE`). The release of a button that was pressed in this page starts that second again, wherever it is let go. A selection doesn't use it up, so one click can set two keys. An ask that reaches the window does, whatever comes of it: after it the same click counts for nothing more, so a page selects first and asks then.
-    - *These don't:* a key held down or sent again by WebKit, a press that only brings the window to the front, Combine's shortcuts, a scroll or a move, and input in another view or in a document that was in this view before. A press or a key that goes to another view of the window, Combine's own too, also ends what counted here: the user went on to something else. So does whatever takes the keyboard from the page, such as a shortcut of Combine's.
+    - *These don't:* a key held down or sent again by WebKit, a press that only brings the window to the front, Combine's shortcuts, a scroll or a move, and input in another view or in a document that was in this view before. A press or a key that goes to another view of the window, Combine's own too, also ends what counted here: the user went on to something else. So does whatever takes the keyboard from the page, such as a shortcut of Combine's, and another window that has it now.
     - *An agent's input* in the page the user has open never counts, and an agent that takes the page ends what counted before. The user's own press ends the agent's use, and counts. In an agent's own copy its input counts, where it changes nothing outside; a key that the page isn't given, as one for the clipboard, doesn't, and on Linux neither does a text that the field doesn't take any more when it comes.
-    - *On Linux* the same counts, noted where GTK hands the event to the page's view. A press in a window behind another counts too: the window manager brings the window to the front and passes the press on, and the page carries it out. Where a window manager keeps it, neither happens. Once another window has the keyboard, what the user did in a page before counts no more. A key that is still held as the window loses the keyboard may count once more when it has it again. The app takes a key's time from its own clock, and knows a key that WebKit sends again before that. A key that only changes others, such as Shift, makes no gesture, as on macOS. A touch isn't noted yet, so on a touch screen a page asks in vain.
+    - *On Linux* the same counts, noted where GTK hands the event to the page's view. A press in a window behind another counts too: the window manager brings the window to the front and passes the press on, and the page carries it out. Where a window manager keeps it, neither happens. A key that is still held as the window loses the keyboard may count once more when it has it again. The app takes a key's time from its own clock, and knows a key that WebKit sends again before that. A key that only changes others, such as Shift, makes no gesture, as on macOS. A touch isn't noted yet, so on a touch screen a page asks in vain.
 
   - **What is under way.** A denial ends every load, save and read of a file that isn't answered, also those that wait for their turn, with `not_approved`; that stays so when the same edition is approved again. Once nobody can say, they end with `invalid_request`: nothing is saved and nothing is handed out.
   - **A save that ends as the approval does.** The approval is asked last just before the file is replaced. One taken back after that is too late for this save, which is answered as done.
