@@ -41,7 +41,11 @@ tagged_object! {
     /// `space` arguments are opaque, unqualified space IDs, never folder paths.
     pub enum SpaceManagementOp {
         "inventory" => Inventory {},
-        "browse" => Browse { path: String },
+        "browse" => Browse {
+            /// Absolute, or `~` or `~/…`, below the daemon's own home folder. The answer's path is
+            /// always absolute. A daemon that doesn't know `~` refuses it (`invalid_directory`).
+            path: String,
+        },
         "create" => Create { folder: String, name: String },
         "preview_close" => PreviewClose { space: String },
         "close" => Close { space: String, offer: u64 },

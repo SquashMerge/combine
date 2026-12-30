@@ -324,7 +324,10 @@ fn space_matches(op: &SpaceManagementOp, outcome: &SpaceManagementOutcome) -> bo
 
     match (op, outcome) {
         (_, Reply::Refused { .. }) | (Op::Inventory {}, Reply::Inventory { .. }) => true,
-        (Op::Browse { path }, Reply::Directory { path: actual, .. }) => path == actual,
+        // The host says what `~` is there.
+        (Op::Browse { path }, Reply::Directory { path: actual, .. }) => {
+            path == actual || ((path == "~" || path.starts_with("~/")) && actual.starts_with('/'))
+        }
         (
             Op::Create { folder, .. },
             Reply::Created { space, .. }

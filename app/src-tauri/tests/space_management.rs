@@ -365,6 +365,15 @@ fn native_session_routing() {
             },
         ),
         (
+            Op::Browse { path: "~".into() },
+            ResultBody::Directory {
+                path: "/Users/ada".into(),
+                parent: Some("/Users".into()),
+                entries: vec![],
+                truncated: false,
+            },
+        ),
+        (
             Op::Create {
                 folder: space.folder.clone(),
                 name: space.name.clone(),

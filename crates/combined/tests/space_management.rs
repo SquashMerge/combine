@@ -20,6 +20,7 @@ use combine_protocol::{
     TermId, TerminalAttention, WireMessage,
 };
 use combined::adapters::fs::data_dir::DataDir;
+use combined::adapters::fs::file_store::FsHostDirectories;
 use combined::adapters::herdr_core::{HerdrCoreBackend, HerdrCoreConfig};
 use combined::ports::{DirectoryRead, HostDirectories, HostDirectory};
 use combined::rpc::{self, ServeOptions, ServerHandle};
@@ -544,6 +545,50 @@ fn without_incarnation(mut record: Value) -> Value {
         .remove("created_ms")
         .unwrap();
     record
+}
+
+#[test]
+fn a_browse_may_start_at_the_daemons_home() {
+    let home = ShortTempDir::new();
+    let at = |path: &str| format!("{}{path}", home.path().to_str().unwrap());
+    fs::create_dir_all(home.path().join("src/shop")).unwrap();
+    let directories = FsHostDirectories {
+        home: Some(home.path().to_owned()),
+    };
+    let rig = Rig::configured(
+        ServeOptions::default(),
+        Some(Arc::new(directories)),
+        |_, _| {},
+    );
+    let mut client = rig.client();
+    let browse = |path: &str| Op::Browse { path: path.into() };
+    for (asked, folder, child) in [
+        ("~", at(""), "src"),
+        ("~/", at(""), "src"),
+        ("~/src", at("/src"), "shop"),
+        ("~//src/", at("/src"), "shop"),
+    ] {
+        let Reply::Directory { path, entries, .. } = call(&mut client, 1, browse(asked)) else {
+            panic!("{asked} is a folder")
+        };
+        assert_eq!(path, folder);
+        let entries: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
+        assert_eq!(entries, [format!("{folder}/{child}")]);
+    }
+    for (op, asked) in [
+        (browse("~ada"), "another user's"),
+        (browse("~/missing"), "a missing folder"),
+        (create("~"), "a create"),
+        (create("~/src"), "a create below it"),
+    ] {
+        let Reply::Refused { code, .. } = call(&mut client, 2, op) else {
+            panic!("{asked} is refused")
+        };
+        assert_eq!(code, Code::InvalidDirectory);
+    }
+
+    let nowhere = FsHostDirectories { home: None };
+    assert!(nowhere.read("~".into(), DirectoryRead::Browse).is_err());
 }
 
 #[test]

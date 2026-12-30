@@ -660,7 +660,28 @@ fn stored(bytes: Vec<u8>, revision: StoreRevision, read_only: bool) -> StoredFil
 }
 
 /// Enumerates host directory metadata without opening any child for reading.
-pub struct FsHostDirectories;
+pub struct FsHostDirectories {
+    /// The daemon's own home folder, which a browse may name as `~`.
+    pub home: Option<PathBuf>,
+}
+
+impl FsHostDirectories {
+    /// The absolute path of `~` and `~/…`. Every other path, `~name` among them, stays as it is.
+    fn absolute(&self, path: String) -> Option<String> {
+        let below = match path.strip_prefix('~') {
+            Some("") => "",
+            Some(rest) if rest.starts_with('/') => rest.trim_matches('/'),
+            _ => return Some(path),
+        };
+        let home = self.home.as_deref()?;
+        let folder = if below.is_empty() {
+            home.to_owned()
+        } else {
+            home.join(below)
+        };
+        folder.into_os_string().into_string().ok()
+    }
+}
 
 impl crate::ports::HostDirectories for FsHostDirectories {
     fn read(
@@ -675,6 +696,11 @@ impl crate::ports::HostDirectories for FsHostDirectories {
         const SCAN_LIMIT: usize = 1024;
         const ENTRY_LIMIT: usize = 200;
 
+        // Only to look around: what creates a space names its folder in full.
+        let path = match mode {
+            DirectoryRead::Browse => self.absolute(path).ok_or(InvalidDirectory)?,
+            DirectoryRead::Check => path,
+        };
         let folder = std::path::Path::new(&path);
         if path.len() > PATH_LIMIT || path.contains('\0') || !folder.is_absolute() {
             return Err(InvalidDirectory);
