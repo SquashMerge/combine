@@ -305,7 +305,7 @@ pub fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
 const FIELDS: &str = r#"<!doctype html><title>fields</title>
   <input aria-label="Full" maxlength="2" value="ab"> <input aria-label="Nearly" maxlength="3" value="ab">
   <img name="execCommand"> <img name="queryCommandEnabled"> <input aria-label="Same" value="ab"> <input aria-label="Vetoed" value="ab"> <input aria-label="Own" value="ab">
-  <div id="host"></div> <iframe style="height: 60px"></iframe> <iframe id="goes" style="height: 60px"></iframe>
+  <div id="host"></div> <iframe style="height: 60px"></iframe>
   <script>
     const field = (name) => document.querySelector(`[aria-label=${name}]`);
     field("Vetoed").addEventListener("beforeinput", (event) => event.preventDefault());
@@ -320,18 +320,24 @@ const FIELDS: &str = r#"<!doctype html><title>fields</title>
     frame.onload = () => {
       const inner = frame.contentDocument.getElementById("host").attachShadow({ mode: "open" });
       inner.innerHTML = "<input aria-label=InFrame value=ab>";
-      window.ready = true;
+      window.ready = gone.length === 3;
     };
-    // A frame that the page takes away as its text comes.
-    const goes = document.getElementById("goes");
-    goes.onload = () => {
-      goes.contentDocument.querySelector("div").addEventListener("input", (event) => {
-        window.went = event.target.textContent;
-        goes.remove();
-      });
-      frame.srcdoc = "<div id=host></div>";
-    };
-    goes.srcdoc = "<div contenteditable role=textbox aria-label=Goes>ab</div>";
+    // Frames that the page takes away: as the text has come, before it does, and in place of it.
+    const gone = [];
+    for (const [name, type, veto] of [["Goes", "input"], ["Leaves", "beforeinput"], ["Vanishes", "beforeinput", true]]) {
+      const one = document.body.appendChild(document.createElement("iframe"));
+      one.style.height = "60px";
+      one.onload = () => {
+        const text = one.contentDocument.querySelector("div");
+        text.addEventListener(type, (event) => {
+          if (veto) event.preventDefault();
+          one.remove();
+        });
+        if (gone.push([name, text]) === 3) frame.srcdoc = "<div id=host></div>";
+      };
+      one.srcdoc = `<div contenteditable role=textbox aria-label=${name}>ab</div>`;
+    }
+    window.texts = () => Object.fromEntries(gone.map(([name, text]) => [name, text.textContent]));
     window.values = () => [...["Full", "Nearly", "Same", "Vetoed", "Own"].map(field),
       root.querySelector("iframe").contentDocument.querySelector("input"),
       frame.contentDocument.getElementById("host").shadowRoot.querySelector("input")].map((one) => one.value);
@@ -370,7 +376,6 @@ pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copi
     let values = "return values()";
     let now = json!(["ab", "abc", "ab", "ab", "abC", "abc", "abc"]);
     assert_eq!(app.js(&copy, values), now);
-    assert_eq!(app.js(&copy, "return window.went"), json!("cd"));
 
     let full = typed("Full", "c", false);
     let vetoed = typed("Vetoed", "c", false);
@@ -391,4 +396,16 @@ pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copi
         "{problem}"
     );
     assert_eq!(app.js(&copy, values), now);
+
+    // That a frame left says nothing of the text.
+    let report = runs.acted(6, TEST, vec![typed("Leaves", "cd", true), wait(1)]);
+    assert_eq!(report.steps_done, Some(0), "{report:?}");
+    let problem = report.problem.expect("a reason");
+    assert!(problem.starts_with("step 1: the page didn't take the text"));
+    let report = runs.acted(7, TEST, vec![typed("Vanishes", "cd", true), wait(1)]);
+    assert_eq!(report.steps_done, Some(2), "{report:?}");
+    let problem = report.problem.expect("a note");
+    assert!(problem.starts_with(itself), "{problem}");
+    let texts = json!({"Goes": "cd", "Leaves": "ab", "Vanishes": "ab"});
+    assert_eq!(app.js(&copy, "return texts()"), texts);
 }

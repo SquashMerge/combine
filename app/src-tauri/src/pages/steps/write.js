@@ -8,13 +8,14 @@ const to = el?.ownerDocument;
 const ask = (what, ...more) => Document.prototype[what].call(to, ...more);
 if (!to || !ask('queryCommandEnabled', 'insertText')) return 'none';
 const now = () => {
-  if (typeof el.value === 'string') {
-    // Some kinds of field have no such thing, and say null.
-    return [el.value, el.selectionStart, el.selectionEnd];
-  }
-  // A frame that the page took away as it got the text has none.
-  const { anchorOffset, focusOffset, isCollapsed } = ask('getSelection') ?? {};
-  return [el.innerHTML, anchorOffset, focusOffset, isCollapsed];
+  const plain = typeof el.value === 'string';
+  const held = plain ? el.value : el.innerHTML;
+  // Once the page took the field or its frame away, its cursor says nothing of the text.
+  if (!el.isConnected || to.defaultView === null) return [held];
+  // Some kinds of field have no such thing, and say null.
+  if (plain) return [held, el.selectionStart, el.selectionEnd];
+  const { anchorOffset, focusOffset, isCollapsed } = ask('getSelection');
+  return [held, anchorOffset, focusOffset, isCollapsed];
 };
 const before = now();
 let asked = null, came = false;
