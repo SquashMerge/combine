@@ -220,9 +220,9 @@ def check(work, archive, sandbox, app):
     subprocess.run(["git", "init", "-q", project], check=True, env=env)
     log = (work / "log").open("wb")
     said = {"env": env, "stdin": subprocess.DEVNULL, "stdout": log, "stderr": log}
-    core = Core(env, project, said)
-    started = []
+    started, core = [], None
     try:
+        core = Core(env, project, said)
         subprocess.run(["herdr-core", "run", "--bg", "sh"], check=True, cwd=project, **said)
         started.append(subprocess.Popen(["combined", "serve"], start_new_session=True, **said))
         app = subprocess.Popen(["xvfb-run", "-a", "dbus-run-session", "--", *app], start_new_session=True, **said)
@@ -258,7 +258,9 @@ def check(work, archive, sandbox, app):
             look_at(pid, sandbox, home)
         if app.poll() is not None:
             fail(f"the app ended with {app.returncode}")
-    except BaseException:
+    except BaseException as why:
+        # The core's end below can fail too, and only the last reason would be told.
+        print(why, file=sys.stderr)
         log.flush()
         sys.stderr.write((work / "log").read_text(errors="replace")[-8000:])
         raise
@@ -271,7 +273,8 @@ def check(work, archive, sandbox, app):
             except subprocess.TimeoutExpired:
                 end_all(program, signal.SIGKILL)
         log.close()
-        core.stop()
+        if core:
+            core.stop()
 
 
 def main():
