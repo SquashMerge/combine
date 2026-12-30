@@ -761,6 +761,21 @@ pub fn an_agents_keys_reach_that_page_alone(app: &App, _: &Net, dir: &Path) {
         assert_eq!(terminal(app), json!([]), "{target:?}");
         assert!(app.main.has_focus(), "{target:?}");
     }
+    // Each is heard that the page has no use for, also while nothing in the window has the keyboard.
+    let window: gtk::Window = app.main.toplevel().and_downcast().expect("the window");
+    window.set_focus(None::<&gtk::Widget>);
+    let own = copy(app);
+    for (run, target, view) in [(4, TEST, &own), (5, SHOWN, &shown)] {
+        app.js(
+            view,
+            "window.heard = []; document.activeElement.blur();
+             onkeydown = (event) => { heard.push(event.key); };",
+        );
+        runs.done(run, target, ["c", "d", "e", "f", "g"].map(hit).to_vec());
+        let heard = json!(["c", "d", "e", "f", "g"]);
+        assert_eq!(app.js(view, "return heard"), heard, "{target:?}");
+    }
+    app.main.grab_focus();
     let value = "return document.querySelector('input').value";
     assert_eq!(app.js(&shown, value), json!("in the pageb"));
     // What the user types meanwhile, and after it, is theirs, and ends nothing.
