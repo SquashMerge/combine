@@ -529,7 +529,16 @@ fn no_delivery_line_holds_a_payload_msg_or_title() {
             && delivered("SECRET-PAYLOAD-163")),
         "the status or the note was never delivered"
     );
-    server.wait_audit(result_of("ok"));
+    // Each send has its line by now, not only the first.
+    let sent = || {
+        let lines = server.audit.lines();
+        lines.iter().filter(|line| result_of("ok")(line)).count()
+    };
+    assert!(
+        wait_until(ANSWER_WAIT, || sent() == server.control.prompts().len()),
+        "a send never ended: {:?}",
+        server.audit.lines()
+    );
 
     let prompts: String = server
         .control
