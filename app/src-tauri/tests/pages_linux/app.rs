@@ -22,14 +22,17 @@ use super::pages::host::key;
 use super::pages::rig::Turns;
 use super::pages::runs::Copies;
 
-/// The longest any one thing may take. Nothing waits this long unless it is broken.
-pub const PATIENCE: Duration = Duration::from_secs(20);
+/// The longest any one thing may take. Nothing waits this long unless it is broken. On a busy computer
+/// the start of a page's process alone has taken more than 15 seconds.
+pub const PATIENCE: Duration = Duration::from_secs(90);
 
 pub struct App {
     /// Stands in for the view of Combine's own page. It is in a box, as Tauri puts it.
     pub main: WebView,
     /// How often a page got through to one of the app's own schemes or its handler.
     pub main_asked: Rc<Cell<usize>>,
+    /// The keys and buttons that the user holds: how each is let go.
+    held: RefCell<Vec<[String; 2]>>,
 }
 
 impl App {
@@ -61,7 +64,11 @@ impl App {
         window.add(&within);
         window.show_all();
         main.load_html("<title>main</title>", None);
-        let app = App { main, main_asked };
+        let app = App {
+            main,
+            main_asked,
+            held: RefCell::default(),
+        };
         assert!(
             app.until(|| app.main.title().is_some_and(|title| title == "main")),
             "the main view's document"
@@ -101,8 +108,16 @@ impl App {
         copies.find_map(|copy| copy.child()?.downcast().ok())
     }
 
-    /// Ends what a case that failed left behind.
+    /// Ends what a case that failed left behind, so that the next ones don't fail by it.
     pub fn clear(&self) {
+        for [up, what] in self.held.take() {
+            self.user(&[&up, &what]);
+        }
+        let window: Option<gtk::Window> = self.main.toplevel().and_downcast();
+        let native = window.as_ref().and_then(WidgetExt::window);
+        if native.is_some_and(|native| native.state().contains(gtk::gdk::WindowState::ICONIFIED)) {
+            window.expect("a window").deiconify();
+        }
         for view in self.views() {
             // SAFETY: the case is over, and nothing uses the view after this.
             unsafe { view.destroy() };
@@ -133,6 +148,14 @@ impl App {
     pub fn user(&self, does: &[&str]) {
         let done = Command::new("xdotool").args(does).status();
         assert!(done.expect("xdotool runs").success(), "{does:?}");
+        if let [does, what] = does {
+            let mut held = self.held.borrow_mut();
+            if let Some(of) = does.strip_suffix("down") {
+                held.push([format!("{of}up"), (*what).to_owned()]);
+            } else {
+                held.retain(|[up, of]| (up.as_str(), of.as_str()) != (*does, *what));
+            }
+        }
         self.wait(Duration::from_millis(30));
     }
 
@@ -199,11 +222,28 @@ impl Turns for App {
     }
 }
 
+/// These times, with more of it where a case sets none of its own.
+fn patient(mut times: Times) -> Times {
+    let usual = Times::default();
+    for (time, usual, wide) in [
+        (&mut times.load, usual.load, 60),
+        (&mut times.all, usual.all, 88),
+    ] {
+        if *time == usual {
+            *time = Duration::from_secs(wide);
+        }
+    }
+    times
+}
+
 /// The pages of one run of the app, with its folders.
 pub type Rig<'a> = super::pages::rig::Rig<'a, App>;
 
 pub fn needs(dir: &Path) -> Needs {
-    Needs::new(dir.join("pages"), dir.join("rules"))
+    Needs {
+        check_time: Duration::from_secs(45),
+        ..Needs::new(dir.join("pages"), dir.join("rules"))
+    }
 }
 
 pub fn engine(app: &App, needs: Needs, queue: &PagesQueue) -> LinuxEngine {
@@ -226,7 +266,7 @@ impl<'a> Rig<'a> {
 
     /// Lets agents have test copies of the host's pages. Gives what the app tells the host.
     pub fn copies(&self, dir: &Path, times: Times) -> Copies {
-        self.copies_drawn(dir, times, |dir, queue| {
+        self.copies_drawn(dir, patient(times), |dir, queue| {
             Box::new(engine(self.app, needs(dir), queue))
         })
     }

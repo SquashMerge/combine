@@ -102,6 +102,8 @@ pub struct Needs {
     pub copy_off: Vec<&'static str>,
     /// Called as the engine says that a page loaded. The tests have it fail there.
     pub loaded: fn(),
+    /// How long the check before a page may take, the start of its process included.
+    pub check_time: Duration,
 }
 
 impl Needs {
@@ -116,6 +118,7 @@ impl Needs {
             rules,
             pages,
             loaded: || {},
+            check_time: CHECK_TIME,
         }
     }
 }
@@ -659,7 +662,7 @@ impl Shared {
         }
         web.load_uri(&check::address(&content.key));
         let shared = Rc::downgrade(self);
-        glib::timeout_add_local_once(CHECK_TIME, move || {
+        glib::timeout_add_local_once(self.needs.check_time, move || {
             if let Some(shared) = shared.upgrade() {
                 shared.checked(view, Err("nothing answered".to_owned()));
             }
@@ -701,7 +704,10 @@ impl Shared {
             .map_err(|error| eprintln!("a page's end won't be noticed: {error}"))
             .ok();
         let (data, context) = context(&folder).map_err(OpenError::Engine)?;
-        let check = Rc::new(Check::new(&content.key, Instant::now() + CHECK_TIME));
+        let check = Rc::new(Check::new(
+            &content.key,
+            Instant::now() + self.needs.check_time,
+        ));
         files::serve(
             &context,
             view,

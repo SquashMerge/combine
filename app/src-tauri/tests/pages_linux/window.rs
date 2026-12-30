@@ -250,7 +250,10 @@ pub fn never_takes_the_keyboard(app: &App, _: &Net, dir: &Path) {
     // A press gives it the keyboard, and another page can't take it from there.
     press(app, &page);
     rig.event("p", |state| *state == PageState::Pressed);
-    assert!(has_keyboard(&page), "a pressed page has no keyboard");
+    assert!(
+        app.until(|| has_keyboard(&page)),
+        "a pressed page has no keyboard"
+    );
     let other = rig.shown("q");
     app.wait(MOMENT);
     assert!(has_keyboard(&page), "another page took the keyboard");
@@ -787,7 +790,7 @@ pub fn crash_and_hang(app: &App, _: &Net, dir: &Path) {
         stand_in(app);
         press(app, &page);
         rig.event("p", |state| *state == PageState::Pressed);
-        assert!(has_keyboard(&page));
+        assert!(app.until(|| has_keyboard(&page)));
         let own: Vec<u32> = drawing().difference(&others).copied().collect();
         assert_eq!(own.len(), 1, "the page's process");
         kill(own[0]);

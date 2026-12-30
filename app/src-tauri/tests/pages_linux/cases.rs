@@ -208,8 +208,12 @@ pub fn no_rules_no_page(app: &App, net: &Net, dir: &Path) {
     };
     isnt_enforced(&no_page(app, net, dir, empty, nothing), "not in force");
     // The check has no answer in time.
-    let held = hold("WebKitWebProcess", 18);
-    let problem = no_page(app, net, dir, good(), nothing);
+    let short = Needs {
+        check_time: Duration::from_secs(3),
+        ..good()
+    };
+    let held = hold("WebKitWebProcess", 6);
+    let problem = no_page(app, net, dir, short, nothing);
     isnt_enforced(&problem, "nothing answered");
     drop(held);
     // Its process ends meanwhile.
