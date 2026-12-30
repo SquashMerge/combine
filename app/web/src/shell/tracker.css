@@ -211,7 +211,7 @@
   min-height: 28px;
   border: 1px solid var(--control-border);
   border-radius: 8px;
-  background: var(--ink);
+  background-color: transparent;
   color: var(--text);
 }
 

@@ -20,7 +20,7 @@
   box-sizing: border-box;
   block-size: 28px;
   margin: 0;
-  border-bottom: 1px solid var(--control-border);
+  border-bottom: 1px solid var(--line);
   background: var(--raised);
   font-family: var(--font-ui);
   font-size: 12px;
@@ -452,7 +452,7 @@
   inline-size: 100%;
   max-inline-size: 640px;
   padding: 5px 8px;
-  border: 1px solid var(--control-border);
+  border: 1px solid var(--line);
   border-inline-start: 3px solid var(--lavender);
   border-radius: 6px;
   background: var(--raised);
@@ -629,7 +629,7 @@
   min-inline-size: 0;
   max-inline-size: 640px;
   padding: 5px 8px;
-  border: 1px solid var(--control-border);
+  border: 1px solid var(--line);
   border-inline-start: 3px solid var(--text);
   border-radius: 6px;
   background: var(--ink);
@@ -706,7 +706,7 @@
 .combine-view__diff-thread-reply {
   margin-block-start: 6px;
   padding-block-start: 5px;
-  border-block-start: 1px solid var(--control-border);
+  border-block-start: 1px solid var(--line);
 }
 
 .combine-view__diff-thread-note {
@@ -826,7 +826,7 @@
   position: absolute;
   inset-inline: 0;
   inset-block-start: 50%;
-  border-top: 1px dashed var(--control-border);
+  border-top: 1px dashed var(--line);
 }
 
 .combine-view__diff-fold-label {
@@ -971,7 +971,7 @@
   inline-size: clamp(240px, 22%, 360px);
   overflow: hidden auto;
   overflow-anchor: none;
-  border-inline-end: 1px solid var(--control-border);
+  border-inline-end: 1px solid var(--line);
   font-size: 12px;
   line-height: 18px;
   user-select: none;

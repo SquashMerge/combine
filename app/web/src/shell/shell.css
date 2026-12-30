@@ -1,3 +1,13 @@
+/*
+ * What the look's colours make for every part: a line that only parts what is beside it and says nothing, the shade
+ * under what floats, and the height of a control in a dialog.
+ */
+:root {
+  --line: color-mix(in srgb, var(--control-border) 35%, transparent);
+  --float: 0 8px 24px var(--scrim);
+  --control: 32px;
+}
+
 html {
   color-scheme: dark;
 }
@@ -36,6 +46,72 @@ select,
 textarea {
   font: inherit;
   color: inherit;
+}
+
+/*
+ * Boxes and dots of our own: macOS draws the browser's without colour while the window isn't the active one,
+ * so the chosen one can hardly be told. The marks are borders, which a forced palette keeps.
+ */
+input:is([type="checkbox"], [type="radio"]) {
+  appearance: none;
+  display: inline-grid;
+  flex: none;
+  place-content: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  vertical-align: -3px;
+}
+
+input[type="radio"] {
+  border-radius: 50%;
+}
+
+input:is([type="checkbox"], [type="radio"]):checked {
+  border-color: var(--purple);
+  background: var(--purple);
+}
+
+input[type="checkbox"]:checked::before {
+  content: "";
+  box-sizing: border-box;
+  width: 6px;
+  height: 10px;
+  margin-top: -2px;
+  border: solid var(--ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+input[type="radio"]:checked::before {
+  content: "";
+  border: 3px solid var(--ink);
+  border-radius: 50%;
+}
+
+input:is([type="checkbox"], [type="radio"]):disabled {
+  opacity: var(--disabled-opacity);
+}
+
+/* As a field, not the browser's rounded search box. */
+input[type="search"] {
+  appearance: none;
+}
+
+/* Ours in place of the browser's: a field with an arrow. Where it is used it has the frame of the fields beside it. */
+select {
+  appearance: none;
+  padding: 0 28px 0 10px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: right 14px center, right 9px center;
+  background-repeat: no-repeat;
+  background-size: 5px 5px;
+  text-overflow: ellipsis;
 }
 
 code,
@@ -523,15 +599,21 @@ button[aria-current="true"] .read-only {
   flex-direction: column;
   background: var(--surface);
   color: var(--text);
+  box-sizing: border-box;
+  padding: 8px;
   border: 1px solid var(--control-border);
   border-radius: 12px;
+  box-shadow: var(--float);
   overflow: hidden;
 }
 
 .palette input {
-  padding: 12px 16px;
-  border: 0;
-  border-bottom: 1px solid var(--raised);
+  flex: none;
+  box-sizing: border-box;
+  height: var(--control);
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
   font-size: 14px;
   line-height: 20px;
   background: transparent;
@@ -539,7 +621,7 @@ button[aria-current="true"] .read-only {
 }
 
 .palette ul {
-  margin: 0;
+  margin: 4px 0 0;
   padding: 0;
   list-style: none;
   overflow-y: auto;
@@ -549,9 +631,11 @@ button[aria-current="true"] .read-only {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 40px;
-  padding: 4px 14px;
+  min-height: var(--control);
+  padding: 2px 10px;
+  box-sizing: border-box;
   border-left: 2px solid transparent;
+  border-radius: 6px;
   cursor: pointer;
 }
 
@@ -570,7 +654,7 @@ button[aria-current="true"] .read-only {
 
 .palette-empty {
   margin: 0;
-  padding: 8px 16px;
+  padding: 8px 12px;
   color: var(--text-muted);
 }
 
@@ -907,12 +991,21 @@ button[aria-current="true"] .read-only {
 .tile-actions > button {
   width: 34px;
   padding: 0;
+  border-color: transparent;
+  color: var(--text-muted);
   font-size: 16px;
+}
+
+/* Without a frame at rest, so what is pointed at has one: `--raised` alone is too near the tile's colour. */
+.tile-actions > button:hover:not(:disabled):not([aria-disabled="true"]):not([aria-pressed="true"]) {
+  border-color: var(--control-border);
+  color: var(--text);
 }
 
 .tile-actions > button[aria-pressed="true"] {
   background: var(--raised);
   border-color: var(--lavender);
+  color: var(--text);
 }
 
 .tile-bar [role="tab"] {
@@ -1219,18 +1312,20 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .confirm-close {
+  box-sizing: border-box;
   width: 420px;
-  padding: 20px;
+  padding: 16px;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 12px;
+  box-shadow: var(--float);
 }
 
 .confirm-close h2 {
   margin: 0 0 8px;
-  font-size: 18px;
-  line-height: 26px;
+  font-size: 16px;
+  line-height: 24px;
 }
 
 .confirm-close p {
@@ -1246,13 +1341,13 @@ li[data-dimmed="true"] > .terminal-entry .name {
 .confirm-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 8px;
 }
 
 .confirm-actions button {
-  min-height: 40px;
-  padding: 0 16px;
-  font-size: 14px;
+  min-height: var(--control);
+  padding: 0 14px;
+  font-size: 13px;
   line-height: 20px;
 }
 
@@ -1267,6 +1362,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 12px;
+  box-shadow: var(--float);
 }
 
 .records-modal-backdrop {
@@ -1294,6 +1390,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 12px;
+  box-shadow: var(--float);
 }
 
 .detail-modal-header {
@@ -1309,8 +1406,8 @@ li[data-dimmed="true"] > .terminal-entry .name {
   margin: 0;
   overflow: auto;
   overflow-wrap: anywhere;
-  font-size: 18px;
-  line-height: 26px;
+  font-size: 16px;
+  line-height: 24px;
 }
 
 .detail-modal-header button {
@@ -1416,8 +1513,8 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .records-modal h2 {
   margin: 0 0 8px;
-  font-size: 18px;
-  line-height: 26px;
+  font-size: 16px;
+  line-height: 24px;
 }
 
 .records-modal-body {
@@ -1496,7 +1593,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   flex-direction: column;
   width: min(620px, calc(100vw - 24px));
   max-height: calc(85vh - 16px);
-  padding: min(20px, 4vh) 20px;
+  padding: min(16px, 4vh) 16px;
   overflow: auto;
   overflow-wrap: anywhere;
 }
@@ -1504,9 +1601,9 @@ li[data-dimmed="true"] > .terminal-entry .name {
 /* Three lines at most. */
 .approve-sheet > h2 {
   flex: 0 1 auto;
-  min-height: 26px;
+  min-height: 24px;
   margin-bottom: min(12px, 3vh);
-  max-height: 78px;
+  max-height: 72px;
   overflow: auto;
 }
 
@@ -1821,7 +1918,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
-  background: var(--ink);
+  background-color: var(--ink);
   border: 1px solid var(--control-border);
   border-radius: 8px;
 }
@@ -2017,12 +2114,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 /* A long title leaves room for the rest. */
 [data-sized="height"] > .detail-modal-header h2 {
-  max-height: 78px;
+  max-height: 72px;
 }
 
 .records-modal[data-sized="height"] > h2 {
   flex: none;
-  max-height: 78px;
+  max-height: 72px;
   overflow: auto;
 }
 

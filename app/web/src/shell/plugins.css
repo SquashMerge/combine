@@ -41,7 +41,9 @@
   flex: 1 1 0;
   flex-direction: column;
   min-height: 0;
-  margin-bottom: 12px;
+  /* The padding keeps the focus rings at its edge from being cut off. */
+  margin: 0 -4px 12px;
+  padding-inline: 4px;
   overflow: auto;
 }
 
@@ -109,12 +111,16 @@
 .plugins__field :is(input, select) {
   box-sizing: border-box;
   width: 100%;
-  padding: 6px 8px;
+  height: var(--control);
   font: inherit;
   color: var(--text);
-  background: var(--ink);
+  background-color: transparent;
   border: 1px solid var(--control-border);
-  border-radius: 6px;
+  border-radius: 8px;
+}
+
+.plugins__field input {
+  padding: 0 10px;
 }
 
 .plugins__list {
@@ -126,9 +132,9 @@
 .plugins__row,
 .plugins__source {
   margin-block: 8px;
-  padding: 8px;
-  border: 1px solid var(--control-border);
-  border-radius: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
 }
 
 .plugins__actions {

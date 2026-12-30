@@ -1,4 +1,5 @@
-.about-dialog {
+/* Over `.detail-modal`, whichever of the two sheets comes last. */
+.detail-modal.about-dialog {
   width: min(640px, 100%);
 }
 

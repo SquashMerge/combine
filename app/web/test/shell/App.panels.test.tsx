@@ -697,7 +697,8 @@ describe('App panel placement and close', () => {
 
     it('the persistent question is dropped when another space is selected', async () => {
       const { panelPort } = await asking('p2');
-      fireEvent.click(screen.getByRole('button', { name: /^beta/ }));
+      // Hidden from assistive technology while the question is open.
+      fireEvent.click(screen.getByRole('button', { name: /^beta/, hidden: true }));
       await waitFor(gone);
       expect(panelPort.actions).toEqual([]);
     });

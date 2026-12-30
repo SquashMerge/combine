@@ -72,9 +72,10 @@
   max-width: 100%;
   box-sizing: border-box;
   padding: 4px;
-  background: var(--raised);
+  background: var(--surface);
   border: 1px solid var(--control-border);
   border-radius: 8px;
+  box-shadow: var(--float);
 }
 
 .view-panel-find-bar input {
@@ -84,7 +85,7 @@
   box-sizing: border-box;
   height: 28px;
   padding: 0 8px;
-  background: var(--ink);
+  background: transparent;
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 6px;

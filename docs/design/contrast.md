@@ -52,6 +52,8 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` (the brand default
 | text | `--lavender` | `--diff-changed` | 5.65 | 4.5 |
 | text | `--success` | `--raised` | 9.13 | 4.5 |
 | text | `--amber` | `--surface` | 9.53 | 4.5 |
+| text | `--lavender` | `--raised` | 7.52 | 4.5 |
+| text | `--amber` | `--raised` | 8.66 | 4.5 |
 | ui | `--success` | `--diff-added` | 6.55 | 3 |
 | ui | `--text-muted` | `--diff-removed` | 6.22 | 3 |
 | ui | `--lavender` | `--diff-changed` | 5.65 | 3 |
@@ -73,6 +75,8 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` (the brand default
 - Disabled controls (`:disabled` at `--disabled-opacity`) are exempt under WCAG 2.x.
 - The stale screen at opacity 0.4 is inactive and sits under the overlay.
 - `--raised` dividers and resting tile borders (1.10) are decorative and carry no meaning.
+- `--line` (`--control-border` at 35%), the line between rows and sections and the edge of a badge or chip, is decorative too: the words beside it say what it parts. The frame of a control or a popup is `--control-border` itself.
+- A row under the pointer is `--raised`, which is near `--surface`; it carries no state, and the row with the keyboard has the focus ring.
 - On a light theme (paper), muted text in the offline layout (both at 0.85 over `--ink`) is 3.99:1; the offline tile is inactive. `app/web/test/model/themeContrast.test.ts` pins it at that ratio.
 
 ## Themes

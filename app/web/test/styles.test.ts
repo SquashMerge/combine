@@ -1,5 +1,6 @@
 import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { ROW_HEIGHT } from '../src/renderers/records/table';
 import {
   cssFiles,
   filesUnder,
@@ -226,6 +227,26 @@ describe('buttons', () => {
 
   it('marks the destructive confirm button in the danger colour', () => {
     expect(declarations('.button-danger')).toEqual({ 'border-color': 'var(--danger)', color: 'var(--danger)' });
+  });
+});
+
+describe('controls', () => {
+  const marks = 'input:is([type="checkbox"], [type="radio"])';
+  const own = (selector: string) => rules.find((r) => r.selector === selector)?.declarations ?? {};
+
+  it('draws every control itself, since macOS draws its own without colour in a window that is not active', () => {
+    for (const selector of [marks, 'select', 'input[type="search"]']) expect(own(selector).appearance, selector).toBe('none');
+    // A shorthand would take the arrow from a select.
+    for (const r of rules.filter((found) => selectorList(found).some((s) => /select\)?$/.test(s)) && found.selector !== 'select')) {
+      expect(r.declarations.background, `${r.file}: ${r.selector}`).toBeUndefined();
+    }
+  });
+
+  it('tells what is chosen by a mark, not by colour alone', () => {
+    expect(own(marks).border).toBe('1px solid var(--control-border)');
+    expect(own(`${marks}:checked`)).toEqual({ 'border-color': 'var(--purple)', background: 'var(--purple)' });
+    expect(own('input[type="checkbox"]:checked::before').border).toBe('solid var(--ink)');
+    expect(own('input[type="radio"]:checked::before').border).toBe('3px solid var(--ink)');
   });
 });
 
@@ -467,6 +488,7 @@ describe('focus and opacity', () => {
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
+        'input:is([type="checkbox"], [type="radio"]):disabled = var(--disabled-opacity)',
         '[role="tab"][data-dragging="true"], .tile[data-dragging="true"] > .tile-bar = var(--disabled-opacity)',
       ].sort(),
     );
@@ -587,6 +609,41 @@ describe('the data panel header', () => {
   });
 });
 
+describe('tables and views', () => {
+  it('parts rows by the soft line, and keeps their height, which table.ts counts with', () => {
+    expect(declarations(':root')['--line']).toBe('color-mix(in srgb, var(--control-border) 35%, transparent)');
+    expect(declarations('.records-row')).toMatchObject({ height: `${ROW_HEIGHT}px`, 'border-bottom': '1px solid var(--line)' });
+    expect(declarations('.records-head')).toMatchObject({ background: 'var(--surface)', 'border-bottom': '1px solid var(--line)' });
+    expect(declarations('.records-row:hover')).toEqual({ background: 'var(--raised)' });
+  });
+
+  it('leaves a link its underline, so that it is told by more than colour', () => {
+    expect(declarations('.combine-view__link-label[role="link"]')['text-decoration']).toBe('underline');
+  });
+
+  it('draws the edge of a badge in its tone, around text on a colour its contrast is measured on', () => {
+    expect(declarations('.combine-view__badge')).toMatchObject({ background: 'var(--raised)', border: '1px solid var(--line)' });
+  });
+});
+
+describe('the buttons of a tile', () => {
+  const button = '.tile-actions > button';
+  it('have no frame at rest, but one under the pointer and when pressed, and keep their size', () => {
+    expect(declarations(button)).toMatchObject({ width: '34px', 'border-color': 'transparent' });
+    expect(declarations('button')['min-height']).toBe('28px');
+    expect(rules.find((r) => r.selector.startsWith(`${button}:hover`))?.declarations['border-color']).toBe('var(--control-border)');
+    expect(declarations(`${button}[aria-pressed="true"]`)['border-color']).toBe('var(--lavender)');
+    expect(rules.find((r) => r.selector.startsWith(`${button}:hover`))?.selector).toContain(':not([aria-pressed="true"])');
+  });
+});
+
+describe('About', () => {
+  it('has its own width over that of the popups it shares a frame with, whichever sheet comes last', () => {
+    expect(declarations('.detail-modal.about-dialog').width).toBe('min(640px, 100%)');
+    expect(rules.some((r) => r.selector === '.about-dialog')).toBe(false);
+  });
+});
+
 describe('approval sheet', () => {
   it('keeps its text readable and its buttons on screen, whatever the title and the error are', () => {
     expect(declarations('.approve-sheet')).toMatchObject({
@@ -595,7 +652,7 @@ describe('approval sheet', () => {
     });
     expect(declarations('.approve-sheet-body')).toMatchObject({ flex: '0 1000 auto', overflow: 'auto', 'min-height': 'min(120px, 25vh)' });
     // A percentage of a sheet without a height of its own has no effect.
-    expect(declarations('.approve-sheet > h2')).toMatchObject({ flex: '0 1 auto', 'max-height': '78px', overflow: 'auto' });
+    expect(declarations('.approve-sheet > h2')).toMatchObject({ flex: '0 1 auto', 'max-height': '72px', overflow: 'auto' });
     expect(declarations('.approve-sheet-state')).toMatchObject({ flex: '0 100 auto', 'max-height': '25vh', overflow: 'auto' });
     expect(declarations('.approve-sheet .confirm-actions')).toEqual({ flex: 'none' });
     expect(declarations('.approve-sheet-data').background).toBeDefined();

@@ -33,12 +33,15 @@
 
 .records-filter {
   flex: 0 1 240px;
-  background: var(--raised);
+  box-sizing: border-box;
+  height: 28px;
+  background: transparent;
   color: var(--text);
   border: 1px solid var(--control-border);
-  border-radius: 6px;
-  padding: 3px 8px;
+  border-radius: 8px;
+  padding: 0 10px;
   font: inherit;
+  font-size: 13px;
 }
 
 .records-count {
@@ -84,8 +87,8 @@
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--raised);
-  border-bottom: 1px solid var(--control-border);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
 }
 
 .records-header {
@@ -95,9 +98,20 @@
   gap: 4px;
   min-width: 0;
   padding: 0 8px;
-  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 13px;
   cursor: pointer;
   user-select: none;
+}
+
+.records-header:hover {
+  color: var(--text);
+}
+
+/* Its mark says the direction; the weight, which column it is. */
+.records-header:is([aria-sort="ascending"], [aria-sort="descending"]) {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .records-header-label {
@@ -153,19 +167,23 @@
   min-width: 200px;
   max-width: 320px;
   padding: 8px;
-  background: var(--raised);
-  color: var(--text);
-  border: 1px solid var(--control-border);
-  border-radius: 8px;
-}
-
-.records-popover-contains {
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--control-border);
-  border-radius: 6px;
-  padding: 3px 8px;
+  border-radius: 8px;
+  box-shadow: var(--float);
+}
+
+.records-popover-contains {
+  box-sizing: border-box;
+  height: 28px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  padding: 0 10px;
   font: inherit;
+  font-size: 13px;
 }
 
 .records-columns {
@@ -214,7 +232,7 @@
 .records-column-field {
   flex: 1 1 auto;
   min-width: 0;
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 6px;
@@ -235,7 +253,12 @@
   align-items: center;
   gap: 6px;
   padding: 3px 4px;
+  border-radius: 6px;
   cursor: pointer;
+}
+
+.records-value:hover {
+  background: var(--raised);
 }
 
 .records-value-check {
@@ -268,7 +291,11 @@
   position: absolute;
   left: 0;
   right: 0;
-  border-bottom: 1px solid var(--control-border);
+  border-bottom: 1px solid var(--line);
+}
+
+.records-row:hover {
+  background: var(--raised);
 }
 
 .records-row-link {
@@ -292,6 +319,7 @@
 }
 
 .records-cell-number {
+  font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
@@ -423,10 +451,10 @@
 }
 
 .records-log-pause {
-  background: var(--raised);
+  background: transparent;
   color: var(--text);
   border: 1px solid var(--control-border);
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 4px 10px;
   font: inherit;
   cursor: pointer;
@@ -525,7 +553,7 @@
 .records-object + .records-object {
   margin-top: 12px;
   padding-top: 12px;
-  border-top: 1px solid var(--control-border);
+  border-top: 1px solid var(--line);
 }
 
 .records-object > h3 {
