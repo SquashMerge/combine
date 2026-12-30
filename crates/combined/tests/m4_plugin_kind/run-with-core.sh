@@ -53,7 +53,7 @@ export CARGO_TARGET_DIR
 
 # The CLI the test installs with, and the test binary.
 build_log=$(mktemp "${TMPDIR:-/tmp}/combine-m4-build.XXXXXX")
-cargo build --locked -p combine@0.2.1 --bin combine
+cargo build --locked -p combine@0.3.0 --bin combine
 cargo test --locked -p combined --features test-support --test m4_plugin_kind_live --no-run \
   --message-format=json >"$build_log"
 test_exe=$("$python" -I -c '

@@ -8,7 +8,6 @@ scratch folder, and `PATH` holds the scratch tools and the system's own folders 
 
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -513,15 +512,9 @@ class SetupModeTest(MachineTest):
 
 
 class InstallGuideTest(unittest.TestCase):
-    def test_the_guide_fits_the_release_it_names(self):
-        """0.2.1's archive has no herdr-core. From 0.3.0 on it has, and the guide gets shorter."""
+    def test_the_guide_leaves_herdr_core_to_the_archive(self):
         guide = (ROOT / "docs/install.md").read_text(encoding="utf-8")
-        named = re.search(r"^version=(\d+)\.(\d+)\.\d+$", guide, re.M)
-        first = "curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
-        if (int(named[1]), int(named[2])) < (0, 3):
-            self.assertIn(first, guide)
-        else:
-            self.assertNotIn(first, guide, "take out what docs/install.md says about 0.2.1")
+        self.assertNotIn("releases.herdr.dev/core/install.sh", guide)
 
 
 if __name__ == "__main__":
