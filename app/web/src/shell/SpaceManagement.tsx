@@ -1,4 +1,4 @@
-import { type ReactNode, type Ref, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, type Ref, type RefObject, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { CloseButton } from '../controls/CloseButton';
 import { Select } from '../controls/Select';
 import type { SpaceManagementPort } from '../ipc/port';
@@ -8,7 +8,7 @@ import {
   type DependentTerminal, type ManagedSpace, type ManagementRead, type ManagementResult, type ManagementTarget,
   type PreviewTerminal,
   type ManagementWrite, type RemainingSession, ManagementFailure,
-  isManagementDirectory, managementTarget, managementTargetIsCurrent,
+  isBrowsePath, managementTarget, managementTargetIsCurrent,
 } from '../model/spaceManagement';
 import { folderName } from '../model/space';
 import { moveTab } from './ApproveSheet';
@@ -117,6 +117,12 @@ const UNNAMED = 'Unnamed space';
 /** As the rail names it: herdr's name, else the folder's. Herdr can store a space with neither. */
 function spaceTitle(space: ManagedSpace) {
   return space.name || (space.folder === '' ? UNNAMED : folderName(space.folder));
+}
+
+/** What a new space in a folder is called: the folder's last part, for `/` and `~` nothing. */
+function nameFrom(folder: string) {
+  const last = folderName(folder.replace(/^~/, ''));
+  return last === '/' ? '' : last;
 }
 
 const spaceFolder = (space: ManagedSpace) => space.folder || 'No folder';
@@ -248,14 +254,29 @@ export function SpaceManagement(props: SpaceManagementProps) {
   const chosen = useRef(choice);
   const [mode, setMode] = useState(initialMode);
   const hostSelect = useRef<HTMLButtonElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const seenRevision = useRef(choice.revision);
+  const choices = snapshot.hosts.flatMap((entry) => entry.hostId === null ? [] : [{ value: entry.hostId, label: entry.name }]);
+  const only = choices.length === 1 ? choices[0]!.value : null;
   const host = snapshot.hosts.find((entry) => entry.hostId === choice.hostId);
   const target = managementTarget(host);
   const targetKey = JSON.stringify([choice.revision, target]);
+  // The only host there is needs no choosing. It stays chosen when another one comes.
   useLayoutEffect(() => {
-    hostSelect.current?.focus();
-  }, [targetKey]);
+    if (choice.hostId !== null || only === null) return;
+    chosen.current = { hostId: only, revision: chosen.current.revision };
+    setChoice(chosen.current);
+  }, [choice.hostId, only]);
+  useLayoutEffect(() => {
+    const picked = seenRevision.current !== choice.revision;
+    seenRevision.current = choice.revision;
+    // A user who picked a host is still at that field.
+    const start = (picked ? hostSelect.current : null) ?? folderInput.current ?? hostSelect.current ?? closeButton.current;
+    start?.focus();
+  }, [targetKey, choice.hostId]);
 
-  const selector = (
+  const selector = only !== null && only === choice.hostId ? null : (
     <label className="space-management__field">
       Host
       <Select
@@ -263,7 +284,7 @@ export function SpaceManagement(props: SpaceManagementProps) {
         data-testid="space-management-host"
         value={choice.hostId ?? ''}
         placeholder="Choose a host"
-        options={snapshot.hosts.flatMap((entry) => entry.hostId === null ? [] : [{ value: entry.hostId as string, label: entry.name }])}
+        options={choices}
         onChange={(next) => {
           const entry = snapshot.hosts.find((host) => host.hostId === next);
           const hostId = entry?.hostId ?? null;
@@ -281,7 +302,7 @@ export function SpaceManagement(props: SpaceManagementProps) {
         ? `${host.name} does not use herdr-core.`
         : `Waiting for a verified herdr-core instance on ${host.name}.`;
     return (
-      <ManagementDialog title={mode === 'new' ? 'New space' : 'Manage spaces'} onEscape={onDismiss}>
+      <ManagementDialog title={mode === 'new' ? 'New space' : 'Manage spaces'} onEscape={onDismiss} close={closeButton}>
         <NoticePane newest={newestNotice}>{renderNotices()}</NoticePane>
         <div className="space-management__body">
           {selector}
@@ -293,6 +314,8 @@ export function SpaceManagement(props: SpaceManagementProps) {
   return (
     <HostManagement
       key={targetKey}
+      closeButton={closeButton}
+      folderInput={folderInput}
       {...props}
       mode={mode}
       setMode={setMode}
@@ -314,19 +337,27 @@ interface PreviewState {
 }
 
 function HostManagement({
-  origin, mode, setMode, selector, isCurrent, enterHeld, port, renderNotices, newestNotice, shellRecovery, onNotice, onDismiss,
+  origin, mode, setMode, selector, closeButton, folderInput, isCurrent, enterHeld, port, renderNotices, newestNotice, shellRecovery, onNotice, onDismiss,
 }: Pick<SpaceManagementProps, 'enterHeld' | 'port' | 'renderNotices' | 'newestNotice' | 'shellRecovery' | 'onNotice' | 'onDismiss'> & {
   origin: Origin;
   mode: ManagementMode;
   setMode(mode: ManagementMode): void;
+  /** None while there is only one host. */
   selector: ReactNode;
+  closeButton: RefObject<HTMLButtonElement | null>;
+  folderInput: RefObject<HTMLInputElement | null>;
   isCurrent(): boolean;
 }) {
   const { target, hostName } = origin;
   const [spaces, setSpaces] = useState<ManagedSpace[] | null>(null);
-  const [name, setName] = useState('');
+  /** Null until the user types one: the name is then the folder's. */
+  const [ownName, setOwnName] = useState<string | null>(null);
   const [path, setPath] = useState('');
   const [directory, setDirectory] = useState<Directory | null>(null);
+  /** The list of folders has its place from the first Browse on, so the window keeps its height. */
+  const [listed, setListed] = useState(false);
+  const folders = useRef<HTMLDivElement>(null);
+  const inFolders = useRef(false);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [readType, setReadType] = useState<ManagementRead['type'] | null>(null);
@@ -344,7 +375,6 @@ function HostManagement({
   const live = useRef(true);
   const opener = useRef<HTMLButtonElement | null>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const closeButton = useRef<HTMLButtonElement>(null);
   const closeWarning = useId();
   const browseMessage = useId();
   const nameMessage = useId();
@@ -404,7 +434,7 @@ function HostManagement({
     setInspection(null);
   }
 
-  async function load(op: ManagementRead, accept: (reply: ManagementResult) => void, failed: (message: string) => void) {
+  async function load(op: ManagementRead, accept: (reply: ManagementResult) => void, failed: (message: string, refused: boolean) => void) {
     if (!isLive() || writePending.current) return;
     stopRead();
     const controller = new AbortController();
@@ -413,10 +443,10 @@ function HostManagement({
     try {
       const reply = await port.request(target, op, { signal: controller.signal, isCurrent: isLive });
       if (!isLive() || controller.signal.aborted) return;
-      if (reply.type === 'refused') failed(reply.message);
+      if (reply.type === 'refused') failed(reply.message, true);
       else accept(reply);
     } catch (error) {
-      if (isLive() && !controller.signal.aborted) failed(failureText(error));
+      if (isLive() && !controller.signal.aborted) failed(failureText(error), false);
     } finally {
       if (read.current === controller && isLive()) {
         read.current = null;
@@ -448,23 +478,48 @@ function HostManagement({
     folderProof.current = null;
     setPath(value);
     setBrowseError(null);
+  }
+
+  function failBrowse(message: string) {
+    setBrowseError(message);
     setDirectory(null);
   }
 
+  /** The list on show stays until the next one is here. */
   function browse(value: string, found?: (directory: Directory) => void) {
     changePath(value);
-    if (!isManagementDirectory(value)) {
-      setBrowseError('Enter an absolute folder path on this host (at most 4,096 bytes).');
-      return;
-    }
+    if (isBrowsePath(value)) readFolder(value, failBrowse, found);
+    else failBrowse('Enter an absolute folder path on this host (at most 4,096 bytes).');
+  }
+
+  function readFolder(value: string, failed: (message: string, refused: boolean) => void, found?: (directory: Directory) => void) {
     void load({ type: 'browse', path: value }, (reply) => {
       if (reply.type === 'directory') {
         folderProof.current = reply;
+        // The host answers `~` with the whole path.
+        setPath(reply.path);
         setDirectory(reply);
         found?.(reply);
       }
-    }, setBrowseError);
+    }, failed);
   }
+
+  /** Starts at the home folder, or at `/` on a host that can't say which one that is. */
+  function browseHome() {
+    changePath('');
+    readFolder('~', (message, refused) => {
+      if (refused) browse('/');
+      else failBrowse(message);
+    });
+  }
+
+  // A row that was pressed goes with its list: the focus goes on in the next one, or to the field.
+  useLayoutEffect(() => {
+    if (!inFolders.current) return;
+    inFolders.current = false;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    (folders.current?.querySelector('button') ?? folderInput.current)?.focus();
+  }, [directory]);
 
   function cancelPreview() {
     stopRead();
@@ -541,7 +596,6 @@ function HostManagement({
         clearOffers();
         if (op.type === 'create') {
           folderProof.current = null;
-          setDirectory(null);
         }
         if (reply?.type === 'created' || reply?.type === 'create_incomplete') {
           setMode('manage');
@@ -552,20 +606,30 @@ function HostManagement({
     }
   }
 
+  function openFolder(folder: string) {
+    inFolders.current = true;
+    browse(folder);
+  }
+
   function create() {
-    const trimmed = name.trim();
     const edits = nameEdits.current;
-    if (trimmed === '' || new TextEncoder().encode(trimmed).length > 256 || /\p{Cc}/u.test(trimmed)) {
-      setNameError('Enter a name of 1–256 bytes without control characters.');
-      return;
-    }
-    const send = (proof: Directory) => void write(
-      { type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof && nameEdits.current === edits,
-      `${trimmed} (${proof.path})`);
+    const send = (proof: Directory) => {
+      const trimmed = (ownName ?? nameFrom(proof.path)).trim();
+      if (!checkName(trimmed)) return;
+      void write({ type: 'create', folder: proof.path, name: trimmed },
+        () => folderProof.current === proof && nameEdits.current === edits, `${trimmed} (${proof.path})`);
+    };
+    if (ownName !== null && !checkName(ownName.trim())) return;
     const proof = folderProof.current;
     // A typed folder is checked first, so Create works without a separate Browse.
     if (proof !== null && proof.path === path) send(proof);
     else browse(path, send);
+  }
+
+  function checkName(trimmed: string) {
+    const right = trimmed !== '' && new TextEncoder().encode(trimmed).length <= 256 && !/\p{Cc}/u.test(trimmed);
+    if (!right) setNameError('Enter a name of 1–256 bytes without control characters.');
+    return right;
   }
 
   const enabled = !writing && readType === null;
@@ -583,46 +647,57 @@ function HostManagement({
         {writing && <p role="status">Waiting for {hostName}. Dismissing this view will not cancel the request.</p>}
         {mode === 'new' ? (
           <>
+            <div className="space-management__toolbar">
+              <label className="space-management__field">
+                Folder on {hostName}
+                <input ref={folderInput} data-testid="space-folder" placeholder="/path/to/project" disabled={writing} value={path}
+                  aria-invalid={browseError !== null} aria-describedby={browseError !== null ? browseMessage : undefined}
+                  onChange={(event) => {
+                    changePath(event.target.value);
+                    setDirectory(null);
+                    setNameError(null);
+                  }} />
+              </label>
+              <button type="button" data-testid="space-browse" disabled={writing} onClick={() => {
+                setListed(true);
+                if (path === '') browseHome();
+                else browse(path);
+              }}>Browse</button>
+            </div>
+            {browseError !== null && <p role="alert" id={browseMessage}>{browseError}</p>}
+            {listed && (
+              <div ref={folders} className="space-management__folders">
+                {directory === null ? readType === null && <p>No folders to show.</p> : (
+                  <>
+                    {/* Each folder's list starts at its top. */}
+                    <ul key={directory.path} aria-label="Folders">
+                      {parentPath !== null && (
+                        <li><button type="button" disabled={writing} onClick={() => openFolder(parentPath)}>
+                          <span aria-hidden="true">↑</span>Parent folder
+                        </button></li>
+                      )}
+                      {directory.entries.map((entry) => (
+                        <li key={entry.path}>
+                          <button type="button" disabled={writing} onClick={() => openFolder(entry.path)}>{entry.name}</button>
+                        </li>
+                      ))}
+                      {directory.entries.length === 0 && <li>No subfolders listed.</li>}
+                    </ul>
+                    {directory.truncated && <p role="status">This list is incomplete. Type a path to browse a folder not shown here.</p>}
+                  </>
+                )}
+              </div>
+            )}
             <label className="space-management__field">
               Name
-              <input data-testid="space-name" disabled={writing} value={name} aria-invalid={nameError !== null}
+              <input data-testid="space-name" disabled={writing} value={ownName ?? nameFrom(path)} aria-invalid={nameError !== null}
                 aria-describedby={nameError !== null ? nameMessage : undefined} onChange={(event) => {
                   nameEdits.current += 1;
-                  setName(event.target.value);
+                  setOwnName(event.target.value);
                   setNameError(null);
                 }} />
             </label>
             {nameError !== null && <p role="alert" id={nameMessage}>{nameError}</p>}
-            <div className="space-management__toolbar">
-              <label className="space-management__field">
-                Folder on {hostName}
-                <input data-testid="space-folder" placeholder="/" disabled={writing} value={path}
-                  aria-invalid={browseError !== null} aria-describedby={browseError !== null ? browseMessage : undefined}
-                  onChange={(event) => changePath(event.target.value)} />
-              </label>
-              <button type="button" data-testid="space-browse" disabled={writing}
-                onClick={() => browse(path || '/')}>Browse</button>
-            </div>
-            {readType === 'browse' && <p role="status">Reading folders on {hostName}…</p>}
-            {browseError !== null && <p role="alert" id={browseMessage}>{browseError}</p>}
-            {directory !== null && (
-              <>
-                <p>Selected folder: <b>{directory.path}</b></p>
-                {directory.truncated && <p role="status">This list is incomplete. Type a path to browse a folder not shown here.</p>}
-                {parentPath !== null && (
-                  <button type="button" disabled={writing} onClick={() => browse(parentPath)}>Parent folder</button>
-                )}
-                {directory.entries.length === 0 ? <p>No subfolders listed.</p> : (
-                  <ul className="space-management__list" aria-label="Folders">
-                    {directory.entries.map((entry) => (
-                      <li key={entry.path}>
-                        <button type="button" disabled={writing} onClick={() => browse(entry.path)}>{entry.name}</button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </>
-            )}
           </>
         ) : (
           <>
@@ -664,12 +739,13 @@ function HostManagement({
             {readType === 'inspect_space' && <p role="status">Checking for live sessions…</p>}
           </>
         )}
-        {mode === 'new' && (
-          <div className="confirm-actions">
-            <button type="button" data-testid="space-create" disabled={!enabled} onClick={create}>Create</button>
-          </div>
-        )}
       </div>
+      {mode === 'new' && (
+        <div className="confirm-actions space-management__create">
+          <p role="status">{readType === 'browse' && `Reading folders on ${hostName}…`}</p>
+          <button type="button" data-testid="space-create" disabled={!enabled} onClick={create}>Create</button>
+        </div>
+      )}
       {preview !== null && (
         <div className="space-management__preview">
           <p>{hostName} · {spaceFolder(preview.space)}</p>

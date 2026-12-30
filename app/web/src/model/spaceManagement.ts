@@ -98,6 +98,11 @@ export function isManagementDirectory(path: string): boolean {
   return path.startsWith('/') && !path.includes('\0') && new TextEncoder().encode(path).length <= 4096;
 }
 
+/** What a browse may ask for: also `~` and `~/…`, which the host reads as its own user's home folder. */
+export function isBrowsePath(path: string): boolean {
+  return isManagementDirectory(path) || ((path === '~' || path.startsWith('~/')) && isManagementDirectory(`/${path}`));
+}
+
 function directoryPath(value: unknown): string {
   const path = text(value);
   return isManagementDirectory(path) ? path : invalid('directory path');
@@ -182,7 +187,8 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
       if (op.type !== 'inventory') break;
       return { type, spaces: rows(row['spaces'], space, (item) => item.id) };
     case 'directory':
-      if (op.type !== 'browse' || row['path'] !== op.path) break;
+      // The host says what `~` is there; every other path comes back as it was sent.
+      if (op.type !== 'browse' || (row['path'] !== op.path && isManagementDirectory(op.path))) break;
       return {
         type, path: directoryPath(row['path']),
         parent: row['parent'] === null ? null : directoryPath(row['parent']),

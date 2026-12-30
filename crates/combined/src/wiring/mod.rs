@@ -265,7 +265,9 @@ pub fn server_parts_with_panels(
         threads: Arc::new(NoThreadStore),
         tracker: Arc::new(NoTrackerStore),
         project_dirs: Box::new(FsProjectDirs),
-        host_directories: Arc::new(FsHostDirectories),
+        host_directories: Arc::new(FsHostDirectories {
+            home: config::DaemonEnv::from_process().home,
+        }),
         diagram_check: panels.diagram_check,
         wall_clock: panels.wall_clock,
         scratch: panels.scratch,

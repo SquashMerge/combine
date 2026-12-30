@@ -88,6 +88,8 @@ const button = (name: string, node: HTMLElement = document.body) => within(node)
 const click = (name: string, node?: HTMLElement) => fireEvent.click(button(name, node), { detail: 1 });
 const selectHost = (hostId: HostId) => chooseIn(screen.getByTestId('space-management-host'), hostId);
 const text = (selector: string, value: string) => fireEvent.change(screen.getByTestId(selector), { target: { value } });
+const value = (testId: string) => (screen.getByTestId(testId) as HTMLInputElement).value;
+const rows = () => within(screen.getByRole('list', { name: 'Folders' })).getAllByRole('listitem').map((entry) => entry.textContent);
 const row = (spaceId = managed.id) => document.querySelector<HTMLElement>(`[data-space-id="${spaceId}"]`)!;
 
 async function call(n: number, op?: object, hostId = HOST_A): Promise<Call> {
@@ -170,13 +172,13 @@ it('selects_remote_host_and_browses', async () => {
   expect(screen.getByText('Choose the host that owns the space.')).toBeTruthy();
   selectHost(HOST_A);
   click('Browse');
-  const oldHost = await call(1, { type: 'browse', path: '/' });
+  const oldHost = await call(1, { type: 'browse', path: '~' });
   selectHost(HOST_B);
   expect((screen.getByTestId('space-folder') as HTMLInputElement).value).toBe('');
   await result(oldHost, directory('/'));
-  expect(screen.queryByText(/Selected folder/)).toBeNull();
+  expect(screen.queryByRole('list', { name: 'Folders' })).toBeNull();
   click('Browse');
-  const root = await call(2, { type: 'browse', path: '/' }, HOST_B);
+  const root = await call(2, { type: 'browse', path: '~' }, HOST_B);
   expect(root.expected).toEqual({ connectionNumber: remote.connectionNumber, instance: 'core-a' });
   await result(root, directory('/', [{ name: 'work', path: '/work' }], true));
   expect(screen.getByText(/This list is incomplete/)).toBeTruthy();
@@ -184,7 +186,7 @@ it('selects_remote_host_and_browses', async () => {
   const oldPath = await call(3, { type: 'browse', path: '/work' }, HOST_B);
   text('space-folder', '/explicit-link');
   await result(oldPath, directory());
-  expect(screen.queryByText(/Selected folder/)).toBeNull();
+  expect(screen.queryByRole('list', { name: 'Folders' })).toBeNull();
   click('Browse');
   await result(await call(4, { type: 'browse', path: '/explicit-link' }, HOST_B), directory('/explicit-link', []));
   text('space-name', 'Remote build');
@@ -232,10 +234,11 @@ it('creates from a typed folder without Browse', async () => {
   await mount();
   click('New space…');
   click('Create');
-  expect(screen.getByRole('alert').textContent).toContain('Enter a name');
-  text('space-name', 'Build');
-  click('Create');
   expect(screen.getByRole('alert').textContent).toContain('Enter an absolute folder path');
+  text('space-name', ' ');
+  click('Create');
+  expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toContainEqual(expect.stringContaining('Enter a name'));
+  text('space-name', 'Build');
   expect(calls).toHaveLength(0);
   text('space-folder', '/missing');
   click('Create');
@@ -251,6 +254,105 @@ it('creates from a typed folder without Browse', async () => {
   await result(await call(4, { type: 'inventory' }), inventory());
   expect(row()).not.toBeNull();
   expect(calls).toHaveLength(4);
+});
+
+it('asks for the host only when there are more to choose from', async () => {
+  const { hostsPort } = await mount(null, [local]);
+  click('New space…');
+  // The only host is taken without asking, and named at the folder.
+  expect(screen.queryByTestId('space-management-host')).toBeNull();
+  expect(document.activeElement).toBe(screen.getByLabelText('Folder on mac'));
+  text('space-folder', '/work');
+  act(() => hostsPort.push(snapshot([local, remote], '2')));
+  expect((screen.getByTestId('space-management-host') as HTMLButtonElement).value).toBe(HOST_A);
+  expect(value('space-folder')).toBe('/work');
+  click('Close');
+  act(() => {
+    hostsPort.push(snapshot([local], '3'));
+    hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 });
+  });
+  click('New space…');
+  expect(screen.getByText('mac is not connected.')).toBeTruthy();
+  expect(document.activeElement).toBe(button('Close'));
+});
+
+it('starts in Folder, before Browse and Name, and stays at Host after a host is picked', async () => {
+  await mount();
+  click('New space…');
+  const folder = screen.getByTestId('space-folder');
+  expect(document.activeElement).toBe(folder);
+  const order = [...screen.getByRole('dialog').querySelectorAll('button, input')].flatMap((entry) => entry.getAttribute('data-testid') ?? []);
+  expect(order).toEqual(['space-management-host', 'space-folder', 'space-browse', 'space-name', 'space-create']);
+  selectHost(HOST_B);
+  expect(document.activeElement).toBe(screen.getByTestId('space-management-host'));
+});
+
+it('names the space after its folder until the user types a name', async () => {
+  await mount();
+  click('New space…');
+  for (const [folder, name] of [['/src/shop/', 'shop'], ['/', ''], ['~', ''], ['~/src', 'src'], ['', ''], ['/work', 'work']] as const) {
+    text('space-folder', folder);
+    expect(value('space-name')).toBe(name);
+  }
+  click('Create');
+  await result(await call(1, { type: 'browse', path: '/work' }), directory());
+  await result(await call(2, { type: 'create', name: 'work', folder: '/work' }),
+    { type: 'refused', code: 'invalid_directory', message: 'Folder disappeared' });
+  text('space-name', 'Mine');
+  text('space-folder', '/other');
+  expect(value('space-name')).toBe('Mine');
+  // An emptied name is the user's too.
+  text('space-name', '');
+  text('space-folder', '/work');
+  expect(value('space-name')).toBe('');
+});
+
+it('browses from the home folder, with the parent folder first', async () => {
+  await mount();
+  click('New space…');
+  click('Browse');
+  expect(value('space-folder')).toBe('');
+  const home = { ...directory('/Users/ada', [{ name: 'src', path: '/Users/ada/src' }]), parent: '/Users' };
+  await result(await call(1, { type: 'browse', path: '~' }), home);
+  expect([value('space-folder'), value('space-name')]).toEqual(['/Users/ada', 'ada']);
+  expect(rows()).toEqual(['↑Parent folder', 'src']);
+  button('src').focus();
+  click('src');
+  const next = await call(2, { type: 'browse', path: '/Users/ada/src' });
+  // What was listed stays until the answer is here.
+  expect(rows()).toEqual(['↑Parent folder', 'src']);
+  expect(screen.getByText('Reading folders on mac…')).toBeTruthy();
+  await result(next, { ...directory('/Users/ada/src', []), parent: '/Users/ada' });
+  expect(rows()).toEqual(['↑Parent folder', 'No subfolders listed.']);
+  expect(document.activeElement).toBe(button('Parent folder'));
+  click('Parent folder');
+  await result(await call(3, { type: 'browse', path: '/Users/ada' }), { type: 'refused', code: 'invalid_directory', message: 'Gone' });
+  expect(screen.getByRole('alert').textContent).toBe('Gone');
+  expect(document.activeElement).toBe(screen.getByTestId('space-folder'));
+  text('space-folder', '~/src');
+  click('Create');
+  await result(await call(4, { type: 'browse', path: '~/src' }), { ...directory('/Users/ada/src', []), parent: '/Users/ada' });
+  await call(5, { type: 'create', name: 'src', folder: '/Users/ada/src' });
+});
+
+it('browses from / when the host does not know its home folder, without a word of it', async () => {
+  await mount();
+  click('New space…');
+  click('Browse');
+  await result(await call(1, { type: 'browse', path: '~' }), { type: 'refused', code: 'invalid_directory', message: 'Not absolute' });
+  const root = await call(2, { type: 'browse', path: '/' });
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByText('Reading folders on mac…')).toBeTruthy();
+  await result(root, directory('/'));
+  expect([value('space-folder'), value('space-name')]).toEqual(['/', '']);
+  expect(rows()).toEqual(['work']);
+  click('Create');
+  expect(screen.getByRole('alert').textContent).toContain('Enter a name');
+  // Another user's home is no path to browse.
+  text('space-folder', '~ada');
+  click('Browse');
+  expect(screen.getByRole('alert').textContent).toContain('Enter an absolute folder path');
+  expect(calls).toHaveLength(2);
 });
 
 it('sends no create when the form changes while its folder is checked', async () => {

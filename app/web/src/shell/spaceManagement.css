@@ -80,6 +80,73 @@
   padding: 0 10px;
 }
 
+/* Close to the field it is about. */
+.space-management__body > p[role="alert"] {
+  margin-bottom: 8px;
+}
+
+/* As high in every folder: only the rows scroll. */
+.space-management__folders {
+  display: flex;
+  flex-direction: column;
+  height: min(216px, 30vh);
+  margin-block: 0 8px;
+  overflow: hidden;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.space-management__folders > ul {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 4px;
+  overflow: hidden auto;
+  list-style: none;
+}
+
+.space-management__folders button {
+  justify-content: flex-start;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  font-size: 13px;
+  text-align: start;
+}
+
+.space-management__folders button:focus-visible {
+  outline-offset: -2px;
+}
+
+.space-management .space-management__folders :is(p, li:not(:has(button))) {
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--text-muted);
+}
+
+.space-management__folders > ul + p {
+  flex: none;
+  border-top: 1px solid var(--control-border);
+}
+
+/* Below the part that scrolls. What is being read stands beside Create, so nothing moves for it. */
+.space-management__create {
+  flex: none;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.space-management .space-management__create > p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
 .space-management__list {
   margin-block: 8px 12px;
   padding-inline-start: 20px;
