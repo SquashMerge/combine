@@ -21,6 +21,7 @@ use gtk::prelude::*;
 use webkit2gtk::{WebView, WebViewExt};
 
 use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::gesture::Gestures;
 use super::super::hold::{Hold, HoldEnd};
 use super::super::service::EngineReports;
 use super::border::caught;
@@ -97,6 +98,24 @@ fn address(widget: &impl IsA<gtk::Widget>) -> usize {
     widget.upcast_ref::<gtk::Widget>().as_ptr() as usize
 }
 
+/// The time of a key for [`Gestures::key`]. Its event's own may be the same for all of a held key's,
+/// and comes from the clock of whatever keyboard sent it. A key that comes again is known before.
+fn now() -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let now = glib::monotonic_time() as f64;
+    now
+}
+
+/// Whether a key does nothing by itself, such as Shift: X11's `IsModifierKey`. GDK says it of the
+/// event too, but its Rust binding reads that from the wrong place.
+fn only_changes_others(keyval: u32) -> bool {
+    matches!(keyval, 0xffe1..=0xffee | 0xfe01..=0xfe13 | 0xff7e | 0xff7f)
+}
+
+fn button(number: u32) -> isize {
+    isize::try_from(number).unwrap_or(0)
+}
+
 /// A page as the keyboard knows it.
 pub struct Page {
     /// Its view, which isn't kept alive here.
@@ -105,6 +124,8 @@ pub struct Page {
     id: ViewId,
     reports: EngineReports,
     shield: Rc<Shield>,
+    /// What the page may take for the user's input.
+    gestures: Gestures,
     /// The agent that uses it.
     hold: RefCell<Option<Arc<Hold>>>,
     /// When the user last used it.
@@ -116,13 +137,19 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn new(web: &WebView, id: ViewId, shield: Rc<Shield>, reports: EngineReports) -> Page {
+    pub fn new(
+        web: &WebView,
+        gestures: Gestures,
+        shield: Rc<Shield>,
+        reports: EngineReports,
+    ) -> Page {
         Page {
             at: address(web),
             view: web.downgrade(),
-            id,
+            id: gestures.view(),
             reports,
             shield,
+            gestures,
             hold: RefCell::default(),
             used: Cell::default(),
             user_in: Cell::default(),
@@ -276,6 +303,15 @@ impl Keyboard {
             });
             Propagation::Stop
         });
+        let own = Rc::downgrade(&this);
+        app.connect_button_press_event(move |_, _| {
+            caught(|| {
+                if let Some(own) = own.upgrade() {
+                    own.all_but(NOBODY);
+                }
+            });
+            Propagation::Proceed
+        });
         Ok(this)
     }
 
@@ -354,6 +390,14 @@ impl Keyboard {
             .cloned()
     }
 
+    /// The user does something in the view at this address, so what they did in a page before counts
+    /// no more in any other.
+    fn all_but(&self, at: usize) {
+        for page in self.pages.borrow().iter().filter(|page| page.at != at) {
+            page.gestures.elsewhere();
+        }
+    }
+
     /// The view at this address, if it is Combine's own or that of a page.
     fn view(&self, at: usize) -> Option<WebView> {
         if at == address(&self.app) {
@@ -362,7 +406,8 @@ impl Keyboard {
         self.page(at)?.view.upgrade()
     }
 
-    /// A page that got the keyboard or lost it is told of.
+    /// A page that got the keyboard or lost it is told of, and what was done in one that lost it counts
+    /// no more.
     fn moved_to(&self, at: usize) {
         let before = self.holder.replace(at);
         if before == at {
@@ -372,6 +417,9 @@ impl Keyboard {
         for (at, has) in [(before, false), (at, true)] {
             if let Some(page) = self.page(at) {
                 page.is_used();
+                if !has {
+                    page.gestures.elsewhere();
+                }
                 page.say(ViewEvent::Keyboard(has));
             }
         }
@@ -388,12 +436,9 @@ impl Keyboard {
         if self.is_again(event) {
             return self.came_back(event, &view, page.as_deref(), held);
         }
-        if self
-            .held
-            .borrow()
-            .get(&code)
-            .is_some_and(|from| *from != at)
-        {
+        self.all_but(at);
+        let down_in = self.held.borrow().get(&code).copied();
+        if down_in.is_some_and(|from| from != at) {
             // The user still holds it from before the keyboard moved.
             return Propagation::Stop;
         }
@@ -403,6 +448,8 @@ impl Keyboard {
             if is_shortcut(event.keyval().to_unicode(), code, held) {
                 self.take_back();
                 to = address(&self.app);
+            } else if !only_changes_others(*event.keyval()) {
+                page.gestures.key(now(), down_in.is_some());
             }
         }
         self.held.borrow_mut().insert(code, to);
@@ -497,11 +544,29 @@ impl Keyboard {
                 return Propagation::Proceed;
             }
             caught(|| {
-                let page = own.upgrade().and_then(|own| own.page(at));
+                let Some(own) = own.upgrade() else {
+                    return;
+                };
+                own.all_but(at);
                 // A second click soon after is told again as a double one.
-                if let Some(page) = page.filter(|_| event.event_type() == EventType::ButtonPress) {
+                let is_one = event.event_type() == EventType::ButtonPress;
+                if let Some(page) = own.page(at).filter(|_| is_one) {
                     page.taken_over();
+                    page.gestures.press(button(event.button()));
                     page.say(ViewEvent::Pressed);
+                }
+            });
+            Propagation::Proceed
+        });
+        // It comes here also when the button is let go outside the page.
+        let own = Rc::downgrade(self);
+        view.connect_button_release_event(move |_, event| {
+            if is_making() {
+                return Propagation::Proceed;
+            }
+            caught(|| {
+                if let Some(page) = own.upgrade().and_then(|own| own.page(at)) {
+                    page.gestures.release(button(event.button()));
                 }
             });
             Propagation::Proceed
@@ -534,6 +599,9 @@ impl Keyboard {
         let theirs = page.user_in.get().is_some_and(|at| at.elapsed() < alone);
         if let Some(hold) = hold.as_ref().filter(|_| theirs) {
             hold.end(HoldEnd::UserTookOver);
+        } else if hold.is_some() {
+            // From here on what the page does may come of the agent's input.
+            page.gestures.forget();
         }
         if hold.is_none() {
             page.shield.release();

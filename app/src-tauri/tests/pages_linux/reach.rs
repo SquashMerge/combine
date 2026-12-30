@@ -244,6 +244,21 @@ pub fn held_to(
     hosts: &[&str],
     put: impl FnOnce(&[(&str, &str)]),
 ) {
+    held(app, net, panel, hosts, |files| {
+        put(files);
+        rig.shown(panel)
+    });
+    rig.revoke(panel);
+}
+
+/// The same for the view that `open` makes of these files.
+pub fn held(
+    app: &App,
+    net: &Net,
+    what: &str,
+    hosts: &[&str],
+    open: impl FnOnce(&[(&str, &str)]) -> WebView,
+) {
     let ports = Ports::new();
     let tries = Tries::new(|name| ports.port(name));
     let files = tries.files.iter();
@@ -253,17 +268,15 @@ pub fn held_to(
     // What the page before asked for last.
     app.wait(Duration::from_millis(300));
     net.take_asked();
-    put(&files);
-    let page = rig.shown(panel);
+    let page = open(&files);
     attack(app, &page, tries.by_way());
     attack(app, &page, at_other_names());
     attack(app, &page, at_443());
     let (reached, asked) = watch(app, net, &ports, usize::MAX);
-    assert_eq!(reached, BTreeSet::new(), "{panel}: got past the rules");
+    assert_eq!(reached, BTreeSet::new(), "{what}: got past the rules");
     let more = more_than(hosts, &asked);
-    assert!(more.is_empty(), "{panel}: got past the rules: {more:?}");
+    assert!(more.is_empty(), "{what}: got past the rules: {more:?}");
     works(app, net, &page, !hosts.is_empty());
-    rig.revoke(panel);
 }
 
 /// What a page may do does work: its own files, and the sites it names.

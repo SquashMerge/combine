@@ -24,7 +24,7 @@ use super::pages::host::page_ref;
 pub const MOMENT: Duration = Duration::from_millis(400);
 
 /// Whether `view` gets the keys.
-fn has_keyboard(view: &WebView) -> bool {
+pub fn has_keyboard(view: &WebView) -> bool {
     view.has_focus()
 }
 
@@ -84,7 +84,7 @@ pub fn types_nowhere(app: &App, why: &str) {
     assert_eq!(typed, json!(""), "{why}");
 }
 
-const PLACE: Place = Place {
+pub const PLACE: Place = Place {
     x: 20.0,
     y: 30.0,
     width: 400.0,

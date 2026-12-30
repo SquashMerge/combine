@@ -34,7 +34,7 @@ const TEST: PageTarget = PageTarget::Test;
 const SHOWN: PageTarget = PageTarget::Shown;
 
 /// The user scrolls over a page.
-fn wheel(app: &App, view: &WebView) {
+pub fn wheel(app: &App, view: &WebView) {
     let (x, y) = app.on_screen(view, 300, 200);
     app.user(&["mousemove", &x.to_string(), &y.to_string()]);
     app.user(&["click", "5"]);
