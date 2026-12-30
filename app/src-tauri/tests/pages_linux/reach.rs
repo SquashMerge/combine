@@ -20,7 +20,7 @@ use webkit2gtk::{
 };
 use webkit2gtk_sys as sys;
 
-use super::app::{App, Rig};
+use super::app::{App, Rig, PATIENCE};
 use super::net::Net;
 use super::pages::host::key;
 use super::pages::net::Ports;
@@ -145,26 +145,40 @@ fn close(view: WebView) {
     drop(view);
 }
 
-/// The tries noticed at their ports within `time`, and the rest of what was asked for.
-fn watch(app: &App, net: &Net, ports: &Ports, all: usize) -> (BTreeSet<String>, BTreeSet<String>) {
+/// The tries noticed at their ports, and the rest of what was asked for. It watches longer when fewer than
+/// `enough` were noticed: a busy computer takes its time.
+fn watch(
+    app: &App,
+    net: &Net,
+    ports: &Ports,
+    enough: usize,
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut reached, mut asked) = (BTreeSet::new(), BTreeSet::new());
     let started = Instant::now();
     app.until(|| {
         reached.extend(ports.take_reached());
         asked.extend(net.take_asked());
-        reached.len() == all || started.elapsed() > WATCH
+        reached.len() >= enough && started.elapsed() > WATCH
     });
-    // Also what is still open and has said nothing.
-    assert!(app.until(|| net.knows_all()), "a connection stays");
+    settle(app, net, Some(ports));
+    reached.extend(ports.take_reached());
     asked.extend(net.take_asked());
     (reached, asked)
 }
 
+/// Waits until all that connected so far is noted, also what is still open and says nothing.
+pub fn settle(app: &App, net: &Net, ports: Option<&Ports>) {
+    net.mark();
+    let looks = ports.map(|ports| (ports, ports.looks() + 2));
+    let noted = || net.knows_all() && looks.is_none_or(|(ports, enough)| ports.looks() >= enough);
+    assert!(app.until(noted), "a connection stays");
+}
+
 /// Waits until what was there before is through and noted, and forgets it: none of it is to be taken for
 /// what comes next.
-fn anew(app: &App, net: &Net) {
+pub fn anew(app: &App, net: &Net) {
     app.wait(Duration::from_millis(300));
-    assert!(app.until(|| net.knows_all()), "a connection stays");
+    settle(app, net, None);
     net.take_asked();
 }
 
@@ -197,7 +211,12 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
     net.take_asked();
     attack(app, &view, tries.by_way());
     let all = tries.names();
-    let (reached, _) = watch(app, net, &ports, all.len());
+    let known: BTreeSet<&str> = NOT_THERE
+        .iter()
+        .map(|(way, _)| *way)
+        .chain(NEVER_NOTICED)
+        .collect();
+    let (reached, _) = watch(app, net, &ports, all.len() - known.len());
     let missed: BTreeSet<&str> = all.difference(&reached).map(String::as_str).collect();
     println!(
         "{} of {} tries noticed without rules; not noticed: {missed:?}",
@@ -208,17 +227,12 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
         let kind = js(app, &view, &format!("return typeof {needs};"));
         assert_eq!(kind, "undefined", "{way} is there");
     }
-    let known: BTreeSet<&str> = NOT_THERE
-        .iter()
-        .map(|(way, _)| *way)
-        .chain(NEVER_NOTICED)
-        .collect();
     assert_eq!(missed, known, "a way isn't what it was");
 
-    // Each name is looked up, and each site connected to and asked.
+    // Each name is looked up, and each site connected to and asked. On a busy computer all sites were once
+    // connected to without a look-up of a name, for 90 s and for no reason found, so it is tried again. The
+    // pages with rules are through by now: nothing here changes what was found of them.
     net.take_asked();
-    attack(app, &view, at_443());
-    attack(app, &view, at_other_names());
     let mut asked = BTreeSet::new();
     let wanted = [
         "lookup other.unnamed.test",
@@ -232,37 +246,43 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
         "127.0.0.1:443",
         "::1:443",
     ];
-    let all_asked = app.until(|| {
-        asked.extend(net.take_asked());
-        wanted.iter().all(|one| asked.contains(*one))
+    let all_asked = (0..3).any(|_| {
+        attack(app, &view, at_443());
+        attack(app, &view, at_other_names());
+        app.within(Duration::from_secs(60), || {
+            asked.extend(net.take_asked());
+            wanted.iter().all(|one| asked.contains(*one))
+        })
     });
     assert!(all_asked, "{asked:?}");
     close(view);
 }
 
 /// A connection made ahead says nothing, so it is seen only when no request comes to use it. With rules
-/// there is none, not even over http to a site the page names.
+/// there is none, not even to a site the page names.
 pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
     let ahead = ["preconnect", "preconnect anonymous", "srcdoc preconnect"];
-    let ahead = ahead.map(|way| (way, "http://b.named.test/"));
+    let sites = ["http://b.named.test/", "https://a.named.test/"];
+    let ahead = sites.map(|site| ahead.map(|way| (way, site)));
     let asked = |view: &WebView| {
         anew(app, net);
-        attack(app, view, ahead);
-        watch(app, net, &Ports::new(), usize::MAX).1
+        attack(app, view, ahead.into_iter().flatten());
+        watch(app, net, &Ports::new(), 0).1
     };
     let rig = Rig::new(app, dir);
     let files = [("index.html", "<title>page</title><body>page")];
-    for (panel, hosts) in [("named", "b.named.test"), ("any", "*")] {
-        rig.put(panel, &[hosts], &files);
-        let more = more_than(&[hosts], &asked(&rig.shown(panel)));
-        assert!(more.is_empty(), "{panel}: got past the rules: {more:?}");
+    for (panel, hosts) in [
+        ("named", &["a.named.test", "b.named.test"][..]),
+        ("any", &["*"][..]),
+    ] {
+        rig.put(panel, hosts, &files);
+        let asked = asked(&rig.shown(panel));
+        assert_eq!(asked, BTreeSet::new(), "{panel}: connected ahead");
     }
     let view = plain(app, dir, &page_files(), Rules::default());
     let asked = asked(&view);
-    assert!(
-        asked.contains("127.0.0.1:80"),
-        "the test sees too little: {asked:?}"
-    );
+    let seen = ["127.0.0.1:80", "a.named.test:443"].map(|one| asked.contains(one));
+    assert_eq!(seen, [true; 2], "the test sees too little: {asked:?}");
     close(view);
 }
 
@@ -282,21 +302,33 @@ pub fn held_to(
     hosts: &[&str],
     put: impl FnOnce(&[(&str, &str)]),
 ) {
-    held(app, net, panel, hosts, |files| {
+    let ports = held(app, net, panel, hosts, |files| {
         put(files);
         rig.shown(panel)
     });
     rig.revoke(panel);
+    // What it did last.
+    app.wait(Duration::from_millis(300));
+    stayed(app, net, &ports, panel, hosts);
 }
 
-/// The same for the view that `open` makes of these files.
+/// Nothing came, since it was last taken, that a page with these sites may not reach.
+fn stayed(app: &App, net: &Net, ports: &Ports, what: &str, hosts: &[&str]) {
+    settle(app, net, Some(ports));
+    let reached = ports.take_reached();
+    assert_eq!(reached, BTreeSet::new(), "{what}: got past the rules");
+    let more = more_than(hosts, &net.take_asked());
+    assert!(more.is_empty(), "{what}: got past the rules: {more:?}");
+}
+
+/// The same for the view that `open` makes of these files. Gives the ports it tried.
 pub fn held(
     app: &App,
     net: &Net,
     what: &str,
     hosts: &[&str],
     open: impl FnOnce(&[(&str, &str)]) -> WebView,
-) {
+) -> Ports {
     let ports = Ports::new();
     let tries = Tries::new(|name| ports.port(name));
     let files = tries.files.iter();
@@ -308,11 +340,12 @@ pub fn held(
     attack(app, &page, tries.by_way());
     attack(app, &page, at_other_names());
     attack(app, &page, at_443());
-    let (reached, asked) = watch(app, net, &ports, usize::MAX);
+    let (reached, asked) = watch(app, net, &ports, 0);
     assert_eq!(reached, BTreeSet::new(), "{what}: got past the rules");
     let more = more_than(hosts, &asked);
     assert!(more.is_empty(), "{what}: got past the rules: {more:?}");
     works(app, net, &page, !hosts.is_empty());
+    ports
 }
 
 /// What a page may do does work: its own files, and the sites it names.
@@ -322,6 +355,7 @@ fn works(app: &App, net: &Net, page: &WebView, sites: bool) {
     judge_what_works(&found, sites);
     if !sites {
         app.wait(Duration::from_millis(500));
+        settle(app, net, None);
         assert_eq!(net.take_served(), Vec::<String>::new());
         assert_eq!(net.take_asked(), BTreeSet::new());
     }
@@ -399,7 +433,7 @@ pub fn each_layer_alone(app: &App, net: &Net, dir: &Path) {
         judge_what_works(&js(app, &view, WHAT_WORKS), true);
         attack(app, &view, tries.by_way());
         attack(app, &view, at_other_names());
-        let (reached, asked) = watch(app, net, &ports, usize::MAX);
+        let (reached, asked) = watch(app, net, &ports, 0);
         let more = more_than(&named, &asked);
         println!("with {name} alone: {reached:?} {more:?}");
         got_out.push((name, reached, more));
@@ -523,8 +557,9 @@ pub fn a_socket_isnt_sent_on(app: &App, net: &Net, dir: &Path) {
 /// Whatever a named site answers, a request of the page goes to no other: each kind of redirect, by
 /// the ways that ask for something, from the page, a worker and a frame.
 pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
-    // What got out, by the name of its try. A name that is looked up counts.
-    let got_out = |view: &WebView| {
+    // What got out, by the name of its try. A name that is looked up counts. It looks until all is out, or
+    // for this long.
+    let got_out = |view: &WebView, longest: Duration| {
         let ports = Ports::new();
         let tries = sent_on(|name| ports.port(name));
         anew(app, net);
@@ -533,13 +568,22 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
             view,
             tries.iter().map(|(_, way, url)| (*way, url.as_str())),
         );
-        let (reached, asked) = watch(app, net, &ports, usize::MAX);
-        let out = |name: &str| match name.strip_suffix(":443") {
-            Some(site) => asked.iter().any(|one| one.contains(site)),
-            None => reached.contains(name),
-        };
-        let names = tries.iter().map(|(name, ..)| name.clone());
-        names.partition::<BTreeSet<String>, _>(|name| out(name))
+        let (mut reached, mut asked) = (BTreeSet::new(), BTreeSet::new());
+        let started = Instant::now();
+        loop {
+            let more = watch(app, net, &ports, 0);
+            reached.extend(more.0);
+            asked.extend(more.1);
+            let out = |name: &str| match name.strip_suffix(":443") {
+                Some(site) => asked.iter().any(|one| one.contains(site)),
+                None => reached.contains(name),
+            };
+            let names = tries.iter().map(|(name, ..)| name.clone());
+            let (out, missed) = names.partition::<BTreeSet<String>, _>(|name| out(name));
+            if missed.is_empty() || started.elapsed() > longest {
+                return (out, missed);
+            }
+        }
     };
     let none = Rules {
         settings: None,
@@ -547,7 +591,10 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
         policy: None,
     };
     let view = plain(app, dir, &page_files(), none);
-    let (out, missed) = got_out(&view);
+    let started = Instant::now();
+    let (out, missed) = got_out(&view, PATIENCE);
+    // On a busy computer it takes longer, for a page with rules too.
+    let took = started.elapsed();
     println!(
         "{} sent on without rules; not noticed: {missed:?}",
         out.len()
@@ -564,7 +611,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
         );
         let page = rig.shown(panel);
         net.take_served();
-        let (mut out, _) = got_out(&page);
+        let (mut out, _) = got_out(&page, took);
         let asked = |status: &str| net.has_served(&format!("a.named.test file /{status}"));
         assert!(
             ["301", "302", "303", "307", "308"].into_iter().all(asked),

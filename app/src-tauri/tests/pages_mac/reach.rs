@@ -469,6 +469,9 @@ pub fn held_to(
         !https.take()
     });
     assert!(quiet, "{panel}: reached this Mac's port 443");
+    // Also what came late.
+    let reached = net.take_reached();
+    assert_eq!(reached, BTreeSet::new(), "{panel}: got past the rules");
     let asked = net.take_asked();
     let more = past_the_rules(hosts, &asked);
     assert!(more.is_empty(), "{panel}: got past the rules: {more:?}");

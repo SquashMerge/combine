@@ -21,6 +21,7 @@ use super::ending::hold;
 use super::net::{Net, UNTRUSTED};
 use super::pages::host::{key, page_ref};
 use super::pages::ways::WAYS;
+use super::reach::{anew, settle};
 use super::window::{stand_in, types_nowhere};
 
 const EMPTY: &str = "<!doctype html><title>page</title><body>page";
@@ -128,7 +129,7 @@ fn no_page(
     needs: Needs,
     meanwhile: impl FnOnce(&Rig<'_>),
 ) -> Problem {
-    net.take_asked();
+    anew(app, net);
     // A request the engine could make by itself, and one of a script.
     let page = format!(
         "{EMPTY}<img src='https://a.named.test/pic.svg'>\
@@ -143,6 +144,7 @@ fn no_page(
     });
     assert!(app.until(|| app.views().is_empty()), "a view is there");
     app.wait(MOMENT);
+    settle(app, net, None);
     assert_eq!(net.take_asked().len(), 0, "something was asked for");
     match failed {
         PageState::Failed { problem } => problem,
@@ -341,7 +343,7 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
     ];
     rig.put("p", &["*"], &files);
     let page = rig.shown("p");
-    net.take_asked();
+    anew(app, net);
     let before = app.windows();
     let run = |body: &str| js(app, &page, body);
 
@@ -385,6 +387,7 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
     }
     run("add('a', { href: 'http://a.named.test/', textContent: 'x' }).click();");
     refused(&rig, "p", "go to http://a.named.test/");
+    settle(app, net, None);
     assert_eq!(
         net.take_asked().len(),
         0,
@@ -658,10 +661,10 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
     }
     types_nowhere(app, "a revoked page");
     // What was under way when it ended may still come, and nothing after it.
-    app.wait(Duration::from_millis(300));
+    anew(app, net);
     net.take_served();
-    net.take_asked();
     app.wait(MOMENT);
+    settle(app, net, None);
     assert_eq!(net.take_asked().len(), 0, "it goes on");
     // Reloading brings back nothing that isn't allowed.
     rig.service.reload(page_ref("used"), 1);
@@ -677,9 +680,9 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
         rig.revoke(&panel);
         rig.event(&panel, |state| *state == PageState::NotAllowed);
         assert!(app.until(|| app.views().is_empty()), "{panel} is there");
+        anew(app, net);
         app.wait(Duration::from_millis(300));
-        net.take_asked();
-        app.wait(Duration::from_millis(300));
+        settle(app, net, None);
         assert_eq!(net.take_asked().len(), 0, "{panel} goes on");
     }
 }
