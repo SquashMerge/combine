@@ -306,13 +306,14 @@ interface Leaving {
   expected: ActionSession;
   /** Those that ended with it: they go once they are listed as finished. */
   ended: ReadonlySet<TermId>;
-  /** All that may go: what the row had then, or what the question about finished ones named. */
+  /** All that may go: those, and what had finished as the user said so. */
   listed: ReadonlySet<TermId>;
   sent: Set<TermId>;
   /** Where the view goes once the row is gone, the nearest first. */
   neighbours: readonly SpaceKey[];
 }
 const LEAVING_MS = 15_000;
+const NOT_SENT = 'Its host has not sent its terminals yet';
 
 /** What a menu of the rail asked for in a space that was not in view: done once the host watches it. */
 type RailRequest = { space: SpaceKey } & (
@@ -2893,7 +2894,7 @@ export function App({
     if (spaceManagementPort === undefined || host === undefined || row === undefined
         || (host.backend !== null && host.backend.id !== 'herdr-core')) return null;
     const label = 'Close space…';
-    if (managementTarget(host) === null) return { label, reason: 'Its host has not sent its terminals yet' };
+    if (managementTarget(host) === null) return { label, reason: NOT_SENT };
     if (herdrSpaces === null || snapshot === null || !managementTargetIsCurrent(snapshot, herdrSpaces.target)
         || herdrSpaces.target.hostId !== space.hostId) return { label, reason: null };
     const end = spaceEnd(host, row, herdrSpaces.spaces);
@@ -2907,7 +2908,13 @@ export function App({
     .find((row) => row.dataset['spaceId'] === spaceKeyId(space))?.querySelector<HTMLElement>('.space-button') ?? null;
 
   const askCloseSpace = (space: SpaceKey, opener: HTMLElement | null, key: boolean): void => {
-    const row = currentHosts()?.hosts.find((host) => host.hostId === space.hostId)?.spaces.find((entry) => sameSpace(entry.key, space));
+    const host = currentHosts()?.hosts.find((entry) => entry.hostId === space.hostId);
+    const row = host?.spaces.find((entry) => sameSpace(entry.key, space));
+    // Just after a reconnect: there is nothing yet that the question could be about.
+    if (row !== undefined && managementTarget(host) === null) {
+      setPanelActionError(`Couldn't close ${row.name}: ${NOT_SENT}.`);
+      return;
+    }
     if (row === undefined || !openManagement('manage', space.hostId, opener, { space, name: row.name, keyHeld: key && enterDown.current })) return;
     // The host removes terminals only in the space it is watched for.
     if (selectedRef.current === null || !sameSpace(selectedRef.current, space)) selectSpaceFromPalette(space);
@@ -2928,7 +2935,7 @@ export function App({
     const at = rows.findIndex((entry) => sameSpace(entry, space));
     setLeaving({
       space, expected: gone.expected, ended, sent: new Set(),
-      listed: new Set([...ended, ...(gone.space === null ? [] : row?.terminals.map((terminal) => terminal.id) ?? [])]),
+      listed: new Set([...gone.terminals, ...gone.finished]),
       neighbours: [...rows.slice(at + 1), ...rows.slice(0, Math.max(at, 0)).reverse(),
         ...hosts.filter((entry) => entry !== host && isConnected(entry)).flatMap((entry) => entry.spaces.map((other) => other.key))],
     });

@@ -323,15 +323,17 @@ describe('closing a space from the rail', () => {
     expect(selectedPath()).toBe(ALPHA);
   });
 
-  it('leaves a terminal that was started after the close, also when it has finished', async () => {
+  it('leaves a terminal that was started after the user said so, also when it has finished', async () => {
     const { actions, asked, show } = await mount({ [ALPHA]: [claude, old], [BETA]: [] }, [sp1]);
     await rightClick(nameOf(ALPHA));
     await pick('Close space…');
     await asked[0]!.answer(preview(sp1, ['hc:t1']));
     await press('Close space');
+    // Listed before the host answers, which it does once the terminals have ended, or after.
+    await show({ [ALPHA]: [term('hc:t8', 'lint', 'exited'), { ...claude, state: 'exited' }, old], [BETA]: [] });
     await asked[1]!.answer({ type: 'closed', space: sp1, ended_count: 1 });
-    await show({ [ALPHA]: [term('hc:t9', 'make', 'exited'), { ...claude, state: 'exited' }, old], [BETA]: [] });
-    await show({ [ALPHA]: [term('hc:t9', 'make', 'exited')], [BETA]: [] });
+    await show({ [ALPHA]: [term('hc:t8', 'lint', 'exited'), term('hc:t9', 'make', 'exited'), { ...claude, state: 'exited' }, old], [BETA]: [] });
+    await show({ [ALPHA]: [term('hc:t8', 'lint', 'exited'), term('hc:t9', 'make', 'exited')], [BETA]: [] });
     expect(removed(actions).map(([, , terminal]) => terminal).sort()).toEqual(['hc:t1', 'hc:t2']);
   });
 
@@ -489,6 +491,18 @@ describe('closing a space from the rail', () => {
     expect(marked()).toBe('alpha');
     const close = screen.getAllByRole('option').find((option) => option.querySelector('.label')?.textContent === 'Close space…');
     expect(close?.querySelector('.detail')?.textContent).toBe('alpha · End its terminals first');
+  });
+
+  it('says why not when picked in the palette before the host has sent its terminals', async () => {
+    const { asked, show } = await mount({ [ALPHA]: [claude] }, null);
+    await show({ [ALPHA]: [claude] }, { connectionNumber: '2' as DecimalU64, spacesLive: false });
+    await act(async () => { fireEvent.keyDown(window, { key: 'k', metaKey: true }); });
+    const entry = screen.getAllByRole('option').find((option) => option.querySelector('.label')?.textContent === 'Close space…')!;
+    expect(entry.querySelector('.detail')?.textContent).toBe('alpha · Its host has not sent its terminals yet');
+    await act(async () => { fireEvent.click(entry, { detail: 1 }); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/Couldn't close alpha: Its host has not sent its terminals yet/)).toBeTruthy();
+    expect(asked).toHaveLength(0);
   });
 
   it('says Remove from the list in the palette too', async () => {
