@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState } from '../../src/model/clientState';
 import type { HostView, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import type { ManagedSpace, ManagementOp, ManagementResult } from '../../src/model/spaceManagement';
+import { type ManagedSpace, ManagementFailure, type ManagementOp, type ManagementResult } from '../../src/model/spaceManagement';
 import { terminalTabId } from '../../src/model/terminalTabs';
 import { App } from '../../src/shell/App';
 import { fakeXtermFactory } from '../support/fakeXterm';
@@ -44,7 +44,9 @@ async function mount(rows: Rows, spaces: ManagedSpace[] | null = []) {
   const asked: Asked[] = [];
   const port = {
     hostsChanged: () => undefined,
-    request: (_: unknown, op: ManagementOp) => {
+    request: (_: unknown, op: ManagementOp, options?: { isCurrent?: () => boolean }) => {
+      // As the port does, right before it sends.
+      if (options?.isCurrent?.() === false) return Promise.reject(new ManagementFailure('host_changed', 'not_sent', 'This request is no longer current.'));
       if (op.type === 'inventory' && spaces !== null) return Promise.resolve({ type: 'inventory', spaces: [...spaces] } as ManagementResult);
       return new Promise<ManagementResult>((resolve, reject) => asked.push({
         op,
@@ -909,6 +911,28 @@ describe('renaming from the rail', () => {
     await asked[2]!.fail('No answer.');
     expect(asked).toHaveLength(3);
     expect(screen.getByRole('alert').textContent).toContain("Couldn't rename it: No answer.");
+  });
+
+  it('sends nothing when the row changes while the name waits for the inventory of another menu', async () => {
+    for (const changes of [false, true]) {
+      const { asked, show } = await mount({ [ALPHA]: [claude], [BETA]: [] }, null);
+      await rightClick(nameOf(ALPHA));
+      await asked[0]!.answer({ type: 'inventory', spaces: [sp1] });
+      await pick('Rename…');
+      await type('New');
+      const left = field();
+      await rightClick(nameOf(BETA));
+      await act(async () => { fireEvent.blur(left); });
+      expect(asked.map((each) => each.op)).toEqual([{ type: 'inventory' }, { type: 'inventory' }]);
+      if (changes) await show({ [ALPHA]: [{ ...claude, herdrSpace: 'sp9' }], [BETA]: [] });
+      await asked[1]!.answer({ type: 'inventory', spaces: [sp1] });
+      expect(asked.slice(2).map((each) => each.op)).toEqual(changes ? [] : [{ type: 'rename', space: 'sp1', name: 'New' }]);
+      if (changes) {
+        expect(within(spaceRow(ALPHA)).getByRole('alert', { hidden: true }).textContent)
+          .toContain("Couldn't rename it: Its row stands for another herdr space now");
+      }
+      cleanup();
+    }
   });
 
   it('does not take the answer of the session before for its own', async () => {
