@@ -526,6 +526,7 @@ impl Worker {
                 Some(Need::Use(wish)) => self.use_page(wish),
                 Some(Need::Unuse(page, hold)) => self.unuse(&page, &hold),
                 Some(Need::Lines(page, view, said, answer)) => {
+                    self.hear(view);
                     let _ = answer.send(self.lines(&page, view, said));
                 }
                 Some(Need::Go(page, view, path, answer)) => self.go_to(&page, view, &path, answer),
@@ -639,6 +640,9 @@ impl Worker {
 
     /// Holds a hidden page for an agent's steps. The user's tab is never held.
     fn use_page(&mut self, wish: Use) {
+        if let Some(view) = self.tabs.get(&wish.page).and_then(|tab| tab.view) {
+            self.hear(view);
+        }
         let tab = self.tabs.get_mut(&wish.page);
         let tab = tab.filter(|tab| tab.hidden.is_some() && tab.shows && wish.shown_for.is_none());
         let may = |tab: &Tab| matches!(&wish.approved, Approved::App(app) if app.grant() == tab.app.grant());
@@ -659,6 +663,14 @@ impl Worker {
             }
         };
         let _ = wish.answer.send(answer);
+    }
+
+    /// Hears at once what a view said so far. An agent's run counts from there, and its report has
+    /// all of it.
+    fn hear(&mut self, view: ViewId) {
+        for event in self.queue.said_by(view) {
+            self.take(event.into());
+        }
     }
 
     fn unuse(&mut self, page: &PageRef, hold: &Arc<Hold>) {
@@ -1348,9 +1360,10 @@ mod tests {
         }
     }
 
-    struct FakeSink(Sender<PageEvent>);
+    struct FakeSink(Sender<PageEvent>, Arc<Mutex<()>>);
     impl PageSink for FakeSink {
         fn page(&self, event: PageEvent) {
+            let _held = self.1.lock().unwrap();
             let _ = self.0.send(event);
         }
     }
@@ -1362,6 +1375,8 @@ mod tests {
         calls: Receiver<Call>,
         events: Receiver<PageEvent>,
         unsandboxed: Arc<AtomicBool>,
+        /// While a test has this lock, the pages' thread stands still at the next thing it tells.
+        held: Arc<Mutex<()>>,
         _temp: Arc<ShortTempDir>,
     }
 
@@ -1445,11 +1460,12 @@ mod tests {
             let closed = closes_at_once.then(|| queue.engine());
             let stores = temp.path().join("app-stores.json");
             let unsandboxed = Arc::<AtomicBool>::default();
+            let held = Arc::<Mutex<()>>::default();
             let service = AppsService::start(
                 queue,
                 has_stores.then_some(&*stores),
                 Box::new(FakeWays(call_tx.clone(), Mutex::new(0))),
-                Box::new(FakeSink(event_tx)),
+                Box::new(FakeSink(event_tx, Arc::clone(&held))),
                 Box::new(FakeEngine(
                     call_tx,
                     supported,
@@ -1466,6 +1482,7 @@ mod tests {
                 calls,
                 events,
                 unsandboxed,
+                held,
                 _temp: temp,
             }
         }
@@ -1995,6 +2012,42 @@ mod tests {
             }
         };
         assert!(without);
+    }
+
+    #[test]
+    fn a_run_tells_what_was_said_before_it_from_what_was_said_since() {
+        let rig = Rig::hidden();
+        let view = hidden(&rig);
+        let pages = rig.service.handle();
+        let says = |text: &str| {
+            let line = ConsoleLine::new(Level::Log, text.to_owned(), None, None);
+            let event = ViewEvent::Console(line);
+            rig.engine.send(EngineEvent::View(view, event));
+        };
+        // The thread stands still at the first line, and the second waits.
+        let waits = rig.held.lock().unwrap();
+        says("before");
+        says("just before");
+        let app = AppUrl::parse("Shop", URL, &[]).unwrap();
+        let used = pages.use_page(page(), Approved::App(app), Arc::default(), None);
+        drop(waits);
+        let used = used.recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(used.said, 2);
+
+        let waits = rig.held.lock().unwrap();
+        says("since");
+        says("last");
+        let paid = format!("{URL}paid");
+        rig.app(view, at(&paid, false));
+        let lines = std::thread::scope(|scope| {
+            let lines = scope.spawn(|| pages.lines(page(), view, used.said));
+            std::thread::sleep(Duration::from_millis(100));
+            drop(waits);
+            lines.join().unwrap().expect("the console")
+        });
+        let texts: Vec<&str> = lines.lines.iter().map(|line| &*line.text).collect();
+        assert_eq!(texts, ["since", "last"]);
+        assert_eq!(lines.address, Some(paid));
     }
 
     #[test]
