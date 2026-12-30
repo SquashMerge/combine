@@ -13,9 +13,11 @@ export interface NamedRow extends RailRow {
 }
 
 export interface NameClicks {
-  /** On each click of the button around a name, before what the click does. */
-  clicked: (event: MouseEvent<HTMLElement>, row: NamedRow) => void;
-  /** Whether a double click there is one on its name, and the row is what it was at the first click. */
+  /** On each mouse down on the button around a name. */
+  pressed: (event: MouseEvent<HTMLElement>, row: NamedRow) => void;
+  /** On each click of it, before what the click does. */
+  clicked: (event: MouseEvent<HTMLElement>) => void;
+  /** Whether a double click there is one on its name, and the row is what it was at the first press. */
   isDouble: (event: MouseEvent<HTMLElement>, row: NamedRow) => boolean;
   /** Whether the press under way belongs to another row than the one it is on, which it must not drag. */
   isElsewhere: () => boolean;
@@ -44,7 +46,8 @@ interface First {
   name: Element;
   row: NamedRow;
   at: Place;
-  top: number;
+  /** Where the name was at the click, null until that comes, and the hosts drawn then. */
+  top: number | null;
   snapshot: HostsSnapshot;
   /** Where its own selection moved the name, null when it didn't, undefined until that is drawn. */
   put: number | null | undefined;
@@ -76,7 +79,7 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
   // Only what the selection alone changes counts: the same hosts, drawn before and after it.
   useLayoutEffect(() => {
     const click = first.current;
-    if (click === null || click.put !== undefined) return;
+    if (click === null || click.top === null || click.put !== undefined) return;
     if (snapshot !== click.snapshot || !click.name.isConnected) click.put = null;
     else if (selected !== null && sameSpace(selected, click.row.space)) {
       const top = topOf(click.name);
@@ -111,11 +114,11 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
     };
     const onPointerUp = (event: Event): void => {
       const { current } = claim;
-      if (current === null) return;
+      const on = current?.on ?? second.current?.name;
       // Let go elsewhere: the browser may still make a double click, on what holds both places.
-      if (!(event.target instanceof Node && current.on.contains(event.target))) cancel();
+      if (on == null || !(event.target instanceof Node && on.contains(event.target))) cancel();
       // Its click comes in the same task, if one comes: a node that was moved gets none.
-      else setTimeout(() => { if (claim.current === current) drop(); });
+      else if (current !== null) setTimeout(() => { if (claim.current === current) drop(); });
     };
     const onClick = (event: Pointed): void => {
       // A key, or what stands for one, is no press.
@@ -146,21 +149,31 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
   }, []);
 
   return useMemo(() => ({
-    clicked: (event, row) => {
+    pressed: (event, row) => {
       if (event.detail !== 1) return;
       const name = plain(event.nativeEvent) ? nameAt(event.target) : null;
-      const { snapshot, selected } = drawn.current;
       first.current = name === null ? null : {
-        name, row, at: placeOf(event.nativeEvent), top: topOf(name), snapshot,
-        put: selected !== null && sameSpace(selected, row.space) ? null : undefined,
+        name, row, at: placeOf(event.nativeEvent), top: null, snapshot: drawn.current.snapshot, put: undefined,
       };
+    },
+    clicked: (event) => {
+      const click = first.current;
+      if (event.detail !== 1 || click === null) return;
+      if (!plain(event.nativeEvent) || nameAt(event.target) !== click.name) {
+        first.current = null;
+        return;
+      }
+      const { snapshot, selected } = drawn.current;
+      click.top = topOf(click.name);
+      click.snapshot = snapshot;
+      if (selected !== null && sameSpace(selected, click.row.space)) click.put = null;
     },
     isDouble: (event, row) => {
       const click = first.current;
       const on = second.current?.name ?? null;
       first.current = null;
       second.current = null;
-      return click !== null && on === click.name && event.currentTarget.contains(on) && plain(event.nativeEvent)
+      return click !== null && click.top !== null && on === click.name && event.currentTarget.contains(on) && plain(event.nativeEvent)
         && sameRow(click.row, row.space, row.terminal) && click.row.herdr === row.herdr
         && click.row.session !== null && row.session !== null && sameSession(click.row.session, row.session);
     },

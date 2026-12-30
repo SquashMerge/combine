@@ -391,9 +391,10 @@ function HostSection({
                   aria-current={isSelected ? 'true' : undefined}
                   aria-keyshortcuts={movable ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
                   {...handle(path)}
+                  onMouseDown={(event) => names.pressed(event, row)}
                   onClick={(event) => {
                     if (swallowClick(event)) return;
-                    names.clicked(event, row);
+                    names.clicked(event);
                     onSelect(space.key);
                   }}
                   onDoubleClick={(event) => {
