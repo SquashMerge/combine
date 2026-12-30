@@ -11,8 +11,10 @@
   if (window[key] !== undefined) return window[key]();
   const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
   const main = window.top === window;
-  // Whether the document around this one can look into it, and our scripts with it.
-  const near = window.frameElement !== null;
+  // Whether the page's own document can look into this one, and our scripts with it.
+  let around = window;
+  while (around.frameElement !== null) around = around.parent;
+  const near = !main && around === window.top;
   const say = (more) => app.postMessage(JSON.stringify({ id, main, near, ...more }));
   const changes = /^(insertFromPaste|deleteByCut|insertFromDrop)/;
   // An event of our own, by a name that the page doesn't know.

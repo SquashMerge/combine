@@ -61,15 +61,43 @@ pub fn run(web: &WebView, script: &Script, answer: impl FnOnce(Option<String>) +
     );
 }
 
-/// `then` hears whether all that is in the page is guarded, which it is before most steps. A frame
-/// that came since is guarded first, but not another page in its place: the step wasn't for that.
+/// Whether an agent's event may go to a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// All that a step can reach is guarded.
+    Guarded,
+    /// It is the page that was guarded, but something in it can't be.
+    Not,
+    /// Another page is there, or it is the user's again.
+    Replaced,
+}
+
+/// `then` hears it. All is guarded before most steps. A frame that came since is guarded first, but
+/// not another page in its place: the step wasn't for that.
 pub fn guarded(
     web: &WebView,
     shield: &Rc<Shield>,
     may: impl Fn() -> bool + 'static,
-    then: impl FnOnce(bool) + 'static,
+    then: impl FnOnce(Kept) + 'static,
 ) {
     guard_anew(web.clone(), Rc::clone(shield), may, GUARDS_MAX, then);
+}
+
+/// Guards what came since, without waiting for it: what is sent to the page after this comes after
+/// it there too. Says whether it is still the page that was guarded.
+pub fn guard_ahead(web: &WebView, shield: &Rc<Shield>) -> bool {
+    if !shield.is_same_page() {
+        return false;
+    }
+    if !shield.is_guarded() {
+        let (documents, shield) = (shield.documents(), Rc::clone(shield));
+        run(web, &Script::Guard(GUARD_ON.to_owned()), move |said| {
+            if said.is_some() {
+                shield.guards(documents);
+            }
+        });
+    }
+    true
 }
 
 fn guard_anew(
@@ -77,21 +105,28 @@ fn guard_anew(
     shield: Rc<Shield>,
     may: impl Fn() -> bool + 'static,
     left: u8,
-    then: impl FnOnce(bool) + 'static,
+    then: impl FnOnce(Kept) + 'static,
 ) {
     if shield.is_guarded() {
-        return then(true);
+        return then(Kept::Guarded);
     }
-    if left == 0 || !may() || !shield.is_same_page() {
-        return then(false);
+    if !shield.is_same_page() {
+        return then(Kept::Replaced);
+    }
+    if left == 0 || !may() {
+        return then(Kept::Not);
     }
     let documents = shield.documents();
     let guard = Script::Guard(GUARD_ON.to_owned());
     run(&web.clone(), &guard, move |said| {
-        if said.is_none() || !may() {
-            return then(false);
+        if !may() {
+            return then(Kept::Not);
         }
-        shield.guards(documents);
+        if said.is_some() {
+            shield.guards(documents);
+        } else if shield.is_same_page() {
+            return then(Kept::Not);
+        }
         guard_anew(web, shield, may, left - 1, then);
     });
 }

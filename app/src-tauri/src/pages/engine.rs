@@ -298,6 +298,8 @@ pub enum NotMade {
     No,
     /// The page has another document than the one that was guarded.
     Replaced,
+    /// Something came into the page that can't be guarded.
+    Unguarded,
     /// The key is for the clipboard, as the user has set up their system.
     Clipboard,
 }
