@@ -49,7 +49,7 @@ const asks = (scope: Element): boolean => scope.querySelector('[data-own-keys="a
 /** What takes typed keys or a menu of its own inside a panel or a popup. */
 const keepsKeys = (element: Element, scope: Element): boolean => {
   if (asks(scope)) return true;
-  const own = element.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"], [data-own-keys]');
+  const own = element.closest('input, textarea, [role="combobox"], [contenteditable="true"], [role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"], [data-own-keys]');
   return own !== null && own !== scope && scope.contains(own);
 };
 

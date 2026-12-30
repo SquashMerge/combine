@@ -17,6 +17,7 @@ import { MemorySpawnPort } from '../support/memorySpawnPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
+import { chooseIn } from '../support/select';
 
 const PATH = '/src/alpha';
 const INSTANCE = 'core-a';
@@ -157,7 +158,7 @@ describe('App layout tabs: a terminal pinned in two of them', () => {
 
   it('re-pinning one copy leaves the other', async () => {
     const app = await mountApp(both);
-    fireEvent.change(inTile('t1').getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(inTile('t1').getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     expect(mutations(app)).toEqual([[
       { op: 'add_panel', panel: pin('term-2'), tile: 't1' },

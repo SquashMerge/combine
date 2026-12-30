@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Select } from '../controls/Select';
 import type { SpaceManagementPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
@@ -242,7 +243,7 @@ export function SpaceManagement(props: SpaceManagementProps) {
   const [choice, setChoice] = useState({ hostId: initialHost, revision: 0 });
   const chosen = useRef(choice);
   const [mode, setMode] = useState(initialMode);
-  const hostSelect = useRef<HTMLSelectElement>(null);
+  const hostSelect = useRef<HTMLButtonElement>(null);
   const host = snapshot.hosts.find((entry) => entry.hostId === choice.hostId);
   const target = managementTarget(host);
   const targetKey = JSON.stringify([choice.revision, target]);
@@ -253,23 +254,20 @@ export function SpaceManagement(props: SpaceManagementProps) {
   const selector = (
     <label className="space-management__field">
       Host
-      <select
-        ref={hostSelect}
+      <Select
+        buttonRef={hostSelect}
         data-testid="space-management-host"
         value={choice.hostId ?? ''}
-        onChange={(event) => {
-          const entry = snapshot.hosts.find((host) => host.hostId === event.target.value);
+        placeholder="Choose a host"
+        options={snapshot.hosts.flatMap((entry) => entry.hostId === null ? [] : [{ value: entry.hostId as string, label: entry.name }])}
+        onChange={(next) => {
+          const entry = snapshot.hosts.find((host) => host.hostId === next);
           const hostId = entry?.hostId ?? null;
           if (hostId === chosen.current.hostId) return;
           chosen.current = { hostId, revision: chosen.current.revision + 1 };
           setChoice(chosen.current);
         }}
-      >
-        <option value="">Choose a host</option>
-        {snapshot.hosts.map((entry) => entry.hostId === null ? null : (
-          <option key={entry.hostId} value={entry.hostId}>{entry.name}</option>
-        ))}
-      </select>
+      />
     </label>
   );
   if (target === null || host === undefined) {

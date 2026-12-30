@@ -118,7 +118,7 @@ interface HerdrStepProps {
   waiting: boolean;
   dialog: RefObject<HTMLDivElement | null>;
   opener: RefObject<Element | null>;
-  heldKeyClick: (event: MouseEvent<HTMLButtonElement>) => boolean;
+  heldKeyClick: (event: MouseEvent<HTMLElement>) => boolean;
   onItemKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
   /** A start went out or was answered, with the error shown for it. */
   onRequest: (out: boolean, failure: string | null) => void;
@@ -509,7 +509,7 @@ export function TileChooser({
   }
 
   /** A click the keyboard made (`detail` 0) while the opening key is still held is not an answer. */
-  function heldKeyClick(event: MouseEvent<HTMLButtonElement>): boolean {
+  function heldKeyClick(event: MouseEvent<HTMLElement>): boolean {
     return heldKey.current && event.detail === 0;
   }
 

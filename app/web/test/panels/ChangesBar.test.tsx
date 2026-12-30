@@ -180,10 +180,10 @@ describe('a base is chosen and saved', () => {
     await drawn();
     fireEvent.click(base());
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
-    expect(document.activeElement).toBe(item('Another branch or commit…'));
+    await waitFor(() => expect(document.activeElement).toBe(item('Another branch or commit…')));
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
-    expect(document.activeElement).toBe(item(/Last commit/));
+    await waitFor(() => expect(document.activeElement).toBe(item(/Last commit/)));
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(screen.queryByRole('menu')).toBeNull();
     expect(document.activeElement).toBe(base());
@@ -196,10 +196,12 @@ describe('a base is chosen and saved', () => {
 
   it('a press elsewhere closes the menu and leaves the focus there', async () => {
     await drawn();
-    fireEvent.click(base());
     const elsewhere = document.body.appendChild(document.createElement('button'));
+    fireEvent.click(base());
     fireEvent.pointerDown(elsewhere);
+    fireEvent.mouseDown(elsewhere);
     elsewhere.focus();
+    fireEvent.click(elsewhere);
     expect(screen.queryByRole('menu')).toBeNull();
     expect(document.activeElement).toBe(elsewhere);
     elsewhere.remove();

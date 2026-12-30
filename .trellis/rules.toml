@@ -234,6 +234,17 @@ external = [
   { language = "javascript", package = "@tauri-apps/api", stdlib = false },
 ]
 
+# Menus and selects of Combine's, on Base UI. A peer of renderers and ipc: shell and panels use them.
+# Assigning the package here lets the layers above use it too, so the guard holds the import to it.
+[layers.web-controls]
+app = "combine-web"
+order = 3
+paths = ["app/web/src/controls/**"]
+external = [
+  { language = "typescript", package = "@base-ui/react", stdlib = false },
+  { language = "javascript", package = "@base-ui/react", stdlib = false },
+]
+
 [layers.web-model]
 apps = ["combine-web"]
 shared = true

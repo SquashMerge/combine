@@ -182,38 +182,28 @@ describe('AddTerminalMenu', () => {
     expect(port.spawnCalls()).toHaveLength(0);
   });
 
-  it('escape_listener_is_removed_on_every_close_and_on_unmount', async () => {
-    const add = vi.spyOn(document, 'addEventListener');
-    const remove = vi.spyOn(document, 'removeEventListener');
+  it('leaves_no_key_listener_behind_on_any_close_or_on_unmount', async () => {
+    const listeners: unknown[] = [];
+    const add = vi.spyOn(document, 'addEventListener').mockImplementation(function (this: Document, ...args: Parameters<typeof document.addEventListener>) {
+      if (args[0] === 'keydown') listeners.push(args[1]);
+      return EventTarget.prototype.addEventListener.apply(this, args);
+    });
+    const remove = vi.spyOn(document, 'removeEventListener').mockImplementation(function (this: Document, ...args: Parameters<typeof document.removeEventListener>) {
+      if (args[0] === 'keydown' && listeners.includes(args[1])) listeners.splice(listeners.indexOf(args[1]), 1);
+      return EventTarget.prototype.removeEventListener.apply(this, args);
+    });
     try {
-      const port = new MemorySpawnPort();
-      const { unmount } = (() => {
-        const onSpawned = vi.fn();
-        return render(
-          <AddTerminalMenu port={port} snapshot={hosts} selected={alpha} onSpawned={onSpawned} />,
-        );
-      })();
-      for (let cycle = 0; cycle < 3; cycle += 1) {
+      const { unmount } = render(<AddTerminalMenu port={new MemorySpawnPort()} snapshot={hosts} selected={alpha} onSpawned={vi.fn()} />);
+      const before = listeners.length;
+      for (const close of [() => fireEvent.keyDown(document.body, { key: 'Escape' }), () => fireEvent.click(button())]) {
         await open();
-        fireEvent.keyDown(document.body, { key: 'Escape' });
+        close();
         expect(menu()).toBeNull();
+        expect(listeners).toHaveLength(before);
       }
-      const keydown = (spy: typeof add) =>
-        spy.mock.calls.filter(([type]) => type === 'keydown').map(([, handler]) => handler);
-      const added = keydown(add);
-      expect(added).toHaveLength(3);
-      // Every handler that was added has been removed again, closed menu or not.
-      expect(keydown(remove)).toEqual(added);
-      // Closing without Escape (a second click on the button) also removes it.
       await open();
-      expect(keydown(add)).toHaveLength(4);
-      fireEvent.click(button());
-      expect(keydown(remove)).toHaveLength(4);
-      // And unmounting an open menu removes it.
-      await open();
-      expect(keydown(add)).toHaveLength(5);
       unmount();
-      expect(keydown(remove)).toEqual(keydown(add));
+      expect(listeners).toHaveLength(before);
     } finally {
       add.mockRestore();
       remove.mockRestore();
@@ -323,7 +313,7 @@ describe('AddTerminalMenu', () => {
     await open();
     await click(/Claude/);
     expect(port.spawnCalls()).toHaveLength(1);
-    for (const item of items()) expect((item as HTMLButtonElement).disabled).toBe(true);
+    for (const item of items()) expect(item.getAttribute('aria-disabled')).toBe('true');
     expect(screen.getByText('Starting…')).toBeTruthy();
     await act(async () => {
       for (const item of items()) fireEvent.click(item);
@@ -352,7 +342,7 @@ describe('AddTerminalMenu', () => {
     );
     expect(menu()).not.toBeNull();
     expect(onSpawned).not.toHaveBeenCalled();
-    for (const item of items()) expect((item as HTMLButtonElement).disabled).toBe(false);
+    for (const item of items()) expect(item.getAttribute('aria-disabled')).not.toBe('true');
   });
 
   it('space_change_drops_stale_spawn_reply', async () => {

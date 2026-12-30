@@ -1,4 +1,5 @@
 import { type MouseEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Select } from '../controls/Select';
 import type { PluginManagementPort } from '../ipc/port';
 import { PAGE_LINE } from '../model/approval';
 import type { HostsSnapshot } from '../model/hosts';
@@ -118,7 +119,7 @@ function onArrow(event: KeyboardEvent, frame: HTMLElement, asking: boolean): voi
   const target = event.target as HTMLElement;
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   // These take the arrows themselves; a focused notice does when it has text to scroll.
-  if (target.matches('input, select, textarea')) return;
+  if (target.matches('input, textarea, .select-field')) return;
   if (target.matches('.plugins__notice') && target.scrollHeight > target.clientHeight) return;
   const down = event.key === 'ArrowDown';
   const options = asking ? [] : [...frame.querySelectorAll<HTMLElement>('[data-plugins-option]')];
@@ -245,7 +246,7 @@ export function Plugins(props: PluginsProps) {
   // Whether the current run of clicks began after the list's buttons were shown.
   const runBeganOnList = useRef(false);
   const opening = useRef(props.initialReview);
-  const hostSelect = useRef<HTMLSelectElement>(null);
+  const hostSelect = useRef<HTMLButtonElement>(null);
   const folder = useRef(noFolder());
   const host = snapshot.hosts.find((entry) => entry.hostId === choice.hostId);
   const target = pluginHostTarget(host);
@@ -263,12 +264,14 @@ export function Plugins(props: PluginsProps) {
   const selector = (
     <label className="plugins__field">
       Host
-      <select
-        ref={hostSelect}
+      <Select
+        buttonRef={hostSelect}
         data-testid="plugins-host"
         value={choice.hostId ?? ''}
-        onChange={(event) => {
-          const hostId = snapshot.hosts.find((entry) => entry.hostId === event.target.value)?.hostId ?? null;
+        placeholder="Choose a host"
+        options={snapshot.hosts.flatMap((entry) => entry.hostId === null ? [] : [{ value: entry.hostId as string, label: visible(entry.name) }])}
+        onChange={(next) => {
+          const hostId = snapshot.hosts.find((entry) => entry.hostId === next)?.hostId ?? null;
           opening.current = null;
           folder.current = noFolder();
           // What the host being left says has been seen.
@@ -276,12 +279,7 @@ export function Plugins(props: PluginsProps) {
           problemAt.current = -Infinity;
           setChoice((current) => ({ hostId, revision: current.revision + 1 }));
         }}
-      >
-        <option value="">Choose a host</option>
-        {snapshot.hosts.map((entry) => entry.hostId === null ? null : (
-          <option key={entry.hostId} value={entry.hostId}>{visible(entry.name)}</option>
-        ))}
-      </select>
+      />
     </label>
   );
   const shown = notices.find((notice) => notice.hostId === choice.hostId) ?? null;

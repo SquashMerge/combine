@@ -12,6 +12,7 @@ import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint, usePanelThre
 import { diagram as chart, drawnNote } from '../support/drawnNote';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { agent as agentIn, host, snapshot, space, terminal as summaryOfTerminal } from '../support/snapshots';
+import { choicesOf, chooseIn } from '../support/select';
 
 const SPACE: SpaceKey = { hostId: 'host-1' as HostId, path: '/work' };
 const T8 = 'hc:t8' as TermId;
@@ -77,9 +78,9 @@ function mount({ offline = null, asks = false }: { offline?: string | null; asks
 const summary = () => screen.getByTestId('thread-summary');
 const box = () => screen.queryByTestId('thread-text') as HTMLTextAreaElement | null;
 const field = () => screen.getByTestId('thread-text') as HTMLTextAreaElement;
-const selects = () => screen.queryAllByTestId('thread-agent') as HTMLSelectElement[];
-const select = () => screen.getByTestId('thread-agent') as HTMLSelectElement;
-const chosen = () => select().selectedOptions[0]?.textContent;
+const selects = () => screen.queryAllByTestId('thread-agent') as HTMLButtonElement[];
+const select = () => screen.getByTestId('thread-agent') as HTMLButtonElement;
+const chosen = () => select().textContent;
 const sendButton = () => screen.getByTestId('thread-send');
 const off = (element: Element) => element.getAttribute('aria-disabled') === 'true';
 const ask = () => fireEvent.click(screen.getByRole('button', { name: /^(Ask about this panel|Ask)$/ }));
@@ -230,7 +231,7 @@ describe('what a request says', () => {
     expect(off(again)).toBe(true);
     fireEvent.click(again);
     expect(app.port.threadActions).toHaveLength(0);
-    fireEvent.change(select(), { target: { value: T9 } });
+    chooseIn(select(), T9);
     fireEvent.click(again);
     expect(app.port.threadActions[0]?.action).toEqual({ type: 'send', requests: ['1'], terminal: T9 });
   });
@@ -354,7 +355,7 @@ describe('the box', () => {
     cmdEnter();
     expect(app.port.threadRequests).toHaveLength(0);
     expect(field().value).toBe('Why?');
-    fireEvent.change(select(), { target: { value: T8 } });
+    chooseIn(select(), T8);
     expect(off(sendButton())).toBe(false);
   });
 
@@ -363,13 +364,13 @@ describe('the box', () => {
     const waiting = (id: string) => request('open', [user('queued')], { id: id as DecimalU64 });
     app.push(thread([waiting('1'), waiting('2')], 'gone'));
     ask();
-    fireEvent.change(select(), { target: { value: T8 } });
+    chooseIn(select(), T8);
     expect(screen.getByText('Also sends 2 waiting requests')).toBeTruthy();
-    fireEvent.change(select(), { target: { value: T9 } });
+    chooseIn(select(), T9);
     expect(screen.getByText('Also sends 2 waiting requests')).toBeTruthy();
     app.offered.agents = [];
     app.redraw();
-    fireEvent.change(select(), { target: { value: '' } });
+    chooseIn(select(), '');
     expect(screen.queryByText(/Also sends/)).toBeNull();
   });
 
@@ -384,7 +385,7 @@ describe('the box', () => {
     const rowOf = (id: DecimalU64) => document.querySelector(`[data-request="${id}"]`) as HTMLElement;
     app.push(thread([first], hold));
     show();
-    if (hold !== null) fireEvent.change(select(), { target: { value: T9 } });
+    if (hold !== null) chooseIn(select(), T9);
     expect(also()).toBeNull();
     expect(button().getAttribute('aria-describedby')).toBeNull();
     app.push(thread([first, waiting('2')], hold));
@@ -503,7 +504,7 @@ describe('the box', () => {
     expect(chosen()).toBe('Choose an agent');
     fireEvent.click(within(row()).getByRole('button', { name: 'Send' }));
     expect(actions()).toHaveLength(3);
-    fireEvent.change(select(), { target: { value: T9 } });
+    chooseIn(select(), T9);
     await press('Send');
     expect(actions()).toEqual([
       { type: 'send', requests: [], terminal: T8 },
@@ -690,12 +691,12 @@ describe('what is typed and picked', () => {
     app.offered.agents = [{ id: T9, name: 'claude' }, { id: T8, name: 'codex' }];
     show();
     ask();
-    const picks = () => screen.getAllByTestId('thread-agent') as HTMLSelectElement[];
+    const picks = () => screen.getAllByTestId('thread-agent') as HTMLButtonElement[];
     // Two rows, then the box: each starts at the bound agent.
     expect(picks().map((pick) => pick.value)).toEqual([T8, T8, T8]);
-    fireEvent.change(picks()[0]!, { target: { value: T9 } });
+    chooseIn(picks()[0]!, T9);
     expect(picks().map((pick) => pick.value)).toEqual([T9, T8, T8]);
-    fireEvent.change(picks()[2]!, { target: { value: T9 } });
+    chooseIn(picks()[2]!, T9);
     expect(picks().map((pick) => pick.value)).toEqual([T9, T8, T9]);
     fireEvent.click(inRow(1, 'Send'));
     expect(app.port.threadActions[0]?.action).toEqual({ type: 'send', requests: [], terminal: T8 });
@@ -713,9 +714,9 @@ describe('what is typed and picked', () => {
     again.offered.agents = [{ id: T9, name: 'claude' }];
     again.push(thread([of('1', 'open', [user('unsure')])]));
     ask();
-    fireEvent.change(screen.getByTestId('thread-agent'), { target: { value: T9 } });
+    chooseIn(screen.getByTestId('thread-agent'), T9);
     show();
-    expect((screen.getAllByTestId('thread-agent')[0] as HTMLSelectElement).selectedOptions[0]?.textContent)
+    expect((screen.getAllByTestId('thread-agent')[0] as HTMLButtonElement).textContent)
       .toBe('Choose an agent');
     expect(off(inRow(0, 'Send again'))).toBe(true);
   });
@@ -1259,7 +1260,7 @@ it('starts at the last-focused agent where the bound one is gone', () => {
   type('hello');
   expect(off(sendButton())).toBe(false);
   show();
-  expect((within(row()).getByTestId('thread-agent') as HTMLSelectElement).value).toBe(T9);
+  expect((within(row()).getByTestId('thread-agent') as HTMLButtonElement).value).toBe(T9);
 });
 
 it.each(['working', 'done'] as const)('speaks for the newer of two %s requests of the same time', (phase) => {
@@ -1414,7 +1415,7 @@ describe('another program in the terminal of the bound agent', () => {
   const swapped = (requests: PanelRequest[], hold: HoldReason | null = null): PanelThread =>
     ({ ...thread(requests, hold), otherApp: 'claude-code' });
   const said = () => summary().textContent;
-  const pickRow = () => within(row()).getByTestId('thread-agent') as HTMLSelectElement;
+  const pickRow = () => within(row()).getByTestId('thread-agent') as HTMLButtonElement;
 
   it.each([
     ['sent', 'sent' as const, 'open' as const, null, 'Send again'],
@@ -1433,8 +1434,8 @@ describe('another program in the terminal of the bound agent', () => {
     expect(off(press())).toBe(true);
     fireEvent.click(press(), { detail: 0 });
     expect(app.port.threadActions).toHaveLength(0);
-    expect(pickRow().selectedOptions[0]?.textContent).toBe('Choose an agent');
-    fireEvent.change(pickRow(), { target: { value: T8 } });
+    expect(pickRow().textContent).toBe('Choose an agent');
+    chooseIn(pickRow(), T8);
     fireEvent.click(press(), { detail: 0 });
     expect(app.port.threadActions.map((call) => call.action)).toMatchObject([{ type: 'send', terminal: T8 }]);
   });
@@ -1455,14 +1456,14 @@ describe('another program in the terminal of the bound agent', () => {
     app.push(thread(requests));
     ask();
     type('more');
-    fireEvent.change(select(), { target: { value: T9 } });
-    fireEvent.change(select(), { target: { value: T8 } });
+    chooseIn(select(), T9);
+    chooseIn(select(), T8);
     app.push(swapped(requests));
     expect(chosen()).toBe('Choose an agent');
     expect(off(sendButton())).toBe(true);
     cmdEnter();
     expect(app.port.threadRequests).toHaveLength(0);
-    fireEvent.change(select(), { target: { value: T8 } });
+    chooseIn(select(), T8);
     expect(off(sendButton())).toBe(false);
     // Yet another program: that pick was for the one before.
     app.push({ ...thread(requests), otherApp: 'gemini' });
@@ -1476,7 +1477,7 @@ describe('another program in the terminal of the bound agent', () => {
     ask();
     type('more');
     expect(chosen()).toBe('Choose an agent');
-    expect([...select().options].map((option) => option.textContent)).toEqual(['Choose an agent', 'claude']);
+    expect(choicesOf(select()).map((option) => option.textContent)).toEqual(['claude']);
     expect(off(sendButton())).toBe(true);
   });
 });
@@ -1671,7 +1672,7 @@ describe('comments in the box', () => {
     await press('Choose an agent');
     expect(app.port.threadActions).toHaveLength(0);
     expect(screen.getByRole('button', { name: 'Send 2' })).toBeTruthy();
-    fireEvent.change(select(), { target: { value: T9 } });
+    chooseIn(select(), T9);
     await press('Send 2 to claude');
     expect(app.port.threadActions[0]!.action).toEqual({
       type: 'send_drafts', terminal: T9,
@@ -1693,8 +1694,8 @@ describe('comments in the box', () => {
     ['nobody had picked', () => undefined],
     ['the agent was picked before', () => {
       show();
-      fireEvent.change(select(), { target: { value: T9 } });
-      fireEvent.change(select(), { target: { value: T8 } });
+      chooseIn(select(), T9);
+      chooseIn(select(), T8);
       fireEvent.click(screen.getByRole('button', { name: 'Hide requests' }));
     }],
   ])('sends no comment to another program without a pick made knowing it, when %s', async (_name, before) => {
@@ -1706,10 +1707,10 @@ describe('comments in the box', () => {
     expect(screen.queryByRole('button', { name: /^Send 1/ })).toBeNull();
     await press('Choose an agent');
     expect(chosen()).toBe('Choose an agent');
-    expect([...select().options].map((option) => option.textContent)).not.toContain('codex (gone)');
+    expect(choicesOf(select()).map((option) => option.textContent)).not.toContain('codex (gone)');
     expect(off(screen.getByRole('button', { name: 'Send 1' }))).toBe(true);
     expect(off(within(draftRows()[0]!).getByRole('button', { name: 'Send' }))).toBe(true);
-    fireEvent.change(select(), { target: { value: T8 } });
+    chooseIn(select(), T8);
     await press('Send 1 to codex');
     expect(app.port.threadActions[0]!.action).toMatchObject({ type: 'send_drafts', terminal: T8 });
   });

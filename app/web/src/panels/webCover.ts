@@ -13,6 +13,8 @@ export const OVERLAYS = [
   '[role="dialog"]', '[role="alertdialog"]', '[role="menu"]', '[role="listbox"]',
   '.palette-backdrop', '.confirm-backdrop', '.settings-backdrop', '.tracker-popup',
   '.tile-drop-shield', '.client-state-error', '.combine-view__tooltip', '.record-menu',
+  // Menus and lists of selects: this is what moves, and it is there a moment before what it holds.
+  '.popup-place',
 ] as const;
 const OVER = OVERLAYS.join(',');
 const DRAGS = '[data-dragging="true"]';

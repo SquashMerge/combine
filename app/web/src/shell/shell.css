@@ -42,7 +42,6 @@ th {
 
 button,
 input,
-select,
 textarea {
   font: inherit;
   color: inherit;
@@ -94,33 +93,13 @@ input[type="radio"]:checked::before {
   border-radius: 50%;
 }
 
-:is(input, select, textarea):is(:disabled, [aria-disabled="true"]) {
+:is(input, textarea):is(:disabled, [aria-disabled="true"]) {
   opacity: var(--disabled-opacity);
 }
 
 /* As a field, not the browser's rounded search box. */
 input[type="search"] {
   appearance: none;
-}
-
-/* Ours in place of the browser's: a field with an arrow. Where it is used it has the frame of the fields beside it. */
-select {
-  appearance: none;
-  padding: 0 28px 0 10px;
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
-    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
-  background-position: right 14px center, right 9px center;
-  background-repeat: no-repeat;
-  background-size: 5px 5px;
-  text-overflow: ellipsis;
-}
-
-/* A palette the system forces draws no gradient, so no arrow: there the select is the browser's own. */
-@media (forced-colors: active) {
-  select {
-    appearance: auto;
-  }
 }
 
 code,
@@ -1927,7 +1906,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   gap: 8px;
 }
 
-.request-thread select,
+.request-thread .select-field,
 .request-thread textarea {
   box-sizing: border-box;
   min-width: 0;
@@ -1937,7 +1916,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   border-radius: 8px;
 }
 
-.request-thread select {
+.request-thread .select-field {
   flex: 0 1 240px;
   min-height: 28px;
 }
@@ -2049,7 +2028,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 /* The agents' menu gives way before the buttons take a second row. */
-.records-modal > .request-thread .request-buttons > select {
+.records-modal > .request-thread .request-buttons > .select-field {
   flex: 1 1 100px;
   max-width: 240px;
 }

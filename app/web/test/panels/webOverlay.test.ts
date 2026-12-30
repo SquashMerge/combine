@@ -185,7 +185,7 @@ it('knows every fixed layer and every popup of the app', () => {
   expect([...roles].filter((role) => !known.has(`[role="${role}"]`))).toEqual([]);
 });
 
-it('counts the edge of a page menu in the height it is given, so that it fits a very low window', () => {
-  const rules = cssFiles().flatMap((path) => parseRules(read(path))).filter(({ selector }) => selector === '.web-menu > [role="menu"]');
+it('counts the edge of a menu in the height it is given, so that it fits a very low window', () => {
+  const rules = cssFiles().flatMap((path) => parseRules(read(path))).filter(({ selector }) => selector === '.popup');
   expect(rules.map(({ declarations }) => declarations['box-sizing'])).toEqual(['border-box']);
 });

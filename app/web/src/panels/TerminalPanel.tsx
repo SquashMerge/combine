@@ -1,4 +1,5 @@
 import { useContext } from 'react';
+import { Select } from '../controls/Select';
 import type { HostId, TermId } from '../model/ids';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
@@ -87,24 +88,16 @@ export function TerminalPanel({
             </span>
           )}
           {switcher !== undefined && (
-            <select
+            <Select
               className="terminal-panel__switcher"
               aria-label="Terminal"
               data-testid="terminal-switcher"
-              value={termId}
-              onChange={(event) => switcher.onSwitch(event.target.value)}
-            >
-              {switcher.options.map((option) => (
-                <option
-                  key={option.id}
-                  value={option.id}
-                  disabled={option.disabled}
-                  title={option.disabled ? option.title : undefined}
-                >
-                  {option.label}
-                </option>
-              ))}
-            </select>
+              value={termId as string}
+              options={switcher.options.map(({ id, label: name, disabled, title }) => ({
+                value: id, label: name, disabled, title: disabled ? title : undefined,
+              }))}
+              onChange={switcher.onSwitch}
+            />
           )}
         </div>
         <div className="terminal-panel__meta">

@@ -41,6 +41,13 @@ CARGO_HINT = "run: cargo fetch --locked, then python3 -I -B tools/notices/build_
 # Optional runtime packages that are deliberately left out, with the reason. An entry that is
 # optional but not listed here is an input problem, so a new one has to be decided on.
 EXCLUDED = {
+    "node_modules/@types/react": (
+        "TypeScript declarations only (a dev package, and an optional peer of @base-ui/react); "
+        "no code reaches app/web/dist"
+    ),
+    "node_modules/csstype": (
+        "TypeScript declarations only (a dependency of @types/react); no code reaches app/web/dist"
+    ),
     "node_modules/@types/trusted-types": (
         "TypeScript declarations only (an optional dependency of dompurify); "
         "no code reaches app/web/dist"

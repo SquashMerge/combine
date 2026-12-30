@@ -22,6 +22,7 @@ import { MemoryQuitPort } from '../support/memoryQuitPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { reviewed, REVIEWED, thread, unplaced } from '../support/reviewThreads';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
+import { chooseIn } from '../support/select';
 
 const trusted = vi.hoisted(() => new WeakSet<Event>());
 vi.mock(import('../../src/renderers/view/viewEvents'), async (original) => {
@@ -220,7 +221,7 @@ const state = () => within(modal()!).queryByTestId('detail-comments-state')?.tex
 /** The lines in the space that say what is left. */
 const left = () => [...document.querySelectorAll<HTMLElement>('.layout > .detail-comments-left > section')];
 const says = () => left().map((line) => line.querySelector('[data-testid="detail-comments-state"]')!.textContent);
-const choose = async (id = 'term-1') => { fireEvent.change(screen.getByRole('combobox', { name: 'Agent' }), { target: { value: id } }); await flush(); };
+const choose = async (id = 'term-1') => { chooseIn(screen.getByRole('combobox', { name: 'Agent' }), id); await flush(); };
 const cards = () => [...document.querySelectorAll('[data-comment]')].map((card) => card.querySelector('p + div p, .combine-view__diff-comment-text')!.textContent);
 
 beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.spyOn(document, 'hasFocus').mockReturnValue(true); });
@@ -325,7 +326,7 @@ describe('58–60: what ends under an open popup', () => {
     expect(state()).toBe('1 comment not sent');
     await click(button(/^Send 1/));
     if (what === 'space') {
-      expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Agent' }).selectedOptions[0]!.textContent).toBe('Choose an agent');
+      expect(screen.getByRole<HTMLButtonElement>('combobox', { name: 'Agent' }).textContent).toBe('Choose an agent');
       expect(app.prompts.calls).toHaveLength(0);
     } else expect(app.prompts.calls[0]!.text).toContain('new line 3 (file version b1b1b1b):');
   });
@@ -352,7 +353,7 @@ describe('58–60: what ends under an open popup', () => {
     await click(button('Send 1 to claude'));
     expect(app.prompts.calls.map(({ expected }) => expected)).toEqual([{ connectionNumber: '2', instance: 'core-a' }]);
     await app.host({ number: '3', instance: 'core-b' });
-    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Agent' }).selectedOptions[0]!.textContent).toBe('Choose an agent');
+    expect(screen.getByRole<HTMLButtonElement>('combobox', { name: 'Agent' }).textContent).toBe('Choose an agent');
   });
 });
 

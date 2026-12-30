@@ -82,7 +82,7 @@
 }
 
 .panel-params input:not([type="checkbox"]),
-.panel-params select {
+.panel-params .select-field {
   box-sizing: border-box;
   width: 100%;
   height: var(--control);
@@ -163,7 +163,7 @@
 }
 
 /* A field the keyboard reaches is scrolled clear of the footer. */
-.panel-params :is(input, select, button) {
+.panel-params :is(input, button) {
   scroll-margin-bottom: 120px;
 }
 

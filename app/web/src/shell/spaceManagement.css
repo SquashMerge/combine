@@ -60,7 +60,7 @@
   margin-block: 8px;
 }
 
-.space-management__field :is(input, select) {
+.space-management__field :is(input, .select-field) {
   box-sizing: border-box;
   width: 100%;
   height: var(--control);

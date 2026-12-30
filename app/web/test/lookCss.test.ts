@@ -37,12 +37,15 @@ describe('look CSS variables', () => {
     expect(NOT_SET_BY_THE_LOOK).toContain('--font-display');
   });
 
+  // Base UI sets these on what it places: how much room there is, and the width of the button.
+  const PLACED = ['--available-width', '--available-height', '--anchor-width'];
+
   it('closes over every var() in CSS outside tokens.css', () => {
     const unknown = cssFiles()
       .filter((path) => path !== tokensPath)
       .flatMap((path) =>
         references(stripComments(read(path)))
-          .filter((name) => !allowed.has(name))
+          .filter((name) => !allowed.has(name) && !(relativeToWeb(path) === 'src/controls/popup.css' && PLACED.includes(name)))
           .map((name) => `${relativeToWeb(path)}: ${name}`),
       );
     expect(unknown).toEqual([]);

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { PanelRequestError } from '../../src/model/panels';
@@ -88,6 +88,7 @@ const option = (name: RegExp | string) => screen.getByRole('button', { name });
 const disabled = (el: HTMLElement) => el.getAttribute('aria-disabled') === 'true';
 
 afterEach(() => {
+  cleanup();
   document.body.innerHTML = '';
 });
 

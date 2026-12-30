@@ -1,5 +1,5 @@
 /** Web pages in the whole app (#458): the Web tab, a page in a tab of its own, and what ends one. */
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -91,7 +91,7 @@ const click = async (element: Element, detail = 1) => {
 };
 
 beforeEach(() => installTerminalDom());
-afterEach(() => { document.body.innerHTML = ''; });
+afterEach(() => { cleanup(); document.body.innerHTML = ''; });
 
 it('adds the Web tab from the chooser and from the palette', async () => {
   const { ops, lay } = await mount(split(tile('t1', [ACTIVE_TERMINAL_TAB]), tile('t2', [])));

@@ -1,10 +1,5 @@
-.add-terminal {
-  position: relative;
-  display: inline-block;
-}
-
 /* A compact icon button that fits inside the 36 px space row, not a full-size primary button. */
-.add-terminal .add-terminal__trigger {
+.button-primary.add-terminal {
   flex: none;
   width: 24px;
   height: 24px;
@@ -13,65 +8,15 @@
 }
 
 /* Everything in the menu comes from the host or the repo (labels, slots, folders, panel IDs,
-   reasons, errors), so any of it may be one unbroken word: all of it wraps anywhere, and a long
-   one never widens the menu or the rail. Commands keep their own whitespace handling below. */
-.add-terminal [role="menu"] {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  overflow-wrap: anywhere;
-  margin-top: 8px;
-  padding: 4px;
-  background: var(--surface);
-  border: 1px solid var(--control-border);
-  border-radius: 8px;
-  box-shadow: var(--float);
+   reasons, errors), so any of it may be one unbroken word: all of it wraps anywhere (popup.css), and
+   a long one never widens the menu past its limit. Commands keep their own whitespace. */
+.spawn-menu {
+  width: 320px;
 }
 
-/* On a space row, the + sits beside the space and its menu opens on its own line below it,
-   border and padding included in the row's width. */
-.space-row .add-terminal {
-  display: contents;
-}
-
-.space-row .add-terminal [role="menu"] {
-  flex: 1 1 100%;
-  box-sizing: border-box;
-  min-width: 0;
-  max-width: 100%;
-  margin-top: 4px;
-}
-
-.add-terminal [role="menu"] button {
-  flex-direction: column;
-  align-items: flex-start;
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  gap: 0;
-  min-height: var(--control);
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 6px;
-  text-align: left;
-  font-size: 13px;
-  line-height: 20px;
-}
-
-.add-terminal [role="menu"] button > * {
-  max-width: 100%;
-}
-
-.add-terminal [role="menu"] button:hover:not(:disabled) {
-  background: var(--raised);
-}
-
-.add-terminal .command {
-  font-family: var(--font-mono);
+.spawn-menu .command {
   font-size: 12px;
   line-height: 16px;
   color: var(--text-muted);
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }

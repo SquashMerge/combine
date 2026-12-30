@@ -290,6 +290,15 @@ class GuardTest(unittest.TestCase):
             ("tauri-only-in-ipc", "app/web/src/panels/host.ts"),
         )
 
+    def test_base_ui_outside_controls(self):
+        self.assertFlags(
+            {
+                "app/web/src/shell/AddTerminalMenu.tsx": "import { Menu } from '@base-ui/react/menu';\n",
+                "app/web/src/controls/Menu.tsx": "import { Menu } from '@base-ui/react/menu';\nexport { Menu };\n",
+            },
+            ("base-ui-only-in-controls", "app/web/src/shell/AddTerminalMenu.tsx"),
+        )
+
     def test_javascript_renderer_with_plugin(self):
         src = "import { invoke } from '@tauri-apps/api/core';\nconst sh = require('@tauri-apps/plugin-shell');\n"
         self.assertFlags(

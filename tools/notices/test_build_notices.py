@@ -253,6 +253,8 @@ class Scratch:
             "node_modules/beta/node_modules/gamma": lock_entry("3.0.0", "ISC"),
             "node_modules/devonly": lock_entry("4.0.0", dev=True),
             "node_modules/@types/trusted-types": lock_entry("2.0.7", optional=True),
+            "node_modules/@types/react": lock_entry("19.0.0", devOptional=True),
+            "node_modules/csstype": lock_entry("3.0.0", devOptional=True),
             "node_modules/pele": lock_entry("9.9.9"),
         }
         self.write_package("node_modules/alpha", "1.0.0", {"LICENSE": b"alpha license\n"})
