@@ -73,12 +73,13 @@ mod harness {
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 78] = [
+    const CASES: [(&str, Case); 79] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
         ),
         ("only_named_sites", reach::only_named_sites),
+        ("nothing_connects_ahead", reach::nothing_connects_ahead),
         ("a_socket_isnt_sent_on", reach::a_socket_isnt_sent_on),
         ("nothing_is_sent_on", reach::nothing_is_sent_on),
         (
