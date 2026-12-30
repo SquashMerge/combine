@@ -340,7 +340,7 @@ export class WebPages {
     return [...this.pages.values()].filter(({ ref }) => ref.hostId === hostId && ref.space === space && isAppPanel(ref.panel));
   }
 
-  /** Ends the app URLs of a host that hold one of this Mac's ports, for another host's. */
+  /** Ends the app URLs of a host that hold one of this computer's ports, for another host's. */
   stopApps(hostId: HostId, holds: (ref: PageRef) => boolean): void {
     for (const page of [...this.pages.values()]) {
       if (page.ref.hostId === hostId && isAppPanel(page.ref.panel) && page.open && holds(page.ref)) this.close(page, 'stopped');

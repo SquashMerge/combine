@@ -51,7 +51,7 @@ pub struct Times {
     pub picture: Duration,
     /// How long a copy stays that nobody uses.
     pub idle: Duration,
-    /// The same for one that holds ports of this Mac, which the user may want for something else.
+    /// The same for one that holds ports of this computer, which the user may want for others.
     pub idle_with_ports: Duration,
     /// How long an agent's steps may take together, with that wait.
     pub steps: Duration,
@@ -84,7 +84,7 @@ pub trait DriveLink: Send {
     /// word that it arrived comes to [`Drives::arrived`]. False when that connection is over.
     fn part(&self, host: &HostId, session: u64, part: PagePart) -> bool;
     fn driven(&self, host: &HostId, session: u64, driven: PageDriven);
-    /// Whether an app of `host` is reached at ports that this app opens on this Mac for it.
+    /// Whether an app of `host` is reached at ports that this app opens on this computer for it.
     fn opens_ports(&self, host: &HostId) -> bool;
 }
 
@@ -1778,7 +1778,7 @@ mod tests {
             until.duration_since(now).as_secs() / 60
         };
         assert_eq!(stays(Some(app.clone()), true), 2);
-        // On this Mac nothing listens for an app, and for a panel's page nowhere.
+        // On this computer nothing listens for an app, and for a panel's page nowhere.
         assert_eq!(stays(Some(app), false), 10);
         assert_eq!(stays(None, true), 10);
         assert_eq!(stays(None, false), 10);

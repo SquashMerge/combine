@@ -42,7 +42,7 @@ pub enum Way {
 /// Why there is no way. For the first three it may be tried again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocked {
-    /// Another program of this Mac has the port, named if it could be told.
+    /// Another program of this computer has the port, named if it could be told.
     Taken {
         port: u16,
         by: Option<String>,
@@ -54,7 +54,7 @@ pub enum Blocked {
         host: HostId,
         stays: bool,
     },
-    /// This Mac lets no program of the user's have the port.
+    /// This computer lets no program of the user's have the port.
     NotAllowed {
         port: u16,
     },
@@ -67,7 +67,7 @@ pub enum Blocked {
 
 /// The way to the hosts. It must not call back into the service.
 pub trait Hosts: Send + Sync {
-    /// Whether the host is this Mac: its ports are the Mac's own.
+    /// Whether the host is this computer: its ports are its own.
     fn is_this_mac(&self, host: &HostId) -> bool;
     /// Asks the host whether the URL may be opened, through the connection with that number. None
     /// when it is over.
@@ -251,8 +251,8 @@ struct Wish {
     open: bool,
 }
 
-/// A port that is one host's, and the ways that go through it. For an app of this Mac the port is its
-/// program's: nothing listens, and it is only kept from the other hosts.
+/// A port that is one host's, and the ways that go through it. For an app of this computer the
+/// port is its program's: nothing listens, and it is only kept from the other hosts.
 struct Held {
     host: HostId,
     through: Arc<Mutex<Through>>,
@@ -1085,7 +1085,7 @@ mod tests {
         let mut lost = connect();
         ends(&mut lost);
         rig.nothing_goes_through(port);
-        // Another host doesn't get the port, nor does this Mac, and the same one does.
+        // Another host doesn't get the port, nor does this computer, and the same one does.
         for on in ["b", "here"] {
             let other = rig.open(on, &app);
             let request = rig.asked(on);

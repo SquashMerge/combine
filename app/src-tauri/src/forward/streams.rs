@@ -28,7 +28,7 @@ enum ToTab {
 }
 
 struct Stream {
-    /// The port of this Mac it came to.
+    /// The port of this computer it came to.
     port: u16,
     /// None once the host closed it.
     to_tab: Option<Sender<ToTab>>,
