@@ -290,6 +290,8 @@ pub enum Problem {
     NotEnforced {
         text: String,
     },
+    /// It took too long to start, so it wasn't loaded.
+    Slow,
     /// Its files couldn't be had, or couldn't be shown.
     Page {
         text: String,
@@ -2569,6 +2571,7 @@ impl Worker {
             ViewEvent::NotOpened(OpenError::NotEnforced(text)) => {
                 self.fail(&page, version, Problem::NotEnforced { text });
             }
+            ViewEvent::NotOpened(OpenError::Slow) => self.fail(&page, version, Problem::Slow),
             ViewEvent::NotOpened(OpenError::Engine(text)) => {
                 self.fail(&page, version, Problem::Page { text });
             }
@@ -3595,6 +3598,14 @@ mod tests {
         let refused = ViewEvent::NotOpened(OpenError::NotEnforced(text.clone()));
         rig.view(view, refused);
         let problem = Problem::NotEnforced { text };
+        assert_eq!(rig.state(), PageState::Failed { problem });
+        assert_eq!(rig.call(), Call::Close(view));
+
+        rig.service.reload(page("p"), 1);
+        let (view, _) = rig.opened();
+        assert_eq!(rig.state(), loading(&version("one", &[]), &[]));
+        rig.view(view, ViewEvent::NotOpened(OpenError::Slow));
+        let problem = Problem::Slow;
         assert_eq!(rig.state(), PageState::Failed { problem });
     }
 

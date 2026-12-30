@@ -103,11 +103,16 @@ pub enum NotSupported {
     System { needs: u32, has: u32 },
 }
 
+/// [`OpenError::Slow`] in words, for an agent.
+pub const TOO_SLOW: &str = "the page took too long to start";
+
 /// Why the engine didn't open a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
     /// The page couldn't be held to its sites, so it wasn't loaded at all.
     NotEnforced(String),
+    /// It took too long to start, and nothing of it ran.
+    Slow,
     Engine(String),
 }
 

@@ -956,6 +956,9 @@ mod tests {
                 },
             },
             PageState::Failed {
+                problem: Problem::Slow,
+            },
+            PageState::Failed {
                 problem: Problem::Page {
                     text: "no file".to_owned(),
                 },

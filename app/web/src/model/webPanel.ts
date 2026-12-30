@@ -52,8 +52,10 @@ function problemFace(problem: PageProblem, plugins: boolean): PageFace {
         ? words('Web pages are shown on a Mac only.')
         : words(`Web pages need macOS ${problem.why.needs} or later. This Mac has macOS ${problem.why.has}.`);
     case 'not_enforced':
-      return words(plugins ? "This Mac can't keep the page off the internet, so it wasn't opened."
-        : "This Mac can't hold the page to its sites, so it wasn't opened.", 'retry', problem.text);
+      return words(plugins ? "Combine can't keep the page off the internet here, so it wasn't opened."
+        : "Combine can't hold the page to its sites here, so it wasn't opened.", 'retry', problem.text);
+    case 'slow':
+      return words("The page took too long to start, so it wasn't opened.", 'retry');
     case 'page':
       return words("The page couldn't be opened.", 'retry', problem.text);
   }

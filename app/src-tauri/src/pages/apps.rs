@@ -19,7 +19,7 @@ use super::address::{PageKey, PageRef, StoreId};
 use super::console::{Console, ConsoleLine, Rate};
 use super::engine::{
     AppContent, AppEngine, AppEvent, EngineEvent, Go, LoadError, OpenError, PictureTaken, Place,
-    ViewEvent, ViewId,
+    ViewEvent, ViewId, TOO_SLOW,
 };
 use super::hold::{Hold, HoldEnd};
 use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
@@ -1082,7 +1082,11 @@ impl Worker {
             }
             // Said by an `AppEvent` already; and no agent uses the user's tab.
             ViewEvent::Loaded | ViewEvent::Failed(_) | ViewEvent::Title(_) | ViewEvent::UserIn => {}
-            ViewEvent::NotOpened(OpenError::NotEnforced(text) | OpenError::Engine(text)) => {
+            ViewEvent::NotOpened(error) => {
+                let text = match error {
+                    OpenError::NotEnforced(text) | OpenError::Engine(text) => text,
+                    OpenError::Slow => TOO_SLOW.to_owned(),
+                };
                 if let Some(view) = tab.view.take() {
                     self.queue.dismiss(view);
                 }

@@ -470,7 +470,7 @@ pub fn parse_key(text: &str) -> Result<Key, String> {
             "Control" => key.control = true,
             "Alt" => key.option = true,
             "Meta" => {
-                return Err("keys with Meta (Command) are Combine's and the Mac's, so no page gets them from an agent".to_owned());
+                return Err("keys with Meta (Command) are Combine's and the system's, so no page gets them from an agent".to_owned());
             }
             _ => break,
         }

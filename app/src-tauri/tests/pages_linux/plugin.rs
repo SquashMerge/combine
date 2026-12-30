@@ -141,6 +141,14 @@ pub fn a_plugin_page_draws_its_data(app: &App, _: &Net, dir: &Path) {
     let comes = |page: &WebView| app.until(|| app.js(page, picked) == json!("5"));
     assert!(comes(&early) && comes(&page));
 
+    // What it stored is cleared as any page's, and it starts anew.
+    let stored = "return localStorage.getItem('kept')";
+    app.js(&page, "localStorage.setItem('kept', 'yes')");
+    assert_eq!(app.js(&page, stored), json!("yes"));
+    drop(page);
+    rig.service.clear(page_ref("items")).expect("cleared");
+    assert_eq!(app.js(&rig.loaded("items"), stored), json!(null));
+
     // A page of the project has none of it.
     rig.put("own", &[], &[("index.html", EMPTY)]);
     let own = rig.shown("own");

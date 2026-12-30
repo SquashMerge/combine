@@ -211,7 +211,8 @@ describe('what stands in the page’s place', () => {
     ['another system', failed({ type: 'not_supported', why: { type: 'platform' } }), 'Web pages are shown on a Mac only.', null],
     ['an older macOS', failed({ type: 'not_supported', why: { type: 'system', needs: 14, has: 13 } }),
       'Web pages need macOS 14 or later. This Mac has macOS 13.', null],
-    ['rules that do not hold', failed({ type: 'not_enforced', text: 'no list' }), "This Mac can't hold the page to its sites, so it wasn't opened.", 'Try again'],
+    ['rules that do not hold', failed({ type: 'not_enforced', text: 'no list' }), "Combine can't hold the page to its sites here, so it wasn't opened.", 'Try again'],
+    ['a slow start', failed({ type: 'slow' }), "The page took too long to start, so it wasn't opened.", 'Try again'],
     ['a problem in its files', failed({ type: 'page', text: 'index.html is missing' }), "The page couldn't be opened.", 'Try again'],
   ])('%s', (_name, event, text, offer) => {
     render(page(panel()));
