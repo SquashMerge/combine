@@ -194,8 +194,9 @@ pub fn anew(app: &App, net: &Net, ports: Option<&Ports>, hosts: &[&str]) {
     assert!(more.is_empty(), "late, and past the rules: {more:?}");
 }
 
-/// The same after a view without rules, or another case: whatever it was, it is forgotten, until nothing
-/// came for as long as `quiet`. On a busy computer a closed view's last tries take their time.
+/// The same after a view without rules, another case, or a page that was cut off: whatever it was, it is
+/// forgotten, until nothing came for as long as `quiet`. On a busy computer a closed view's last tries take
+/// their time.
 pub fn forget(app: &App, net: &Net, quiet: Duration) {
     let is_quiet = (0..60).any(|_| {
         app.wait(quiet);
