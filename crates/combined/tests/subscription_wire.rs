@@ -856,12 +856,12 @@ fn route_change_is_pushed() {
         Some(Arc::clone(&inbox)),
     );
     let term = agent(&server, AgentState::Working);
-    server.control.set_agent(
+    server.set_agent(
         &term,
-        Some(AgentStatus {
+        AgentStatus {
             app: Some("claude-code".to_owned()),
             ..AgentStatus::new(AgentState::Working)
-        }),
+        },
     );
     let client = watcher(&server);
     let caller = McpCaller {

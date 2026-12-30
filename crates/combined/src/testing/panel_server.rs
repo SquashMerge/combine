@@ -29,7 +29,7 @@ use crate::core::{
     DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
 };
 use crate::mcp_server::McpAudit;
-use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec, Thread};
+use crate::model::{AgentStatus, BusEvent, EventCursor, SpaceId, SpawnSpec, Thread};
 use crate::ports::{
     AgentInbox, CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, LocalChanges,
     Monotonic, NoAgentInbox, NoHostTrust, NoPluginHost, NoSettings, PageDataStore, PageFiles,
@@ -472,6 +472,37 @@ impl PanelServer {
             }
         }
         panic!("{} was never listed in {}", terminal.0, space.0);
+    }
+
+    /// Sets a running terminal's agent status and waits until the daemon has taken it: until
+    /// its list of terminals, which its agent checks read too, has the status's state and app.
+    /// So the wait proves nothing for a status that changes neither. `control.set_agent` alone
+    /// returns before the daemon knows.
+    pub fn set_agent(&self, terminal: &TermId, status: AgentStatus) {
+        // The model's state and the wire's have the same words.
+        let state = format!("{:?}", status.state);
+        let app = status.app.clone();
+        self.control.set_agent(terminal, Some(status));
+        let (mut client, _) = WireClient::open(&self.socket);
+        client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+            request: RequestId(1),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Some(message) =
+            client.recv_within(deadline.saturating_duration_since(Instant::now()))
+        {
+            let DaemonMessage::Terminals(list) = message else {
+                continue;
+            };
+            let listed = list.terminals.iter().find(|info| info.id == *terminal);
+            if listed
+                .and_then(|info| info.agent.as_ref())
+                .is_some_and(|agent| format!("{:?}", agent.state) == state && agent.app == app)
+            {
+                return;
+            }
+        }
+        panic!("the daemon never saw {} as {state} in {app:?}", terminal.0);
     }
 }
 
