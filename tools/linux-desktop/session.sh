@@ -28,6 +28,8 @@ until [ -S /tmp/.X11-unix/X1 ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; do
 done
 gsettings set org.gnome.mutter experimental-features "$features"
 gsettings set org.gnome.desktop.session idle-delay 0
+# An input method beside the keyboard, to pick at the top right.
+gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us'), ('ibus', 'libpinyin')]"
 (
   until [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; do sleep 0.5; done
   sleep 3

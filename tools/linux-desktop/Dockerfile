@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gnome-shell gnome-shell-extension-ubuntu-dock gnome-settings-daemon ubuntu-settings \
       yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon yaru-theme-sound \
-      fonts-ubuntu fonts-dejavu-core fonts-noto-color-emoji librsvg2-common at-spi2-core ibus \
+      fonts-ubuntu fonts-dejavu-core fonts-noto-color-emoji fonts-noto-cjk librsvg2-common at-spi2-core ibus ibus-libpinyin \
       gnome-terminal gnome-text-editor nautilus \
       dbus dbus-user-session xdg-desktop-portal-gnome xdg-desktop-portal-gtk xdg-utils \
       tigervnc-standalone-server tigervnc-tools novnc websockify \
