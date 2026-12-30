@@ -46,6 +46,8 @@ export interface SpaceGone {
   /** herdr's ID of the space, null when it had none. */
   space: string | null;
   terminals: readonly TermId[];
+  /** The host's finished terminals as the user said so: of these those in the space's row go too. */
+  finished: readonly TermId[];
 }
 
 export interface RecoveryEnd {
@@ -673,6 +675,9 @@ function HostManagement({
     setWriting(true);
     stopRead();
     if (closing === undefined) setPreview(null);
+    // Before it is sent: what comes until the answer is here was not there as the user said so.
+    const finishedNow = currentHosts()?.hosts.find((host) => host.hostId === target.hostId)?.spaces
+      .flatMap((space) => space.terminals.filter((terminal) => terminal.state === 'exited').map((terminal) => terminal.id)) ?? [];
     let reply: ManagementResult | null = null;
     try {
       reply = await port.request(target, op, { isCurrent: () => isLive() && stillOffered() });
@@ -688,7 +693,7 @@ function HostManagement({
       writePending.current = false;
       if (reply?.type === 'closed' || reply?.type === 'close_incomplete') {
         onGone?.({ hostId: target.hostId, expected: target.expected, space: reply.space.id,
-          terminals: ending?.terminals.map((terminal) => terminal.id) ?? [] });
+          terminals: ending?.terminals.map((terminal) => terminal.id) ?? [], finished: finishedNow });
       }
       if (closing !== undefined) {
         if (isLive()) onDismiss();
@@ -870,7 +875,7 @@ function HostManagement({
             <button type="button" className="button-danger" data-testid="space-confirm-remove" onClick={(event) => {
               if (heldKey.current && event.detail === 0) return;
               onDismiss();
-              onGone?.({ hostId: target.hostId, expected: target.expected, space: null, terminals: finished.map((terminal) => terminal.id) });
+              onGone?.({ hostId: target.hostId, expected: target.expected, space: null, terminals: finished.map((terminal) => terminal.id), finished: [] });
             }}>Remove</button>
           </div>
         </div>
