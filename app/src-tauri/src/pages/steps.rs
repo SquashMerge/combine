@@ -41,6 +41,9 @@ const REPLACED: &str =
 pub const CLIPBOARD: &str =
     "that key is for the clipboard, which is the user's alone: no page gets it from an agent";
 
+/// What a [`Script::Guard`] is told to guard the page.
+pub const GUARD_ON: &str = r#"{"on":true}"#;
+
 /// Whether a [`Script::Guard`] asks for the guard, and not for its end.
 pub fn guards(call: &str) -> bool {
     serde_json::from_str::<Value>(call).is_ok_and(|call| call["on"] == json!(true))
@@ -201,7 +204,7 @@ impl Held {
     /// Keeps the page from what is the user's alone while the agent uses it. Nothing is done in one
     /// that doesn't say it is kept from that.
     fn guard(&self) -> Result<(), Trouble> {
-        let answer = self.script(Script::Guard(json!({ "on": true }).to_string()))?;
+        let answer = self.script(Script::Guard(GUARD_ON.to_owned()))?;
         let answer = answer.and_then(|text| serde_json::from_str::<Value>(&text).ok());
         let answer = answer.ok_or_else(|| step(UNGUARDED))?;
         match answer["error"].as_str() {

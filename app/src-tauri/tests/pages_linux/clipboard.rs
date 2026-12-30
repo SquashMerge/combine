@@ -687,7 +687,9 @@ fn others_keys() -> (gtk::Settings, gtk::CssProvider) {
         bind "<ctrl>j" { "copy-clipboard" () };
         bind "<ctrl>u" { "cut-clipboard" () };
       }
-      textview { -gtk-key-bindings: own, gtk-emacs-text-entry; }"#;
+      textview { -gtk-key-bindings: own, gtk-emacs-text-entry; }
+      @binding-set within { bind "<ctrl>g" { "copy-clipboard" () }; }
+      * > textview { -gtk-key-bindings: within, own, gtk-emacs-text-entry; }"#;
     own.load_from_data(keys).expect("the keys");
     let priority = gtk::STYLE_PROVIDER_PRIORITY_USER;
     gtk::StyleContext::add_provider_for_screen(&screen(), &own, priority);
@@ -739,7 +741,7 @@ pub fn no_step_pastes(app: &App, _: &Net, dir: &Path) {
             // Others are for the clipboard with GTK's Emacs keys, or as the user has them.
             runs.done(run + 3, target, vec![hit("Control+y")]);
             let (settings, own) = others_keys();
-            for key in ["Control+y", "Control+j", "Control+u"] {
+            for key in ["Control+y", "Control+j", "Control+u", "Control+g"] {
                 let report = runs.acted(run + 4, target, vec![hit(key)]);
                 assert_eq!(report.steps_done, Some(0), "{key}");
                 assert!(report.problem.expect("why").contains("clipboard"), "{key}");

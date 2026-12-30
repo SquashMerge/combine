@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use webkit2gtk::{WebView, WebViewExt};
 
 use super::app::{App, Rig};
-use super::ending::kill;
+use super::ending::{kill, signal};
 use super::net::Net;
 use super::pages::host::page_ref;
 
@@ -224,6 +224,7 @@ pub fn never_takes_the_keyboard(app: &App, _: &Net, dir: &Path) {
         document.querySelector("textarea").focus();"#,
     );
     main.grab_focus();
+    let others = drawing();
 
     // It opens, reloads and calls focus() all the time, while a terminal is typed in.
     rig.put("p", &[], &[("index.html", GREEDY)]);
@@ -365,9 +366,9 @@ pub fn never_takes_the_keyboard(app: &App, _: &Net, dir: &Path) {
     key(app, "e");
     assert_eq!(terminal(app), json!(["e"]));
 
-    late_after_a_round_trip(app, &rig, &page);
+    late_after_a_round_trip(app, &rig, &page, &others);
     late_after_another_window(app, &rig, &page);
-    late_after_many_keys(app, &rig, &page);
+    late_after_many_keys(app, &rig, &page, &others);
     held_while_the_keyboard_moves(app, &rig, &page);
 
     // Hidden, or gone, it has the keyboard no more, and the terminal that had the focus before gets
@@ -560,20 +561,13 @@ fn late_after_another_window(app: &App, rig: &Rig, page: &WebView) {
 
 /// A key comes back after more others in the same page than are remembered. The page did something
 /// with those, so none of them comes back.
-fn late_after_many_keys(app: &App, rig: &Rig, page: &WebView) {
+fn late_after_many_keys(app: &App, rig: &Rig, page: &WebView, others: &BTreeSet<u32>) {
     rig.service.focus(page_ref("p"), 1);
     assert!(app.until(|| has_keyboard(page)));
     app.js(
         page,
         "document.getElementById('i').blur(); got.length = 0;
-        addEventListener('keydown', (event) => { if (event.key === 'a') event.preventDefault(); });
-        window.busy = (event) => {
-            if (event.key !== 'F7') return;
-            const end = Date.now() + 20000;
-            while (Date.now() < end);
-            window.answered = Date.now();
-        };
-        addEventListener('keydown', busy, true);",
+        addEventListener('keydown', (event) => { if (event.key === 'a') event.preventDefault(); });",
     );
     let many = "a".repeat(1100);
     let window = app.main.toplevel().expect("the window");
@@ -583,21 +577,28 @@ fn late_after_many_keys(app: &App, rig: &Rig, page: &WebView) {
         count.set(count.get() + 1);
         Propagation::Proceed
     });
+    let stopped = Stopped::since(others);
     app.user(&["key", "F7"]);
     app.user(&["key", "q"]);
     let mut user = Command::new("xdotool");
     let user = user.args(["type", "--delay", "1", &many]).spawn();
-    let long = Duration::from_secs(60);
-    assert!(app.within(long, || seen.get() == 1102), "{}", seen.get());
+    assert!(
+        app.within(TYPES_WITHIN, || seen.get() == 1102),
+        "{}",
+        seen.get()
+    );
     window.disconnect(looks);
-    let last = app.js(&app.main, "return Date.now()").as_f64();
     assert!(user
         .expect("xdotool runs")
         .wait()
         .is_ok_and(|end| end.success()));
-    assert!(app.within(long, || app.js(page, "return got.length") == json!(1102)));
-    let answered = app.js(page, "return answered").as_f64();
-    assert!(last < answered, "it answered too soon to show anything");
+    drop(stopped);
+    let got = || app.js(page, "return got.length");
+    assert!(
+        app.within(TYPES_WITHIN, || got() == json!(1102)),
+        "{}",
+        got()
+    );
     app.wait(MOMENT);
     // No key is lost for it, and none comes twice, in the page and in Combine.
     app.js(page, "got.length = 0");
@@ -616,7 +617,7 @@ fn late_after_many_keys(app: &App, rig: &Rig, page: &WebView) {
 
 /// The user leaves a slow page and comes back, and types a lot, before it says what it did with a
 /// key. That key is still none of theirs now.
-fn late_after_a_round_trip(app: &App, rig: &Rig, page: &WebView) {
+fn late_after_a_round_trip(app: &App, rig: &Rig, page: &WebView, others: &BTreeSet<u32>) {
     let main = &app.main;
     let waits = "window.waits = (event) => {
         if (event.key !== 'F9') return;
@@ -647,17 +648,7 @@ fn late_after_a_round_trip(app: &App, rig: &Rig, page: &WebView) {
     // More keys than are remembered of a view, typed in the terminal meanwhile.
     into_page();
     app.js(page, "document.getElementById('i').blur(); got.length = 0");
-    app.js(
-        page,
-        "window.long = (event) => {
-            if (event.key !== 'F8') return;
-            const end = Date.now() + 30000;
-            while (Date.now() < end);
-            window.answered = Date.now();
-            document.title = 'answered';
-        };
-        addEventListener('keydown', long, true);",
-    );
+    let stopped = Stopped::since(others);
     keys_there(app, &["F8", "q"]);
     main.grab_focus();
     app.js(
@@ -666,7 +657,6 @@ fn late_after_a_round_trip(app: &App, rig: &Rig, page: &WebView) {
         document.querySelector('textarea').focus(); got.length = 0",
     );
     let many = "a".repeat(1100);
-    let began = Instant::now();
     let mut user = Command::new("xdotool");
     let user = user.args(["type", "--delay", "1", &many]).spawn();
     let typed = || {
@@ -674,24 +664,18 @@ fn late_after_a_round_trip(app: &App, rig: &Rig, page: &WebView) {
         app.wait(Duration::from_millis(200));
         app.js(main, "return got.length")
     };
-    let long = Duration::from_secs(60);
-    assert!(app.within(long, || typed() == json!(1100)), "{}", typed());
+    assert!(
+        app.within(TYPES_WITHIN, || typed() == json!(1100)),
+        "{}",
+        typed()
+    );
     assert!(user
         .expect("xdotool runs")
         .wait()
         .is_ok_and(|end| end.success()));
-    println!("typed in {:?}", began.elapsed());
-    let last = app.js(main, "return Date.now()").as_f64();
-    assert!(app.within(long, || page
-        .title()
-        .is_some_and(|title| title == "answered")));
-    let answered = app.js(page, "return answered").as_f64();
-    assert!(last < answered, "it answered too soon to show anything");
-    assert_eq!(
-        app.js(page, "return got"),
-        json!(["F8", "q"]),
-        "it answers again"
-    );
+    drop(stopped);
+    let got = || app.js(page, "return got");
+    assert!(app.until(|| got() == json!(["F8", "q"])), "{}", got());
     app.wait(MOMENT);
     let other = app.js(main, "return got.filter((key) => key !== 'a')");
     assert_eq!(other, json!([]), "a page's key was typed in Combine");
@@ -769,6 +753,28 @@ fn drawing() -> BTreeSet<u32> {
         name.is_ok_and(|name| name.trim_end() == "WebKitWebProces")
     };
     ids.filter(draws).collect()
+}
+
+/// How long the user may take to type a lot: a busy computer is slow with it.
+const TYPES_WITHIN: Duration = Duration::from_secs(180);
+
+/// The processes of all pages that came since, which do nothing until this is dropped. So a page
+/// answers late, however long the user takes meanwhile.
+struct Stopped(BTreeSet<u32>);
+
+impl Stopped {
+    fn since(others: &BTreeSet<u32>) -> Stopped {
+        let own: BTreeSet<u32> = drawing().difference(others).copied().collect();
+        assert!(!own.is_empty(), "no process of a page");
+        own.iter().for_each(|process| signal(*process, "STOP"));
+        Stopped(own)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|process| signal(*process, "CONT"));
+    }
 }
 
 pub fn crash_and_hang(app: &App, _: &Net, dir: &Path) {
