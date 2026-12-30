@@ -45,6 +45,7 @@ pub fn wrote(said: Option<&str>) -> Result<(), NotMade> {
     match said {
         Some("took") => Ok(()),
         Some("itself") => Err(NotMade::ByPage),
+        Some("replaced") => Err(NotMade::Replaced),
         Some(_) => Err(NotMade::NotTaken),
         None => Err(NotMade::No),
     }
@@ -106,7 +107,7 @@ const LOOK: Duration = Duration::from_millis(20);
 /// Between two events, as WebKit needs them, and after a step, for what the page does then.
 const BETWEEN: Duration = Duration::from_millis(25);
 const AFTER: Duration = Duration::from_millis(60);
-/// How long the click of a text's step may take to put the cursor in a field.
+/// How long a click may take to come through the page, and to put the cursor in a field.
 const LANDS_WITHIN: Duration = Duration::from_secs(2);
 /// How often a page is asked for a text that is waited for.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
@@ -131,6 +132,12 @@ fn first_number() -> u32 {
     let by_chance = RandomState::new().hash_one(std::process::id());
     let block = u32::try_from(by_chance % u64::from(STARTS)).unwrap_or(0);
     block * CONTROLS_MAX + 1
+}
+
+/// The number of a click. No other has it, in any document.
+fn press_number() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Why no further step is made.
@@ -217,7 +224,7 @@ impl Held {
         if what == "read" {
             args["numbers"] = json!(numbers());
         }
-        let looks = matches!(what, "read" | "says");
+        let looks = matches!(what, "read" | "says" | "landed");
         let args = args.to_string();
         let answer = self.script(if looks {
             Script::Find(args)
@@ -288,13 +295,19 @@ impl Held {
         Ok(made)
     }
 
-    fn point(&self, what: &str, at: Option<&PageAt>) -> Result<(f64, f64), Trouble> {
-        let args = match at {
+    fn point(
+        &self,
+        what: &str,
+        at: Option<&PageAt>,
+        press: Option<u32>,
+    ) -> Result<(f64, f64), Trouble> {
+        let mut args = match at {
             None => json!({}),
             Some(PageAt::Control { control }) => json!({ "control": control }),
             Some(PageAt::Text { text }) => json!({ "text": text }),
             Some(PageAt::Point { x, y }) => json!({ "x": x, "y": y }),
         };
+        args["press"] = json!(press);
         let found = self.ask(what, args)?;
         match (found["x"].as_f64(), found["y"].as_f64()) {
             (Some(x), Some(y)) => Ok((x, y)),
@@ -302,10 +315,27 @@ impl Held {
         }
     }
 
-    fn click(&self, at: &PageAt) -> Result<(), Trouble> {
-        let (x, y) = self.point("press", Some(at))?;
+    /// Clicks, and gives the number of that click. The page may get it much later.
+    fn click(&self, at: &PageAt) -> Result<u32, Trouble> {
+        let press = press_number();
+        let (x, y) = self.point("press", Some(at), Some(press))?;
         self.input(Input::Move { x, y })?;
-        self.input(Input::Click { x, y })
+        self.input(Input::Click { x, y })?;
+        Ok(press)
+    }
+
+    /// Waits until a click has come through the page, so that it can't get into the next step. One
+    /// that nobody hears of counts all the same: a page can keep it to itself.
+    fn landed(&self, press: u32) -> Result<(), Trouble> {
+        let until = Instant::now() + LANDS_WITHIN;
+        loop {
+            let last = Instant::now() >= until;
+            match self.ask("landed", json!({ "press": press, "last": last })) {
+                Ok(said) if said["yes"] != json!(true) => self.hold.wait(LOOK)?,
+                Err(ended @ Trouble::Ended(_)) => return Err(ended),
+                Ok(_) | Err(Trouble::Step(_)) => return Ok(()),
+            }
+        }
     }
 
     fn key(&self, key: &Key) -> Result<(), Trouble> {
@@ -317,16 +347,21 @@ impl Held {
         }
     }
 
-    /// Finds the field with the cursor, and selects what is in it when it is to be cleared. After a
-    /// click it waits until that has landed and the cursor is in a field, for a while.
-    fn field(&self, clear: bool, clicked: bool) -> Result<Value, Trouble> {
+    /// Finds the field with the cursor, and selects what is in it when it is to be cleared. After
+    /// the click `press` it waits until that has landed and a field has the cursor. Where the click
+    /// never lands, only the very field that was clicked will do.
+    fn field(&self, clear: bool, press: Option<u32>) -> Result<Value, Trouble> {
         let until = Instant::now() + LANDS_WITHIN;
         loop {
-            if clicked {
+            if press.is_some() {
                 self.hold.wait(AFTER)?;
             }
-            let waits = clicked && Instant::now() < until;
-            let field = self.ask("writable", json!({ "clear": clear, "waits": waits }))?;
+            let last = Instant::now() >= until;
+            let args = json!({ "clear": clear, "press": press, "last": last });
+            let field = self.ask("writable", args)?;
+            if field["replaced"] == json!(true) {
+                return Err(step(REPLACED));
+            }
             if field["waits"] != json!(true) {
                 return Ok(field);
             }
@@ -350,12 +385,13 @@ impl Held {
             self.guard()?;
         }
         match what {
-            PageStep::Click { at } => self.click(at)?,
+            PageStep::Click { at } => {
+                let press = self.click(at)?;
+                self.landed(press)?;
+            }
             PageStep::Type { text, at, clear } => {
-                if let Some(at) = at {
-                    self.click(at)?;
-                }
-                let field = self.field(*clear, at.is_some())?;
+                let press = at.as_ref().map(|at| self.click(at)).transpose()?;
+                let field = self.field(*clear, press)?;
                 if !text.is_empty() {
                     by_page = self.write(text)?;
                 } else if *clear && field["empty"] == json!(false) {
@@ -371,7 +407,7 @@ impl Held {
                 self.key(&key)?;
             }
             PageStep::Scroll { dx, dy, at } => {
-                let (x, y) = self.point("locate", at.as_ref())?;
+                let (x, y) = self.point("locate", at.as_ref(), None)?;
                 self.input(Input::Move { x, y })?;
                 let (dx, dy) = (*dx, *dy);
                 self.input(Input::Scroll { x, y, dx, dy })?;
@@ -666,7 +702,7 @@ mod tests {
                 }
                 Need::Script(_, Script::Find(_) | Script::Change(_), hold, answer) => {
                     let may = may(hold.as_ref(), "find".to_owned());
-                    let found = r#"{"ok":{"x":1.0,"y":2.0,"empty":true}}"#;
+                    let found = r#"{"ok":{"x":1.0,"y":2.0,"empty":true,"yes":true}}"#;
                     answer(may.then(|| found.to_owned()));
                 }
                 Need::Input(_, input, hold, made) => {
@@ -818,7 +854,7 @@ mod tests {
                         answer(Some(match (call["what"].as_str(), landed) {
                             (Some("press"), _) => r#"{"ok":{"x":1.0,"y":2.0}}"#.to_owned(),
                             (_, true) => r#"{"ok":{"empty":true}}"#.to_owned(),
-                            _ if call["waits"] == json!(true) => {
+                            _ if !call["press"].is_null() && call["last"] == json!(false) => {
                                 r#"{"ok":{"waits":true}}"#.to_owned()
                             }
                             _ => r#"{"error":"no field"}"#.to_owned(),

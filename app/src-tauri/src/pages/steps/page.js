@@ -308,7 +308,7 @@ function textInSight() {
   walk(document.childNodes);
   return parts.join('');
 }
-/** The innermost element at a point; null for one that can't be looked into. */
+/** The innermost element at a point, and the point in its own document's terms. `closed` is one that can't be looked into. */
 function deepest(x, y) {
   let el = document.elementFromPoint(x, y);
   while (el !== null) {
@@ -322,11 +322,11 @@ function deepest(x, y) {
       el = next;
     } else {
       const next = el.shadowRoot?.elementFromPoint(x, y) ?? null;
-      if (next === null || next === el) return { el };
+      if (next === null || next === el) return { el, x, y };
       el = next;
     }
   }
-  return { el };
+  return { el, x, y };
 }
 const holds = (outer, el) => { for (let at = el; at; at = at.parentNode ?? at.host) if (at === outer) return true; return false; };
 function pressed({ el, closed }) {
@@ -350,12 +350,13 @@ function byText(text) {
   if (best === undefined) throw new Error('nothing in sight says that');
   return best;
 }
-function locate({ control: id, text, x, y }) {
+/** Where to press or point for what a step names, and which element that is, if it names one. */
+function place({ control: id, text, x, y }) {
   if (x !== null && x !== undefined) {
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) throw new Error(`the page shows 0 to ${innerWidth} by 0 to ${innerHeight}`);
-    return { x, y };
+    return { point: { x, y } };
   }
-  if ((id ?? null) === null && (text ?? null) === null) return { x: innerWidth / 2, y: innerHeight / 2 };
+  if ((id ?? null) === null && (text ?? null) === null) return { point: { x: innerWidth / 2, y: innerHeight / 2 } };
   const el = (id ?? null) !== null ? find(id) : byText(text);
   if (!visible(el)) throw new Error("it can't be seen now");
   el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
@@ -367,7 +368,32 @@ function locate({ control: id, text, x, y }) {
   const hit = deepest(point.x, point.y);
   const label = hit.el?.closest('label')?.control;
   if (!hit.closed && !holds(el, hit.el) && !holds(hit.el, el) && label !== el) throw new Error('something else of the page lies over it');
-  return point;
+  return { point, el };
+}
+/**
+ * The click that comes next. By the time its button is let go, the cursor is where it put it. Only a
+ * release at its own point is its own: one of an earlier click may still be on its way.
+ */
+function expect(number, { el: hit, x, y }, el) {
+  const page = (hit?.ownerDocument ?? document).defaultView;
+  const click = {
+    number, landed: false,
+    isGone: () => page.closed || (hit !== null && hit.ownerDocument.defaultView === null),
+    /** Whether what has the cursor is what was clicked. */
+    hasCursor() {
+      const at = focused();
+      return [el, hit, hit?.closest('label')?.control].some((one) => one && isThere(one) && holds(at, one));
+    },
+    end: () => page.removeEventListener('mouseup', hears, true),
+  };
+  const hears = (event) => {
+    const isAt = x === undefined || (Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2);
+    if (!event.isTrusted || !isAt) return;
+    click.landed = true;
+    click.end();
+  };
+  page.addEventListener('mouseup', hears, true);
+  return click;
 }
 function focusedHere() {
   const el = focused();
@@ -420,23 +446,37 @@ const DOES = {
       controls_out_of_sight: onlyInSight ? far.length : 0,
       width: innerWidth, height: innerHeight, scroll_y: Math.round(root.scrollTop), scroll_height: root.scrollHeight };
   },
-  locate: (to) => locate(to),
-  press(to) {
-    const point = locate(to), hit = deepest(point.x, point.y);
+  locate: (to) => place(to).point,
+  press({ press, ...to }) {
+    const { point, el } = place(to), hit = deepest(point.x, point.y);
     pressed(hit);
-    // By the time the button is let go, the cursor is where the click put it.
-    known.landed = false;
-    (hit.el?.ownerDocument.defaultView ?? window).addEventListener('mouseup', () => { known.landed = true; }, { capture: true, once: true });
+    known.click?.end();
+    known.click = expect(press, hit, el);
     return point;
   },
-  writable({ clear, waits }) {
-    // The click before it may still be on its way, with the cursor in another field.
-    if (waits && !(known.landed && takesText(focused()))) return { waits: true };
+  /** Whether a click has landed, or there is nothing left to wait for. */
+  landed({ press, last }) {
+    const click = known.click;
+    const isOver = click?.number !== press || click.landed || click.isGone() || last;
+    if (isOver && click?.number === press) click.end();
+    return { yes: isOver };
+  },
+  writable({ clear, press, last }) {
+    // The step names its field, so it goes by its own click, in this document.
+    if (press !== null) {
+      const click = known.click;
+      if (click?.number !== press) return { replaced: true };
+      if (!last && (click.landed ? !takesText(focused()) : !click.isGone())) return { waits: true };
+      click.end();
+      if (!click.landed && !click.hasCursor()) throw new Error("the click on it didn't come through, so nothing was written");
+    }
     const el = writable();
     if (clear) {
       if (el.isContentEditable) el.ownerDocument.getSelection().selectAllChildren(el);
       else el.select();
     }
+    // For `write.js`: the text is for this document.
+    known.looked = true;
     return { empty: el.isContentEditable ? el.textContent === '' : el.value === '' };
   },
   key({ opens }) {

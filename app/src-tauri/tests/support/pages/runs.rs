@@ -343,16 +343,18 @@ const FIELDS: &str = r#"<!doctype html><title>fields</title>
       frame.contentDocument.getElementById("host").shadowRoot.querySelector("input")].map((one) => one.value);
   </script>"#;
 
-/// Fields that get the cursor late: the first of the pointer's events keeps the page busy, so that
-/// the click itself waits, and the last field is given the cursor by the page.
+/// Fields that get the cursor late: the pointer's events keep the page busy, so that the click
+/// itself waits, and the last field is given the cursor by the page. Only Linux tells a hidden page
+/// of the pointer's moves.
 const LATE: &str = r#"<!doctype html><title>late</title>
   <input aria-label="First" value="a"> <input aria-label="Second" value="b">
   <button>Write here</button> <input id="own" value="c"> <button>No field</button>
   <script>
     const [first, second, own] = document.querySelectorAll("input");
-    second.addEventListener("mousemove", () => {
-      for (const until = Date.now() + 500; Date.now() < until;);
-    });
+    const busy = (ms) => () => { for (const until = Date.now() + ms; Date.now() < until;); };
+    first.addEventListener("mousemove", busy(300));
+    first.addEventListener("mousedown", busy(300));
+    second.addEventListener("mousemove", busy(500));
     document.querySelector("button").onclick = () => setTimeout(() => own.focus(), 500);
     window.values = () => [first, second, own].map((one) => one.value);
   </script>"#;
@@ -379,6 +381,16 @@ pub fn a_text_waits_for_its_click<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &
     );
     let values = "return values()";
     assert_eq!(app.js(&copy, values), json!(["x", "x", "x"]));
+    // The click of a step before it is still on its way, and isn't the text's own.
+    app.js(
+        &copy,
+        "for (const one of [first, second]) one.value = 'b'; document.activeElement.blur()",
+    );
+    let at = PageAt::Text {
+        text: "First".to_owned(),
+    };
+    runs.done(4, TEST, vec![PageStep::Click { at }, typed("Second")]);
+    assert_eq!(app.js(&copy, values), json!(["b", "x", "x"]));
 
     let report = runs.acted(3, TEST, vec![typed("No field")]);
     let problem = report.problem.expect("a reason");
@@ -386,7 +398,83 @@ pub fn a_text_waits_for_its_click<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &
         problem.starts_with("step 1: no field has the cursor"),
         "{problem}"
     );
-    assert_eq!(app.js(&copy, values), json!(["x", "x", "x"]));
+    assert_eq!(app.js(&copy, values), json!(["b", "x", "x"]));
+}
+
+/// Places whose click never comes through, or not so that it is heard of, while another field has
+/// the cursor.
+const MISSED: &str = r#"<!doctype html><title>missed</title><style>iframe { position: absolute; top: 100px; height: 60px } iframe + iframe { top: 200px }</style>
+  <input aria-label="Old" value="old"> <input aria-label="Quiet" value="a"> <button>Mute</button> <button>Elsewhere</button>
+  <iframe srcdoc="<input aria-label=Goes>"></iframe> <iframe srcdoc="<input aria-label=Leaves>"></iframe>
+  <script>
+    const named = (name) => document.querySelector(`[aria-label=${name}]`);
+    const [mute, elsewhere] = document.querySelectorAll("button");
+    // First of all, so that nobody else hears of these.
+    addEventListener("mouseup", (event) => {
+      if ([named("Quiet"), mute, elsewhere].includes(event.target)) event.stopImmediatePropagation();
+    }, true);
+    // The cursor stays where it is.
+    addEventListener("mousedown", (event) => { if (event.target !== named("Quiet") && event.target !== named("Old")) event.preventDefault(); }, true);
+    elsewhere.onclick = () => { location.href = "two.html"; };
+    onload = () => {
+      // A frame goes while the button is down.
+      for (const frame of document.querySelectorAll("iframe")) {
+        frame.contentWindow.addEventListener("mousedown", (event) => {
+          event.preventDefault();
+          frame.remove();
+        }, true);
+      }
+      window.ready = true;
+    };
+    window.values = () => [named("Old").value, named("Quiet").value];
+  </script>"#;
+
+/// A text that names its field never goes where the cursor happens to be instead.
+pub fn a_text_goes_by_no_other_click<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copies) {
+    const TEST: PageTarget = PageTarget::Test;
+    let two = "<!doctype html><title>two</title><input autofocus value=two>
+      <script>onload = () => { document.querySelector('input').focus(); window.ready = true; }</script>";
+    rig.put("p", &[], &[("index.html", MISSED), ("two.html", two)]);
+    ask(rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let copy = app.views().remove(0);
+    let ready = || app.js(&copy, "return window.ready ?? false") == json!(true);
+    assert!(app.until(ready));
+    let runs = Runs { app, rig, copies };
+    let at = |on: &str| PageAt::Text {
+        text: on.to_owned(),
+    };
+    let typed = |on: &str| PageStep::Type {
+        text: "x".to_owned(),
+        at: Some(at(on)),
+        clear: true,
+    };
+    // It has the cursor before each of these.
+    let old = || PageStep::Click { at: at("Old") };
+    let values = "return values()";
+    let isnt_done = |run: u64, steps: Vec<PageStep>, why: &str| {
+        let done = u32::try_from(steps.len()).unwrap() - 1;
+        let report = runs.acted(run, TEST, steps);
+        assert_eq!(report.steps_done, Some(done), "{report:?}");
+        let problem = report.problem.expect("a reason");
+        assert!(problem.contains(why), "{problem}");
+    };
+    let missed = "the click on it didn't come through";
+    isnt_done(2, vec![old(), typed("Goes")], missed);
+    assert_eq!(app.js(&copy, values), json!(["old", "a"]));
+    // What waited for the click before it hears the next one, which isn't its own.
+    let mute = PageStep::Click { at: at("Mute") };
+    isnt_done(3, vec![old(), mute, typed("Leaves")], missed);
+    assert_eq!(app.js(&copy, values), json!(["old", "a"]));
+    // The click isn't heard of, but the cursor is in the very field.
+    runs.done(4, TEST, vec![typed("Quiet")]);
+    assert_eq!(app.js(&copy, values), json!(["old", "x"]));
+
+    // Another document, whose field has the cursor.
+    isnt_done(5, vec![old(), typed("Elsewhere")], "another document");
+    assert!(app.until(ready));
+    let value = "return [document.title, document.querySelector('input').value]";
+    assert_eq!(app.js(&copy, value), json!(["two", "two"]));
 }
 
 /// A text goes into the field that was looked at, wherever that is, and the agent hears when none of

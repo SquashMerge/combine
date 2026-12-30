@@ -2,6 +2,8 @@
 //! more of Combine than any other page here, and as little of the Mac; only what it may load isn't
 //! limited, as in a browser.
 
+use std::cell::Cell;
+
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::MainThreadMarker;
@@ -140,6 +142,8 @@ impl Shared {
         });
         let home = Home::App(content.app.clone());
         let navigation = Navigation::new(view, home, self.reports.clone(), mtm);
+        let gestures = Gestures::of(view);
+        navigation.forgets(gestures.clone());
         let app = Some(content.app.clone());
         let permissions = Permissions::new(view, app, self.reports.clone(), mtm);
         // SAFETY: calls on a live view on the main thread, with delegates `Native` keeps.
@@ -163,7 +167,8 @@ impl Shared {
             // The user's tab has the app's own name on it.
             title,
             cover,
-            gestures: Gestures::of(view),
+            gestures,
+            guarded: Cell::default(),
             own: None,
         })
     }

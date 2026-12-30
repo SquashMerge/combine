@@ -321,6 +321,11 @@ pub fn a_text_waits_for_its_click(app: &App, _: &Net, dir: &Path) {
     runs::a_text_waits_for_its_click(app, &rig, &rig.copies(dir, Times::default()));
 }
 
+pub fn a_text_goes_by_no_other_click(app: &App, _: &Net, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_goes_by_no_other_click(app, &rig, &rig.copies(dir, Times::default()));
+}
+
 /// The names of what a read lists, in its order.
 fn names(report: &PageReport) -> Vec<&str> {
     let controls = &report.view.as_ref().expect("a view").controls;
@@ -1138,7 +1143,13 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
     guards();
     let field = "const field = document.querySelector('input'); field.focus();";
     app.js(&shown, field);
-    assert_eq!(makes(Input::Text("first".to_owned())), Ok(()));
+    // A text is for the document where a field was looked for.
+    let text = || Input::Text("first".to_owned());
+    assert_eq!(makes(text()), Err(NotMade::Replaced));
+    let looks = json!({ "what": "writable", "clear": false, "press": null, "last": false });
+    let said = runs_script(Script::Change(looks.to_string()));
+    assert!(!said.contains("error"), "{said}");
+    assert_eq!(makes(text()), Ok(()));
     let value = format!("{field} return field.value");
     assert_eq!(app.js(&shown, &value), json!("first"));
     for input in all() {
