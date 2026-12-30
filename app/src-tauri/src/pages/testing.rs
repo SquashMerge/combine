@@ -150,7 +150,10 @@ impl Engine for FakeEngine {
         self.call(Call::Theme(theme));
     }
     fn picture(&self, view: ViewId, taken: PictureTaken) {
-        let _ = self.pictures.send((view, taken));
+        // Where no test looks at them, there is none, as in an engine that takes no pictures.
+        if let Err(mpsc::SendError((_, taken))) = self.pictures.send((view, taken)) {
+            taken(None);
+        }
     }
     fn delete(&self, store: StoreId) {
         self.call(Call::Delete(store));

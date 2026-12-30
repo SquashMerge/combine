@@ -518,7 +518,10 @@ impl Worker {
             } => self.open(page, app, opened, (place, visible), hidden),
             Message::Picture(page, opened, taken) => {
                 match self.tab(&page, opened).and_then(|tab| tab.view) {
-                    Some(view) => self.engine.picture(view, taken),
+                    Some(view) => {
+                        self.hear(view);
+                        self.engine.picture(view, taken);
+                    }
                     None => taken(None),
                 }
             }
@@ -665,8 +668,8 @@ impl Worker {
         let _ = wish.answer.send(answer);
     }
 
-    /// Hears at once what a view said so far. An agent's run counts from there, and its report has
-    /// all of it.
+    /// Hears at once what a view said so far. An agent's run counts from there, and its report, or
+    /// that of a check, has all of it.
     fn hear(&mut self, view: ViewId) {
         for event in self.queue.said_by(view) {
             self.take(event.into());
@@ -2048,6 +2051,34 @@ mod tests {
         let texts: Vec<&str> = lines.lines.iter().map(|line| &*line.text).collect();
         assert_eq!(texts, ["since", "last"]);
         assert_eq!(lines.address, Some(paid));
+    }
+
+    #[test]
+    fn what_a_page_said_before_its_picture_is_told_before_it() {
+        let rig = Rig::hidden();
+        let view = hidden(&rig);
+        let says = |text: &str| {
+            let line = ConsoleLine::new(Level::Log, text.to_owned(), None, None);
+            let event = ViewEvent::Console(line);
+            rig.engine.send(EngineEvent::View(view, event));
+        };
+        // The thread stands still at the first line, and again at the picture.
+        let waits = rig.held.lock().unwrap();
+        says("before");
+        says("just before");
+        let (tell, taken) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let told = Box::new(move |_| {
+            let _ = tell.send(());
+            let _ = goes.recv();
+        });
+        rig.service.picture(page(), 1, told);
+        drop(waits);
+        taken.recv_timeout(WAIT).unwrap();
+        let lines = rig.events.try_iter().map(|event| event.event);
+        let lines = lines.filter(|event| matches!(event, PageState::Console { .. }));
+        assert_eq!(lines.count(), 2);
+        drop(go);
     }
 
     #[test]
