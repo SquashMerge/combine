@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState } from '../../src/model/clientState';
 import type { HostView, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
@@ -1009,6 +1009,224 @@ describe('renaming from the rail', () => {
     await key('Enter');
     expect(document.activeElement).toBe(termRow('hc:t1').querySelector('.terminal-entry'));
     expect(termRow('hc:t1').querySelector('[role="alert"]')!.textContent).toContain('The core is gone.');
+  });
+
+  describe('by a double click on the name', () => {
+    const nameIn = (id: string) => termRow(id).querySelector<HTMLElement>('.terminal-entry .name')!;
+    const spaceName = (path: string) => nameOf(path).querySelector<HTMLElement>('.space-name')!;
+    /** One press and its click, as a browser sends them; `detail` is its count of the clicks at that place. */
+    const click = (on: Element, detail: number, more: object = {}) => act(async () => {
+      fireEvent.pointerDown(on, { button: 0, pointerType: 'mouse', ...more });
+      if (fireEvent.mouseDown(on, { button: 0, detail, ...more })) on.closest<HTMLElement>('button, input')?.focus();
+      fireEvent.click(on, { detail, ...more });
+      if (detail === 2) fireEvent.doubleClick(on, { detail, ...more });
+    });
+    const twice = async (on: () => Element, more: object = {}) => {
+      await click(on(), 1, more);
+      await click(on(), 2, more);
+    };
+    const noField = () => expect(screen.queryByRole('textbox', { name: /^(Space|Terminal) name$/ })).toBeNull();
+
+    it('edits a terminal, which the first click shows at once', async () => {
+      const { actions, live } = await mount({ [ALPHA]: [claude, term('hc:t2', 'build', 'running', 'sp1')] }, [sp1]);
+      await live('hc:t1', 7);
+      await click(nameIn('hc:t2'), 1);
+      expect(termRow('hc:t2').getAttribute('aria-current')).toBe('true');
+      noField();
+      await click(nameIn('hc:t2'), 2);
+      expect(termRow('hc:t2').contains(field())).toBe(true);
+      // The terminal that the clicks asked the focus for comes only now, and leaves it to the field.
+      const xterm = await live('hc:t2', 8);
+      expect(document.activeElement).toBe(field());
+      expect(xterm.focused).toBe(false);
+      expect([field().value, field().selectionStart, field().selectionEnd]).toEqual(['build', 0, 5]);
+      await type('Tests');
+      await key('Enter');
+      expect(renamed(actions)).toEqual([['renameTerminal', ALPHA, 'hc:t2', 'Tests']]);
+    });
+
+    it('edits a space, which the first click selects at once', async () => {
+      const { asked, watch } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1, herdr('sp2', BETA, 'Beta')]);
+      await click(spaceName(BETA), 1);
+      expect(selectedPath()).toBe(BETA);
+      noField();
+      await click(spaceName(BETA), 2);
+      expect(document.activeElement).toBe(field());
+      await watch(BETA);
+      expect(document.activeElement).toBe(field());
+      await type('Till');
+      await key('Enter');
+      expect(asked.map((each) => each.op)).toEqual([{ type: 'rename', space: 'sp2', name: 'Till' }]);
+    });
+
+    it('edits a terminal of a space that was not in view', async () => {
+      const { actions, watch } = await mount({ [ALPHA]: [], [BETA]: [term('hc:t3', 'server', 'running')] });
+      fireEvent.click(screen.getByRole('button', { name: 'Terminals in beta' }));
+      await twice(() => nameIn('hc:t3'));
+      expect(selectedPath()).toBe(BETA);
+      await watch(BETA);
+      expect(document.activeElement).toBe(field());
+      await type('api');
+      await key('Enter');
+      expect(renamed(actions)).toEqual([['renameTerminal', BETA, 'hc:t3', 'api']]);
+    });
+
+    it('does nothing beside the name, on the other buttons, or with a modifier', async () => {
+      await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
+      for (const on of ['.space-disclosure', '.rail-more', '.command', '.state', '.terminal-action']) {
+        await twice(() => spaceRow(ALPHA).querySelector(on) ?? termRow('hc:t1').querySelector(on)!);
+        noField();
+        for (const open of screen.queryAllByRole('alertdialog')) await act(async () => { fireEvent.keyDown(open, { key: 'Escape' }); });
+      }
+      for (const modifier of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey']) {
+        await twice(() => nameIn('hc:t1'), { [modifier]: true });
+        await twice(() => spaceName(ALPHA), { [modifier]: true });
+        // Held for one of the two is enough.
+        await click(nameIn('hc:t1'), 1, { [modifier]: true });
+        await click(nameIn('hc:t1'), 2);
+        noField();
+      }
+    });
+
+    it('needs both clicks on the same name, also when the list moves in between', async () => {
+      const build = term('hc:t2', 'build', 'running', 'sp1');
+      const { show } = await mount({ [ALPHA]: [claude, build], [BETA]: [] }, [sp1]);
+      // Clicked alone before, which is not the first of these two.
+      await click(nameIn('hc:t2'), 1);
+      await click(nameIn('hc:t1'), 1);
+      await show({ [ALPHA]: [build, claude], [BETA]: [] });
+      await click(nameIn('hc:t2'), 2);
+      noField();
+      await click(spaceName(ALPHA), 1);
+      await click(nameIn('hc:t2'), 2);
+      noField();
+      // The first one was on what lay over the row, such as a menu that it closed.
+      await click(nameIn('hc:t2'), 1);
+      await click(document.body, 1);
+      await click(nameIn('hc:t2'), 2);
+      noField();
+      // The row that moved is still the same one.
+      await click(nameIn('hc:t1'), 1);
+      await show({ [ALPHA]: [claude, build], [BETA]: [] });
+      await click(nameIn('hc:t1'), 2);
+      expect(termRow('hc:t1').contains(field())).toBe(true);
+    });
+
+    describe('when its own first click moves the list', () => {
+      /** Every row that is drawn is 20 px high, so a list that folds moves what is under it. */
+      const lay = () => vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function rect(this: Element) {
+        const row = this.closest('li[data-term-id], li[data-space-id]');
+        const top = [...document.querySelectorAll('li[data-term-id], li[data-space-id]')].indexOf(row!) * 20;
+        return { x: 0, y: top, top, bottom: top + 20, left: 0, right: 100, width: 100, height: 20, toJSON: () => undefined };
+      });
+      const drawn = () => act(async () => { await new Promise((done) => { setTimeout(done); }); });
+      const rows = { [ALPHA]: [claude], [BETA]: [], [GAMMA]: [] };
+      const herdrs = [sp1, herdr('sp2', BETA, 'Beta'), herdr('sp3', GAMMA, 'Gamma')];
+      afterEach(() => { vi.restoreAllMocks(); });
+
+      it('edits the name it began on, and leaves the row that came under the pointer alone', async () => {
+        const { watch } = await mount(rows, herdrs);
+        lay();
+        await click(spaceName(BETA), 1);
+        await drawn();
+        await click(spaceName(GAMMA), 2);
+        expect(nameOf(GAMMA).getAttribute('aria-current')).toBeNull();
+        expect(spaceRow(BETA).contains(field())).toBe(true);
+        await watch(BETA);
+        expect(document.activeElement).toBe(field());
+      });
+
+      it('leaves a press on a button, outside the list or somewhere else to what it is on', async () => {
+        await mount(rows, herdrs);
+        lay();
+        const back = async () => { await click(spaceName(ALPHA), 1); await click(document.body, 1); };
+        for (const other of [() => spaceRow(GAMMA).querySelector('.space-disclosure')!, () => spaceRow(GAMMA).querySelector('.rail-more')!, () => document.body]) {
+          await click(spaceName(BETA), 1);
+          await drawn();
+          const seen = vi.fn();
+          const on = other();
+          on.addEventListener('click', seen);
+          await click(on, 2);
+          expect(seen).toHaveBeenCalledTimes(1);
+          noField();
+          if (screen.queryByRole('menu') !== null) await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+          await back();
+        }
+        await click(spaceName(BETA), 1);
+        await drawn();
+        await click(spaceName(GAMMA), 2, { clientX: 30 });
+        noField();
+        expect(selectedPath()).toBe(GAMMA);
+      });
+
+      it('is not one when the host moved the list, before or after', async () => {
+        const { show } = await mount(rows, herdrs);
+        lay();
+        await click(spaceName(ALPHA), 1);
+        await drawn();
+        await show({ [GAMMA]: [], ...rows });
+        await click(spaceName(GAMMA), 2);
+        expect(selectedPath()).toBe(GAMMA);
+        noField();
+        await click(spaceName(ALPHA), 1);
+        await drawn();
+        await click(spaceName(BETA), 1);
+        await drawn();
+        await show({ ...rows, '/src/aaa': [] });
+        await click(spaceName(GAMMA), 2);
+        expect(selectedPath()).toBe(GAMMA);
+        noField();
+      });
+
+      it('does nothing when the name is gone', async () => {
+        const { show } = await mount(rows, herdrs);
+        lay();
+        await click(spaceName(BETA), 1);
+        await drawn();
+        await show({ [ALPHA]: [claude], [GAMMA]: [] });
+        const selected = selectedPath();
+        expect(selected).not.toBe(GAMMA);
+        await click(spaceName(GAMMA), 2);
+        noField();
+        expect(selectedPath()).toBe(selected);
+      });
+    });
+
+    it('leaves a double click in the open field to the field', async () => {
+      const { actions } = await mount({ [ALPHA]: [claude] }, [sp1]);
+      await twice(() => nameIn('hc:t1'));
+      await type('one two');
+      const open = field();
+      await twice(() => open);
+      expect(field()).toBe(open);
+      expect(open.value).toBe('one two');
+      expect(actions.calls).toEqual([]);
+    });
+
+    it('does nothing where Rename… is dimmed', async () => {
+      const { show } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
+      await rightClick(nameOf(BETA));
+      expect(entries()[1]).toContain('(Rename…');
+      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+      await twice(() => spaceName(BETA));
+      noField();
+      expect(screen.queryByRole('alert')).toBeNull();
+      await show({ [ALPHA]: [claude], [BETA]: [] }, { connection: { kind: 'reconnecting', attempt: 1 } as HostView['connection'] });
+      await twice(() => spaceName(ALPHA));
+      await twice(() => nameIn('hc:t1'));
+      noField();
+    });
+
+    it('takes the field back, and says why, when the host says only then that it has no such space', async () => {
+      const { asked } = await mount({ [ALPHA]: [claude], [BETA]: [] }, null);
+      await twice(() => spaceName(BETA));
+      expect(document.activeElement).toBe(field());
+      await asked[0]!.answer({ type: 'inventory', spaces: [sp1] });
+      noField();
+      expect(screen.getByRole('alert').textContent).toContain("Can't rename it: herdr has no space for it");
+      expect(document.activeElement).toBe(nameOf(BETA));
+      expect(asked).toHaveLength(1);
+    });
   });
 
   it('ends with its row, and the focus stays in the rail', async () => {
