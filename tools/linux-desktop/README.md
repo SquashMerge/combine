@@ -35,10 +35,11 @@ Open `http://127.0.0.1:6090/vnc.html`, press **Connect** and type the password. 
 - **App URL:** `http://127.0.0.1:5173` runs on both hosts. Change `~/project/app/index.html` and the page follows.
 - **Memory:** `env.sh memory`.
 - **Dark and light:** the switch in GNOME's menu at the top right.
-- **Packages:** `env.sh put FILE.deb` installs it. `env.sh put FILE.AppImage` makes it executable; run it in the desktop with `--appimage-extract-and-run`, since there is no FUSE.
+- **Input method:** Chinese (Intelligent Pinyin), in the menu at the top right (`en`).
+- **Packages:** put `combined`, `combine` and the archive's `herdr-core/herdr-core` (also linked as `hc`) into `$COMBINE_LX_WORK/out`, and no `combine-app`, before `up`. `env.sh put FILE.deb` installs the app, which then starts from GNOME's overview. `env.sh put FILE.AppImage` makes it executable; run it in the desktop with `--appimage-extract-and-run`, since there is no FUSE.
 
 ## What it doesn't show
 
-- Graphics cards, touchpads, sound, input methods, several screens, KDE, x86_64 on an arm64 machine.
+- Graphics cards, touchpads, sound, several screens, KDE, x86_64 on an arm64 machine.
 - WebKit's sandbox and AppArmor: Docker forbids the first and has no profile of ours.
 - **Scale 1.25:** GNOME tells the apps 1.25, but nested it draws its own picture at 1. So it shows how an app takes such a scale, not how it looks on a screen. Scale 2 is drawn at 2.
