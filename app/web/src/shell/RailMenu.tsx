@@ -38,9 +38,11 @@ export interface RailActions {
   /** `opener` gets the focus back; `key` says that a key picked it, which may still be held. */
   onCloseSpace: (space: SpaceKey, opener: HTMLElement | null, key: boolean) => void;
   onAddTerminal?: ((space: SpaceKey) => void) | undefined;
-  /** Whether this app can rename a space, and why this one can't be now. */
-  renamingSpace: (space: SpaceKey) => { reason: string | null } | null;
-  onRename?: ((row: RailRow, session: ActionSession | null) => void) | undefined;
+  /** Whether this app can rename a space, and why this one can't be now. `anew` leaves out what the host
+      said before. */
+  renamingSpace: (space: SpaceKey, anew?: boolean) => { reason: string | null } | null;
+  /** `anew` asks the host again what the row of a space stands for. */
+  onRename?: ((row: RailRow, session: ActionSession | null, anew?: boolean) => void) | undefined;
   /** The row whose name is being edited; `given` is the name a space was given when not all of it was told,
       undefined as long as the host has not said which space it is. */
   renamed: (RailRow & { given: string | null | undefined }) | null;

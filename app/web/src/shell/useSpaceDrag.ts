@@ -43,6 +43,8 @@ interface Options {
   /** The IDs of the rows, in rail order. */
   ids: readonly string[];
   enabled: boolean;
+  /** Whether the press under way is not for the row it is on, and so drags nothing. */
+  isElsewhere?: () => boolean;
   /** Moves `id` to land before the row at `to`, or last when `to` is the row count. */
   onDrop: (id: string, to: number) => void;
 }
@@ -55,14 +57,14 @@ interface Options {
  * button held ends a press whose release was never seen. Escape, a pointer cancel or the window
  * losing the focus cancel the drag, and a release outside the section does nothing.
  */
-export function useSpaceDrag({ section, list, ids, enabled, onDrop }: Options): SpaceDrag {
+export function useSpaceDrag({ section, list, ids, enabled, isElsewhere, onDrop }: Options): SpaceDrag {
   const gesture = useRef<Gesture | null>(null);
   // Set while a drag's own release click may still come; cleared by the next press, or just after
   // the gesture ends.
   const swallow = useRef(false);
   const [drag, setDrag] = useState<SpaceDragState | null>(null);
-  const latest = useRef({ ids, onDrop });
-  latest.current = { ids, onDrop };
+  const latest = useRef({ ids, isElsewhere, onDrop });
+  latest.current = { ids, isElsewhere, onDrop };
 
   /** Where a release at (x, y) would put the space, or null outside the section or where it is. */
   const targetAt = (id: string, x: number, y: number): number | null => {
@@ -157,6 +159,10 @@ export function useSpaceDrag({ section, list, ids, enabled, onDrop }: Options): 
           Math.abs(move.clientX - current.x) >= SPACE_DRAG_THRESHOLD_PX ||
           Math.abs(move.clientY - current.y) >= SPACE_DRAG_THRESHOLD_PX;
         if (!far) return;
+        if (latest.current.isElsewhere?.() === true) {
+          finish(current);
+          return;
+        }
         current.moved = true;
         swallow.current = true;
         if (typeof current.element.setPointerCapture === 'function') {

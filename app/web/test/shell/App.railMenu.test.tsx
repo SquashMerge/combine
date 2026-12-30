@@ -1018,6 +1018,7 @@ describe('renaming from the rail', () => {
     const click = (on: Element, detail: number, more: object = {}) => act(async () => {
       fireEvent.pointerDown(on, { button: 0, pointerType: 'mouse', ...more });
       if (fireEvent.mouseDown(on, { button: 0, detail, ...more })) on.closest<HTMLElement>('button, input')?.focus();
+      fireEvent.pointerUp(on, { button: 0, pointerType: 'mouse', ...more });
       fireEvent.click(on, { detail, ...more });
       if (detail === 2) fireEvent.doubleClick(on, { detail, ...more });
     });
@@ -1159,12 +1160,76 @@ describe('renaming from the rail', () => {
         expect(selectedPath()).toBe(GAMMA);
       });
 
+      it('holds back the click of that very press only', async () => {
+        await mount(rows, herdrs);
+        lay();
+        const mouse = (type: string, on: Element, y = 5) => fireEvent(on, new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 5, clientY: y, detail: 2 }));
+        const ends: [string, () => void][] = [
+          ['let go elsewhere', () => {
+            mouse('pointerup', document.body);
+            // On what holds both places.
+            mouse('click', spaceRow(BETA).parentElement!);
+            mouse('dblclick', spaceRow(BETA).parentElement!);
+          }],
+          ['let go with no click', () => { mouse('pointerup', spaceName(GAMMA)); }],
+          ['taken away', () => { mouse('pointercancel', document.body); }],
+          ['the window left', () => { fireEvent.blur(window); }],
+        ];
+        for (const [how, end] of ends) {
+          await click(spaceName(ALPHA), 1);
+          await click(spaceName(BETA), 1, { clientX: 5, clientY: 5 });
+          const order = () => [...document.querySelectorAll('.space-name')].map((each) => each.textContent);
+          const was = order();
+          await act(async () => {
+            mouse('pointerdown', spaceName(GAMMA));
+            expect(mouse('mousedown', spaceName(GAMMA)), how).toBe(false);
+            // It drags nothing.
+            mouse('pointermove', spaceName(GAMMA), 60);
+            expect(document.querySelector('[data-dragging]'), how).toBeNull();
+            // A key, or what stands for one, still does what it does.
+            const more = spaceRow(GAMMA).querySelector('.space-disclosure')!;
+            const seen = vi.fn();
+            more.addEventListener('click', seen, { once: true });
+            fireEvent.click(more, { detail: 0 });
+            expect(seen, how).toHaveBeenCalledTimes(1);
+            end();
+          });
+          await drawn();
+          noField();
+          expect(order(), how).toEqual(was);
+          // Over with the press: it holds back nothing that comes without a new one.
+          const later = vi.fn();
+          const other = spaceRow(GAMMA).querySelector('.space-disclosure')!;
+          other.addEventListener('click', later, { once: true });
+          await act(async () => { fireEvent.click(other, { detail: 2 }); });
+          expect(later, how).toHaveBeenCalledTimes(1);
+          await click(spaceName(GAMMA), 2);
+          expect(selectedPath(), how).toBe(GAMMA);
+        }
+      });
+
+      it('is not one when the host moved the list along with the click', async () => {
+        const { show } = await mount(rows, herdrs);
+        lay();
+        for (const first of [ALPHA, BETA]) {
+          await click(spaceName(ALPHA), 1);
+          await act(async () => {
+            void click(spaceName(first), 1);
+            void show({ '/src/aaa': [], '/src/aab': [], [ALPHA]: [claude], [BETA]: [], [GAMMA]: [] });
+          });
+          await click(spaceName(GAMMA), 2);
+          expect(selectedPath()).toBe(GAMMA);
+          noField();
+          await show(rows);
+        }
+      });
+
       it('is not one when the host moved the list, before or after', async () => {
         const { show } = await mount(rows, herdrs);
         lay();
         await click(spaceName(ALPHA), 1);
         await drawn();
-        await show({ [GAMMA]: [], ...rows });
+        await show({ [GAMMA]: [], [ALPHA]: [claude], [BETA]: [] });
         await click(spaceName(GAMMA), 2);
         expect(selectedPath()).toBe(GAMMA);
         noField();
@@ -1203,18 +1268,65 @@ describe('renaming from the rail', () => {
       expect(actions.calls).toEqual([]);
     });
 
-    it('does nothing where Rename… is dimmed', async () => {
+    it('does nothing while the host is away', async () => {
       const { show } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
-      await rightClick(nameOf(BETA));
-      expect(entries()[1]).toContain('(Rename…');
-      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
-      await twice(() => spaceName(BETA));
-      noField();
-      expect(screen.queryByRole('alert')).toBeNull();
       await show({ [ALPHA]: [claude], [BETA]: [] }, { connection: { kind: 'reconnecting', attempt: 1 } as HostView['connection'] });
       await twice(() => spaceName(ALPHA));
       await twice(() => nameIn('hc:t1'));
       noField();
+    });
+
+    it('asks the host anew, whatever it said for a menu before', async () => {
+      const { asked } = await mount({ [ALPHA]: [claude], [BETA]: [] }, null);
+      const inventory = async (spaces: ManagedSpace[]) => asked.at(-1)!.answer({ type: 'inventory', spaces });
+      // Nothing for the row then, and another space than now.
+      for (const [before, now] of [[[], 'sp2'], [[herdr('sp2', BETA)], 'sp3']] as const) {
+        await rightClick(nameOf(BETA));
+        await inventory([...before]);
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+        const reads = asked.length;
+        await twice(() => spaceName(BETA));
+        expect(asked.slice(reads).map((each) => each.op)).toEqual([{ type: 'inventory' }]);
+        await inventory([herdr(now, BETA)]);
+        await type(`New ${now}`);
+        await key('Enter');
+        expect(asked.at(-1)!.op).toEqual({ type: 'rename', space: now, name: `New ${now}` });
+        await asked.at(-1)!.answer({ type: 'renamed', space: herdr(now, BETA) });
+      }
+    });
+
+    it('is nothing across a reconnect, or when the row came to stand for another herdr space', async () => {
+      const { show } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
+      await click(nameIn('hc:t1'), 1);
+      await show({ [ALPHA]: [claude], [BETA]: [] }, { backend: { id: 'herdr-core', instance: 'core-b' } });
+      await click(nameIn('hc:t1'), 2);
+      noField();
+      await click(spaceName(ALPHA), 1);
+      await show({ [ALPHA]: [claude], [BETA]: [] }, { backend: { id: 'herdr-core', instance: 'core-c' } });
+      await click(spaceName(ALPHA), 2);
+      noField();
+      await click(spaceName(ALPHA), 1);
+      await show({ [ALPHA]: [{ ...claude, herdrSpace: 'sp9' }], [BETA]: [] }, { backend: { id: 'herdr-core', instance: 'core-c' } });
+      await click(spaceName(ALPHA), 2);
+      noField();
+    });
+
+    it('is not one when the second press turns into a drag', async () => {
+      await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
+      for (const on of [() => spaceName(ALPHA), () => nameIn('hc:t1')]) {
+        await click(on(), 1);
+        await act(async () => {
+          const name = on();
+          fireEvent(name, new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1, clientX: 5, clientY: 5 }));
+          fireEvent.mouseDown(name, { button: 0, detail: 2, clientX: 5, clientY: 5 });
+          fireEvent(name, new MouseEvent('pointermove', { bubbles: true, buttons: 1, clientX: 5, clientY: 40 }));
+          fireEvent(name, new MouseEvent('pointermove', { bubbles: true, buttons: 1, clientX: 5, clientY: 5 }));
+          fireEvent(name, new MouseEvent('pointerup', { bubbles: true, clientX: 5, clientY: 5 }));
+          fireEvent.click(name, { detail: 2, clientX: 5, clientY: 5 });
+          fireEvent.doubleClick(name, { detail: 2, clientX: 5, clientY: 5 });
+        });
+        noField();
+      }
     });
 
     it('takes the field back, and says why, when the host says only then that it has no such space', async () => {
