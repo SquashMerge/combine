@@ -23,6 +23,10 @@ interface CommandPaletteProps extends PaletteHandlers {
   addTerminal?: SpaceKey | null;
   /** The space whose terminals can be ended or removed (selected, host connected), or null. */
   terminalActions?: SpaceKey | null;
+  /** The space in view and what ends it (selected, host connected), or null. */
+  closeSpace?: { space: SpaceKey; label: string } | null;
+  /** The palette opens. */
+  onShown?: () => void;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
   blocked?: boolean;
   /** Told whether the palette is open, for what must not open over it. */
@@ -42,6 +46,8 @@ function PaletteDialog({
   panels = null,
   addTerminal = null,
   terminalActions = null,
+  closeSpace = null,
+  onShown,
   spaceOrders = NO_ORDERS,
   onClose,
   onChoose,
@@ -65,8 +71,9 @@ function PaletteDialog({
         spaceOrders,
         handlers.onOpenAbout !== undefined,
         handlers.onOpenSetup !== undefined,
+        closeSpace,
       ),
-    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup],
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup, closeSpace],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));
@@ -74,6 +81,7 @@ function PaletteDialog({
   useEffect(() => {
     const previous = document.activeElement;
     input.current?.focus();
+    onShown?.();
     return () => {
       if (previous instanceof HTMLElement) previous.focus();
     };

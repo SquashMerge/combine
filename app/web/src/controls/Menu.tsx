@@ -15,6 +15,8 @@ interface MenuProps {
   side?: 'bottom' | 'right';
   align?: 'start' | 'end';
   className?: string;
+  /** Where the pointer asked for it, in place of beside the button. */
+  at?: { x: number; y: number } | null;
   children: ReactNode;
 }
 
@@ -23,7 +25,7 @@ interface MenuProps {
  * `Select.tsx` are the only ones that know the library under it.
  */
 export function Menu({
-  open, onClose, button, label, describedBy, start = 'item', side = 'bottom', align = 'start', className = '', children,
+  open, onClose, button, label, describedBy, start = 'item', side = 'bottom', align = 'start', className = '', at = null, children,
 }: MenuProps) {
   // The arrows open it too. The button's own click decides whether it opens at all.
   useEffect(() => {
@@ -66,7 +68,7 @@ export function Menu({
       onClose();
     }}>
       <Base.Portal className="popup-portal" container={windowOf(button.current)}>
-        <Base.Positioner {...OWN_PRESSES} className="popup-place" anchor={button} side={side} align={align} sideOffset={4} collisionPadding={8}
+        <Base.Positioner {...OWN_PRESSES} className="popup-place" anchor={at === null ? button : { getBoundingClientRect: () => new DOMRect(at.x, at.y, 0, 0) }} side={side} align={align} sideOffset={at === null ? 4 : 0} collisionPadding={8}
           collisionAvoidance={{ side: 'flip', align: 'shift', fallbackAxisSide: 'end' }}>
           <Content owner={{ open, close: onClose, button, start }} label={label} describedBy={describedBy} className={className}>
             {children}
@@ -97,6 +99,8 @@ function Content({ owner, label, describedBy, className, children }: {
 interface ItemProps {
   onPick: (event: MouseEvent<HTMLElement>) => void;
   disabled?: boolean | undefined;
+  /** What it does can't be undone. */
+  danger?: boolean;
   /** The menu stays open after the pick, and keeps the focus. */
   stays?: boolean;
   title?: string | undefined;
@@ -108,15 +112,20 @@ interface ItemProps {
  * One thing to do. The focus is back where it was before `onPick` runs, so a question it opens gives
  * it back there. Whoever shows the menu closes it.
  */
-export function MenuItem({ onPick, disabled = false, stays = false, title, itemRef, children }: ItemProps) {
+export function MenuItem({ onPick, disabled = false, danger = false, stays = false, title, itemRef, children }: ItemProps) {
   const leave = useContext(LeaveContext);
   return (
-    <Base.Item ref={itemRef} className="popup-item" closeOnClick={false} disabled={disabled} title={title} onClick={(event) => {
+    <Base.Item ref={itemRef} className="popup-item" data-danger={danger || undefined} closeOnClick={false} disabled={disabled} title={title} onClick={(event) => {
       if (disabled) return;
       if (!stays) leave();
       onPick(event);
     }}>{children}</Base.Item>
   );
+}
+
+/** Sets apart what comes after it. */
+export function MenuSeparator() {
+  return <Base.Separator className="popup-separator" />;
 }
 
 /** Choices of which one holds, with a check. The focus stays in the menu until it is closed. */

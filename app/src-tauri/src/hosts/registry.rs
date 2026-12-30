@@ -272,6 +272,7 @@ mod tests {
             subscribed: None,
             prompt_refusal: None,
             cwd: "/work".to_string(),
+            herdr_space: None,
         }
     }
 

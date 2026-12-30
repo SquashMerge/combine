@@ -147,7 +147,7 @@ describe('CommandPalette', () => {
     await mount();
     fireEvent.click(within(screen.getByRole('region', { name: 'mac' })).getByRole('button', { name: 'alpha' }));
     const list = screen.getByRole('list', { name: 'Terminals in alpha' });
-    fireEvent.click(within(list).getByRole('button', { name: /first/ }));
+    fireEvent.click(within(list).getByRole('button', { name: /^first/ }));
     expect(document.querySelector('[data-term-id="t1"]')?.getAttribute('aria-current')).toBe('true');
   });
 

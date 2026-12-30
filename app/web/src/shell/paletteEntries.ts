@@ -34,6 +34,7 @@ export type PaletteAction =
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
   | { kind: 'open-file'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
+  | { kind: 'close-space'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
@@ -68,6 +69,8 @@ export interface PaletteHandlers {
   onShowTracker?: (space: SpaceKey, tile: string) => void;
   onShowWeb?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
+  /** Asks about the space; `opener` says whether Enter ran the entry. */
+  onCloseSpace?: (space: SpaceKey, opener: CloseOpener) => void;
   /** Opens the move picker for one tab; `opener` says whether Enter ran the entry. */
   onMovePanel?: (space: SpaceKey, tile: string, panel: string, opener: CloseOpener) => void;
   /** Opens the move picker for every tab of the tile. */
@@ -388,6 +391,7 @@ export function buildPaletteEntries(
   spaceOrders: ReadonlyMap<HostId, readonly string[]> = NO_ORDERS,
   includeAbout = false,
   includeSetup = false,
+  closeSpace: { space: SpaceKey; label: string } | null = null,
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
@@ -399,6 +403,15 @@ export function buildPaletteEntries(
       label: 'Add terminal',
       ...described(['in ', { code: folderName(addTerminal.path) }]),
       action: { kind: 'add-terminal', space: addTerminal },
+    });
+  }
+  if (closeSpace !== null) {
+    entries.push({
+      id: `close-space:${spaceKeyId(closeSpace.space)}`,
+      group: GROUP_PANEL_ACTION,
+      label: closeSpace.label,
+      ...described([{ code: folderName(closeSpace.space.path) }]),
+      action: { kind: 'close-space', space: closeSpace.space },
     });
   }
   for (const host of snapshot.hosts) {
@@ -530,6 +543,9 @@ export function runPaletteAction(
       return;
     case 'add-terminal':
       handlers.onAddTerminal?.(action.space);
+      return;
+    case 'close-space':
+      handlers.onCloseSpace?.(action.space, opener);
       return;
     case 'end-terminal':
       handlers.onEndTerminal?.(action.space, action.terminalId, opener, action.session);

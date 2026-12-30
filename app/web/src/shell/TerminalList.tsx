@@ -1,4 +1,4 @@
-import { useId, useRef } from 'react';
+import { type MouseEvent, useId, useRef } from 'react';
 import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
 import {
   type HostView,
@@ -19,6 +19,7 @@ import {
 } from '../model/terminalActions';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
 import type { CloseOpener } from './closeQuestion';
+import { type RailActions, type RailEntry, RailMenu } from './RailMenu';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
 
@@ -41,6 +42,10 @@ interface TerminalListProps {
   ) => void;
   /** The terminals with an action in flight, by `terminalKey`. */
   busy?: ReadonlySet<string>;
+  /** The space is the selected one. */
+  inView?: boolean;
+  /** What the menus of the rows do. Without it they have none. */
+  actions?: RailActions | undefined;
 }
 
 const ACTION_WORDING = {
@@ -82,6 +87,8 @@ export function TerminalList({
   onSelectTerminal,
   onTerminalAction,
   busy,
+  inView = false,
+  actions,
 }: TerminalListProps) {
   // The button a press began on, with its action and the session of its list, kept until a click.
   // A button that outlived a change of either (it shouldn't, being keyed on both) answers for the
@@ -97,6 +104,38 @@ export function TerminalList({
   const name = space.name;
   const live = isLive(host);
   const sessions = live ? space.sessions : [];
+  const entriesOf = (terminal: TerminalSummary): RailEntry[] => {
+    if (actions === undefined) return [];
+    const { key } = space;
+    const { onEnd } = actions;
+    const session = actionSessionOf(host);
+    const away = isConnected(host) ? 'Its host has not sent its terminals yet' : `${host.name} isn't connected`;
+    const reason = session === null ? away : null;
+    const action = terminalActionFor(terminal.state);
+    const busyNow = host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true;
+    const { cwd } = terminal;
+    return [
+      { id: 'show', label: 'Show', onPick: () => onSelectTerminal(key, terminal.id) },
+      ...(inView ? [{
+        id: 'here', label: 'Show in the focused tile', reason: reason ?? actions.tileRefusal(terminal.id),
+        onPick: () => actions.onShowInFocusedTile(key, terminal.id),
+      }] : []),
+      ...(terminal.state === 'exited' ? [] : [
+        { id: 'input', label: 'Take input', reason, onPick: () => actions.onTakeInput(key, terminal.id) }]),
+      ...(!live || terminal.subscribed === null ? [] : [
+        { id: 'events', label: 'Stop events', reason, onPick: () => actions.onStopEvents(key, terminal.id) }]),
+      ...(cwd === undefined ? [] : [{ id: 'folder', label: 'Copy folder', onPick: () => actions.onCopy(cwd, 'folder') }]),
+      // As `hc` takes it; Combine puts the backend before it.
+      { id: 'address', label: 'Copy address', onPick: () => actions.onCopy(terminal.id.replace(/^hc:/, ''), 'address') },
+      ...(action === null || onEnd === undefined ? [] : [{
+        id: action, label: ACTION_WORDING[action].label, apart: true,
+        reason: reason ?? (busyNow ? 'It is under way' : null),
+        onPick: (event: MouseEvent<HTMLElement>) => {
+          if (session !== null) onEnd(key, terminal, action, event.detail === 0 ? 'key' : 'pointer', session);
+        },
+      }]),
+    ];
+  };
   if (space.terminals.length === 0 && sessions.length === 0) {
     return <p className="space-terminals">No terminals in this space.</p>;
   }
@@ -151,6 +190,7 @@ export function TerminalList({
                 </span>
               )}
             </button>
+            {actions !== undefined && <RailMenu label={terminal.name} entries={() => entriesOf(terminal)} />}
             {delivery !== null && <EventsMark id={markId} delivery={delivery} />}
             {action !== null && wording !== null && session !== null && (
               <button

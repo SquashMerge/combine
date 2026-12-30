@@ -8,9 +8,10 @@ import {
   type DependentTerminal, type ManagedSpace, type ManagementRead, type ManagementResult, type ManagementTarget,
   type PreviewTerminal,
   type ManagementWrite, type RemainingSession, ManagementFailure,
-  isBrowsePath, managementTarget, managementTargetIsCurrent,
+  isBrowsePath, managementTarget, managementTargetIsCurrent, spaceEnd,
 } from '../model/spaceManagement';
-import { folderName } from '../model/space';
+import { type SpaceKey, folderName, sameSpace } from '../model/space';
+import type { ActionSession } from '../model/terminalActions';
 import { moveTab } from './ApproveSheet';
 import { type EndQuestion, recoveryEndQuestion } from './endQuestion';
 import './spaceManagement.css';
@@ -28,6 +29,23 @@ export interface SpaceNotice extends Origin {
   /** A failed list. A newer one for the same host replaces it. */
   list?: true;
   remaining?: readonly RemainingSession[];
+}
+
+/** The question alone, for a space of the rail: no list before or after it. */
+export interface Closing {
+  space: SpaceKey;
+  name: string;
+  /** The key that asked is still held. */
+  keyHeld: boolean;
+}
+
+/** What goes with a closed space, or without one: the terminals whose rows go once they have finished. */
+export interface SpaceGone {
+  hostId: HostId;
+  expected: ActionSession;
+  /** herdr's ID of the space, null when it had none. */
+  space: string | null;
+  terminals: readonly TermId[];
 }
 
 export interface RecoveryEnd {
@@ -130,6 +148,9 @@ const spaceFolder = (space: ManagedSpace) => space.folder || 'No folder';
 function spaceLabel(space: ManagedSpace) {
   return `${spaceTitle(space)} (${spaceFolder(space)})`;
 }
+
+/** Why a space with programs that herdr doesn't know of can't be closed. */
+export const END_FIRST = 'End its terminals first';
 
 const refreshAdvice = 'Refresh spaces on this host to check before taking another action.';
 const writeVerb = (op: ManagementWrite) => op.type === 'close' ? 'close' : op.type === 'create' ? 'create' : 'start a shell in';
@@ -246,6 +267,10 @@ interface SpaceManagementProps {
   shellRecovery: ReturnType<typeof useShellRecovery>;
   onNotice(notice: SpaceNotice): void;
   onDismiss(): void;
+  closing?: Closing | undefined;
+  /** The folder holds several herdr spaces: Manage shows them. */
+  onSeveral?: ((host: HostId) => void) | undefined;
+  onGone?: ((gone: SpaceGone) => void) | undefined;
 }
 
 export function SpaceManagement(props: SpaceManagementProps) {
@@ -275,6 +300,21 @@ export function SpaceManagement(props: SpaceManagementProps) {
     const start = (picked ? hostSelect.current : null) ?? folderInput.current ?? hostSelect.current ?? closeButton.current;
     start?.focus();
   }, [targetKey, choice.hostId]);
+
+  // The question is about what one session of the host listed. Another one has to be asked anew.
+  const asked = useRef({ targetKey, target, name: host?.name ?? '' });
+  const sent = useRef(false);
+  const outlived = props.closing !== undefined && asked.current.targetKey !== targetKey;
+  useEffect(() => {
+    if (!outlived) return;
+    const { target: origin, name } = asked.current;
+    if (origin !== null && !sent.current) {
+      props.onNotice({ target: origin, hostName: name, error: true,
+        message: `The connection to ${name} changed, so nothing was done to ${props.closing?.name ?? 'the space'}.` });
+    }
+    onDismiss();
+  }, [outlived]);
+  if (outlived) return null;
 
   const selector = only !== null && only === choice.hostId ? null : (
     <label className="space-management__field">
@@ -316,6 +356,7 @@ export function SpaceManagement(props: SpaceManagementProps) {
       key={targetKey}
       closeButton={closeButton}
       folderInput={folderInput}
+      sent={sent}
       {...props}
       mode={mode}
       setMode={setMode}
@@ -334,11 +375,13 @@ type Inspection = Extract<ManagementResult, { type: 'space_inspection' }>;
 interface PreviewState {
   space: ManagedSpace;
   receipt?: Preview;
+  /** herdr has no such space: only the rail's finished terminals are left of it. */
+  finished?: true;
 }
 
 function HostManagement({
-  origin, mode, setMode, selector, closeButton, folderInput, isCurrent, enterHeld, port, renderNotices, newestNotice, shellRecovery, onNotice, onDismiss,
-}: Pick<SpaceManagementProps, 'enterHeld' | 'port' | 'renderNotices' | 'newestNotice' | 'shellRecovery' | 'onNotice' | 'onDismiss'> & {
+  origin, mode, setMode, selector, closeButton, folderInput, sent, snapshot, currentHosts, closing, onSeveral, onGone, isCurrent, enterHeld, port, renderNotices, newestNotice, shellRecovery, onNotice, onDismiss,
+}: Pick<SpaceManagementProps, 'snapshot' | 'currentHosts' | 'closing' | 'onSeveral' | 'onGone' | 'enterHeld' | 'port' | 'renderNotices' | 'newestNotice' | 'shellRecovery' | 'onNotice' | 'onDismiss'> & {
   origin: Origin;
   mode: ManagementMode;
   setMode(mode: ManagementMode): void;
@@ -346,6 +389,8 @@ function HostManagement({
   selector: ReactNode;
   closeButton: RefObject<HTMLButtonElement | null>;
   folderInput: RefObject<HTMLInputElement | null>;
+  /** Set once a request that changes something is on its way. */
+  sent: RefObject<boolean>;
   isCurrent(): boolean;
 }) {
   const { target, hostName } = origin;
@@ -358,7 +403,8 @@ function HostManagement({
   const [listed, setListed] = useState(false);
   const folders = useRef<HTMLDivElement>(null);
   const inFolders = useRef(false);
-  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(closing === undefined ? null
+    : { space: { id: '', name: closing.name, folder: closing.space.path } });
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [readType, setReadType] = useState<ManagementRead['type'] | null>(null);
   const [browseError, setBrowseError] = useState<string | null>(null);
@@ -378,7 +424,7 @@ function HostManagement({
   const closeWarning = useId();
   const browseMessage = useId();
   const nameMessage = useId();
-  const heldKey = useRef(false);
+  const heldKey = useRef(closing?.keyHeld ?? false);
   const asking = preview !== null;
   const receipt = preview?.receipt;
 
@@ -434,7 +480,7 @@ function HostManagement({
     setInspection(null);
   }
 
-  async function load(op: ManagementRead, accept: (reply: ManagementResult) => void, failed: (message: string, refused: boolean) => void) {
+  async function load(op: ManagementRead, accept: (reply: ManagementResult) => void, failed: (message: string, refused: string | null) => void) {
     if (!isLive() || writePending.current) return;
     stopRead();
     const controller = new AbortController();
@@ -443,10 +489,10 @@ function HostManagement({
     try {
       const reply = await port.request(target, op, { signal: controller.signal, isCurrent: isLive });
       if (!isLive() || controller.signal.aborted) return;
-      if (reply.type === 'refused') failed(reply.message, true);
+      if (reply.type === 'refused') failed(reply.message, reply.code);
       else accept(reply);
     } catch (error) {
-      if (isLive() && !controller.signal.aborted) failed(failureText(error), false);
+      if (isLive() && !controller.signal.aborted) failed(failureText(error), null);
     } finally {
       if (read.current === controller && isLive()) {
         read.current = null;
@@ -468,9 +514,48 @@ function HostManagement({
   }
 
   useEffect(() => {
-    if (mode === 'manage') refresh();
+    if (closing !== undefined) {
+      // After the palette, which gives the focus back as it goes.
+      cancel.current?.focus();
+      findSpace(closing);
+    } else if (mode === 'manage') refresh();
     // Entering Manage (including after Create) or remounting for a new session starts one inventory.
   }, [mode]);
+
+  const rowOf = (hosts: HostsSnapshot | null, { space }: Closing) =>
+    hosts?.hosts.find((host) => host.hostId === space.hostId)?.spaces.find((row) => sameSpace(row.key, space));
+
+  /** Which herdr space the rail's row stands for, read anew: what the menu showed may be old. */
+  function findSpace(asked: Closing) {
+    const found = (spaces: readonly ManagedSpace[]) => {
+      const host = currentHosts()?.hosts.find((entry) => entry.hostId === target.hostId);
+      const row = rowOf(currentHosts(), asked);
+      if (host === undefined || row === undefined) {
+        onDismiss();
+        return;
+      }
+      const end = spaceEnd(host, row, spaces);
+      if (end.kind === 'close') previewClose(end.space);
+      else if (end.kind === 'several') onSeveral?.(target.hostId);
+      else if (end.kind === 'remove' && row.terminals.length !== 0) setPreview({ space: { id: '', name: asked.name, folder: asked.space.path }, finished: true });
+      else {
+        onDismiss();
+        report(end.kind === 'running' ? `herdr has no space for ${asked.name}, so it can't be closed. ${END_FIRST}.`
+          : `herdr has no space for ${asked.name}, and it has no finished terminals to remove.`);
+      }
+    };
+    void load({ type: 'inventory' }, (reply) => {
+      if (reply.type === 'inventory') found(reply.spaces);
+    }, (message, refused) => {
+      // A core that herdr never ran on has no layout, and so no herdr spaces.
+      if (refused === 'layout_missing') {
+        found([]);
+        return;
+      }
+      onDismiss();
+      report(`Could not look up ${asked.name}. ${message}`);
+    });
+  }
 
   function changePath(value: string) {
     stopRead();
@@ -492,7 +577,7 @@ function HostManagement({
     else failBrowse('Enter an absolute folder path on this host (at most 4,096 bytes).');
   }
 
-  function readFolder(value: string, failed: (message: string, refused: boolean) => void, found?: (directory: Directory) => void) {
+  function readFolder(value: string, failed: (message: string, refused: string | null) => void, found?: (directory: Directory) => void) {
     void load({ type: 'browse', path: value }, (reply) => {
       if (reply.type === 'directory') {
         folderProof.current = reply;
@@ -508,7 +593,7 @@ function HostManagement({
   function browseHome() {
     changePath('');
     readFolder('~', (message, refused) => {
-      if (refused) browse('/');
+      if (refused !== null) browse('/');
       else failBrowse(message);
     });
   }
@@ -524,14 +609,19 @@ function HostManagement({
   function cancelPreview() {
     stopRead();
     closeOffer.current = null;
-    setPreview(null);
+    if (closing !== undefined) onDismiss();
+    else setPreview(null);
   }
 
   function askClose(space: ManagedSpace, button: HTMLButtonElement, keyHeld: boolean) {
     if (!isLive() || writePending.current) return;
-    clearOffers();
     heldKey.current = keyHeld;
     opener.current = button;
+    previewClose(space);
+  }
+
+  function previewClose(space: ManagedSpace) {
+    clearOffers();
     setPreview({ space });
     const deadline = performance.now() + OFFER_LIFETIME_MS;
     void load({ type: 'preview_close', space: space.id }, (reply) => {
@@ -574,10 +664,12 @@ function HostManagement({
     if (writePending.current || !isLive() || !stillOffered()) return;
     const settleStart = op.type === 'start_shell' ? shellRecovery.beginStart(target, op.space) : undefined;
     if (settleStart === null) return;
+    const ending = op.type === 'close' ? closeOffer.current : null;
     writePending.current = true;
+    sent.current = true;
     setWriting(true);
     stopRead();
-    setPreview(null);
+    if (closing === undefined) setPreview(null);
     let reply: ManagementResult | null = null;
     try {
       reply = await port.request(target, op, { isCurrent: () => isLive() && stillOffered() });
@@ -591,7 +683,13 @@ function HostManagement({
       onNotice(writeFailure(origin, op, label, error));
     } finally {
       writePending.current = false;
-      if (isLive()) {
+      if (reply?.type === 'closed' || reply?.type === 'close_incomplete') {
+        onGone?.({ hostId: target.hostId, expected: target.expected, space: reply.space.id,
+          terminals: ending?.terminals.map((terminal) => terminal.id) ?? [] });
+      }
+      if (closing !== undefined) {
+        if (isLive()) onDismiss();
+      } else if (isLive()) {
         setWriting(false);
         clearOffers();
         if (op.type === 'create') {
@@ -632,11 +730,19 @@ function HostManagement({
     return right;
   }
 
+  const row = closing === undefined ? undefined : rowOf(snapshot, closing);
+  const finished = row?.terminals ?? [];
+  // Something runs there again, or it is gone by itself: the question has no answer any more.
+  const moot = preview?.finished === true && (finished.length === 0 || finished.some((terminal) => terminal.state !== 'exited'));
+  useEffect(() => { if (moot) onDismiss(); }, [moot]);
+  // Its Cancel is another than the one that had the focus while the host was asked.
+  useLayoutEffect(() => { if (preview?.finished === true) cancel.current?.focus(); }, [preview?.finished]);
+
   const enabled = !writing && readType === null;
   const parentPath = directory?.parent ?? null;
   return (
     <ManagementDialog
-      title={preview !== null ? `Close ${spaceTitle(preview.space)}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
+      title={preview?.finished === true ? `Remove ${spaceTitle(preview.space)} from the list?` : preview !== null ? `Close ${spaceTitle(preview.space)}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
       {...(asking ? { description: closeWarning } : {})}
       onEscape={asking ? cancelPreview : onDismiss}
       close={closeButton}
@@ -746,8 +852,28 @@ function HostManagement({
           <button type="button" data-testid="space-create" disabled={!enabled} onClick={create}>Create</button>
         </div>
       )}
-      {preview !== null && (
+      {preview?.finished === true && (
         <div className="space-management__preview">
+          <p>{hostName} · {spaceFolder(preview.space)}</p>
+          <p id={closeWarning}>Nothing runs in it any more, and herdr has no space for it. Its finished terminals are removed from the list:</p>
+          <ul className="space-management__list" aria-label="Finished terminals">
+            {finished.map((terminal) => <li key={terminal.id}>{terminal.name}</li>)}
+          </ul>
+          <div className="confirm-actions">
+            <button ref={cancel} type="button" onClick={(event) => {
+              if (!heldKey.current || event.detail !== 0) cancelPreview();
+            }}>Cancel</button>
+            <button type="button" className="button-danger" data-testid="space-confirm-remove" onClick={(event) => {
+              if (heldKey.current && event.detail === 0) return;
+              onDismiss();
+              onGone?.({ hostId: target.hostId, expected: target.expected, space: null, terminals: finished.map((terminal) => terminal.id) });
+            }}>Remove</button>
+          </div>
+        </div>
+      )}
+      {preview !== null && preview.finished !== true && (
+        <div className="space-management__preview">
+          {writing && <p role="status">Waiting for {hostName}. Dismissing this view will not cancel the request.</p>}
           <p>{hostName} · {spaceFolder(preview.space)}</p>
           <p id={closeWarning}>Closing this space will end the listed terminal sessions.</p>
           {receipt === undefined ? <p role="status">Checking which terminal sessions would end…</p> : (
@@ -770,7 +896,7 @@ function HostManagement({
             <button ref={cancel} type="button" onClick={(event) => {
               if (!heldKey.current || event.detail !== 0) cancelPreview();
             }}>Cancel</button>
-            <button type="button" className="button-danger" data-testid="space-confirm-close" disabled={receipt === undefined}
+            <button type="button" className="button-danger" data-testid="space-confirm-close" disabled={receipt === undefined || writing}
               onClick={(event) => {
                 if (receipt === undefined || (heldKey.current && event.detail === 0)) return;
                 void write({ type: 'close', space: receipt.space.id, offer: receipt.offer },

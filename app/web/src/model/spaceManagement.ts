@@ -1,4 +1,4 @@
-import { type HostsSnapshot, type HostView, isLive } from './hosts';
+import { type HostsSnapshot, type HostView, type SpaceView, isLive } from './hosts';
 import {
   type DecimalU64, type HostId, type TermId, ModelError, asRecord,
   parseDecimalU64, parseHostId, parseTermId,
@@ -263,4 +263,29 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
       };
   }
   return invalid('result for this operation');
+}
+
+/** What ends a space of the rail, by what herdr has for it. */
+export type SpaceEnd =
+  | { kind: 'close'; space: ManagedSpace }
+  /** Several herdr spaces share the folder: the user chooses one in Manage. */
+  | { kind: 'several' }
+  /** herdr has none, and nothing runs: its finished terminals alone keep the row. */
+  | { kind: 'remove' }
+  /** herdr has none, and something runs. */
+  | { kind: 'running' };
+
+/**
+ * The rail's rows are folders and herdr's spaces have IDs of their own. A terminal names its herdr
+ * space; one that no listed terminal names is taken for the row of its folder.
+ */
+export function spaceEnd(host: HostView, row: SpaceView, spaces: readonly ManagedSpace[]): SpaceEnd {
+  const named = (of: SpaceView) => of.terminals.flatMap((terminal) => terminal.herdrSpace ?? []);
+  const here = new Set(named(row));
+  const elsewhere = new Set(host.spaces.filter((other) => other.key.path !== row.key.path).flatMap(named));
+  const own = spaces.filter(({ id, folder }) => here.has(id)
+    || (!elsewhere.has(id) && (folder.replace(/(.)\/+$/, '$1')) === row.key.path));
+  if (own.length > 1) return { kind: 'several' };
+  if (own[0] !== undefined) return { kind: 'close', space: own[0] };
+  return { kind: row.terminals.some((terminal) => terminal.state !== 'exited') ? 'running' : 'remove' };
 }
