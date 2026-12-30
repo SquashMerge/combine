@@ -70,7 +70,7 @@ mod harness {
     /// The screen to use: `x11` or `wayland`.
     const DISPLAY: &str = "COMBINE_PAGES_DISPLAY";
     type Case = fn(&App, &Net, &Path);
-    const CASES: [(&str, Case); 61] = [
+    const CASES: [(&str, Case); 65] = [
         (
             "keys_count_by_any_name_of_their_source",
             window::keys_count_by_any_name_of_their_source,
@@ -85,6 +85,22 @@ mod harness {
         (
             "a_plugin_page_draws_its_data",
             plugin::a_plugin_page_draws_its_data,
+        ),
+        (
+            "what_counts_as_the_users_input",
+            plugin::what_counts_as_the_users_input,
+        ),
+        (
+            "input_is_noted_before_the_page_hears_it",
+            plugin::input_is_noted_before_the_page_hears_it,
+        ),
+        (
+            "a_filled_box_gets_the_keyboard",
+            plugin::a_filled_box_gets_the_keyboard,
+        ),
+        (
+            "an_agents_input_counts_in_its_copy_alone",
+            plugin::an_agents_input_counts_in_its_copy_alone,
         ),
         (
             "the_checks_rule_is_for_one_address",

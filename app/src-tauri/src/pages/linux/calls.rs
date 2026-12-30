@@ -15,7 +15,8 @@ use webkit2gtk::{
 use webkit2gtk_sys as sys;
 
 use super::super::calls::{Asked, Calls, Reply, Sent};
-use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::engine::{EngineEvent, ViewEvent};
+use super::super::gesture::Gestures;
 use super::super::results::News;
 use super::super::sdk::{bridge, script, Feed, Saves, Way, HANDLER};
 use super::super::service::EngineReports;
@@ -68,9 +69,9 @@ fn sent(asked: &Value) -> Option<Sent<impl FnOnce() -> String>> {
     })
 }
 
-/// Gives the page of `view` its `window.combine`.
+/// Gives the page whose gestures these are its `window.combine`.
 pub fn give(
-    view: ViewId,
+    gestures: Gestures,
     saves: Saves,
     theme: News,
     (feed, news, selection): (Feed, News, News),
@@ -92,7 +93,7 @@ pub fn give(
     ));
     content.add_script(&UserScript::new(&of_page, frames, start, &[], &[]));
     let calls = Rc::new(Calls::new(saves, theme, news, selection));
-    let own = Rc::clone(&calls);
+    let (own, view) = (Rc::clone(&calls), gestures.view());
     let signal = format!("script-message-with-reply-received::{HANDLER}");
     content.connect_local(&signal, false, move |values| {
         answer(view, &reports, (), || {
@@ -101,13 +102,12 @@ pub fn give(
             };
             let event = match own.asked(|| sent(&asked), &to) {
                 Some(Asked::Data(call, ask)) => ViewEvent::Asked { call, ask },
-                // Nothing here notes the user's input yet, so nothing is done for it: a selection is
-                // refused, and a refresh is the page's own.
+                // The user's input arrives on this thread too, and before what the page makes of it.
                 Some(Asked::Act(act)) => ViewEvent::Acts {
                     act,
-                    document: 0,
+                    document: gestures.document(),
                     watch: reports.watch(),
-                    gesture: None,
+                    gesture: gestures.now(),
                 },
                 None => return,
             };

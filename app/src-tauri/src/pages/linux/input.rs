@@ -17,6 +17,7 @@ use gtk::prelude::*;
 use webkit2gtk::WebView;
 
 use super::super::engine::{Input, InputMade, Key, NotMade};
+use super::super::gesture::Gestures;
 use super::super::steps::CLIPBOARD;
 use super::keyboard::{is_shortcut, Keyboard};
 use super::scripts;
@@ -295,9 +296,22 @@ fn scroll(view: &WebView, x: f64, y: f64, dx: i32, dy: i32) -> bool {
     true
 }
 
-/// Makes an event for a page. `made` hears why, when it couldn't be made.
-pub fn make(view: &WebView, keyboard: &Keyboard, input: &Input, made: InputMade) {
+/// Makes an event for a page. `made` hears why, when it couldn't be made. In an agent's copy, whose
+/// `gestures` these are, a click and what is typed count as the user's do in theirs. In the page the
+/// user has open they never do.
+pub fn make(
+    view: &WebView,
+    keyboard: &Keyboard,
+    input: &Input,
+    gestures: Option<&Gestures>,
+    made: InputMade,
+) {
     use EventType::{ButtonPress, ButtonRelease, KeyPress, KeyRelease, MotionNotify};
+    if let (Some(gestures), Input::Click { .. } | Input::KeyDown(_) | Input::Text(_)) =
+        (gestures, input)
+    {
+        gestures.made();
+    }
     let done = match input {
         Input::Move { x, y } => point(view, *x, *y, &[MotionNotify]),
         Input::Click { x, y } => point(view, *x, *y, &[ButtonPress, ButtonRelease]),

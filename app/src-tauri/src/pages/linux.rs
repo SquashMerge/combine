@@ -67,6 +67,7 @@ use super::engine::{
     AppContent, AppEngine, Engine, EngineEvent, Go, Input, InputMade, NotMade, NotSupported,
     OpenError, PageContent, PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
+use super::gesture::Gestures;
 use super::hold::Hold;
 use super::links::Home;
 use super::results::News;
@@ -152,6 +153,8 @@ struct Native {
     key: PageKey,
     /// What the page asked and waits for.
     calls: Rc<Calls<Answered>>,
+    /// The user's input in it, and in an agent's copy the agent's.
+    gestures: Gestures,
     scroll: Scroll,
     shield: Rc<Shield>,
     store: Option<StoreId>,
@@ -452,7 +455,7 @@ impl Engine for LinuxEngine {
                 if !scripts::guard_ahead(&web, &shield) {
                     return made(Err(NotMade::Replaced));
                 }
-                return input::make(&web, &shared.stage.keyboard, &input, made);
+                return input::make(&web, &shared.stage.keyboard, &input, None, made);
             }
             let shared = Rc::clone(shared);
             let still = Arc::clone(&hold);
@@ -464,7 +467,10 @@ impl Engine for LinuxEngine {
                     return made(Err(NotMade::No));
                 };
                 match kept {
-                    Kept::Guarded => input::make(&web, &shared.stage.keyboard, &input, made),
+                    Kept::Guarded => {
+                        let copy = shared.gestures_of_copy(view);
+                        input::make(&web, &shared.stage.keyboard, &input, copy.as_ref(), made);
+                    }
                     Kept::Not => made(Err(NotMade::Unguarded)),
                     Kept::Replaced => made(Err(NotMade::Replaced)),
                 }
@@ -554,6 +560,18 @@ impl Shared {
     fn native(&self, view: ViewId) -> Option<WebView> {
         let views = self.views.borrow();
         Some(views.get(&view)?.native.as_ref()?.view.clone())
+    }
+
+    fn gestures(&self, view: ViewId) -> Option<Gestures> {
+        let views = self.views.borrow();
+        Some(views.get(&view)?.native.as_ref()?.gestures.clone())
+    }
+
+    /// What counts as input in an agent's copy. None for a view the user has open.
+    fn gestures_of_copy(&self, view: ViewId) -> Option<Gestures> {
+        let views = self.views.borrow();
+        let native = views.get(&view)?.native.as_ref()?;
+        native.copy.as_ref().map(|_| native.gestures.clone())
     }
 
     fn calls(&self, view: ViewId) -> Option<Rc<Calls<Answered>>> {
@@ -709,8 +727,9 @@ impl Shared {
             };
             (*rev, told.into())
         };
+        let gestures = Gestures::of(view);
         let calls = calls::give(
-            view,
+            gestures.clone(),
             content.saves,
             theme,
             (content.feed, news, selection),
@@ -759,7 +778,7 @@ impl Shared {
         if copy.is_none() {
             self.stage.see_through();
             let reports = self.reports.clone();
-            let page = keyboard::Page::new(&web, view, Rc::clone(&shield), reports);
+            let page = keyboard::Page::new(&web, gestures.clone(), Rc::clone(&shield), reports);
             self.stage.add(&web, place, page);
             web.set_visible(visible);
         }
@@ -774,6 +793,7 @@ impl Shared {
             check,
             key: content.key.clone(),
             calls,
+            gestures,
             scroll,
             shield,
             store: content.store,
@@ -802,10 +822,15 @@ impl Shared {
                         if !home.owns(&at) {
                             own.say(ViewEvent::Strayed);
                         }
+                        if shared.is_checking(view) {
+                            return;
+                        }
+                        // What was pressed was in the document before.
+                        if let Some(gestures) = shared.gestures(view) {
+                            own.say(ViewEvent::Document(gestures.another()));
+                        }
                         if let Some((_, scroll)) = shared.scroll(view) {
-                            if !shared.is_checking(view) {
-                                scroll.begin();
-                            }
+                            scroll.begin();
                         }
                     }
                     LoadEvent::Finished if fails.get() => {}
