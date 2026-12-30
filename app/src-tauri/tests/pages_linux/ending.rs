@@ -136,8 +136,12 @@ pub fn holders(folder: &Path) -> Vec<u32> {
 }
 
 pub fn kill(process: u32) {
+    signal(process, "KILL");
+}
+
+pub fn signal(process: u32, name: &str) {
     let sent = Command::new("kill")
-        .args(["-9", &process.to_string()])
+        .args(["-s", name, &process.to_string()])
         .status();
     assert!(sent.expect("kill runs").success());
 }

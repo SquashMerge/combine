@@ -5,9 +5,15 @@
 (() => {
   const app = window.webkit?.messageHandlers.combineShield;
   if (app === undefined) return;
+  // A page that writes its document anew keeps its window, and the engine runs this again. Two in one
+  // window would be two documents to the app, each of which ends the other's question.
+  const key = Symbol.for("combine.shield");
+  if (window[key] !== undefined) return window[key]();
   const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
   const main = window.top === window;
-  const say = (more) => app.postMessage(JSON.stringify({ id, main, ...more }));
+  // Whether the document around this one can look into it, and our scripts with it.
+  const near = window.frameElement !== null;
+  const say = (more) => app.postMessage(JSON.stringify({ id, main, near, ...more }));
   const changes = /^(insertFromPaste|deleteByCut|insertFromDrop)/;
   // An event of our own, by a name that the page doesn't know.
   const probe = `combine-${id}`;
@@ -54,6 +60,10 @@
   // Back from the pages gone before, where it was all the time.
   const come = (event) => {
     if (event.isTrusted && event.persisted) ask();
+  };
+  window[key] = () => {
+    on = true;
+    ask();
   };
   ask();
 })();
