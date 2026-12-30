@@ -133,15 +133,30 @@ END
   done
   DISPLAY=:$(cat "$work/runtime/screen")
 
+  # Ends what a run left behind, such as a page that never stops counting.
+  end_leftovers() {
+    for one in /proc/[0-9]*; do
+      if { tr '\0' '\n' <"$one/environ"; } 2>/dev/null | grep -qx "COMBINE_PAGES_RUN=$work"; then
+        kill -9 "${one#/proc/}" 2>/dev/null || :
+      fi
+    done
+  }
+
   # Every case that is asked for has to pass, as often as was said.
   all_pass() {
     cases=$(as_user "$program" --list "$@" | grep -c ': test$') || die "no case is called $*"
     run=1
     while [ "$run" -le "$runs" ]; do
-      rm -f "$work/passed"
-      { as_user dbus-run-session -- env ${wayland:+"WAYLAND_DISPLAY=$wayland"} "$program" "$@" &&
-        : >"$work/passed"; } 2>&1 | tee "$work/said"
-      [ -e "$work/passed" ] || die "run $run of $runs failed on $display"
+      # Not through a pipe: what is left behind would hold it open for minutes.
+      : >"$work/said"
+      as_user env COMBINE_PAGES_RUN="$work" dbus-run-session -- \
+        env ${wayland:+"WAYLAND_DISPLAY=$wayland"} "$program" "$@" >"$work/said" 2>&1 &
+      cases_run=$!
+      tail -n +1 -f --pid="$cases_run" "$work/said"
+      passed=yes
+      wait "$cases_run" || passed=''
+      end_leftovers
+      [ -n "$passed" ] || die "run $run of $runs failed on $display"
       grep -q "^test result: ok\. $cases passed; 0 failed; 0 ignored;" "$work/said" ||
         die "run $run of $runs left out some of the $cases cases on $display"
       run=$((run + 1))

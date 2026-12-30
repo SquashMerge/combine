@@ -111,16 +111,54 @@ pub fn in_its_place(app: &App, _: &Net, dir: &Path) {
         (x, y, page.allocated_width(), page.allocated_height())
     };
     let put = |place: Place| rig.service.place(page_ref("p"), 1, place);
-    // Under Combine's page, which is seen through, and back. A press goes to the one on top.
-    for under in [true, false, true, false] {
+    // GTK draws the views by the order of their windows, and gives a press by it as well. It brings
+    // them into the views' order with the next frame, and never shows one before it has.
+    let on_top = |page: &WebView, main: &WebView| {
+        let holds = |view: &WebView| view.window().and_then(|window| window.parent());
+        let (page, main) = (
+            holds(page).expect("a window"),
+            holds(main).expect("a window"),
+        );
+        let all = page.parent().expect("the window of both").children();
+        let at = |window: &gtk::gdk::Window| all.iter().position(|one| one == window);
+        at(&page) < at(&main)
+    };
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    let clock = page.frame_clock().expect("the window's clock");
+    let follows = {
+        let (frames, page, main) = (Rc::clone(&frames), page.clone(), app.main.clone());
+        let ground = app.ground();
+        clock.connect_after_paint(move |_| {
+            let views = ground.children();
+            let at = |view: &WebView| views.iter().position(|one| one == view);
+            let wanted = at(&page) > at(&main);
+            frames.borrow_mut().push((wanted, on_top(&page, &main)));
+        })
+    };
+    // Under Combine's page, which is seen through, and back. A press goes to the one on top, also
+    // one that comes at once.
+    for turn in 0..8 {
+        let under = turn % 2 == 0;
         put(Place { under, ..PLACE });
         assert!(app.until(|| above() != under), "under: {under}");
-        assert!(app.until(|| place() == (20, 30, 400, 300)), "{:?}", place());
+        if turn >= 4 {
+            assert!(app.until(|| on_top(&page, &app.main) != under), "{under}");
+        }
         rig.told("p");
+        let before = on_top(&page, &app.main);
         press(app, &page);
+        let after = on_top(&page, &app.main);
         let pressed = rig.told("p").contains(&PageState::Pressed);
-        assert_eq!(pressed, !under, "under: {under}");
+        assert!(pressed == before || pressed == after, "under: {under}");
+        assert!(turn < 4 || pressed != under, "under: {under}");
+        assert!(app.until(|| place() == (20, 30, 400, 300)), "{:?}", place());
     }
+    clock.disconnect(follows);
+    let frames = frames.take();
+    assert!(
+        !frames.is_empty() && frames.iter().all(|(wanted, is)| wanted == is),
+        "{frames:?}"
+    );
     let background = app.main.background_color();
     assert!(background.alpha() < 0.01, "Combine's page paints it");
 
