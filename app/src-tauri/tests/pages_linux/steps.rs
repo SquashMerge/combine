@@ -1102,10 +1102,15 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
     assert!(choose("outer", "b").contains("another document"));
     app.wait(Duration::from_millis(300));
     assert_eq!(app.js(&shown, got), json!([null, "", "a"]));
-    // Once it is guarded, they come.
+    // Once it is guarded, they come. Whether a field still has the cursor then, which the click takes
+    // from it, is by chance: a text that none takes has come too.
+    let comes = |input: &Input| match makes(input.clone()) {
+        Err(NotMade::NotTaken) => matches!(input, Input::Text(_)),
+        made => made == Ok(()),
+    };
     guards();
     for input in all() {
-        assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
+        assert!(comes(&input), "{input:?}");
     }
     assert!(app.until(|| app.js(&shown, got)[0] != json!(null)));
     let said = choose("inner", "d");
@@ -1132,7 +1137,7 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
         assert_eq!(app.js(&shown, frames)[place], json!(["f", true]));
         for input in all() {
             renews(place, "g");
-            assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
+            assert!(comes(&input), "{input:?}");
             assert_eq!(
                 app.js(&shown, frames)[place],
                 json!(["g", true]),

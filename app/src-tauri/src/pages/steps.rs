@@ -29,7 +29,14 @@ pub const GUARD: &str = concat!(
     include_str!("steps/guard.js")
 );
 
-/// The name of the world [`FIND`] runs in.
+/// The script that writes a text, which it gets as `text`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub const WRITE: &str = include_str!("steps/write.js");
+/// The handler [`WRITE`] tells that a text is about to go into an agent's copy.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub const WRITES: &str = "combineWrites";
+
+/// The name of the world [`FIND`] and [`WRITE`] run in.
 pub const AGENT_WORLD: &str = "combine.agent";
 /// The longest answer of a script that is taken, in UTF-16 units.
 pub const ANSWER_MAX: usize = 512 * 1024;
@@ -40,6 +47,9 @@ const UNGUARDED: &str = "the page's clipboard couldn't be protected, so nothing 
 /// Why a step stops in the middle, or before it began.
 const REPLACED: &str =
     "the page went to another document meanwhile, and nothing was done in that one";
+/// Why a text isn't written, though a field had the cursor just before.
+const NOT_TAKEN: &str =
+    "the page didn't take the text: what has the cursor now can't be written in";
 /// Why some keys are refused.
 pub const CLIPBOARD: &str =
     "that key is for the clipboard, which is the user's alone: no page gets it from an agent";
@@ -228,6 +238,7 @@ impl Held {
             NotMade::Replaced => step(REPLACED),
             NotMade::Unguarded => step(UNGUARDED),
             NotMade::Clipboard => step(CLIPBOARD),
+            NotMade::NotTaken => step(NOT_TAKEN),
         })
     }
 

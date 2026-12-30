@@ -575,16 +575,16 @@ pub fn an_agents_input_counts_in_its_copy_alone(app: &App, _: &Net, dir: &Path) 
         assert!(heard.len() > 1, "{heard:?}");
         let yes = json!("yes");
         assert!(heard.iter().all(|one| *one == yes || one == "no_gesture"));
-        heard.contains(&yes)
+        (heard.contains(&yes), report.problem)
     };
     let (settings, keys) = others_keys();
-    let refused = hears(hit("Control+y"), 6, 0);
+    let (refused, _) = hears(hit("Control+y"), 6, 0);
     settings.set_gtk_key_theme_name(None);
     gtk::StyleContext::remove_provider_for_screen(&screen(), &keys);
     assert!(!refused);
-    assert!(hears(hit("b"), 7, 1));
-    // Nor does a text that the field doesn't take any more when it comes.
-    assert!(hears(write("c"), 8, 1));
+    assert_eq!(hears(hit("b"), 7, 1), (true, None));
+    // Nor does a text that the field doesn't take any more when it comes, and the agent is told.
+    assert_eq!(hears(write("c"), 8, 1), (true, None));
     let written = "const field = document.querySelector('input'); return field.value;";
     let before = app.js(&own, written);
     app.js(
@@ -594,7 +594,10 @@ pub fn an_agents_input_counts_in_its_copy_alone(app: &App, _: &Net, dir: &Path) 
     );
     let at = None;
     let (text, clear) = ("d".to_owned(), true);
-    assert!(!hears(PageStep::Type { at, text, clear }, 9, 1));
+    let (counted, problem) = hears(PageStep::Type { at, text, clear }, 9, 0);
+    assert!(!counted);
+    let problem = problem.expect("a reason");
+    assert!(problem.contains("didn't take the text"), "{problem}");
     assert_eq!(app.js(&own, written), before);
     // The user's page has heard of none of it.
     assert_eq!(app.js(&page, has), json!([["a"], 7]));
