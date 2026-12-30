@@ -17,7 +17,7 @@ use super::super::console::cut;
 use super::super::engine::Picture;
 use super::super::hold::{Hold, HoldEnd};
 use super::super::needs::{Approved, NoUse, PagesHandle, Used};
-use super::super::steps::{Held, Trouble};
+use super::super::steps::{Held, Trouble, BY_PAGE};
 use super::{wire_console, wire_picture, Drives, Later, Times};
 
 const LOOK: Duration = Duration::from_millis(20);
@@ -132,7 +132,8 @@ impl Work {
             loaded: used.loaded,
             ..PageReport::default()
         };
-        let trouble = self.does(&held, &mut report);
+        let mut noted = Vec::new();
+        let trouble = self.does(&held, &mut report, &mut noted);
         match trouble {
             Err(Trouble::Step(why)) => report.problem = Some(cut(why, 500)),
             Err(Trouble::Ended(_)) | Ok(()) => {}
@@ -150,6 +151,12 @@ impl Work {
                 }
                 None => {}
             }
+        }
+        if let Some(notes) = notes(&noted) {
+            report.problem = Some(match report.problem.take() {
+                Some(problem) => format!("{problem}. Also, {notes}"),
+                None => notes,
+            });
         }
         if self.shown_for.is_some() {
             // Whatever ended it, the page is the user's again.
@@ -226,7 +233,13 @@ impl Work {
         }
     }
 
-    fn does(&self, held: &Held, report: &mut PageReport) -> Result<(), Trouble> {
+    /// `noted` gets the steps that are done but by the page's own doing.
+    fn does(
+        &self,
+        held: &Held,
+        report: &mut PageReport,
+        noted: &mut Vec<u32>,
+    ) -> Result<(), Trouble> {
         let steps = match &self.does {
             Does::Read { visible, text } => {
                 let view = held.ask("read", json!({ "visible": visible, "text": text }))?;
@@ -240,11 +253,15 @@ impl Work {
         let mut waited = Duration::ZERO;
         report.steps_done = Some(0);
         for (step, done) in steps.iter().zip(1..) {
-            held.act(step, &mut waited)
+            let by_page = held
+                .act(step, &mut waited)
                 .map_err(|trouble| match trouble {
                     Trouble::Step(why) => Trouble::Step(format!("step {done}: {why}")),
                     ended @ Trouble::Ended(_) => ended,
                 })?;
+            if by_page {
+                noted.push(done);
+            }
             report.steps_done = Some(done);
         }
         Ok(())
@@ -266,6 +283,19 @@ impl Work {
         }
         None
     }
+}
+
+/// What the agent hears of texts that the page dealt with itself, by the numbers of their steps.
+fn notes(steps: &[u32]) -> Option<String> {
+    let which = match steps {
+        [] => return None,
+        [one] => format!("step {one}"),
+        all => {
+            let all: Vec<_> = all.iter().map(u32::to_string).collect();
+            format!("steps {}", all.join(", "))
+        }
+    };
+    Some(format!("{which}: {BY_PAGE}"))
 }
 
 /// Holds what our script in the page said to its limits, which the page may have got round.

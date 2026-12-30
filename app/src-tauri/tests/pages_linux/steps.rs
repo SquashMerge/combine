@@ -26,7 +26,7 @@ use super::drives::copy;
 use super::net::Net;
 use super::pages::host::{host, page_ref};
 use super::pages::runs::{
-    ask, ask_for, control, hit, press, read_all, wait, write, Runs, FORM, USUAL,
+    self, ask, ask_for, control, hit, press, read_all, wait, write, Runs, FORM, USUAL,
 };
 use super::window::{drawing, key, stand_in, terminal, Stopped, MOMENT};
 
@@ -307,6 +307,11 @@ pub fn steps_that_cant_be_done_say_so(app: &App, _: &Net, dir: &Path) {
     let report = runs.done(30, TEST, vec![press("Away")]);
     let told = report.console.iter().any(|line| line.level == "refused");
     assert!(told, "{report:?}");
+}
+
+pub fn a_text_is_taken_or_not(app: &App, _: &Net, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_is_taken_or_not(app, &rig, &rig.copies(dir, Times::default()));
 }
 
 /// The names of what a read lists, in its order.
@@ -1109,6 +1114,11 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
         made => made == Ok(()),
     };
     guards();
+    let field = "const field = document.querySelector('input'); field.focus();";
+    app.js(&shown, field);
+    assert_eq!(makes(Input::Text("first".to_owned())), Ok(()));
+    let value = format!("{field} return field.value");
+    assert_eq!(app.js(&shown, &value), json!("first"));
     for input in all() {
         assert!(comes(&input), "{input:?}");
     }

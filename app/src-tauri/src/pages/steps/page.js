@@ -369,14 +369,10 @@ function locate({ control: id, text, x, y }) {
   if (!hit.closed && !holds(el, hit.el) && !holds(hit.el, el) && label !== el) throw new Error('something else of the page lies over it');
   return point;
 }
-function focused() {
-  let el = document.activeElement;
-  for (;;) {
-    if (el?.localName === 'iframe' && inside(el) === null) throw new Error(OTHER);
-    const more = el === null || el === undefined ? null : under(el);
-    if (!more?.activeElement) return el;
-    el = more.activeElement;
-  }
+function focusedHere() {
+  const el = focused();
+  if (el?.localName === 'iframe' && inside(el) === null) throw new Error(OTHER);
+  return el;
 }
 /** Whether a control is one that `choose` gives a value. */
 const isGiven = (el) => el.localName === 'select'
@@ -399,7 +395,7 @@ function givenByName(text) {
 }
 const TYPED = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
 function writable() {
-  const el = focused();
+  const el = focusedHere();
   const takes = el?.isContentEditable || el?.localName === 'textarea' || (el?.localName === 'input' && TYPED.includes(el.type));
   if (!takes) throw new Error('no field has the cursor: name the field, or click it first');
   if (el.matches('input[list]')) throw new Error(PICKER);
@@ -435,7 +431,7 @@ const DOES = {
     return { empty: el.isContentEditable ? el.textContent === '' : el.value === '' };
   },
   key({ opens }) {
-    const el = focused();
+    const el = focusedHere();
     if (opens && el?.matches?.(PICKERS)) throw new Error(PICKER);
     return {};
   },

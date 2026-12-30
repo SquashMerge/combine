@@ -4,12 +4,11 @@ use std::rc::Rc;
 
 use gtk::gio;
 use gtk::glib::VariantDict;
-use javascriptcore::ValueExt;
 use webkit2gtk::{UserContentManager, UserContentManagerExt, WebView, WebViewExt};
 
-use super::super::engine::{InputMade, NotMade, Script};
+use super::super::engine::{InputMade, Script};
 use super::super::gesture::Gestures;
-use super::super::steps::{AGENT_WORLD, ANSWER_MAX, FIND, GUARD, GUARD_ON, WRITE, WRITES};
+use super::super::steps::{wrote, AGENT_WORLD, ANSWER_MAX, FIND, GUARD, GUARD_ON, WRITE, WRITES};
 use super::border::caught;
 use super::clipboard::Shield;
 use super::text;
@@ -27,10 +26,10 @@ pub fn count(content: &UserContentManager, gestures: Gestures) {
     content.register_script_message_handler_in_world(WRITES, AGENT_WORLD);
 }
 
-/// Writes a text into the page. `made` hears when the page couldn't be asked, or took none.
-pub fn write(web: &WebView, text: &str, made: InputMade) {
+/// Writes a text into the page. `made` hears when the page couldn't be asked, or didn't just take it.
+pub fn write(web: &WebView, words: &str, made: InputMade) {
     let told = VariantDict::new(None);
-    told.insert("text", text);
+    told.insert("text", words);
     web.call_async_javascript_function(
         WRITE,
         Some(&told.end()),
@@ -39,11 +38,8 @@ pub fn write(web: &WebView, text: &str, made: InputMade) {
         gio::Cancellable::NONE,
         move |said| {
             caught(|| {
-                made(match said {
-                    Ok(took) if took.to_boolean() => Ok(()),
-                    Ok(_) => Err(NotMade::NotTaken),
-                    Err(_) => Err(NotMade::No),
-                });
+                let said = said.ok().and_then(|said| text(&said, ANSWER_MAX));
+                made(wrote(said.as_deref()));
             });
         },
     );

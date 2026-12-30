@@ -31,10 +31,24 @@ pub const GUARD: &str = concat!(
 
 /// The script that writes a text, which it gets as `text`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub const WRITE: &str = include_str!("steps/write.js");
+pub const WRITE: &str = concat!(
+    include_str!("steps/walk.js"),
+    include_str!("steps/write.js")
+);
 /// The handler [`WRITE`] tells that a text is about to go into an agent's copy.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub const WRITES: &str = "combineWrites";
+
+/// What came of a text, by the answer of [`WRITE`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn wrote(said: Option<&str>) -> Result<(), NotMade> {
+    match said {
+        Some("took") => Ok(()),
+        Some("itself") => Err(NotMade::ByPage),
+        Some(_) => Err(NotMade::NotTaken),
+        None => Err(NotMade::No),
+    }
+}
 
 /// The name of the world [`FIND`] and [`WRITE`] run in.
 pub const AGENT_WORLD: &str = "combine.agent";
@@ -49,7 +63,9 @@ const REPLACED: &str =
     "the page went to another document meanwhile, and nothing was done in that one";
 /// Why a text isn't written, though a field had the cursor just before.
 const NOT_TAKEN: &str =
-    "the page didn't take the text: what has the cursor now can't be written in";
+    "the page didn't take the text: what has the cursor can't be written in now, or has no room";
+/// What the agent hears of a text that the page dealt with itself. The step counts.
+pub const BY_PAGE: &str = "the page handled the text itself, so look at what came of it";
 /// Why some keys are refused.
 pub const CLIPBOARD: &str =
     "that key is for the clipboard, which is the user's alone: no page gets it from an agent";
@@ -233,12 +249,19 @@ impl Held {
     }
 
     fn input(&self, input: Input) -> Result<(), Trouble> {
-        self.make(input)?.map_err(|why| match why {
+        let made = self.make(input)?;
+        self.told(made)
+    }
+
+    /// Says why an event wasn't made.
+    fn told(&self, made: Result<(), NotMade>) -> Result<(), Trouble> {
+        made.map_err(|why| match why {
             NotMade::No => step("this system takes no such event"),
             NotMade::Replaced => step(REPLACED),
             NotMade::Unguarded => step(UNGUARDED),
             NotMade::Clipboard => step(CLIPBOARD),
             NotMade::NotTaken => step(NOT_TAKEN),
+            NotMade::ByPage => step(BY_PAGE),
         })
     }
 
@@ -292,8 +315,18 @@ impl Held {
         }
     }
 
-    /// Does one step. `waited` is how long the steps before it waited.
-    pub fn act(&self, what: &PageStep, waited: &mut Duration) -> Result<(), Trouble> {
+    /// Writes a text. True when the page dealt with it itself.
+    fn write(&self, text: &str) -> Result<bool, Trouble> {
+        match self.make(Input::Text(text.to_owned()))? {
+            Err(NotMade::ByPage) => Ok(true),
+            made => self.told(made).map(|()| false),
+        }
+    }
+
+    /// Does one step. `waited` is how long the steps before it waited. True when it is done, but
+    /// what came of it is by the page's own doing.
+    pub fn act(&self, what: &PageStep, waited: &mut Duration) -> Result<bool, Trouble> {
+        let mut by_page = false;
         if !matches!(what, PageStep::Wait { .. } | PageStep::Go { .. }) {
             // For each: the step before it may have led to another document.
             self.guard()?;
@@ -307,7 +340,7 @@ impl Held {
                 }
                 let field = self.ask("writable", json!({ "clear": clear }))?;
                 if !text.is_empty() {
-                    self.input(Input::Text(text.clone()))?;
+                    by_page = self.write(text)?;
                 } else if *clear && field["empty"] == json!(false) {
                     self.key(&parse_key("Backspace").map_err(Trouble::Step)?)?;
                 }
@@ -341,10 +374,12 @@ impl Held {
                 args["until"] = json!(until.map_or(0, |until| until.as_millis() as u64));
                 self.ask("choose", args)?;
             }
-            PageStep::Wait { ms, text } => return self.wait(*ms, text.as_deref(), waited),
+            PageStep::Wait { ms, text } => self.wait(*ms, text.as_deref(), waited)?,
         }
-        self.hold.wait(AFTER)?;
-        Ok(())
+        if !matches!(what, PageStep::Wait { .. }) {
+            self.hold.wait(AFTER)?;
+        }
+        Ok(by_page)
     }
 
     fn go(&self, path: &str) -> Result<(), Trouble> {
@@ -633,7 +668,7 @@ mod tests {
         };
         let mut waited = Duration::ZERO;
         let mut steps = steps.iter();
-        let done = steps.try_for_each(|step| held.act(step, &mut waited));
+        let done = steps.try_for_each(|step| held.act(step, &mut waited).map(drop));
         let made = made.lock().unwrap().clone();
         (made, done)
     }
@@ -740,7 +775,7 @@ mod tests {
             },
             value: "b".to_owned(),
         };
-        assert_eq!(held.act(&step, &mut Duration::default()), Ok(()));
+        assert_eq!(held.act(&step, &mut Duration::default()), Ok(false));
         let after = now() + CHOOSES_WITHIN;
         let asked = asked.lock().unwrap();
         let until = u128::from(asked["until"].as_u64().unwrap());
