@@ -27,16 +27,16 @@ applyLookToRoot(document.documentElement, resolveLook({
   settings: { version: 1, theme: query.has('light') ? 'paper' : SETTINGS_DEFAULTS.theme }, herdr: null, systemDark: true, isFontAvailable: () => true,
 }));
 
-const port = new MemoryAboutPort({ version: '0.2.1', system: 'macos aarch64', license, noticeDue: true });
+const port = new MemoryAboutPort({ version: '0.3.0', system: 'macos aarch64', license, noticeDue: true });
 port.notices = async () => notices;
-const backend = { id: 'herdr-core', instance: 'core-1', version: '0.9.4', daemonVersion: '0.2.1' };
+const backend = { id: 'herdr-core', instance: 'core-1', version: '0.9.4', daemonVersion: '0.3.0' };
 const hosts = query.has('none') ? [] : [
   { ...host('laptop', HOST_A, { kind: 'connected' }, [
     space(HOST_A, '/work/ledger', [terminal('t1', 'import', 'claude'), terminal('t2', 'shell', 'zsh')]),
     space(HOST_A, '/work/widgets', [terminal('t3', 'review', 'codex')]),
   ]), backend },
   { ...host('build-box', HOST_B, { kind: 'connected' }, [space(HOST_B, '/srv/api', [])]), backend },
-  host('old-server', null, { kind: 'failed', message: 'protocol version mismatch: client 29, daemon 23', detail: null }, []),
+  host('old-server', null, { kind: 'failed', message: 'protocol version mismatch: client 33, daemon 29', detail: null }, []),
 ];
 createRoot(document.getElementById('root')!).render(
   <App port={new MemoryHostsPort(snapshot(hosts))} clientStatePort={new MemoryClientStatePort()} layoutPort={new MemoryLayoutPort()}
