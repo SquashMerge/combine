@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AppUrl, ClientMessage, ErrorCode, ForwardEndReason, ForwardEnded, HostId, RequestId,
@@ -46,10 +47,12 @@ pub enum Blocked {
         port: u16,
         by: Option<String>,
     },
-    /// An app URL of another host is open on the same port.
+    /// An app URL of another host is open on the same port. `stays` when it was closed, and nothing
+    /// says that its page is gone: then the port is that host's until Combine quits.
     OtherHost {
         port: u16,
         host: HostId,
+        stays: bool,
     },
     /// This Mac lets no program of the user's have the port.
     NotAllowed {
@@ -255,7 +258,17 @@ struct Held {
     through: Arc<Mutex<Through>>,
     /// The ways whose pages may still be there, also when nothing goes through any more.
     pages: BTreeSet<WayId>,
+    /// Since when nothing goes through it.
+    idle: Option<Instant>,
     _port: Option<Port>,
+}
+
+/// A page that ended is gone a moment later, and the port with it. One that isn't by then may never
+/// be known to be.
+const GONE_WITHIN: Duration = Duration::from_secs(5);
+
+fn stays(idle: Option<Instant>, now: Instant) -> bool {
+    idle.is_some_and(|since| now.saturating_duration_since(since) >= GONE_WITHIN)
 }
 
 /// Where a port's connections go: nowhere without a way. The port stays open when they go through
@@ -393,11 +406,12 @@ impl Worker {
         let (host, ports) = (wish.host.clone(), wish.app.all_ports());
         let session = self.session(&host);
         for port in ports {
-            let unused = self.ports.get(&port).filter(|held| {
+            let unused = self.ports.get_mut(&port).filter(|held| {
                 let ways = &mut locked(&held.through).ways;
                 held.host == host && ways.remove(&forward) && ways.is_empty()
             });
             if let Some(held) = unused {
+                held.idle = Some(Instant::now());
                 if held.pages.is_empty() {
                     self.ports.remove(&port);
                 }
@@ -543,11 +557,14 @@ impl Worker {
 
     /// Lets `ports` lead to `host`, or none of them.
     fn hold(&mut self, ports: &[u16], host: &HostId, forward: RequestId) -> Result<(), Blocked> {
-        let other = |port: &u16| Some((*port, &self.ports.get(port)?.host));
-        let mut held = ports.iter().filter_map(other);
-        if let Some((port, other)) = held.find(|(_, other)| *other != host) {
-            let host = other.clone();
-            return Err(Blocked::OtherHost { port, host });
+        let held = |port: &u16| Some((*port, self.ports.get(port)?));
+        let mut held = ports.iter().filter_map(held);
+        if let Some((port, other)) = held.find(|(_, held)| held.host != *host) {
+            return Err(Blocked::OtherHost {
+                port,
+                host: other.host.clone(),
+                stays: stays(other.idle, Instant::now()),
+            });
         }
         let session = self
             .session(host)
@@ -577,9 +594,13 @@ impl Worker {
             })?;
             open.extend(numbers.into_iter().zip(opened));
         }
-        for held in ports.iter().filter_map(|port| self.ports.get(port)) {
+        for port in ports {
+            let Some(held) = self.ports.get_mut(port) else {
+                continue;
+            };
             // It may be left over from before the host went or took its yes back, with a page that
             // is still there: it goes on through the session there is now.
+            held.idle = None;
             let mut through = locked(&held.through);
             through.session = Arc::clone(&session);
             through.ways.insert(forward);
@@ -589,6 +610,7 @@ impl Worker {
                 host: host.clone(),
                 through,
                 pages: BTreeSet::new(),
+                idle: None,
                 _port: open.remove(&port),
             };
             self.ports.insert(port, held);
@@ -601,7 +623,6 @@ impl Worker {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::{Duration, Instant};
 
     use combine_protocol::StreamEnd;
 
@@ -758,6 +779,14 @@ mod tests {
     }
 
     #[test]
+    fn a_port_stays_once_its_page_should_long_be_gone() {
+        let now = Instant::now();
+        assert!(!stays(None, now), "it is in use");
+        assert!(!stays(Some(now), now + Duration::from_secs(4)));
+        assert!(stays(Some(now), now + GONE_WITHIN));
+    }
+
+    #[test]
     fn nothing_listens_before_the_host_says_yes_and_nothing_once_the_last_tab_closed() {
         let rig = Rig::new();
         let [port, api] = free();
@@ -840,6 +869,7 @@ mod tests {
         let other = Blocked::OtherHost {
             port,
             host: host("a"),
+            stays: false,
         };
         assert_eq!(rig.said(), (second, Way::Blocked(other)));
         rig.until_free(further);
@@ -917,6 +947,7 @@ mod tests {
         let held = Blocked::OtherHost {
             port,
             host: host("a"),
+            stays: false,
         };
         assert_eq!(rig.said(), (other, Way::Blocked(held)));
         // The same app may, and has a connection again.
@@ -1063,6 +1094,7 @@ mod tests {
             let held = Blocked::OtherHost {
                 port,
                 host: host("a"),
+                stays: false,
             };
             assert_eq!(rig.said(), (other, Way::Blocked(held)), "{on}");
             stopped(request);
@@ -1131,6 +1163,7 @@ mod tests {
             let held = Blocked::OtherHost {
                 port,
                 host: host("here"),
+                stays: false,
             };
             assert_eq!(rig.said(), (way, Way::Blocked(held)));
             rig.close(way);

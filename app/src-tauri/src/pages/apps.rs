@@ -100,6 +100,9 @@ pub enum AppState {
         port: u16,
         #[serde(rename = "hostId")]
         host: String,
+        /// It isn't open any more, but nothing says that its page is gone, so the port stays with
+        /// that host until Combine quits.
+        stays: bool,
     },
     /// This Mac lets no program have the port.
     PortNotAllowed {
@@ -122,6 +125,13 @@ pub enum AppState {
     },
 }
 
+/// What the user calls the computer this runs on.
+const HERE: &str = if cfg!(target_os = "macos") {
+    "Mac"
+} else {
+    "computer"
+};
+
 impl AppState {
     /// What an agent is told when its hidden page can't be shown. None when it can.
     pub fn trouble(&self) -> Option<String> {
@@ -132,17 +142,22 @@ impl AppState {
             }
             AppState::PortTaken { port, by } => {
                 let by = by.as_deref().unwrap_or("another program");
-                format!("port {port} of the user's Mac is taken by {by}, and the app needs it. No other port is used in its place")
+                format!("port {port} of the user's {HERE} is taken by {by}, and the app needs it. No other port is used in its place")
             }
+            AppState::PortOfHost {
+                port, stays: true, ..
+            } => format!(
+                "port {port} of the user's {HERE} stays with an app of another host until the user quits Combine. No other port is used in its place"
+            ),
             AppState::PortOfHost { port, .. } => format!(
-                "port {port} of the user's Mac is in use for an app of another host. No other port is used in its place"
+                "port {port} of the user's {HERE} is in use for an app of another host. No other port is used in its place"
             ),
             AppState::PortNotAllowed { port } => {
-                format!("the user's Mac lets no program of theirs have port {port}, which the app needs")
+                format!("the user's {HERE} lets no program of theirs have port {port}, which the app needs")
             }
             AppState::Removed | AppState::NotApproved => "the user doesn't allow it".to_owned(),
             AppState::Certificate => {
-                "the user's Mac doesn't trust the app's certificate".to_owned()
+                format!("the user's {HERE} doesn't trust the app's certificate")
             }
             AppState::Failed { text } => format!("it couldn't be loaded: {text}"),
         })
@@ -1110,12 +1125,11 @@ impl Worker {
             ViewEvent::Keyboard(_)
             | ViewEvent::Used
             | ViewEvent::Asked { .. }
-            | ViewEvent::Strayed
             | ViewEvent::Document(_)
             | ViewEvent::Acts { .. }
             | ViewEvent::Gone(_) => {}
             ViewEvent::LeftByKey => self.tell(page, PageState::Left),
-            ViewEvent::Crashed | ViewEvent::Broke => {
+            ViewEvent::Crashed | ViewEvent::Broke | ViewEvent::Strayed => {
                 // What it wrote before that may say why.
                 let view = tab.view;
                 for last in view
@@ -1131,13 +1145,17 @@ impl Worker {
                     self.view_said(page, last);
                 }
                 self.close_view(page);
-                let state = if event == ViewEvent::Crashed {
-                    PageState::Crashed
-                } else {
-                    let text = "Combine failed at something the page did, and ended it.".to_owned();
-                    PageState::App {
-                        app: AppState::Failed { text },
+                let failed = |text: &str| PageState::App {
+                    app: AppState::Failed {
+                        text: text.to_owned(),
+                    },
+                };
+                let state = match event {
+                    ViewEvent::Crashed => PageState::Crashed,
+                    ViewEvent::Strayed => {
+                        failed("The page went to an address that isn't the app's, and was ended.")
                     }
+                    _ => failed("Combine failed at something the page did, and ended it."),
                 };
                 self.state(page, state);
             }

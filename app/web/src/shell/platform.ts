@@ -6,6 +6,9 @@ export function isMacPlatform(): boolean {
   return navigator.platform.startsWith('Mac');
 }
 
+/** What the user calls the computer the app runs on. */
+export const hereName = (): 'Mac' | 'computer' => (isMacPlatform() ? 'Mac' : 'computer');
+
 /** The label of the primary shortcut modifier followed by `key`: "⌘K" on macOS, "Ctrl+K" elsewhere. */
 export function shortcutLabel(key: string): string {
   return isMacPlatform() ? `⌘${key}` : `Ctrl+${key}`;
