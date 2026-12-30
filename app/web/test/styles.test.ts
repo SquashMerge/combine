@@ -623,7 +623,8 @@ describe('the data panel header', () => {
 describe('tables and views', () => {
   it('underlines a link at rest with the share of its colour that themeContrast.test.ts measures', () => {
     expect(declarations('.combine-view__link-label[role="link"]')['text-decoration-color']).toBe('color-mix(in srgb, currentColor 70%, transparent)');
-    for (const chosen of ['[aria-current="true"]', '[aria-selected="true"]']) {
+    // The rows by name: the tile in use is `aria-current` too.
+    for (const chosen of ['.combine-view__list-item[aria-current="true"]', '.combine-view__table .records-row[aria-selected="true"]']) {
       expect(declarations(`${chosen} .combine-view__link-label[role="link"]`)['text-decoration-color']).toBe('currentColor');
     }
   });
