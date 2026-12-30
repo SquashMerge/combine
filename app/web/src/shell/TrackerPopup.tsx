@@ -5,6 +5,7 @@
  * leads, and goes to another item only by Previous and Next.
  */
 import { type MouseEvent, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import type { OpenUrlPort } from '../ipc/port';
 import { type ItemLinkView, type ItemPlace, type QuestionRow, type TrackerEntry, type TrackerRow, type TrackerView, ANSWERED, askedNow, groupLabel, groupOf, isQuestion, missingText, sinceMs, stepsAt, waitingRows } from '../model/tracker';
 import type { SpaceKey } from '../model/space';
@@ -151,7 +152,7 @@ export function TrackerPopup({ opened, view, presses, answers, through, onStep, 
               <StepButton label="Next" to={steps.next} onStep={step} />
             </div>
           )}
-          <button type="button" className="popup-close" aria-label="Close" title="Close" onClick={onClose}>×</button>
+          <CloseButton onClick={onClose} />
         </header>
         <p className="tracker-says" role="status">{says}</p>
         {steps !== null && <p className="visually-hidden" aria-live="polite">{stepped ? title : ''}</p>}

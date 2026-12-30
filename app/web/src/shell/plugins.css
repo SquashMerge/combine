@@ -10,10 +10,9 @@
   overflow-wrap: anywhere;
 }
 
-.plugins > h2 {
+.plugins > header {
   flex: none;
-  max-height: 30%;
-  overflow: auto;
+  margin-bottom: 8px;
 }
 
 .plugins__view {

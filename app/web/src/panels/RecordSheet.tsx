@@ -3,6 +3,7 @@
  * takes the focus, and follows the row the user goes to.
  */
 import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import type { OpenUrlPort } from '../ipc/port';
 import { type ShownRecord, findRecord, recordAt, recordName } from '../model/recordFields';
 import type { JsonObject } from '../model/records';
@@ -445,10 +446,10 @@ function Sheet({ at, recordType, opening, step, gone, panel, layer, inSight, mar
               const { record } = at;
               if (event.detail < 2) void copyJson(record).then((said) => setCopied({ record, said }));
             }}>Copy as JSON</button>
-            <button type="button" className="popup-close" aria-label="Close" title="Close" onClick={() => {
+            <CloseButton onClick={() => {
               ignoreDoubleClick();
               onClose();
-            }}>×</button>
+            }} />
             {step !== null && (
               <span className="record-sheet-steps">
                 <button type="button" aria-disabled={step.first} onClick={() => step.by(-1)}>Previous</button>

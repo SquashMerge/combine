@@ -361,7 +361,7 @@ describe('the install review', () => {
     await screenUnder.answer({ type: 'done', release: '2.1.1', guidance: 'Sign in with acli.', needs_approval: false });
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(dialogText()).toContain('Installed jira 2.1.1.Sign in with acli.');
-    expect(document.activeElement).toBe(button('Done'));
+    expect(document.activeElement).toBe(button('Close'));
     expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
   });
 
@@ -702,7 +702,7 @@ describe('source and uninstall reviews', () => {
     expect(confirmButton()).toBeNull();
     click('Close');
     expect(screenUnder.port.ops()).toEqual(['preview', 'list']);
-    expect(document.activeElement).toBe(button('Done'));
+    expect(document.activeElement).toBe(button('Close'));
   });
 
   it('only closes when every source left is missing', async () => {
@@ -1012,53 +1012,53 @@ describe('a click meant for the button that was there', () => {
   it.each<[string, PluginOutcome, string]>([
     ['partial', partial, 'Half was done.'],
     ['unknown', { type: 'unknown' }, 'may or may not have been made'],
-  ])('keeps a %s result from a late click on Done or Reload list', async (_type, outcome, text) => {
+  ])('keeps a %s result from a late click on the × or Reload list', async (_type, outcome, text) => {
     const screenUnder = await ended(outcome);
     // The second click of a double click begun on confirm, however late it is reported.
     now = 90_000;
-    clickAs('Done', 2);
+    clickAs('Close', 2);
     clickAs('Reload list', 2);
     for (const at of [0, LATE_CLICK_MS - 1]) {
       now = 50_000 + at;
-      clickAs('Done', 1);
+      clickAs('Close', 1);
       clickAs('Reload list', 1);
     }
     expect(screenUnder.dismissed()).toBe(0);
     expect(screen.getByRole('alert').textContent).toContain(text);
     expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
     now = 90_000;
-    clickAs('Done', 1);
+    clickAs('Close', 1);
     expect(screenUnder.dismissed()).toBe(1);
   });
 
   it('closes on steady clicking once the window is over', async () => {
     const screenUnder = await ended(partial);
-    // One run of clicks on Done: each is soon enough after the last to count up.
+    // One run of clicks on the ×: each is soon enough after the last to count up.
     for (const [at, detail] of [[50, 1], [450, 2], [850, 3]] as const) {
       now = 50_000 + at;
-      clickAs('Done', detail);
+      clickAs('Close', detail);
     }
     expect(screenUnder.dismissed()).toBe(0);
     now = 50_000 + 1250;
-    clickAs('Done', 4);
+    clickAs('Close', 4);
     expect(screenUnder.dismissed()).toBe(1);
   });
 
   it('keeps a result from a second Enter, and leaves Escape and the focus alone', async () => {
     const screenUnder = await ended(partial);
-    expect(document.activeElement).toBe(button('Done'));
+    expect(document.activeElement).toBe(button('Close'));
     now += 50;
     // A native button's Enter is a click on it with no count.
-    clickAs('Done', 0);
+    clickAs('Close', 0);
     clickAs('Reload list', 0);
     expect(screenUnder.dismissed()).toBe(0);
     expect(screen.getByRole('alert').textContent).toContain('Half was done.');
     expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
-    expect(document.activeElement).toBe(button('Done'));
+    expect(document.activeElement).toBe(button('Close'));
     press('Escape');
     expect(screenUnder.dismissed()).toBe(1);
     now = 50_000 + LATE_CLICK_MS;
-    clickAs('Done', 0);
+    clickAs('Close', 0);
     expect(screenUnder.dismissed()).toBe(2);
   });
 
@@ -1066,15 +1066,15 @@ describe('a click meant for the button that was there', () => {
     const screenUnder = mount();
     await open(screenUnder, 'Uninstall', uninstall);
     clickAs('Cancel', 1);
-    clickAs('Done', 2);
+    clickAs('Close', 2);
     expect(screenUnder.dismissed()).toBe(0);
   });
 
   it('closes at once after a result that is no problem, but not on a double click', async () => {
     const screenUnder = await ended({ type: 'done', release: '2.2.1', guidance: null, needs_approval: false });
-    clickAs('Done', 2);
+    clickAs('Close', 2);
     expect(screenUnder.dismissed()).toBe(0);
-    clickAs('Done', 1);
+    clickAs('Close', 1);
     expect(screenUnder.dismissed()).toBe(1);
   });
 
@@ -1084,11 +1084,11 @@ describe('a click meant for the button that was there', () => {
     click('Uninstall');
     screenUnder.push([away, other]);
     await screenUnder.fail(new ManagementFailure('disconnected', 'unknown', 'changed'), 2);
-    clickAs('Done', 1);
-    clickAs('Done', 2);
+    clickAs('Close', 1);
+    clickAs('Close', 2);
     expect(screenUnder.dismissed()).toBe(0);
     now += LATE_CLICK_MS;
-    clickAs('Done', 1);
+    clickAs('Close', 1);
     expect(screenUnder.dismissed()).toBe(1);
   });
 });
@@ -1122,7 +1122,7 @@ describe('a change that ends while another host is viewed', () => {
     expect(dialogText()).not.toContain(unknown);
     expect(screen.getAllByRole('status').map((entry) => entry.textContent)).toContain(elsewhere);
     // A problem on mini holds back nothing here.
-    fireEvent.click(button('Done'), { detail: 1 });
+    fireEvent.click(button('Close'), { detail: 1 });
     expect(screenUnder.dismissed()).toBe(1);
 
     choose(HOST_A);
@@ -1304,11 +1304,11 @@ describe('the keyboard', () => {
   it('keeps Tab inside the dialog', async () => {
     const screenUnder = mount();
     await screenUnder.answer(listed());
-    button('Done').focus();
+    button('Reload list').focus();
     press('Tab');
-    expect(document.activeElement).toBe(screen.getByTestId('plugins-host'));
+    expect(document.activeElement).toBe(button('Close'));
     press('Tab', { shiftKey: true });
-    expect(document.activeElement).toBe(button('Done'));
+    expect(document.activeElement).toBe(button('Reload list'));
   });
 });
 

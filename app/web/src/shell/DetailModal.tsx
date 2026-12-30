@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import type { DetailPanelPort, OpenUrlPort } from '../ipc/port';
 import { parseDecimalU64 } from '../model/ids';
 import type { DiffSubject, PopupAnchor } from '../model/panelThreads';
@@ -270,7 +271,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, on
         >
           <header className="detail-modal-header" data-popup-header>
             <h2 ref={heading} id={`${id}-title`} tabIndex={-1}>{title}</h2>
-            <button type="button" className="popup-close" aria-label="Close" title="Close" data-testid="detail-close" onClick={requestClose}>×</button>
+            <CloseButton testId="detail-close" onClick={requestClose} />
           </header>
           {relatedNotice != null && (
             <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>

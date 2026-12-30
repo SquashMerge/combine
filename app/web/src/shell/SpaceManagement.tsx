@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, type Ref, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import { Select } from '../controls/Select';
 import type { SpaceManagementPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
@@ -171,8 +172,15 @@ const sessionCount = (count: number): string => `${count} terminal session${coun
 const OFFER_LIFETIME_MS = 60_000;
 
 function ManagementDialog({
-  title, children, description, onEscape,
-}: { title: string; children: ReactNode; description?: string; onEscape(): void }) {
+  title, children, description, onEscape, close,
+}: {
+  title: string;
+  children: ReactNode;
+  description?: string;
+  onEscape(): void;
+  /** The ×, which does what Escape does. */
+  close?: Ref<HTMLButtonElement>;
+}) {
   const titleId = useId();
   const question = description !== undefined;
   return (
@@ -207,7 +215,10 @@ function ManagementDialog({
           }
         }}
       >
-        <h2 id={titleId}>{title}</h2>
+        <header className="detail-modal-header">
+          <h2 id={titleId}>{title}</h2>
+          <CloseButton buttonRef={close} hidden={question} onClick={onEscape} />
+        </header>
         {children}
       </section>
     </div>
@@ -282,7 +293,6 @@ export function SpaceManagement(props: SpaceManagementProps) {
         <div className="space-management__body">
           {selector}
           <p role="status">{status}</p>
-          <div className="confirm-actions"><button type="button" onClick={onDismiss}>Done</button></div>
         </div>
       </ManagementDialog>
     );
@@ -341,7 +351,7 @@ function HostManagement({
   const live = useRef(true);
   const opener = useRef<HTMLButtonElement | null>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const done = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const closeWarning = useId();
   const browseMessage = useId();
   const nameMessage = useId();
@@ -367,7 +377,7 @@ function HostManagement({
       const button = opener.current;
       opener.current = null;
       if (button.isConnected && !button.disabled) button.focus();
-      else done.current?.focus();
+      else closeButton.current?.focus();
     }
   }, [asking]);
 
@@ -542,7 +552,7 @@ function HostManagement({
         }
         if (reply?.type === 'created' || reply?.type === 'create_incomplete') {
           setMode('manage');
-          done.current?.focus();
+          closeButton.current?.focus();
         }
         else if (reply?.type === 'closed' || reply?.type === 'close_incomplete' || reply?.type === 'shell_started') refresh();
       }
@@ -572,6 +582,7 @@ function HostManagement({
       title={preview !== null ? `Close ${spaceTitle(preview.space)}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
       {...(asking ? { description: closeWarning } : {})}
       onEscape={asking ? cancelPreview : onDismiss}
+      close={closeButton}
     >
       <NoticePane newest={newestNotice}>{renderNotices(asking)}</NoticePane>
       <div className="space-management__body" hidden={asking}>
@@ -660,12 +671,11 @@ function HostManagement({
             {readType === 'inspect_space' && <p role="status">Checking for live sessions…</p>}
           </>
         )}
-        <div className="confirm-actions">
-          <button ref={done} type="button" onClick={onDismiss}>Done</button>
-          {mode === 'new' && (
+        {mode === 'new' && (
+          <div className="confirm-actions">
             <button type="button" data-testid="space-create" disabled={!enabled} onClick={create}>Create</button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
       {preview !== null && (
         <div className="space-management__preview">

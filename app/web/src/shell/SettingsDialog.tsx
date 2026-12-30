@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import { Select } from '../controls/Select';
 import type { KeyboardEvent } from 'react';
 import {
@@ -111,7 +112,7 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
   // - Delete theme from the editor: the theme selector.
   // - While gated: the sheet itself, so Escape and the Tab trap still work.
   // - When the gate opens on the sheet, or the focus was lost: Reset while the file can't be loaded,
-  //   otherwise the first enabled control.
+  //   otherwise the first enabled control under the header.
   // Focus on an enabled control in the sheet, or on the sheet after a click on it, is left alone.
   useEffect(() => {
     const sheet = dialog.current;
@@ -137,7 +138,7 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
     }
     sheetHolds.current = false;
     if (locked) reset.current?.focus();
-    else tabStops(sheet)[0]?.focus();
+    else tabStops(sheet).find((stop) => !stop.matches('.popup-close'))?.focus();
   });
 
   /** Applies `build` to the newest settings, unless the read is in flight or the result is invalid. */
@@ -386,7 +387,10 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
         tabIndex={-1}
         data-testid="settings-dialog"
       >
-        <h2 id={titleId}>Settings</h2>
+        <header className="detail-modal-header">
+          <h2 id={titleId}>Settings</h2>
+          <CloseButton onClick={onClose} />
+        </header>
         {settingsError !== null && (
           <div className="settings-banner" role="alert">
             <p>Couldn't load Combine's settings: {settingsError}. Changes are not saved.</p>
@@ -512,16 +516,13 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
             {fontField('ui_font', 'UI font', BUNDLED_FONT.ui)}
           </section>
         </fieldset>
-        <div className="settings-actions">
-          {onAbout !== undefined && (
+        {onAbout !== undefined && (
+          <div className="settings-actions">
             <button type="button" onClick={onAbout}>
               About Combine
             </button>
-          )}
-          <button type="button" onClick={onClose}>
-            Close
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

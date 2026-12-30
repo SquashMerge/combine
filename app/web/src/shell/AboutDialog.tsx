@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import type { AboutInfo, AboutPort } from '../ipc/port';
 import { type HostView, isLive } from '../model/hosts';
 import { FREE_USE, LICENSE_GOVERNS, LICENSE_LIMITS, LICENSE_NAME, licenseFacts } from '../model/license';
@@ -127,7 +128,7 @@ export function AboutDialog({ about, port, hosts, onClose }: AboutDialogProps) {
           </div>
           <div className="about-row">
             {shown !== 'about' && <button type="button" onClick={() => setShown('about')}>Back</button>}
-            <button type="button" onClick={onClose}>Close</button>
+            <CloseButton onClick={onClose} />
           </div>
         </div>
         {body}

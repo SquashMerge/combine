@@ -167,7 +167,7 @@ it('opens a failed panel\'s source review from its tile and returns to the link'
   escape();
   await waitFor(() => expect(sent().at(-1)).toEqual({ type: 'list' }));
   await answer(listed);
-  click(button('Done'));
+  click(button('Close'));
   expect(screenDialog()).toBeNull();
   expect(document.activeElement).toBe(link);
 });
