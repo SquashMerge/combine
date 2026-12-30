@@ -143,7 +143,8 @@ fn event(
     }
 }
 
-fn point(view: &WebView, x: f64, y: f64, kinds: &[EventType]) -> bool {
+/// Hands events of the mouse to a page. They count in `gestures`, if there are any.
+fn point(view: &WebView, x: f64, y: f64, kinds: &[EventType], gestures: Option<&Gestures>) -> bool {
     let (Some(window), Some(pointer)) = (view.window(), seat().and_then(|seat| seat.pointer()))
     else {
         return false;
@@ -152,6 +153,9 @@ fn point(view: &WebView, x: f64, y: f64, kinds: &[EventType]) -> bool {
     // WebKit takes the keyboard at a press, but not for a view that can't have it.
     let could = view.can_focus();
     view.set_can_focus(false);
+    if let Some(gestures) = gestures {
+        gestures.made();
+    }
     for kind in kinds {
         let made = event(&window, *kind, Some(&pointer), |raw| {
             if *kind == EventType::MotionNotify {
@@ -234,7 +238,14 @@ fn is_for_the_clipboard(view: &WebView, event: &gdk::EventKey) -> bool {
     found.get()
 }
 
-fn key(view: &WebView, keyboard: &Keyboard, kind: EventType, key: &Key) -> Result<(), NotMade> {
+/// Hands a key to a page, unless it may not have it. It counts in `gestures`, if there are any.
+fn key(
+    view: &WebView,
+    keyboard: &Keyboard,
+    kind: EventType,
+    key: &Key,
+    gestures: Option<&Gestures>,
+) -> Result<(), NotMade> {
     // `steps.rs` says why; here it is made certain that none is ever made.
     if refused(key).is_some() {
         return Err(NotMade::No);
@@ -271,6 +282,9 @@ fn key(view: &WebView, keyboard: &Keyboard, kind: EventType, key: &Key) -> Resul
         return Err(NotMade::Clipboard);
     }
     keyboard.made(view, pressed);
+    if let Some(gestures) = gestures {
+        gestures.made();
+    }
     hand(view, &made);
     Ok(())
 }
@@ -297,8 +311,9 @@ fn scroll(view: &WebView, x: f64, y: f64, dx: i32, dy: i32) -> bool {
 }
 
 /// Makes an event for a page. `made` hears why, when it couldn't be made. In an agent's copy, whose
-/// `gestures` these are, a click and what is typed count as the user's do in theirs. In the page the
-/// user has open they never do.
+/// `gestures` these are, a click and what is typed count as the user's do in theirs, from just before
+/// the page gets them: one that it doesn't get counts for nothing. In the page the user has open they
+/// never do.
 pub fn make(
     view: &WebView,
     keyboard: &Keyboard,
@@ -307,17 +322,17 @@ pub fn make(
     made: InputMade,
 ) {
     use EventType::{ButtonPress, ButtonRelease, KeyPress, KeyRelease, MotionNotify};
-    if let (Some(gestures), Input::Click { .. } | Input::KeyDown(_) | Input::Text(_)) =
-        (gestures, input)
-    {
-        gestures.made();
-    }
     let done = match input {
-        Input::Move { x, y } => point(view, *x, *y, &[MotionNotify]),
-        Input::Click { x, y } => point(view, *x, *y, &[ButtonPress, ButtonRelease]),
-        Input::KeyDown(pressed) => return made(key(view, keyboard, KeyPress, pressed)),
-        Input::KeyUp(pressed) => return made(key(view, keyboard, KeyRelease, pressed)),
-        Input::Text(text) => return scripts::write(view, text, made),
+        Input::Move { x, y } => point(view, *x, *y, &[MotionNotify], None),
+        Input::Click { x, y } => point(view, *x, *y, &[ButtonPress, ButtonRelease], gestures),
+        Input::KeyDown(pressed) => return made(key(view, keyboard, KeyPress, pressed, gestures)),
+        Input::KeyUp(pressed) => return made(key(view, keyboard, KeyRelease, pressed, None)),
+        Input::Text(text) => {
+            if let Some(gestures) = gestures {
+                gestures.made();
+            }
+            return scripts::write(view, text, made);
+        }
         Input::Scroll { x, y, dx, dy } => scroll(view, *x, *y, *dx, *dy),
     };
     made(done.then_some(()).ok_or(NotMade::No));

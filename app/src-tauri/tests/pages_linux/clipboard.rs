@@ -674,12 +674,12 @@ const REWRITES: &str = r#"<!doctype html><title>rewrites</title><button>Begin</b
   else document.querySelector("button").onclick = () => setTimeout(begin, 0);
 </script>"#;
 
-fn screen() -> gtk::gdk::Screen {
+pub fn screen() -> gtk::gdk::Screen {
     gtk::gdk::Screen::default().expect("a screen")
 }
 
 /// Sets GTK up as a user of Emacs's keys may have it, with two keys of their own.
-fn others_keys() -> (gtk::Settings, gtk::CssProvider) {
+pub fn others_keys() -> (gtk::Settings, gtk::CssProvider) {
     let settings = gtk::Settings::default().expect("GTK's settings");
     settings.set_gtk_key_theme_name(Some("Emacs"));
     let own = gtk::CssProvider::new();
