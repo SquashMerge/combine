@@ -2924,18 +2924,20 @@ export function App({
   const clearSpace = (gone: SpaceGone, asked: SpaceKey | undefined): void => {
     const hosts = currentHosts()?.hosts ?? [];
     const host = hosts.find((entry) => entry.hostId === gone.hostId);
-    const ended = new Set(gone.terminals);
+    const own = new Set(gone.terminals);
     const space = selectedRef.current;
     const row = space === null ? undefined : host?.spaces.find((entry) => sameSpace(entry.key, space));
     if (host === undefined || space === null || terminalActionPort === undefined) return;
     // From Manage the space may be any: only the one in view can be cleared.
     if (asked !== undefined ? !sameSpace(asked, space)
-      : row?.terminals.some((terminal) => ended.has(terminal.id) || terminal.herdrSpace === gone.space) !== true) return;
+      : row?.terminals.some((terminal) => own.has(terminal.id) || terminal.herdrSpace === gone.space) !== true) return;
     const rows = sortSpaces(host.spaces, rails.get(gone.hostId)?.spaceOrder ?? []).map((entry) => entry.key);
     const at = rows.findIndex((entry) => sameSpace(entry, space));
+    // What ended along goes from this row alone: it does not make another row the closed one.
+    const ended = new Set([...gone.terminals, ...gone.dependents]);
     setLeaving({
       space, expected: gone.expected, ended, sent: new Set(),
-      listed: new Set([...gone.terminals, ...gone.finished]),
+      listed: new Set([...ended, ...gone.finished]),
       neighbours: [...rows.slice(at + 1), ...rows.slice(0, Math.max(at, 0)).reverse(),
         ...hosts.filter((entry) => entry !== host && isConnected(entry)).flatMap((entry) => entry.spaces.map((other) => other.key))],
     });
