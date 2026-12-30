@@ -380,43 +380,57 @@ function place({ control: id, text, x, y }) {
  */
 function expect(number, { el: hit }, named) {
   const page = (hit?.ownerDocument ?? document).defaultView, el = named ?? hit;
-  const labelled = (one) => one?.closest?.('label')?.control;
-  const isOn = (event) => {
-    const [at] = event.composedPath();
-    if (holds(el, at) || (labelled(at) && labelled(at) === el)) return true;
-    // What lets the pointer through to what is around it is still under the point.
-    const { left, top, right, bottom } = el.getBoundingClientRect(), { clientX: x, clientY: y } = event;
-    return isThere(el) && holds(at, el) && x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1;
+  // What was pressed with all that it is in, and whether what the step means is among that.
+  let path = [], isOn = false;
+  let isDown = false, before, led;
+  const controls = () => path.map((one) => one.localName === 'label' ? one.control : null).filter(Boolean);
+  // What lets the pointer through to what is around it is still under the point.
+  const isUnder = ({ clientX: x, clientY: y }) => {
+    const { left, top, right, bottom } = el.getBoundingClientRect();
+    return isThere(el) && holds(path[0], el) && x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1;
   };
   const click = {
-    number, landed: false,
+    number, landed: false, isOver: false,
     isGone: () => page.closed || (hit !== null && hit.ownerDocument.defaultView === null),
-    /** Whether what has the cursor is what was clicked. */
+    /** Whether the cursor is in the very field that the step means. */
     hasCursor() {
       const at = focused();
-      return [el, hit, labelled(hit)].some((one) => one && isThere(one) && holds(at, one));
+      return [el, el?.closest('label')?.control].some((one) => one && isThere(one) && holds(at, one));
     },
     /**
-     * Whether the click, once landed, led to the field with the cursor: that is what was clicked, is
-     * in it, or got the cursor since. It may have had it before when such a click led there already.
+     * Whether the click led to what has the cursor: that was pressed, is in what the step names, or
+     * got the cursor by the click. What an earlier click on the same thing led to may have it still.
      */
     leads() {
       const at = focused();
-      if (!click.landed || !takesText(at)) return false;
-      if (at !== before) known.leads.set(el, at);
-      return click.hasCursor() || (named !== undefined && holds(named, at)) || known.leads.get(el) === at;
+      return path.includes(at) || controls().includes(at) || (named !== undefined && holds(named, at))
+        || at === led || (isOn && known.leads.get(el) === at);
     },
     end() { for (const type of ['pointerdown', 'pointerup']) page.removeEventListener(type, hears, true); },
   };
-  let isDown = false, before;
+  // The page has had the click by now. What gets the cursor later may have nothing to do with it.
+  const ends = () => {
+    if (click.isOver) return;
+    click.isOver = true;
+    const at = focused();
+    if (at === before) return;
+    led = at;
+    if (isOn) known.leads.set(el, at);
+  };
   const hears = (event) => {
     if (!event.isTrusted) return;
     if (event.type === 'pointerdown') {
-      isDown = Boolean(el) && isOn(event);
+      path = event.composedPath();
+      isOn = Boolean(el) && (path.includes(el) || controls().includes(el));
+      isDown = isOn || (Boolean(el) && isUnder(event));
       before = focused();
     } else if (isDown) {
       click.landed = true;
       click.end();
+      // The rest of the click comes with this. Some pages give the cursor as they draw next; a hidden
+      // one may not draw.
+      page.requestAnimationFrame(() => page.requestAnimationFrame(ends));
+      setTimeout(ends, 50);
     }
   };
   for (const type of ['pointerdown', 'pointerup']) page.addEventListener(type, hears, true);
@@ -477,6 +491,8 @@ const DOES = {
   press({ press, ...to }) {
     const { point, el } = place(to), hit = deepest(point.x, point.y);
     pressed(hit);
+    // The pointer may go through it to what is around it.
+    if (el?.closest(OFF)) throw new Error('the control is disabled');
     known.click?.end();
     known.click = expect(press, hit, el);
     return point;
@@ -485,10 +501,7 @@ const DOES = {
   landed({ press, last }) {
     const click = known.click;
     const isOver = click?.number !== press || click.landed || click.isGone() || last;
-    if (isOver && click?.number === press) {
-      click.end();
-      click.leads();
-    }
+    if (isOver && click?.number === press) click.end();
     return { yes: isOver };
   },
   writable({ clear, press, last }) {
@@ -496,11 +509,13 @@ const DOES = {
     if (press !== null) {
       const click = known.click;
       if (click?.number !== press) return { replaced: true };
-      if (!last && !click.isGone() && !click.leads()) return { waits: true };
+      if (!last && !click.isGone() && !click.isOver) return { waits: true };
       click.end();
       if (!click.landed && !click.hasCursor()) throw new Error("the click on it didn't come through, so nothing was written");
       if (click.isGone()) throw new Error('its frame is gone or has another document, so nothing was written');
-      if (click.landed && takesText(focused()) && !click.leads()) throw new Error('the click on it left the cursor in another field, so nothing was written');
+      if (click.landed && !(takesText(focusedHere()) && click.leads())) {
+        throw new Error('the click on it led to no field, so nothing was written: look at the page, and type without a place if the right field has the cursor');
+      }
     }
     const el = writable();
     if (clear) {

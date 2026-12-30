@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use combine_app::pages::address::Record;
 use combine_app::pages::drive::{CopySlot, DriveLink, Drives, Times, COPIES_MAX};
-use combine_app::pages::engine::{Engine, Input, NotMade, Script};
+use combine_app::pages::engine::{Engine, Input, NotMade, Script, ViewId};
 use combine_app::pages::hold::Hold;
 use combine_app::pages::needs::{Approved, PagesHandle};
 use combine_app::pages::service::{PagesDirs, PagesQueue, PagesService};
@@ -347,7 +347,7 @@ const FIELDS: &str = r#"<!doctype html><title>fields</title>
   </script>"#;
 
 /// Fields that get the cursor late: the pointer's events keep the page busy, so that the click
-/// itself waits, and the last field is given the cursor by the page. Only Linux tells a hidden page
+/// itself waits, and the last field is given the cursor by the click's own handler. Only Linux tells a hidden page
 /// of the pointer's moves.
 const LATE: &str = r#"<!doctype html><title>late</title>
   <input aria-label="First" value="a"> <input aria-label="Second" value="b">
@@ -358,7 +358,7 @@ const LATE: &str = r#"<!doctype html><title>late</title>
     first.addEventListener("mousemove", busy(300));
     first.addEventListener("mousedown", busy(300));
     second.addEventListener("mousemove", busy(500));
-    document.querySelector("button").onclick = () => setTimeout(() => own.focus(), 500);
+    document.querySelector("button").onclick = () => own.focus();
     window.values = () => [first, second, own].map((one) => one.value);
   </script>"#;
 
@@ -398,7 +398,7 @@ pub fn a_text_waits_for_its_click<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &
     let report = runs.acted(3, TEST, vec![typed("No field")]);
     let problem = report.problem.expect("a reason");
     assert!(
-        problem.starts_with("step 1: no field has the cursor"),
+        problem.starts_with("step 1: the click on it led to no field"),
         "{problem}"
     );
     assert_eq!(app.js(&copy, values), json!(["b", "x", "x"]));
@@ -489,18 +489,27 @@ const LED: &str = r#"<!doctype html><title>led</title>
   <iframe style="padding: 9px; border: 3px solid; transform: scale(.6)"
     srcdoc="<body style='margin: 60px 0 0 90px'><input aria-label=Small style='width: 40px; height: 12px'>"></iframe>
   <div role="textbox" tabindex="0" aria-label="Editor" style="height: 40px">text</div> <textarea style="opacity: 0"></textarea>
-  <button>Find</button> <button>Stays</button>
+  <button>Find</button> <button>Stays</button> <button>Add</button> <button>Toggle</button>
   <script>
     const [old, search] = document.querySelectorAll("input"), text = document.querySelector("textarea");
-    const [opens, find, stays] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
+    const [opens, find, stays, add, toggle] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
     // Then the mouse's own events don't come.
     for (const one of [opens, wrapper]) one.addEventListener("pointerdown", (event) => event.preventDefault());
     wrapper.addEventListener("pointerdown", () => search.focus());
     window.opened = 0;
     opens.onclick = () => { opened += 1; };
-    for (const one of [editor, find, stays]) one.addEventListener("mousedown", (event) => event.preventDefault());
+    for (const one of [editor, find, stays, add]) one.addEventListener("mousedown", (event) => event.preventDefault());
     editor.addEventListener("mousedown", () => text.focus());
-    find.onclick = () => setTimeout(() => search.focus(), 300);
+    find.onclick = () => search.focus();
+    // A field of its own, which comes by itself.
+    const asks = (name) => setTimeout(() => {
+      const dialog = document.body.appendChild(document.createElement("dialog"));
+      dialog.innerHTML = `<textarea aria-label=${name} autofocus>draft</textarea>`;
+      dialog.show();
+    }, 1000);
+    add.onclick = () => asks("Late");
+    toggle.onpointerdown = () => asks("Draft");
+    window.drafts = () => [...document.querySelectorAll("dialog textarea")].map((one) => one.value);
     onload = () => { window.ready = true; };
     window.values = () => [old.value, search.value, document.querySelector("iframe").contentDocument.querySelector("input").value, text.value];
   </script>"#;
@@ -541,21 +550,50 @@ pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copi
         runs.done(run + 2, TEST, to("Editor"));
         assert_eq!(app.js(&copy, values), json!(["old", text, "x", text]));
     }
-    runs.done(7, TEST, vec![click("Old"), typed("Find", "late")]);
-    assert_eq!(app.js(&copy, values), json!(["old", "late", "x", "b"]));
+    runs.done(7, TEST, vec![click("Old"), typed("Find", "found")]);
+    assert_eq!(app.js(&copy, values), json!(["old", "found", "x", "b"]));
     // Nothing but clearing it.
     runs.done(9, TEST, vec![typed("Find", "")]);
     assert_eq!(app.js(&copy, values), json!(["old", "", "x", "b"]));
 
-    let report = runs.acted(10, TEST, vec![click("Old"), typed("Stays", "no")]);
-    assert_eq!(report.steps_done, Some(1), "{report:?}");
-    let problem = report.problem.expect("a reason");
-    assert!(
-        problem.contains("left the cursor in another field"),
-        "{problem}"
-    );
+    // The cursor stays where it was, or gets into a field only later: by the click's own doing, or by
+    // something else's. Neither is where the click led.
+    for (n, (on, text)) in [
+        ("Stays", "no"),
+        ("Add", "no"),
+        ("Toggle", "no"),
+        ("Toggle", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = 10 + u64::try_from(n).unwrap();
+        let report = runs.acted(run, TEST, vec![click("Old"), typed(on, text)]);
+        assert_eq!(report.steps_done, Some(1), "{on}: {report:?}");
+        let problem = report.problem.expect("a reason");
+        assert!(problem.contains("led to no field"), "{on}: {problem}");
+        let there = json!(vec!["draft"; n]);
+        assert!(app.until(|| app.js(&copy, "return drafts()") == there));
+    }
     assert_eq!(app.js(&copy, values), json!(["old", "", "x", "b"]));
 }
+
+/// A field that has the cursor, and is no part of what is clicked any more.
+const STALE: &str = r#"<!doctype html><title>stale</title>
+  <style>.off, button:disabled { pointer-events: none }</style>
+  <div role="button" aria-label="Wrapper" style="width: 200px; height: 30px"><input id="inner" value="in" style="width: 190px"></div>
+  <div id="bar"><button>Once</button></div> <div><button>Passes</button></div> <p id="end"></p> <textarea style="opacity: 0">draft</textarea>
+  <script>
+    const inner = document.getElementById("inner"), text = document.querySelector("textarea");
+    const [once, passes] = document.querySelectorAll("button");
+    window.downs = 0;
+    window.ups = 0;
+    addEventListener("pointerup", () => { ups += 1; }, true);
+    // The cursor stays where it is, but for what these do.
+    addEventListener("mousedown", (event) => event.preventDefault(), true);
+    once.onclick = () => { downs += 1; text.focus(); once.disabled = true; };
+    passes.onclick = () => { downs += 1; text.focus(); };
+  </script>"#;
 
 /// Another field has the cursor, and keeps it when the click goes elsewhere.
 const LEFT: &str = r#"<!doctype html><title>left</title>
@@ -570,79 +608,189 @@ const LEFT: &str = r#"<!doctype html><title>left</title>
     window.inner = () => frame.contentDocument.querySelector("input");
   </script>"#;
 
+/// The parts of a step, one by one, so that the page can change between them. `shown` is the page "p".
+struct Parts<'a, A: Views> {
+    app: &'a A,
+    pages: PagesHandle,
+    hold: Arc<Hold>,
+    view: ViewId,
+    shown: A::View,
+}
+
+impl<'a, A: Views> Parts<'a, A> {
+    fn new(app: &'a A, rig: &Rig<'_, A>, shown: A::View) -> Self {
+        assert!(app.until(|| {
+            app.js(&shown, "return document.readyState === 'complete'") == json!(true)
+        }));
+        let (pages, hold) = (rig.service.handle(), Arc::new(Hold::default()));
+        let key = rig.host_page("p").key;
+        let approved = Approved::Page {
+            record: Record { key, edition: None },
+            hosts: PageHosts::default(),
+        };
+        let agent = Some(("agent 9".to_owned(), Duration::ZERO));
+        let used = pages.use_page(page_ref("p"), approved, Arc::clone(&hold), agent);
+        let used = used.recv_timeout(Duration::from_secs(5));
+        let view = used.expect("an answer").expect("the page").view;
+        let parts = Parts {
+            app,
+            pages,
+            hold,
+            view,
+            shown,
+        };
+        parts.script(Script::Guard(json!({ "on": true }).to_string()));
+        parts
+    }
+
+    #[track_caller]
+    fn js(&self, body: &str) -> Value {
+        self.app.js(&self.shown, body)
+    }
+
+    #[track_caller]
+    fn came<T>(&self, told: &Receiver<T>) -> T {
+        let mut answer = None;
+        let is_there = self.app.until(|| {
+            answer = told.try_recv().ok();
+            answer.is_some()
+        });
+        assert!(is_there, "no answer");
+        answer.expect("an answer")
+    }
+
+    #[track_caller]
+    fn script(&self, script: Script) -> Value {
+        let (tell, told) = mpsc::channel();
+        let answer = Box::new(move |answer: Option<String>| tell.send(answer).unwrap());
+        let hold = Some(Arc::clone(&self.hold));
+        self.pages.script(self.view, script, hold, answer);
+        serde_json::from_str(&self.came(&told).expect("an answer")).unwrap()
+    }
+
+    #[track_caller]
+    fn makes(&self, input: Input) -> Result<(), NotMade> {
+        let (tell, told) = mpsc::channel();
+        let made = Box::new(move |made| tell.send(made).unwrap());
+        self.pages
+            .input(self.view, input, Arc::clone(&self.hold), made);
+        self.came(&told)
+    }
+
+    /// Finds where to click.
+    #[track_caller]
+    fn press(&self, on: &str, number: u32) -> (f64, f64) {
+        let call = json!({ "what": "press", "text": on, "press": number });
+        let at = self.script(Script::Change(call.to_string()));
+        let place = |of: &str| at["ok"][of].as_f64().unwrap_or_else(|| panic!("{at}"));
+        (place("x"), place("y"))
+    }
+
+    /// Without a move before it the page gets the press at once, ahead of what is asked next.
+    #[track_caller]
+    fn click(&self, (x, y): (f64, f64)) {
+        assert_eq!(self.makes(Input::Click { x, y }), Ok(()));
+    }
+
+    #[track_caller]
+    fn is_let_go(&self, times: u32) {
+        let is = || self.js("return ups") == json!(times);
+        assert!(self.app.until(is), "{times}");
+    }
+
+    #[track_caller]
+    fn writable(&self, press: Option<u32>, last: bool) -> Value {
+        let call = json!({ "what": "writable", "clear": true, "press": press, "last": last });
+        self.script(Script::Change(call.to_string()))
+    }
+
+    /// What the step says once the click is over.
+    #[track_caller]
+    fn found(&self, press: u32) -> String {
+        let mut said = json!(null);
+        assert!(self.app.until(|| {
+            said = self.writable(Some(press), false);
+            said["ok"]["waits"] != json!(true)
+        }));
+        said.to_string()
+    }
+}
+
+/// A click that goes elsewhere than it seemed doesn't lead to the field that has the cursor.
+pub fn a_text_goes_to_no_field_of_before<A: Views>(
+    app: &A,
+    rig: &Rig<'_, A>,
+    shown: impl FnOnce() -> A::View,
+) {
+    rig.put("p", &[], &[("index.html", STALE)]);
+    let parts = Parts::new(app, rig, shown());
+    let values = "return [inner.value, text.value, downs]";
+    let refused = "led to no field";
+
+    // The field under the point leaves what the step names.
+    parts.js("inner.focus()");
+    let at = parts.press("Wrapper", 1);
+    parts.js("document.getElementById('end').append(inner); inner.focus()");
+    parts.click(at);
+    parts.is_let_go(1);
+    let said = parts.found(1);
+    assert!(said.contains(refused), "{said}");
+
+    // Each led to the hidden field once, and has it still. Then the click goes to what is around it.
+    let at = parts.press("Passes", 2);
+    parts.click(at);
+    parts.is_let_go(2);
+    assert_eq!(parts.found(2), json!({"ok": {"empty": false}}).to_string());
+    let at = parts.press("Passes", 3);
+    parts.js("passes.className = 'off'");
+    parts.click(at);
+    parts.is_let_go(3);
+    let said = parts.found(3);
+    assert!(said.contains(refused), "{said}");
+
+    let at = parts.press("Once", 4);
+    parts.js("inner.focus()");
+    parts.click(at);
+    parts.is_let_go(4);
+    assert_eq!(parts.found(4), json!({"ok": {"empty": false}}).to_string());
+    let call = json!({ "what": "press", "text": "Once", "press": 5 });
+    let said = parts.script(Script::Change(call.to_string())).to_string();
+    assert!(said.contains("disabled"), "{said}");
+    assert_eq!(parts.js(values), json!(["in", "draft", 2]));
+    parts.pages.unuse(page_ref("p"), parts.hold);
+}
+
 /// Whatever changes between the parts of a step, the text goes to no other field than the one that
-/// the part before found. `shown` is the page "p".
+/// the part before found.
 pub fn a_text_stays_with_its_field<A: Views>(
     app: &A,
     rig: &Rig<'_, A>,
     shown: impl FnOnce() -> A::View,
 ) {
     rig.put("p", &[], &[("index.html", LEFT)]);
-    let shown = shown();
-    let there = "return document.readyState === 'complete' && inner() !== null";
-    assert!(app.until(|| app.js(&shown, there) == json!(true)));
-    let (pages, hold) = (rig.service.handle(), Arc::new(Hold::default()));
-    let key = rig.host_page("p").key;
-    let approved = Approved::Page {
-        record: Record { key, edition: None },
-        hosts: PageHosts::default(),
-    };
-    let agent = Some(("agent 9".to_owned(), Duration::ZERO));
-    let used = pages.use_page(page_ref("p"), approved, Arc::clone(&hold), agent);
-    let used = used.recv_timeout(Duration::from_secs(5));
-    let view = used.expect("an answer").expect("the page").view;
-    let runs_script = |script: Script| {
-        let (tell, told) = mpsc::channel();
-        let answer = Box::new(move |answer: Option<String>| tell.send(answer).unwrap());
-        pages.script(view, script, Some(Arc::clone(&hold)), answer);
-        let said = came(app, &told).expect("an answer");
-        serde_json::from_str::<Value>(&said).unwrap()
-    };
-    let finds = |call: Value| runs_script(Script::Change(call.to_string()));
-    let makes = |input: Input| {
-        let (tell, told) = mpsc::channel();
-        let made = Box::new(move |made| tell.send(made).unwrap());
-        pages.input(view, input, Arc::clone(&hold), made);
-        came(app, &told)
-    };
-    let presses = |on: &str, number: u32| {
-        let at = finds(json!({ "what": "press", "text": on, "press": number }));
-        let place = |of: &str| at["ok"][of].as_f64().unwrap_or_else(|| panic!("{at}"));
-        (place("x"), place("y"))
-    };
-    // Without a move before it the page gets the press at once, ahead of what is asked next.
-    let clicks = |(x, y): (f64, f64)| assert_eq!(makes(Input::Click { x, y }), Ok(()));
-    let writable = |press: Option<u32>, last: bool| {
-        finds(json!({ "what": "writable", "clear": true, "press": press, "last": last }))
-    };
+    let parts = Parts::new(app, rig, shown());
     let missed = |press: u32| {
-        assert_eq!(writable(Some(press), false), json!({"ok": {"waits": true}}));
-        let said = writable(Some(press), true).to_string();
+        let said = parts.writable(Some(press), false);
+        assert_eq!(said, json!({"ok": {"waits": true}}));
+        let said = parts.writable(Some(press), true).to_string();
         assert!(said.contains("didn't come through"), "{said}");
     };
     let values = "return [old.value, one.value]";
     let was = json!(["old", "new"]);
-    let is_let_go = |times: u32| {
-        assert!(app.until(|| app.js(&shown, "return ups") == json!(times)));
-    };
-    runs_script(Script::Guard(json!({ "on": true }).to_string()));
 
     // The field moves before the click comes, which goes to the place it left.
-    let at = presses("New", 1);
-    app.js(
-        &shown,
-        "old.focus(); one.style = 'position: absolute; top: 300px'",
-    );
-    clicks(at);
-    is_let_go(1);
+    let at = parts.press("New", 1);
+    parts.js("old.focus(); one.style = 'position: absolute; top: 300px'");
+    parts.click(at);
+    parts.is_let_go(1);
     missed(1);
     // An earlier click ends after the next one is expected at the same point.
-    let at = presses("Slow", 2);
-    clicks(at);
-    presses("Slow", 3);
-    is_let_go(2);
+    let at = parts.press("Slow", 2);
+    parts.click(at);
+    parts.press("Slow", 3);
+    parts.is_let_go(2);
     missed(3);
-    assert_eq!(app.js(&shown, values), was);
+    assert_eq!(parts.js(values), was);
 
     // The frame gets another document, or goes, once its field was found.
     let changes = [
@@ -651,32 +799,21 @@ pub fn a_text_stays_with_its_field<A: Views>(
         "frame.remove(); old.focus()",
     ];
     for change in changes {
-        app.js(&shown, "inner().focus()");
-        assert_eq!(writable(None, false), json!({"ok": {"empty": false}}));
-        app.js(&shown, change);
+        parts.js("inner().focus()");
+        assert_eq!(parts.writable(None, false), json!({"ok": {"empty": false}}));
+        parts.js(change);
         let text = Input::Text("x".to_owned());
-        assert_eq!(makes(text), Err(NotMade::Moved), "{change}");
-        assert_eq!(app.js(&shown, values), was);
+        assert_eq!(parts.makes(text), Err(NotMade::Moved), "{change}");
+        assert_eq!(parts.js(values), was);
         if change.contains("srcdoc") {
-            assert_eq!(app.js(&shown, "return inner().value"), json!("other"));
+            assert_eq!(parts.js("return inner().value"), json!("other"));
         }
     }
     // Nothing of it is in the way of the next one.
-    assert_eq!(writable(None, false), json!({"ok": {"empty": false}}));
-    assert_eq!(makes(Input::Text("x".to_owned())), Ok(()));
-    assert_eq!(app.js(&shown, values), json!(["x", "new"]));
-    pages.unuse(page_ref("p"), hold);
-}
-
-#[track_caller]
-fn came<T>(app: &impl Turns, told: &Receiver<T>) -> T {
-    let mut answer = None;
-    let is_there = app.until(|| {
-        answer = told.try_recv().ok();
-        answer.is_some()
-    });
-    assert!(is_there, "no answer");
-    answer.expect("an answer")
+    assert_eq!(parts.writable(None, false), json!({"ok": {"empty": false}}));
+    assert_eq!(parts.makes(Input::Text("x".to_owned())), Ok(()));
+    assert_eq!(parts.js(values), json!(["x", "new"]));
+    parts.pages.unuse(page_ref("p"), parts.hold);
 }
 
 /// A text goes into the field that was looked at, wherever that is, and the agent hears when none of

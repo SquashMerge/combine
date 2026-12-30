@@ -321,6 +321,11 @@ pub fn a_text_goes_where_its_click_led(app: &App, dir: &Path) {
     runs::a_text_goes_where_its_click_led(app, &rig, &rig.copies(dir, Times::default()));
 }
 
+pub fn a_text_goes_to_no_field_of_before(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_goes_to_no_field_of_before(app, &rig, || rig.shown("p"));
+}
+
 pub fn a_text_stays_with_its_field(app: &App, dir: &Path) {
     let rig = Rig::new(app, dir);
     runs::a_text_stays_with_its_field(app, &rig, || rig.shown("p"));
