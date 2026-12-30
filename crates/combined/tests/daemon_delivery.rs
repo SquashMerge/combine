@@ -93,10 +93,16 @@ fn payload(event: &BusEvent) -> Value {
 /// Reports `state` for the terminal and waits until the daemon has taken it, which its
 /// `agent.status` event shows.
 fn set_state(server: &PanelServer, term: &TermId, state: AgentState) {
+    set_app_state(server, term, APP, state);
+}
+
+/// As [`set_state`], for a terminal that runs `app`. The wait sees the state only, so give
+/// one the terminal isn't in yet.
+fn set_app_state(server: &PanelServer, term: &TermId, app: &str, state: AgentState) {
     server.control.set_agent(
         term,
         Some(AgentStatus {
-            app: Some(APP.to_owned()),
+            app: Some(app.to_owned()),
             ..AgentStatus::new(state)
         }),
     );
@@ -320,13 +326,7 @@ fn an_inbox_agent_that_becomes_another_program_ends_the_subscription() {
     );
     drop(WireClient::open(&server.socket));
     let term = agent(&server, AgentState::Working);
-    server.control.set_agent(
-        &term,
-        Some(AgentStatus {
-            app: Some("claude-code".to_owned()),
-            ..AgentStatus::new(AgentState::Working)
-        }),
-    );
+    set_app_state(&server, &term, "claude-code", AgentState::Idle);
     let hold = inbox.hold_deliveries();
     let caller = McpCaller {
         agent_socket: Some("/scratch/claude.sock".to_owned()),
