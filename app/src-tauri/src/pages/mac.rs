@@ -73,6 +73,7 @@ use super::rules::policy;
 use super::scroll::{Left, Spot};
 use super::sdk::{Answer, Theme};
 use super::service::EngineReports;
+use super::steps;
 
 /// Runs a function on the main thread, after those given before it.
 pub type OnMain = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send>;
@@ -167,6 +168,8 @@ struct Native {
     cover: Option<Cover>,
     /// The user's input in it, and in an agent's copy the agent's.
     gestures: Gestures,
+    /// The document an agent's step was guarded in, by its number. The step is for no other.
+    guarded: Cell<Option<u64>>,
     /// Only a page of a panel has these.
     own: Option<Own>,
 }
@@ -460,7 +463,15 @@ impl Engine for MacEngine {
     fn script(&self, view: ViewId, script: Script, hold: Option<Arc<Hold>>, answer: ScriptAnswer) {
         self.run_for(view, move |shared, mtm| {
             let held = hold.is_none_or(|hold| hold.ended().is_none());
-            let web = shared.state.get(mtm).web(view).filter(|_| held);
+            let state = shared.state.get(mtm);
+            let web = state.web(view).filter(|_| held);
+            match (&script, &web) {
+                (Script::Guard(call), Some(_)) if steps::guards(call) => state.guard(view),
+                (Script::Change(_), Some(_)) if !state.is_guarded(view) => {
+                    return answer(Some(steps::replaced()));
+                }
+                _ => {}
+            }
             match web {
                 Some(web) => scripts::run(&web, &script, answer, mtm),
                 None => answer(None),
@@ -475,6 +486,7 @@ impl Engine for MacEngine {
             let web = state.web(view).filter(|_| hold.ended().is_none());
             let copy = state.gestures_of_copy(view);
             match web {
+                Some(_) if !state.is_guarded(view) => made(Err(NotMade::Replaced)),
                 Some(web) => input::make(&web, &input, copy.as_ref(), made),
                 None => made(Err(NotMade::No)),
             }
@@ -513,6 +525,21 @@ impl State {
         let views = self.views.borrow();
         let native = views.get(&view)?.native.as_ref()?;
         Some(native.web.clone())
+    }
+
+    /// A step begins in the document that is there now.
+    fn guard(&self, view: ViewId) {
+        let views = self.views.borrow();
+        if let Some(native) = views.get(&view).and_then(|entry| entry.native.as_ref()) {
+            native.guarded.set(Some(native.gestures.document()));
+        }
+    }
+
+    /// Whether the document there is still the one the step began in.
+    fn is_guarded(&self, view: ViewId) -> bool {
+        let views = self.views.borrow();
+        let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+        native.is_some_and(|native| native.guarded.get() == Some(native.gestures.document()))
     }
 
     /// What counts as input in an agent's copy. None for a view the user has open.
@@ -884,6 +911,7 @@ impl Shared {
             title: Some(title),
             cover,
             gestures,
+            guarded: Cell::new(None),
             own: Some(own),
         })
     }

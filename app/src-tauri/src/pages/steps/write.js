@@ -1,7 +1,9 @@
 // Writes a text at the cursor, as an input method does. In an agent's copy it tells the app just before.
 // Says `took`, `none` when nothing there takes the text or has room for any of it, or `itself` when
-// the page dealt with it and nothing changed, so whether it took the text can't be told.
+// the page dealt with it and nothing changed, so whether it took the text can't be told. `replaced`
+// is for a document that came after the one where the field was looked for.
 // `walk.js` comes before it.
+if (!globalThis.combineKnown?.looked) return 'replaced';
 const el = focused();
 const to = el?.ownerDocument;
 // By the engine's own, which an element of that name in the page would hide.
