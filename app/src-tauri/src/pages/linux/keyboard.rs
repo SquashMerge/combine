@@ -339,13 +339,15 @@ impl Keyboard {
             caught(look).flatten().unwrap_or(Propagation::Proceed)
         });
         // It doesn't hear of a key that is let go in another window. GTK leaves the keyboard where it
-        // is in this one, but what comes back later is from before the user went away.
+        // is in this one, but what comes back later is from before the user went away. What they did in
+        // a page counts no more either: they are at something else.
         let own = Rc::downgrade(self);
         let leaves = window.connect_focus_out_event(move |_, _| {
             caught(|| {
                 if let Some(own) = own.upgrade() {
                     own.held.take();
                     own.stretch.set(own.stretch.get() + 1);
+                    own.all_but(NOBODY);
                     own.may_stop();
                 }
             });

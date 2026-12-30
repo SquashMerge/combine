@@ -16,6 +16,7 @@ use webkit2gtk::WebView;
 
 use super::app::{App, Rig};
 use super::cases::js;
+use super::clipboard::{others_keys, screen};
 use super::drives::copy;
 use super::net::Net;
 use super::pages::host::{key, page_ref};
@@ -346,17 +347,36 @@ pub fn what_counts_as_the_users_input(app: &App, _: &Net, dir: &Path) {
     in_front(app, &rig, &page);
 }
 
-/// Another window of the program is in front. The press that brings this one there is one in the
-/// page all the same, which carries it out.
+/// The user goes to another window of the program, and a press just before counts no more. The press
+/// that brings this one to the front is one in the page all the same, which carries it out.
 fn in_front(app: &App, rig: &Rig, page: &WebView) {
     let window: gtk::Window = app.main.toplevel().and_downcast().expect("the window");
     app.js(page, "window.clicks = 0; onclick = () => { clicks += 1; }");
     let other = gtk::Window::new(gtk::WindowType::Toplevel);
     other.set_default_size(60, 60);
-    other.show();
-    assert!(app.until(|| !window.is_active() && other.is_active()));
+    let mut slow = 0;
+    loop {
+        // It counts at least until `GESTURE` from here.
+        let began = Instant::now();
+        app.press(page, HERE.0, HERE.1);
+        let before = selects(app, rig, page);
+        other.show();
+        assert!(app.until(|| !window.is_active() && other.is_active()));
+        let heard = selects(app, rig, page);
+        if began.elapsed() < GESTURE {
+            assert_eq!(before, "yes", "a press");
+            assert_eq!(heard, "no_gesture", "a press, and then another window");
+            break;
+        }
+        // It would be too long ago by itself, which shows nothing.
+        slow += 1;
+        assert!(slow < 20, "the other window comes too late");
+        other.hide();
+        assert!(app.until(|| window.is_active()));
+    }
     other.move_(0, 0);
-    app.wait(GESTURE + SOON);
+    app.js(page, "clicks = 0");
+    app.wait(SOON);
     app.press(page, 300, 200);
     assert_eq!(selects(app, rig, page), "yes", "a window behind another");
     assert_eq!(app.js(page, "return clicks"), json!(1));
@@ -526,6 +546,37 @@ pub fn an_agents_input_counts_in_its_copy_alone(app: &App, _: &Net, dir: &Path) 
     done(5, TEST, vec![hit("a")]);
     assert!(app.until(|| app.js(&own, "return got.length") == json!(1)));
     assert_eq!(app.js(&own, "return got.splice(0)"), json!([in_copy]));
+    // One that is refused counts for nothing. The page asks all the time, so it would tell.
+    app.js(
+        &own,
+        "window.heard = [];
+         setInterval(() => combine.selection.set('picked', 'own')
+           .then(() => heard.push('yes'), (error) => heard.push(error.code)), 200);",
+    );
+    let hears = |key: &str, run: u64, steps: u32| {
+        app.wait(GESTURE + SOON);
+        app.js(&own, "heard.length = 0");
+        let (target, all) = (TEST, vec![hit(key)]);
+        ask_for(&rig, run, 9, "items", PageTask::Act { target, steps: all });
+        let report = copies.report(app, run).0;
+        assert_eq!(report.steps_done, Some(steps), "{key}: {report:?}");
+        app.wait(GESTURE);
+        app.js(&own, "return heard")
+    };
+    let (settings, keys) = others_keys();
+    let refused = hears("Control+y", 6, 0);
+    settings.set_gtk_key_theme_name(None);
+    gtk::StyleContext::remove_provider_for_screen(&screen(), &keys);
+    let refused = refused.as_array().expect("answers");
+    assert!(refused.len() > 1, "{refused:?}");
+    assert!(refused.iter().all(|one| one == "no_gesture"), "{refused:?}");
+    let given = hears("b", 7, 1);
+    assert!(
+        given
+            .as_array()
+            .is_some_and(|all| all.contains(&json!("yes"))),
+        "{given}"
+    );
     // The user's page has heard of none of it.
     assert_eq!(app.js(&page, has), json!([["a"], 7]));
 }
