@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +30,9 @@ struct Seen {
     asked: Mutex<BTreeSet<String>>,
     /// The first line of each request a made-up site got, after its name.
     served: Mutex<Vec<String>>,
+    /// How many connections are there of which it isn't known yet what they are for. One that says
+    /// nothing is noted only as it ends, or after a while.
+    unknown: AtomicUsize,
 }
 
 /// One for the program: there is one port 443.
@@ -53,12 +57,13 @@ impl Net {
                 let (noted, known) = (Arc::clone(&seen), known.clone());
                 thread::spawn(move || {
                     for stream in listener.incoming().flatten() {
+                        noted.unknown.fetch_add(1, Ordering::SeqCst);
                         let (noted, known) = (Arc::clone(&noted), known.clone());
                         thread::spawn(move || {
                             let _ = if port == 443 {
-                                take(stream, &noted, &known)
+                                take(stream, Unknown(&noted), &known)
                             } else {
-                                take_plain(stream, &noted)
+                                take_plain(stream, Unknown(&noted))
                             };
                         });
                     }
@@ -73,6 +78,11 @@ impl Net {
         std::mem::take(&mut *self.0.asked.lock().unwrap())
     }
 
+    /// Whether all that connected so far is in what was asked for.
+    pub fn knows_all(&self) -> bool {
+        self.0.unknown.load(Ordering::SeqCst) == 0
+    }
+
     pub fn take_served(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.served.lock().unwrap())
     }
@@ -85,6 +95,22 @@ impl Net {
 impl Seen {
     fn note(&self, what: String) {
         self.asked.lock().unwrap().insert(what);
+    }
+}
+
+/// A connection that isn't noted yet.
+struct Unknown<'a>(&'a Seen);
+
+impl<'a> Unknown<'a> {
+    fn is(self, what: String) -> &'a Seen {
+        self.0.note(what);
+        self.0
+    }
+}
+
+impl Drop for Unknown<'_> {
+    fn drop(&mut self) {
+        self.0.unknown.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -119,7 +145,11 @@ fn address(stream: &TcpStream) -> io::Result<String> {
     Ok(stream.local_addr()?.ip().to_string())
 }
 
-fn take(mut stream: TcpStream, seen: &Seen, known: &[Arc<ServerConfig>; 2]) -> io::Result<()> {
+fn take(
+    mut stream: TcpStream,
+    unknown: Unknown<'_>,
+    known: &[Arc<ServerConfig>; 2],
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let own = address(&stream)?;
     let mut hello = Acceptor::default();
@@ -130,13 +160,13 @@ fn take(mut stream: TcpStream, seen: &Seen, known: &[Arc<ServerConfig>; 2]) -> i
             Ok(None) if matches!(read, Ok(1..)) => {}
             // It connected, and that is all it takes.
             _ => {
-                seen.note(format!("{own}:443"));
+                unknown.is(format!("{own}:443"));
                 return Ok(());
             }
         }
     };
     let name = accepted.client_hello().server_name().map(str::to_owned);
-    seen.note(format!("{}:443", name.as_ref().unwrap_or(&own)));
+    let seen = unknown.is(format!("{}:443", name.as_ref().unwrap_or(&own)));
     let config = match name.as_deref() {
         Some(name) if TRUSTED.contains(&name) => &known[0],
         Some(UNTRUSTED) => &known[1],
@@ -149,14 +179,14 @@ fn take(mut stream: TcpStream, seen: &Seen, known: &[Arc<ServerConfig>; 2]) -> i
     serve(StreamOwned::new(session, stream), &host, &seen.served)
 }
 
-fn take_plain(mut stream: TcpStream, seen: &Seen) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+fn take_plain(mut stream: TcpStream, unknown: Unknown<'_>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let own = address(&stream)?;
     let mut bytes = [0; 8192];
     let size = stream.read(&mut bytes).unwrap_or(0);
     let head = String::from_utf8_lossy(&bytes[..size]).to_lowercase();
     let host = head.lines().find_map(|line| line.strip_prefix("host:"));
     let host = host.map_or(own.as_str(), str::trim);
-    seen.note(format!("{host}:80"));
+    unknown.is(format!("{host}:80"));
     stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
 }

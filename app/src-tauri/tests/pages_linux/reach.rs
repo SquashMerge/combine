@@ -154,7 +154,18 @@ fn watch(app: &App, net: &Net, ports: &Ports, all: usize) -> (BTreeSet<String>, 
         asked.extend(net.take_asked());
         reached.len() == all || started.elapsed() > WATCH
     });
+    // Also what is still open and has said nothing.
+    assert!(app.until(|| net.knows_all()), "a connection stays");
+    asked.extend(net.take_asked());
     (reached, asked)
+}
+
+/// Waits until what was there before is through and noted, and forgets it: none of it is to be taken for
+/// what comes next.
+fn anew(app: &App, net: &Net) {
+    app.wait(Duration::from_millis(300));
+    assert!(app.until(|| net.knows_all()), "a connection stays");
+    net.take_asked();
 }
 
 /// What was looked up or connected to that a page with these sites may not reach.
@@ -169,6 +180,16 @@ fn more_than(hosts: &[&str], asked: &BTreeSet<String>) -> Vec<String> {
 }
 
 pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
+    // Before there is a view without rules, whose doing it could be.
+    let rig = Rig::new(app, dir);
+    for (panel, hosts) in [
+        ("named", &["a.named.test", "b.named.test"][..]),
+        ("any", &["*"][..]),
+        ("none", &[][..]),
+    ] {
+        ruled(app, &rig, net, panel, hosts);
+    }
+
     // Without rules, nearly all of it gets out.
     let ports = Ports::new();
     let tries = Tries::new(|name| ports.port(name));
@@ -217,15 +238,32 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
     });
     assert!(all_asked, "{asked:?}");
     close(view);
+}
 
+/// A connection made ahead says nothing, so it is seen only when no request comes to use it. With rules
+/// there is none, not even over http to a site the page names.
+pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
+    let ahead = ["preconnect", "preconnect anonymous", "srcdoc preconnect"];
+    let ahead = ahead.map(|way| (way, "http://b.named.test/"));
+    let asked = |view: &WebView| {
+        anew(app, net);
+        attack(app, view, ahead);
+        watch(app, net, &Ports::new(), usize::MAX).1
+    };
     let rig = Rig::new(app, dir);
-    for (panel, hosts) in [
-        ("named", &["a.named.test", "b.named.test"][..]),
-        ("any", &["*"][..]),
-        ("none", &[][..]),
-    ] {
-        ruled(app, &rig, net, panel, hosts);
+    let files = [("index.html", "<title>page</title><body>page")];
+    for (panel, hosts) in [("named", "b.named.test"), ("any", "*")] {
+        rig.put(panel, &[hosts], &files);
+        let more = more_than(&[hosts], &asked(&rig.shown(panel)));
+        assert!(more.is_empty(), "{panel}: got past the rules: {more:?}");
     }
+    let view = plain(app, dir, &page_files(), Rules::default());
+    let asked = asked(&view);
+    assert!(
+        asked.contains("127.0.0.1:80"),
+        "the test sees too little: {asked:?}"
+    );
+    close(view);
 }
 
 /// The same page with Combine's rules.
@@ -265,9 +303,7 @@ pub fn held(
     let files: Vec<(&str, &str)> = files
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
-    // What the page before asked for last.
-    app.wait(Duration::from_millis(300));
-    net.take_asked();
+    anew(app, net);
     let page = open(&files);
     attack(app, &page, tries.by_way());
     attack(app, &page, at_other_names());
@@ -357,8 +393,7 @@ pub fn each_layer_alone(app: &App, net: &Net, dir: &Path) {
     for (name, rules) in [("the filter", filter()), ("the policy", policy())] {
         let ports = Ports::new();
         let tries = Tries::new(|name| ports.port(name));
-        app.wait(Duration::from_millis(300));
-        net.take_asked();
+        anew(app, net);
         let view = plain(app, dir, &tries.files, rules);
         // First, since the engine may hang at a video that only its filter refuses.
         judge_what_works(&js(app, &view, WHAT_WORKS), true);
@@ -492,8 +527,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
     let got_out = |view: &WebView| {
         let ports = Ports::new();
         let tries = sent_on(|name| ports.port(name));
-        app.wait(Duration::from_millis(300));
-        net.take_asked();
+        anew(app, net);
         attack(
             app,
             view,
