@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
-import { nameFault } from '../../src/model/rowNames';
+import { isOnlyCut, nameFault } from '../../src/model/rowNames';
 import { isManagementWrite, parseManagementResult } from '../../src/model/spaceManagement';
 
 describe('nameFault', () => {
@@ -16,6 +16,22 @@ describe('nameFault', () => {
       expect(nameFault(name, 'space'), name).not.toBeNull();
       expect(nameFault(name, 'terminal'), name).toBeNull();
     }
+  });
+});
+
+describe('a listed name that was cut', () => {
+  const cut = `${'x'.repeat(63)}…`;
+
+  it('is not sent as it stands, with or without its mark, and is refused while the mark is in it', () => {
+    for (const text of [cut, ` ${cut} `, 'x'.repeat(63)]) expect(isOnlyCut(text, cut)).toBe(true);
+    for (const text of ['x'.repeat(62), `${cut}y`, 'Build']) expect(isOnlyCut(text, cut)).toBe(false);
+    for (const of of ['space', 'terminal'] as const) {
+      expect(nameFault(`${cut}y`, of, cut)).toContain('longer than is shown');
+      expect(nameFault('x'.repeat(80), of, cut)).toBeNull();
+      // A short name may have one of its own.
+      expect(nameFault('later… y', of, 'later…')).toBeNull();
+    }
+    expect(isOnlyCut('later', 'later…')).toBe(false);
   });
 });
 

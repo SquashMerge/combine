@@ -520,11 +520,20 @@ fn run_labels(spec: &SpawnSpec) -> BTreeMap<String, String> {
 /// The `where` of a terminal in `tab` of `space`, as the herdr app writes it. `tab` is empty for
 /// a terminal that has no tab yet: the app gives it one, and until then its name is its
 /// program's. `None` for a blank space name, for a label too long to be read, and for control
-/// characters: the terminal then goes without, as nothing may fail over its place.
+/// characters, and for a space name that would be read as another one (herdr's document can have
+/// these): the terminal then goes without, as nothing may fail over its place.
 pub(super) fn place(space: &str, tab: &str) -> Option<String> {
     let place = format!("{space}{WHERE_SEPARATOR}{tab}");
     let fits = place.len() <= GROUP_LABEL_MAX_BYTES && !place.contains(char::is_control);
-    (fits && !plain_name(space).is_empty()).then_some(place)
+    (fits && told_from_tab(space) && !plain_name(space).is_empty()).then_some(place)
+}
+
+/// Whether a `where` with this space name is read as having it: it is split on its first
+/// [`WHERE_SEPARATOR`].
+pub(super) fn told_from_tab(space: &str) -> bool {
+    format!("{space}{WHERE_SEPARATOR}")
+        .split_once(WHERE_SEPARATOR)
+        .is_some_and(|(read, _)| read == space)
 }
 
 /// The address `terminal.run` started.
@@ -1060,7 +1069,7 @@ mod tests {
             labels(&[("where", "Own / one")], "My app"),
             json!({"herdr.space": "sp1", "where": "Own / one"})
         );
-        for bad in [" \u{7}", &"x".repeat(GROUP_LABEL_MAX_BYTES)] {
+        for bad in [" \u{7}", "a / b", "a /", &"x".repeat(GROUP_LABEL_MAX_BYTES)] {
             assert_eq!(labels(&[], bad), json!({"herdr.space": "sp1"}));
         }
     }

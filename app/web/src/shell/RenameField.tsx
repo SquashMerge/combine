@@ -15,6 +15,8 @@ interface RenameFieldProps {
   fault?: (text: string) => string | null;
   /** Told what `fault` said, and null as soon as the text changes. */
   onFault?: (reason: string | null) => void;
+  /** The name was given before and may not have arrived everywhere: left as it is, it is given again. */
+  again?: boolean;
   /** The ID of the shown reason. */
   describedBy?: string | undefined;
   /** `text` is null when the rename is cancelled, or the name was left as it was. */
@@ -25,11 +27,11 @@ const asTyped = (text: string): string => text;
 
 /** A name edited in its place: Enter keeps it, Escape cancels, leaving the field keeps it. */
 export function RenameField({
-  className, name, label, title, clip = asTyped, fault, onFault, describedBy, onDone,
+  className, name, label, title, clip = asTyped, fault, onFault, again = false, describedBy, onDone,
 }: RenameFieldProps) {
   const field = useRef<HTMLInputElement>(null);
   // Another window may rename it while the field is open: untouched means as it opened.
-  const opened = useRef(name);
+  const opened = useRef(again ? null : name);
   const [value, setValue] = useState(name);
   const done = useRef(false);
 
