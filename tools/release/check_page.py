@@ -157,9 +157,10 @@ class Core:
                     fail("another herdr-core answers than the one started")
                 self.ask(line, "server.stop")
             else:
-                print("check_page: the herdr-core had ended already", file=sys.stderr)
+                print("check_page: the herdr-core takes no connection", file=sys.stderr)
         end = time.monotonic() + 30
-        while (line and self.socket.exists()) or is_alive(self.pid):
+        # One that ended by itself leaves its socket, and what holds its terminals may start it again.
+        while self.socket.exists() or is_alive(self.pid):
             if time.monotonic() > end:
                 fail("the herdr-core didn't stop")
             time.sleep(0.2)
