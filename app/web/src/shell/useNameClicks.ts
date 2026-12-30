@@ -33,13 +33,16 @@ const placeOf = (event: Pointed): Place => ({ x: event.clientX, y: event.clientY
 const far = (a: Place, b: Place): boolean =>
   Math.abs(a.x - b.x) >= SPACE_DRAG_THRESHOLD_PX || Math.abs(a.y - b.y) >= SPACE_DRAG_THRESHOLD_PX;
 const nameAt = (target: EventTarget | null): Element | null => (target instanceof Element ? target.closest(NAME) : null);
+/** The name, or else the very element. */
+const partAt = (target: EventTarget | null): EventTarget | null => nameAt(target) ?? target;
 const topOf = (name: Element): number => name.getBoundingClientRect().top;
 
-/** Whether `target` is in the rail's list, and in no button but a row's. */
-function onRow(target: EventTarget | null): target is Element {
-  if (!(target instanceof Element) || target.closest('nav[aria-label="Spaces"] li[data-space-id]') === null) return false;
+/** Whether `target` is in a host's list of spaces, between its rows too, and in no button but a row's. */
+function inList(target: EventTarget | null): target is Element {
+  if (!(target instanceof Element)) return false;
+  const list = target.closest('nav[aria-label="Spaces"] section[data-connection] > ul');
   const control = target.closest('button, a, input, [tabindex]');
-  return control === null || control.matches('.space-button, .terminal-entry');
+  return list !== null && (control === null || !list.contains(control) || control.matches('.space-button, .terminal-entry'));
 }
 
 interface First {
@@ -70,8 +73,8 @@ interface Claim {
  */
 export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null): NameClicks {
   const first = useRef<First | null>(null);
-  /** The second press: the name it is on, and the one it belongs to. None once it has turned into a drag. */
-  const second = useRef<{ on: Element; name: Element; at: Place } | null>(null);
+  /** The second press: what it is on, and what it belongs to. None once it has turned into a drag. */
+  const second = useRef<{ on: EventTarget | null; name: EventTarget | null; at: Place } | null>(null);
   const claim = useRef<Claim | null>(null);
   const drawn = useRef({ snapshot, selected });
   drawn.current = { snapshot, selected };
@@ -99,13 +102,13 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
       if (event.detail !== 2) first.current = null;
       if (event.detail !== 2 || click === null || !plain(event)) return;
       const at = placeOf(event);
-      const on = nameAt(event.target);
-      if (on !== null) second.current = { on, name: on, at };
-      if (on === click.name || click.put == null || !onRow(event.target) || far(at, click.at)) return;
+      const on = partAt(event.target);
+      second.current = { on, name: on, at };
+      if (on === click.name || click.put == null || !inList(event.target) || far(at, click.at)) return;
       // Moved by something else since. When the name is gone, the press does nothing.
       if (click.name.isConnected && topOf(click.name) !== click.put) return;
       claim.current = { name: click.name, on: event.target.closest('button') ?? event.target, clicked: false };
-      if (on !== null) second.current = { on, name: click.name, at };
+      second.current = { on, name: click.name, at };
       event.preventDefault();
       event.stopPropagation();
     };
@@ -114,8 +117,8 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
     };
     const onPointerUp = (event: Event): void => {
       const { current } = claim;
-      // Let go beside the name: the browser may still make a double click, on what holds both places.
-      if (nameAt(event.target) !== second.current?.on) second.current = null;
+      // Let go on something else: the browser may still make a double click, on what holds both places.
+      if (partAt(event.target) !== second.current?.on) second.current = null;
       if (current === null) return;
       if (!(event.target instanceof Node && current.on.contains(event.target))) drop();
       // Its click comes in the same task, if one comes: a node that was moved gets none.
@@ -174,7 +177,7 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
       const on = second.current?.name ?? null;
       first.current = null;
       second.current = null;
-      return click !== null && click.top !== null && on === click.name && event.currentTarget.contains(on) && plain(event.nativeEvent)
+      return click !== null && click.top !== null && on === click.name && event.currentTarget.contains(click.name) && plain(event.nativeEvent)
         && sameRow(click.row, row.space, row.terminal) && click.row.herdr === row.herdr
         && click.row.session !== null && row.session !== null && sameSession(click.row.session, row.session);
     },
