@@ -57,6 +57,7 @@ fn main() {
 mod harness {
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
 
     use combine_app::pages::linux::sandbox::try_if_asked;
     use combined::testing::ShortTempDir;
@@ -338,7 +339,7 @@ mod harness {
             let dir = home.join(name);
             std::fs::create_dir_all(&dir).expect("a folder");
             app.clear();
-            forget(&app, &net);
+            forget(&app, &net, Duration::from_millis(300));
             case(&app, &net, &dir);
         });
         if failed > 0 {
