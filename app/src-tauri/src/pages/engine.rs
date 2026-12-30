@@ -307,8 +307,11 @@ pub enum NotMade {
     Unguarded,
     /// The key is for the clipboard, as the user has set up their system.
     Clipboard,
-    /// Nothing in the page takes a text where the cursor is.
+    /// Nothing in the page takes a text where the cursor is, or has room for any of it.
     NotTaken,
+    /// The page got the text and dealt with it itself. Nothing changed at the cursor, so whether it
+    /// took the text can't be told.
+    ByPage,
 }
 
 pub type InputMade = Box<dyn FnOnce(Result<(), NotMade>) + Send>;

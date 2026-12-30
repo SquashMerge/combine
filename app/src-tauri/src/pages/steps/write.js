@@ -1,12 +1,29 @@
-// Writes a text at the cursor of the document that has the focus, as an input method does, and says
-// whether that document takes one there. In an agent's copy it says so to the app just before.
-const at = (here) => {
-  let inner = null;
-  try { inner = here.activeElement?.contentDocument ?? null; } catch { /* another site's */ }
-  return inner === null ? here : at(inner);
+// Writes a text at the cursor, as an input method does. In an agent's copy it tells the app just before.
+// Says `took`, `none` when nothing there takes the text or has room for any of it, or `itself` when
+// the page dealt with it and nothing changed, so whether it took the text can't be told.
+// `walk.js` comes before it.
+const el = focused();
+const to = el?.ownerDocument;
+// By the engine's own, which an element of that name in the page would hide.
+const ask = (what, ...more) => Document.prototype[what].call(to, ...more);
+if (!to || !ask('queryCommandEnabled', 'insertText')) return 'none';
+const now = () => {
+  if (typeof el.value === 'string') {
+    // Some kinds of field have no such thing, and say null.
+    return [el.value, el.selectionStart, el.selectionEnd];
+  }
+  const { anchorOffset, focusOffset, isCollapsed } = ask('getSelection');
+  return [el.innerHTML, anchorOffset, focusOffset, isCollapsed];
 };
-const to = at(document);
-if (!to.queryCommandEnabled('insertText')) return false;
+const before = now();
+let asked = null, came = false;
+const hears = (event) => { if (event.type === 'input') came ||= Boolean(event.data); else asked = event; };
+const page = to.defaultView;
+for (const type of ['beforeinput', 'input']) page.addEventListener(type, hears, true);
 window.webkit?.messageHandlers?.combineWrites?.postMessage('');
-to.execCommand('insertText', false, text);
-return true;
+ask('execCommand', 'insertText', false, text);
+for (const type of ['beforeinput', 'input']) page.removeEventListener(type, hears, true);
+const after = now();
+if (after.some((one, n) => one !== before[n])) return 'took';
+// It was refused by the page, put back by it, or kept from us.
+return asked === null || asked.defaultPrevented || came ? 'itself' : 'none';

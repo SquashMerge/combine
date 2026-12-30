@@ -64,7 +64,7 @@ page_act {"panel": "panel-3", "target": "test", "steps": [{"do": "type", "contro
 - Steps: `click`; `type` with `text`, and `clear` to replace what is there; `key` with `key`, such as "Enter" or "Shift+Tab"; `scroll` with `dy` or `dx`; `choose` with `value` and `control` or `on`, for a list, a date, a colour or a slider; `wait` with `ms`, or with the `text` to wait for. There is no dragging.
 - Name a place by one of `control`, `on` (the words of a button, link, field or other text), or `x` and `y`. Prefer `control` and `on`: they still hit when the page moved.
 - A very long answer is shortened, and says how much was left out.
-- Steps stop at the first that can't be done: `steps_done` counts the ones before it and `problem` says why. All waits together are at most 30 seconds.
+- Steps stop at the first that can't be done: `steps_done` counts the ones before it and `problem` says why. It can also say that the page handled a text itself: that step counts, so look at what came of it. All waits together are at most 30 seconds.
 - A step does what the user's click would: a page that sends or deletes something at its sites does so for real, from the copy too.
 
 ## Try the project's running app

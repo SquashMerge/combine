@@ -14,7 +14,9 @@ use combine_protocol::{
     DrivePage, DrivenPage, HostId, PageAt, PageControl, PageDriven, PageOutcome, PagePart,
     PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
 };
+use serde_json::json;
 
+use super::apps::Views;
 use super::host::{host, page_ref, Host};
 use super::rig::{Rig, Turns};
 
@@ -297,4 +299,85 @@ pub fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
     let controls = &report.view.as_ref().expect("a view").controls;
     let found = controls.iter().find(|control| control.name == name);
     found.unwrap_or_else(|| panic!("no {name}: {controls:?}"))
+}
+
+/// Fields that take a text in their own way.
+const FIELDS: &str = r#"<!doctype html><title>fields</title>
+  <input aria-label="Full" maxlength="2" value="ab"> <input aria-label="Nearly" maxlength="3" value="ab">
+  <img name="execCommand"> <img name="queryCommandEnabled"> <input aria-label="Same" value="ab"> <input aria-label="Vetoed" value="ab"> <input aria-label="Own" value="ab">
+  <div id="host"></div> <iframe style="height: 60px"></iframe>
+  <script>
+    const field = (name) => document.querySelector(`[aria-label=${name}]`);
+    field("Vetoed").addEventListener("beforeinput", (event) => event.preventDefault());
+    field("Own").addEventListener("beforeinput", (event) => {
+      event.preventDefault();
+      event.target.value += event.data.toUpperCase();
+    });
+    // A frame in a shadow root, and a shadow root in a frame.
+    const root = document.getElementById("host").attachShadow({ mode: "open" });
+    root.innerHTML = "<iframe style='height: 60px' srcdoc='<input aria-label=InShadow value=ab>'></iframe>";
+    const frame = document.querySelector("iframe");
+    frame.onload = () => {
+      const inner = frame.contentDocument.getElementById("host").attachShadow({ mode: "open" });
+      inner.innerHTML = "<input aria-label=InFrame value=ab>";
+      window.ready = true;
+    };
+    frame.srcdoc = "<div id=host></div>";
+    window.values = () => [...["Full", "Nearly", "Same", "Vetoed", "Own"].map(field),
+      root.querySelector("iframe").contentDocument.querySelector("input"),
+      frame.contentDocument.getElementById("host").shadowRoot.querySelector("input")].map((one) => one.value);
+  </script>"#;
+
+/// A text goes into the field that was looked at, wherever that is, and the agent hears when none of
+/// it did, or when only the page knows.
+pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copies) {
+    const TEST: PageTarget = PageTarget::Test;
+    rig.put("p", &[], &[("index.html", FIELDS)]);
+    ask(rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let copy = app.views().remove(0);
+    assert!(app.until(|| app.js(&copy, "return window.ready ?? false") == json!(true)));
+    let runs = Runs { app, rig, copies };
+    let typed = |on: &str, text: &str, clear| PageStep::Type {
+        text: text.to_owned(),
+        at: Some(PageAt::Text {
+            text: on.to_owned(),
+        }),
+        clear,
+    };
+    runs.done(
+        2,
+        TEST,
+        vec![
+            typed("Nearly", "cd", false),
+            typed("Own", "c", false),
+            // It has the cursor when the next one gets it, and keeps what it has.
+            typed("Same", "ab", true),
+            typed("InShadow", "c", false),
+            typed("InFrame", "c", false),
+        ],
+    );
+    let values = "return values()";
+    let now = json!(["ab", "abc", "ab", "ab", "abC", "abc", "abc"]);
+    assert_eq!(app.js(&copy, values), now);
+
+    let full = typed("Full", "c", false);
+    let vetoed = typed("Vetoed", "c", false);
+    let itself = "step 1: the page handled the text itself";
+    let report = runs.acted(3, TEST, vec![full.clone(), wait(1)]);
+    assert_eq!(report.steps_done, Some(0), "{report:?}");
+    let problem = report.problem.expect("a reason");
+    assert!(problem.starts_with("step 1: the page didn't take the text"));
+    let report = runs.acted(4, TEST, vec![vetoed.clone(), wait(1)]);
+    assert_eq!(report.steps_done, Some(2), "{report:?}");
+    let problem = report.problem.expect("a note");
+    assert!(problem.starts_with(itself), "{problem}");
+    let report = runs.acted(5, TEST, vec![vetoed, full]);
+    assert_eq!(report.steps_done, Some(1), "{report:?}");
+    let problem = report.problem.expect("a reason");
+    assert!(
+        problem.starts_with("step 2: ") && problem.contains(&format!("Also, {itself}")),
+        "{problem}"
+    );
+    assert_eq!(app.js(&copy, values), now);
 }

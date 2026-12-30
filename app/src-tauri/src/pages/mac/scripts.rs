@@ -6,14 +6,14 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSDictionary, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_web_kit::{
     WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
 };
 
-use super::super::engine::{InputMade, NotMade, Script, ScriptAnswer};
+use super::super::engine::{InputMade, Script, ScriptAnswer};
 use super::super::gesture::Gestures;
-use super::super::steps::{AGENT_WORLD, ANSWER_MAX, FIND, GUARD, WRITE, WRITES};
+use super::super::steps::{wrote, AGENT_WORLD, ANSWER_MAX, FIND, GUARD, WRITE, WRITES};
 use super::border::caught;
 
 thread_local! {
@@ -73,19 +73,15 @@ fn start(
     }
 }
 
-/// Writes a text into the page. `made` hears when the page couldn't be asked, or took none.
+/// Writes a text into the page. `made` hears when the page couldn't be asked, or didn't just take it.
 pub fn write(web: &WKWebView, text: &str, made: InputMade, mtm: MainThreadMarker) {
     let made = Cell::new(Some(made));
-    let done = RcBlock::new(move |took: *mut AnyObject, _: *mut NSError| {
+    let done = RcBlock::new(move |said: *mut AnyObject, _: *mut NSError| {
         caught(|| {
             let Some(made) = made.take() else { return };
             // SAFETY: WebKit passes null or an object that lives for the call.
-            let took = unsafe { took.as_ref() }.and_then(|took| took.downcast_ref::<NSNumber>());
-            made(match took.map(NSNumber::as_bool) {
-                Some(true) => Ok(()),
-                Some(false) => Err(NotMade::NotTaken),
-                None => Err(NotMade::No),
-            });
+            let said = unsafe { said.as_ref() }.and_then(|said| said.downcast_ref::<NSString>());
+            made(wrote(said.map(NSString::to_string).as_deref()));
         });
     });
     start(web, WRITE, ("text", text), &world(mtm), &done);

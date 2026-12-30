@@ -25,7 +25,7 @@ use super::app::{host, page_ref, rules_dir, App, Rig};
 use super::drives::copy;
 use super::own::wheel;
 use super::pages::runs::{
-    ask, ask_for, control, hit, press, read_all, wait, write, Runs, FORM, USUAL,
+    self, ask, ask_for, control, hit, press, read_all, wait, write, Runs, FORM, USUAL,
 };
 use super::window::{click, has_keyboard, key, stand_in, terminal};
 
@@ -299,6 +299,11 @@ pub fn steps_that_cant_be_done_say_so(app: &App, dir: &Path) {
     let report = runs.done(30, TEST, vec![press("Away")]);
     let told = report.console.iter().any(|line| line.level == "refused");
     assert!(told, "{report:?}");
+}
+
+pub fn a_text_is_taken_or_not(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_is_taken_or_not(app, &rig, &rig.copies(dir, Times::default()));
 }
 
 /// The names of what a read lists, in its order.
