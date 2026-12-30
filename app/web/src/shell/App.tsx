@@ -3045,13 +3045,13 @@ export function App({
     requestFocus(space, { tile: holder, terminal });
   };
 
-  const renamingSpaceOf = (space: SpaceKey): ReturnType<RailActions['renamingSpace']> => {
+  const renamingSpaceOf = (space: SpaceKey, anew = false): ReturnType<RailActions['renamingSpace']> => {
     const host = snapshot?.hosts.find((entry) => entry.hostId === space.hostId);
     const row = host?.spaces.find((entry) => sameSpace(entry.key, space));
     if (spaceManagementPort === undefined || host === undefined || row === undefined
         || (host.backend !== null && host.backend.id !== 'herdr-core')) return null;
     if (managementTarget(host) === null) return { reason: NOT_SENT };
-    if (herdrSpaces === null || snapshot === null || !managementTargetIsCurrent(snapshot, herdrSpaces.target)
+    if (anew || herdrSpaces === null || snapshot === null || !managementTargetIsCurrent(snapshot, herdrSpaces.target)
         || herdrSpaces.target.hostId !== space.hostId) return { reason: null };
     return { reason: unrenamable(spaceEnd(host, row, herdrSpaces.spaces)) };
   };
@@ -3071,7 +3071,7 @@ export function App({
     return faults;
   });
   const focusRow = useRef<RailRow | null>(null);
-  const editRowName = (row: RailRow, session: ActionSession | null): void => {
+  const editRowName = (row: RailRow, session: ActionSession | null, anew = false): void => {
     changeHostRail(row.space.hostId, { collapsed: false });
     setRenameFaults(new Map());
     if (row.terminal !== null) {
@@ -3083,6 +3083,7 @@ export function App({
     const listed = host?.spaces.find((entry) => sameSpace(entry.key, row.space));
     if (host === undefined || listed === undefined) return;
     const asked = managementTarget(host)?.expected ?? null;
+    if (session !== null && (asked === null || !sameSession(session, asked))) return;
     const settle = (read: HerdrRead): Settled => {
       if (typeof read === 'string') return { own: read, given: null };
       const own = spaceEnd(host, listed, read.spaces);
@@ -3090,7 +3091,7 @@ export function App({
       const given = before !== undefined && (listed.name === before.shown || isListedAs(before.name, listed.name)) ? before.name : null;
       return { own, given };
     };
-    const known = herdrSpaces !== null && herdrSpaces.target.hostId === row.space.hostId
+    const known = !anew && herdrSpaces !== null && herdrSpaces.target.hostId === row.space.hostId
       && managementTargetIsCurrent(current, herdrSpaces.target) ? settle(herdrSpaces) : null;
     // Enter waits for the answer that is under way.
     const settled = known === null ? readHerdrSpaces(row.space).then(settle) : Promise.resolve(known);
@@ -3240,9 +3241,9 @@ export function App({
     },
     onShowInFocusedTile: showInFocusedTile,
     renamingSpace: renamingSpaceOf,
-    onRename: (row, session) => {
+    onRename: (row, session, anew) => {
       const { space, terminal } = row;
-      if (terminal === null) editRowName(row, null);
+      if (terminal === null) editRowName(row, session, anew);
       // The host renames a terminal only in the space it is watched for.
       else if (session !== null) askInRail({ kind: 'rename', space, terminal, session });
     },

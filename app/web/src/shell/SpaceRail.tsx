@@ -25,7 +25,7 @@ import {
 } from '../model/hosts';
 import type { HostId, TermId } from '../model/ids';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
-import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
+import { type ActionSession, type TerminalActionKind, actionSessionOf } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
@@ -36,7 +36,7 @@ import { useSpaceDrag } from './useSpaceDrag';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
 import { noRepeat } from './trackerParts';
-import { type NameDoubleClick, useNameDoubleClick } from './useNameDoubleClick';
+import { type NameClicks, type NamedRow, useNameClicks } from './useNameClicks';
 import logoUrl from './combine-icon-small.svg';
 
 interface SpaceRailProps {
@@ -136,7 +136,7 @@ interface HostSectionProps {
   waitingIn: SpaceRailProps['waitingIn'];
   onShowWaiting: SpaceRailProps['onShowWaiting'];
   actions: RailActions | undefined;
-  onNameDoubleClick: NameDoubleClick;
+  names: NameClicks;
 }
 
 interface FocusedNumber {
@@ -182,7 +182,7 @@ function HostSection({
   waitingIn,
   onShowWaiting,
   actions,
-  onNameDoubleClick,
+  names,
 }: HostSectionProps) {
   const { connection, hostId } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -212,6 +212,7 @@ function HostSection({
     list,
     ids,
     enabled: movable && !collapsed,
+    isElsewhere: names.isElsewhere,
     onDrop: move,
   });
   const moveByKey = (event: KeyboardEvent<HTMLElement>, id: string): void => {
@@ -339,6 +340,10 @@ function HostSection({
           const isSelected = selected !== null && sameSpace(selected, space.key);
           const readOnly = readOnlySpaces.has(id);
           const waiting = waitingIn?.get(id) ?? 0;
+          const row: NamedRow = {
+            space: space.key, terminal: null, session: actionSessionOf(host),
+            herdr: JSON.stringify([...new Set(space.terminals.map((each) => each.herdrSpace))].sort()),
+          };
           const parts =
             live && host.hostId !== null
               ? attentionParts(spaceAttention(space, seen, host.hostId))
@@ -387,9 +392,15 @@ function HostSection({
                   aria-keyshortcuts={movable ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
                   {...handle(path)}
                   onClick={(event) => {
-                    if (!swallowClick(event)) onSelect(space.key);
+                    if (swallowClick(event)) return;
+                    names.clicked(event, row);
+                    onSelect(space.key);
                   }}
-                  onDoubleClick={(event) => onNameDoubleClick(event, () => entriesOf(space, index, expanded, waiting))}
+                  onDoubleClick={(event) => {
+                    // What the host said for an earlier menu may be old: it is asked again.
+                    const renaming = names.isDouble(event, row) && connected ? actions?.renamingSpace(space.key, true) : null;
+                    if (renaming != null && renaming.reason === null) actions?.onRename?.({ space: space.key, terminal: null }, row.session, true);
+                  }}
                   onKeyDown={(event) => {
                     // The Enter that ended a rename may still be held.
                     noRepeat(event);
@@ -441,7 +452,7 @@ function HostSection({
                   busy={busyTerminals}
                   inView={isSelected}
                   actions={actions}
-                  onNameDoubleClick={onNameDoubleClick}
+                  names={names}
                 />
               )}
             </li>
@@ -493,7 +504,7 @@ export function SpaceRail({
   actions,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
-  const onNameDoubleClick = useNameDoubleClick();
+  const names = useNameClicks(snapshot, selected);
   const [disclosure, setDisclosure] = useState<Disclosure>({
     opened: new Set(),
     closed: new Set(),
@@ -583,7 +594,7 @@ export function SpaceRail({
             waitingIn={waitingIn}
             onShowWaiting={onShowWaiting}
             actions={actions}
-            onNameDoubleClick={onNameDoubleClick}
+            names={names}
           />
         ))
       )}

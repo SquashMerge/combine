@@ -22,7 +22,7 @@ import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/State
 import type { CloseOpener } from './closeQuestion';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
 import { noRepeat } from './trackerParts';
-import type { NameDoubleClick } from './useNameDoubleClick';
+import type { NameClicks, NamedRow } from './useNameClicks';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
 
@@ -49,7 +49,8 @@ interface TerminalListProps {
   inView?: boolean;
   /** What the menus of the rows do. Without it they have none. */
   actions?: RailActions | undefined;
-  onNameDoubleClick?: NameDoubleClick | undefined;
+  /** Tells a double click on a name. Without it none renames. */
+  names?: NameClicks | undefined;
 }
 
 const ACTION_WORDING = {
@@ -93,7 +94,7 @@ export function TerminalList({
   busy,
   inView = false,
   actions,
-  onNameDoubleClick,
+  names,
 }: TerminalListProps) {
   // The button a press began on, with its action and the session of its list, kept until a click.
   // A button that outlived a change of either (it shouldn't, being keyed on both) answers for the
@@ -169,6 +170,7 @@ export function TerminalList({
         const delivery = live ? terminal.subscribed : null;
         const marked = delivery !== null;
         const markId = `${markIds}-${terminal.id}`;
+        const row: NamedRow = { space: space.key, terminal: terminal.id, session: actionSessionOf(host), herdr: '' };
         const parts = (named: ReactNode) => (
           <>
             <StateGlyph shape={terminalStateShape(terminal.state)} />
@@ -207,8 +209,13 @@ export function TerminalList({
                 aria-describedby={marked ? markId : undefined}
                 data-agent={badge?.state}
                 aria-label={`${terminal.name}, ${terminal.command}, ${terminal.state}${badge === null ? '' : `, agent ${badge.text}`}`}
-                onClick={() => onSelectTerminal(space.key, terminal.id)}
-                onDoubleClick={(event) => onNameDoubleClick?.(event, () => entriesOf(terminal, actionSessionOf(host)))}
+                onClick={(event) => {
+                  names?.clicked(event, row);
+                  onSelectTerminal(space.key, terminal.id);
+                }}
+                onDoubleClick={(event) => {
+                  if (names?.isDouble(event, row) === true) actions?.onRename?.({ space: space.key, terminal: terminal.id }, row.session);
+                }}
                 // The Enter that ended a rename may still be held.
                 onKeyDown={noRepeat}
               >
