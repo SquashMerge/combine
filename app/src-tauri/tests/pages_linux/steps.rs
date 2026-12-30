@@ -326,6 +326,16 @@ pub fn a_text_goes_by_no_other_click(app: &App, _: &Net, dir: &Path) {
     runs::a_text_goes_by_no_other_click(app, &rig, &rig.copies(dir, Times::default()));
 }
 
+pub fn a_text_goes_where_its_click_led(app: &App, _: &Net, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_goes_where_its_click_led(app, &rig, &rig.copies(dir, Times::default()));
+}
+
+pub fn a_text_stays_with_its_field(app: &App, _: &Net, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_stays_with_its_field(app, &rig, || rig.shown("p"));
+}
+
 /// The names of what a read lists, in its order.
 fn names(report: &PageReport) -> Vec<&str> {
     let controls = &report.view.as_ref().expect("a view").controls;
@@ -1137,7 +1147,7 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
     // Once it is guarded, they come. Whether a field still has the cursor then, which the click takes
     // from it, is by chance: a text that none takes has come too.
     let comes = |input: &Input| match makes(input.clone()) {
-        Err(NotMade::NotTaken) => matches!(input, Input::Text(_)),
+        Err(NotMade::NotTaken | NotMade::Moved) => matches!(input, Input::Text(_)),
         made => made == Ok(()),
     };
     guards();

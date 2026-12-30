@@ -5,16 +5,19 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use combine_app::pages::address::Record;
 use combine_app::pages::drive::{CopySlot, DriveLink, Drives, Times, COPIES_MAX};
-use combine_app::pages::engine::Engine;
-use combine_app::pages::needs::PagesHandle;
+use combine_app::pages::engine::{Engine, Input, NotMade, Script};
+use combine_app::pages::hold::Hold;
+use combine_app::pages::needs::{Approved, PagesHandle};
 use combine_app::pages::service::{PagesDirs, PagesQueue, PagesService};
 use combine_protocol::{
-    DrivePage, DrivenPage, HostId, PageAt, PageControl, PageDriven, PageOutcome, PagePart,
-    PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
+    DrivePage, DrivenPage, HostId, PageAt, PageControl, PageDriven, PageHosts, PageOutcome,
+    PagePart, PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::apps::Views;
 use super::host::{host, page_ref, Host};
@@ -410,9 +413,11 @@ const MISSED: &str = r#"<!doctype html><title>missed</title><style>iframe { posi
     const named = (name) => document.querySelector(`[aria-label=${name}]`);
     const [mute, elsewhere] = document.querySelectorAll("button");
     // First of all, so that nobody else hears of these.
-    addEventListener("mouseup", (event) => {
-      if ([named("Quiet"), mute, elsewhere].includes(event.target)) event.stopImmediatePropagation();
-    }, true);
+    for (const type of ["pointerup", "mouseup"]) {
+      addEventListener(type, (event) => {
+        if ([named("Quiet"), mute, elsewhere].includes(event.target)) event.stopImmediatePropagation();
+      }, true);
+    }
     // The cursor stays where it is.
     addEventListener("mousedown", (event) => { if (event.target !== named("Quiet") && event.target !== named("Old")) event.preventDefault(); }, true);
     elsewhere.onclick = () => { location.href = "two.html"; };
@@ -475,6 +480,203 @@ pub fn a_text_goes_by_no_other_click<A: Views>(app: &A, rig: &Rig<'_, A>, copies
     assert!(app.until(ready));
     let value = "return [document.title, document.querySelector('input').value]";
     assert_eq!(app.js(&copy, value), json!(["two", "two"]));
+}
+
+/// Places that take their click in ways of their own.
+const LED: &str = r#"<!doctype html><title>led</title>
+  <input aria-label="Old" value="old">
+  <button>Opens</button> <div role="button">Search here <input></div>
+  <iframe style="padding: 9px; border: 3px solid; transform: scale(.6)"
+    srcdoc="<body style='margin: 60px 0 0 90px'><input aria-label=Small style='width: 40px; height: 12px'>"></iframe>
+  <div role="textbox" tabindex="0" aria-label="Editor" style="height: 40px">text</div> <textarea style="opacity: 0"></textarea>
+  <button>Find</button> <button>Stays</button>
+  <script>
+    const [old, search] = document.querySelectorAll("input"), text = document.querySelector("textarea");
+    const [opens, find, stays] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
+    // Then the mouse's own events don't come.
+    for (const one of [opens, wrapper]) one.addEventListener("pointerdown", (event) => event.preventDefault());
+    wrapper.addEventListener("pointerdown", () => search.focus());
+    window.opened = 0;
+    opens.onclick = () => { opened += 1; };
+    for (const one of [editor, find, stays]) one.addEventListener("mousedown", (event) => event.preventDefault());
+    editor.addEventListener("mousedown", () => text.focus());
+    find.onclick = () => setTimeout(() => search.focus(), 300);
+    onload = () => { window.ready = true; };
+    window.values = () => [old.value, search.value, document.querySelector("iframe").contentDocument.querySelector("input").value, text.value];
+  </script>"#;
+
+/// A text goes where its click led, however the page takes that, and not to the field before.
+pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copies) {
+    const TEST: PageTarget = PageTarget::Test;
+    rig.put("p", &[], &[("index.html", LED)]);
+    ask(rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let copy = app.views().remove(0);
+    assert!(app.until(|| app.js(&copy, "return window.ready ?? false") == json!(true)));
+    let runs = Runs { app, rig, copies };
+    let at = |on: &str| PageAt::Text {
+        text: on.to_owned(),
+    };
+    let click = |on: &str| PageStep::Click { at: at(on) };
+    let typed = |on: &str, text: &str| PageStep::Type {
+        text: text.to_owned(),
+        at: Some(at(on)),
+        clear: true,
+    };
+    let values = "return values()";
+    let began = Instant::now();
+    let opens = || click("Opens");
+    runs.done(
+        2,
+        TEST,
+        vec![opens(), opens(), opens(), typed("Small", "x")],
+    );
+    // Each would take 2 s if it weren't heard of.
+    assert!(began.elapsed() < Duration::from_secs(6));
+    assert_eq!(app.js(&copy, "return opened"), json!(3));
+    // The second time each has the cursor already.
+    for (run, text) in [(3, "a"), (4, "b")] {
+        let to = |on: &str| vec![click("Old"), typed(on, "-"), typed(on, text)];
+        runs.done(run, TEST, to("Search here"));
+        runs.done(run + 2, TEST, to("Editor"));
+        assert_eq!(app.js(&copy, values), json!(["old", text, "x", text]));
+    }
+    runs.done(7, TEST, vec![click("Old"), typed("Find", "late")]);
+    assert_eq!(app.js(&copy, values), json!(["old", "late", "x", "b"]));
+    // Nothing but clearing it.
+    runs.done(9, TEST, vec![typed("Find", "")]);
+    assert_eq!(app.js(&copy, values), json!(["old", "", "x", "b"]));
+
+    let report = runs.acted(10, TEST, vec![click("Old"), typed("Stays", "no")]);
+    assert_eq!(report.steps_done, Some(1), "{report:?}");
+    let problem = report.problem.expect("a reason");
+    assert!(
+        problem.contains("left the cursor in another field"),
+        "{problem}"
+    );
+    assert_eq!(app.js(&copy, values), json!(["old", "", "x", "b"]));
+}
+
+/// Another field has the cursor, and keeps it when the click goes elsewhere.
+const LEFT: &str = r#"<!doctype html><title>left</title>
+  <input id="old" value="old"> <p style="height: 30px"><input aria-label="New" value="new"></p> <button>Slow</button>
+  <iframe srcdoc="<input value=in>"></iframe>
+  <script>
+    const [old, one] = document.querySelectorAll("input"), slow = document.querySelector("button"), frame = document.querySelector("iframe");
+    window.ups = 0;
+    addEventListener("pointerup", () => { ups += 1; }, true);
+    addEventListener("mousedown", (event) => { if (event.target !== one) event.preventDefault(); }, true);
+    slow.addEventListener("pointerdown", () => { for (const until = Date.now() + 700; Date.now() < until;); });
+    window.inner = () => frame.contentDocument.querySelector("input");
+  </script>"#;
+
+/// Whatever changes between the parts of a step, the text goes to no other field than the one that
+/// the part before found. `shown` is the page "p".
+pub fn a_text_stays_with_its_field<A: Views>(
+    app: &A,
+    rig: &Rig<'_, A>,
+    shown: impl FnOnce() -> A::View,
+) {
+    rig.put("p", &[], &[("index.html", LEFT)]);
+    let shown = shown();
+    let there = "return document.readyState === 'complete' && inner() !== null";
+    assert!(app.until(|| app.js(&shown, there) == json!(true)));
+    let (pages, hold) = (rig.service.handle(), Arc::new(Hold::default()));
+    let key = rig.host_page("p").key;
+    let approved = Approved::Page {
+        record: Record { key, edition: None },
+        hosts: PageHosts::default(),
+    };
+    let agent = Some(("agent 9".to_owned(), Duration::ZERO));
+    let used = pages.use_page(page_ref("p"), approved, Arc::clone(&hold), agent);
+    let used = used.recv_timeout(Duration::from_secs(5));
+    let view = used.expect("an answer").expect("the page").view;
+    let runs_script = |script: Script| {
+        let (tell, told) = mpsc::channel();
+        let answer = Box::new(move |answer: Option<String>| tell.send(answer).unwrap());
+        pages.script(view, script, Some(Arc::clone(&hold)), answer);
+        let said = came(app, &told).expect("an answer");
+        serde_json::from_str::<Value>(&said).unwrap()
+    };
+    let finds = |call: Value| runs_script(Script::Change(call.to_string()));
+    let makes = |input: Input| {
+        let (tell, told) = mpsc::channel();
+        let made = Box::new(move |made| tell.send(made).unwrap());
+        pages.input(view, input, Arc::clone(&hold), made);
+        came(app, &told)
+    };
+    let presses = |on: &str, number: u32| {
+        let at = finds(json!({ "what": "press", "text": on, "press": number }));
+        let place = |of: &str| at["ok"][of].as_f64().unwrap_or_else(|| panic!("{at}"));
+        (place("x"), place("y"))
+    };
+    // Without a move before it the page gets the press at once, ahead of what is asked next.
+    let clicks = |(x, y): (f64, f64)| assert_eq!(makes(Input::Click { x, y }), Ok(()));
+    let writable = |press: Option<u32>, last: bool| {
+        finds(json!({ "what": "writable", "clear": true, "press": press, "last": last }))
+    };
+    let missed = |press: u32| {
+        assert_eq!(writable(Some(press), false), json!({"ok": {"waits": true}}));
+        let said = writable(Some(press), true).to_string();
+        assert!(said.contains("didn't come through"), "{said}");
+    };
+    let values = "return [old.value, one.value]";
+    let was = json!(["old", "new"]);
+    let is_let_go = |times: u32| {
+        assert!(app.until(|| app.js(&shown, "return ups") == json!(times)));
+    };
+    runs_script(Script::Guard(json!({ "on": true }).to_string()));
+
+    // The field moves before the click comes, which goes to the place it left.
+    let at = presses("New", 1);
+    app.js(
+        &shown,
+        "old.focus(); one.style = 'position: absolute; top: 300px'",
+    );
+    clicks(at);
+    is_let_go(1);
+    missed(1);
+    // An earlier click ends after the next one is expected at the same point.
+    let at = presses("Slow", 2);
+    clicks(at);
+    presses("Slow", 3);
+    is_let_go(2);
+    missed(3);
+    assert_eq!(app.js(&shown, values), was);
+
+    // The frame gets another document, or goes, once its field was found.
+    let changes = [
+        "frame.srcdoc = '<input value=other>';
+          await new Promise((done) => { frame.onload = done; }); inner().focus()",
+        "frame.remove(); old.focus()",
+    ];
+    for change in changes {
+        app.js(&shown, "inner().focus()");
+        assert_eq!(writable(None, false), json!({"ok": {"empty": false}}));
+        app.js(&shown, change);
+        let text = Input::Text("x".to_owned());
+        assert_eq!(makes(text), Err(NotMade::Moved), "{change}");
+        assert_eq!(app.js(&shown, values), was);
+        if change.contains("srcdoc") {
+            assert_eq!(app.js(&shown, "return inner().value"), json!("other"));
+        }
+    }
+    // Nothing of it is in the way of the next one.
+    assert_eq!(writable(None, false), json!({"ok": {"empty": false}}));
+    assert_eq!(makes(Input::Text("x".to_owned())), Ok(()));
+    assert_eq!(app.js(&shown, values), json!(["x", "new"]));
+    pages.unuse(page_ref("p"), hold);
+}
+
+#[track_caller]
+fn came<T>(app: &impl Turns, told: &Receiver<T>) -> T {
+    let mut answer = None;
+    let is_there = app.until(|| {
+        answer = told.try_recv().ok();
+        answer.is_some()
+    });
+    assert!(is_there, "no answer");
+    answer.expect("an answer")
 }
 
 /// A text goes into the field that was looked at, wherever that is, and the agent hears when none of

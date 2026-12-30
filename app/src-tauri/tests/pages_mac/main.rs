@@ -75,7 +75,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 54] = [
+    const CASES: [(&str, Case); 56] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -156,6 +156,14 @@ mod harness {
         (
             "a_text_goes_by_no_other_click",
             steps::a_text_goes_by_no_other_click,
+        ),
+        (
+            "a_text_goes_where_its_click_led",
+            steps::a_text_goes_where_its_click_led,
+        ),
+        (
+            "a_text_stays_with_its_field",
+            steps::a_text_stays_with_its_field,
         ),
         (
             "what_is_in_sight_goes_first",
