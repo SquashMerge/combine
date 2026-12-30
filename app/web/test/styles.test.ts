@@ -173,13 +173,14 @@ describe('comments on a Markdown document', () => {
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
-      // Two kinds of query are allowed. In shell.css, once: a tab's × hides only where a pointer can hover
-      // to bring it back. In tracker.css, by size alone: the popup is laid out anew where it is low or narrow.
+      // Three kinds of query are allowed. In shell.css, once each: a tab's × hides only where a pointer can hover
+      // to bring it back, and a select is the browser's own where the system forces its colours. In tracker.css, by size alone: the popup is laid out anew where it is low or narrow.
       const hoverRule = /@media \(hover: hover\) \{\s*\.tab-wrap:not\(:hover\)[^{}]*> \.tab-close \{[^{}]*\}\s*\}/;
+      const forcedSelect = /@media \(forced-colors: active\) \{\s*select \{\s*appearance: auto;\s*\}\s*\}/;
       const stripped = stripComments(css);
       // Only on its own, not inside another: each block is taken out whole, and what is in it is looked at too.
       const sizeQuery = /^@(?:container|media) \((?:min|max)-(?:width|height): \d+px\) \{\n((?: .*\n|\n)*)\}$/gm;
-      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '')
+      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '').replace(forcedSelect, '')
         : file === 'src/shell/tracker.css' ? stripped.replace(sizeQuery, '$1') : stripped;
       expect(flat, file).not.toMatch(/@(?:media|supports|layer|container)/);
     }
@@ -231,6 +232,16 @@ describe('buttons', () => {
 });
 
 describe('controls', () => {
+  it('keeps a box where it is beside its label when it is ticked', () => {
+    expect(rules.find((r) => r.selector === 'input:is([type="checkbox"], [type="radio"])')?.declarations).toMatchObject({ contain: 'layout' });
+  });
+
+  it('draws the focus ring of a box outside it, as its fill has the ring\'s colour', () => {
+    expect(rules.find((r) => r.selector === 'input:is([type="checkbox"], [type="radio"]):focus-visible')?.declarations).toEqual({ 'outline-offset': '2px' });
+    // Nothing more specific draws it inside again.
+    expect(rules.filter((r) => /checkbox|radio/.test(r.selector) && r.declarations['outline-offset'] !== undefined)).toHaveLength(1);
+  });
+
   const marks = 'input:is([type="checkbox"], [type="radio"])';
   const own = (selector: string) => rules.find((r) => r.selector === selector)?.declarations ?? {};
 
@@ -488,7 +499,7 @@ describe('focus and opacity', () => {
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
-        'input:is([type="checkbox"], [type="radio"]):disabled = var(--disabled-opacity)',
+        ':is(input, select, textarea):is(:disabled, [aria-disabled="true"]) = var(--disabled-opacity)',
         '[role="tab"][data-dragging="true"], .tile[data-dragging="true"] > .tile-bar = var(--disabled-opacity)',
       ].sort(),
     );
@@ -610,6 +621,17 @@ describe('the data panel header', () => {
 });
 
 describe('tables and views', () => {
+  it('underlines a link at rest with the share of its colour that themeContrast.test.ts measures', () => {
+    expect(declarations('.combine-view__link-label[role="link"]')['text-decoration-color']).toBe('color-mix(in srgb, currentColor 70%, transparent)');
+  });
+
+  it('keeps the chips of a table cell on one line, so that the cell cuts them and none lies over the next row', () => {
+    // A flex box would wrap them whatever its white space says, and would copy each on a line of its own.
+    expect(rules.find((r) => r.selector === '.combine-view__chips')?.declarations).toEqual({ 'font-size': '0', 'line-height': '0' });
+    expect(rules.find((r) => r.selector.startsWith('.combine-view__table :is(') && r.selector.includes('.combine-view__chips'))?.declarations)
+      .toEqual({ 'white-space': 'nowrap' });
+  });
+
   it('parts rows by the soft line, and keeps their height, which table.ts counts with', () => {
     expect(declarations(':root')['--line']).toBe('color-mix(in srgb, var(--control-border) 35%, transparent)');
     expect(declarations('.records-row')).toMatchObject({ height: `${ROW_HEIGHT}px`, 'border-bottom': '1px solid var(--line)' });

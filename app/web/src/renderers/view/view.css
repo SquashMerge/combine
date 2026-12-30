@@ -63,13 +63,23 @@
 }
 
 .combine-view__chips {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  max-inline-size: 100%;
-  /* The commas between them are for a screen reader, the tooltip and copied text. */
+  /* Inline, so that a table cell cuts what doesn't fit with its "…", and copied chips are one line.
+     The commas between them are for a screen reader, the tooltip and copied text. */
   font-size: 0;
-  vertical-align: top;
+  line-height: 0;
+}
+
+.combine-view__chip {
+  white-space: nowrap;
+}
+
+.combine-view__chip:not(:last-child) {
+  margin-inline-end: 4px;
+}
+
+/* Where there is room for more lines, the chips take them. */
+.combine-view__fields .combine-view__chip {
+  margin-block-end: 2px;
 }
 
 /* A badge with nothing to say, such as unknown comment coverage, leaves no pill. */
@@ -136,7 +146,7 @@
   color: var(--lavender);
   cursor: pointer;
   text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-decoration-color: color-mix(in srgb, currentColor 70%, transparent);
   text-underline-offset: 3px;
 }
 
@@ -160,6 +170,11 @@
 
 .combine-view__table :is(.combine-view__text, .combine-view__badge, .combine-view__chips, .combine-view__time, .combine-view__link-label) {
   white-space: nowrap;
+}
+
+/* Its words on the line of the words beside it. */
+.combine-view__table :is(.combine-view__badge, .combine-view__chip) {
+  vertical-align: -5px;
 }
 
 .combine-view__error {

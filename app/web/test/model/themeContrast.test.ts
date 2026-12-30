@@ -12,6 +12,8 @@ interface Pair {
 }
 
 const OFFLINE = '--text-muted at 0.85';
+/** How much of the link's colour its underline has while the pointer isn't on it. */
+const LINK_LINE = 0.7;
 const PAPER_OFFLINE_RATIO = '3.99';
 
 const IN_USE: readonly Pair[] = [
@@ -156,6 +158,14 @@ describe.each(PRESET_NAMES)('%s', (name) => {
     for (const surface of ['--surface', '--ink']) {
       const mark = opaqueOver(rgb(variables['--selection']), rgb(variables[surface]));
       expect(contrastRatio(rgb(variables['--text']), mark), surface).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("keeps a link's resting underline at 3:1 where links are drawn", () => {
+    // The share is pinned to the stylesheet's in styles.test.ts.
+    for (const surface of ['--surface', '--raised', '--ink']) {
+      const line = opaqueOver({ ...rgb(variables['--lavender']), a: 255 * LINK_LINE }, rgb(variables[surface]));
+      expect(contrastRatio(line, rgb(variables[surface])), surface).toBeGreaterThanOrEqual(3);
     }
   });
 
