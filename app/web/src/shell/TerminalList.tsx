@@ -209,8 +209,9 @@ export function TerminalList({
                 aria-describedby={marked ? markId : undefined}
                 data-agent={badge?.state}
                 aria-label={`${terminal.name}, ${terminal.command}, ${terminal.state}${badge === null ? '' : `, agent ${badge.text}`}`}
+                onMouseDown={(event) => names?.pressed(event, row)}
                 onClick={(event) => {
-                  names?.clicked(event, row);
+                  names?.clicked(event);
                   onSelectTerminal(space.key, terminal.id);
                 }}
                 onDoubleClick={(event) => {

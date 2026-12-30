@@ -1311,6 +1311,50 @@ describe('renaming from the rail', () => {
       noField();
     });
 
+    it('does not take an answer that was asked for before it', async () => {
+      const { asked } = await mount({ [ALPHA]: [claude], [BETA]: [] }, null);
+      await rightClick(nameOf(BETA));
+      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+      await twice(() => spaceName(BETA));
+      await type('Till');
+      await key('Enter');
+      // One question at a time: the new one waits for the answer to the old one.
+      expect(asked).toHaveLength(1);
+      await asked[0]!.answer({ type: 'inventory', spaces: [herdr('sp2', BETA)] });
+      expect(asked.slice(1).map((each) => each.op)).toEqual([{ type: 'inventory' }]);
+      await asked[1]!.answer({ type: 'inventory', spaces: [herdr('sp3', BETA)] });
+      expect(asked.slice(2).map((each) => each.op)).toEqual([{ type: 'rename', space: 'sp3', name: 'Till' }]);
+    });
+
+    it('goes by what the row and the keys are as the first press goes down, and by where the second is let go', async () => {
+      const { show } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
+      const name = () => nameIn('hc:t1');
+      const up = (on: Element) => { fireEvent.pointerUp(on, { button: 0 }); };
+      await act(async () => { fireEvent.mouseDown(name(), { button: 0, detail: 1 }); });
+      await show({ [ALPHA]: [claude], [BETA]: [] }, { backend: { id: 'herdr-core', instance: 'core-b' } });
+      await act(async () => { up(name()); fireEvent.click(name(), { detail: 1 }); });
+      await click(name(), 2);
+      noField();
+      await act(async () => { fireEvent.mouseDown(name(), { button: 0, detail: 1, shiftKey: true }); up(name()); fireEvent.click(name(), { detail: 1 }); });
+      await click(name(), 2);
+      noField();
+      // From the name to the command beside it: the click and the double click are the button's.
+      const button = name().closest('button')!;
+      await click(name(), 1);
+      await act(async () => {
+        fireEvent.mouseDown(name(), { button: 0, detail: 2 });
+        up(button.querySelector('.command')!);
+        fireEvent.click(button, { detail: 2 });
+        fireEvent.doubleClick(button, { detail: 2 });
+      });
+      noField();
+      await act(async () => { fireEvent.mouseDown(name(), { button: 0, detail: 1 }); up(button.querySelector('.command')!); fireEvent.click(button, { detail: 1 }); });
+      await click(name(), 2);
+      noField();
+      await twice(name);
+      expect(document.activeElement).toBe(field());
+    });
+
     it('is not one when the second press turns into a drag', async () => {
       await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1]);
       for (const on of [() => spaceName(ALPHA), () => nameIn('hc:t1')]) {

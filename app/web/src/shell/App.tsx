@@ -2903,16 +2903,19 @@ export function App({
         : read.then(() => spaceManagementPort.request(target, op, options));
     },
   }, [spaceManagementPort]);
-  /** Asks what herdr has on the space's host, or waits for the answer to the question before. */
-  const readHerdrSpaces = (space: SpaceKey): Promise<HerdrRead> => {
+  /** Asks what herdr has on the space's host, or waits for the answer to the question before; with `anew`,
+      asks again after that. */
+  const readHerdrSpaces = (space: SpaceKey, anew = false): Promise<HerdrRead> => {
     const target = managementTarget(currentHosts()?.hosts.find((host) => host.hostId === space.hostId));
     if (spaceManagementPort === undefined || target === null) return Promise.resolve(NOT_SENT);
     spacesFor.current = target.hostId;
     const running = spacesRead.current.get(target.hostId);
     // One of the session before says nothing about this one.
-    if (running !== undefined && sameSession(running.target.expected, target.expected)) return running.answer;
+    const before = running !== undefined && sameSession(running.target.expected, target.expected) ? running.answer : null;
+    if (before !== null && !anew) return before;
     setHerdrSpaces(null);
-    const answer = spaceManagementPort.request(target, { type: 'inventory' }).then((reply): HerdrRead => {
+    const ask = () => spaceManagementPort.request(target, { type: 'inventory' });
+    const answer = (before === null ? ask() : before.then(ask)).then((reply): HerdrRead => {
       if (reply.type === 'inventory') return { target, spaces: reply.spaces };
       if (reply.type !== 'refused') return 'Unexpected reply from the host.';
       return reply.code === 'layout_missing' ? { target, spaces: [] } : reply.message;
@@ -3094,7 +3097,7 @@ export function App({
     const known = !anew && herdrSpaces !== null && herdrSpaces.target.hostId === row.space.hostId
       && managementTargetIsCurrent(current, herdrSpaces.target) ? settle(herdrSpaces) : null;
     // Enter waits for the answer that is under way.
-    const settled = known === null ? readHerdrSpaces(row.space).then(settle) : Promise.resolve(known);
+    const settled = known === null ? readHerdrSpaces(row.space, anew).then(settle) : Promise.resolve(known);
     const edit: EditedRow = { ...row, session: asked, settled, given: known?.given };
     setEditedRow(edit);
     if (known === null) {
