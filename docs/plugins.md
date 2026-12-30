@@ -434,7 +434,7 @@ Your scripts find `window.combine`, with nothing to load:
 
 ### Only after a click or a key
 
-`selection.set` and `ask` work only within a second after the user clicked in the page or pressed a key in it. So does a refresh at once. Call them straight from your event handler, not after a slow `await`: a click or a key elsewhere in Combine ends the second early. A page can't select or ask by itself, for example when it loads or from a timer.
+`selection.set` and `ask` work only within a second after the user clicked in the page or pressed a key in it. So does a refresh at once. Call them straight from your event handler, not after a slow `await`: a click or a key elsewhere in Combine ends the second early. A page can't select or ask by itself, for example when it loads or from a timer. A touch on a touchscreen doesn't count as a click yet.
 
 One click can set two keys, but it gives only one `ask`, and nothing after that. Scrolling, moving the pointer and holding a key down don't count.
 
