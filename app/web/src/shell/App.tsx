@@ -3140,33 +3140,38 @@ export function App({
       say(`Couldn't rename it: ${target === null ? NOT_SENT : RECONNECTED}`);
       return;
     }
-    const row = current?.spaces.find((entry) => sameSpace(entry.key, space));
-    let own = answer?.target ?? { reason: NOT_SENT };
-    // The row may have changed while Enter waited.
-    if ('space' in own && answer !== null && typeof answer.read !== 'string' && current !== undefined && row !== undefined) {
-      own = nameTarget(current, row, answer.read.spaces, [own.space.id]);
-    }
+    // The row may change while Enter waits, and again while the request does.
+    const ownNow = (): Settled['target'] => {
+      const first = answer?.target ?? { reason: NOT_SENT };
+      const host = currentHosts()?.hosts.find((entry) => entry.hostId === space.hostId);
+      const listed = host?.spaces.find((entry) => sameSpace(entry.key, space));
+      if ('reason' in first || answer === null || typeof answer.read === 'string' || host === undefined || listed === undefined) return first;
+      return nameTarget(host, listed, answer.read.spaces, [first.space.id]);
+    };
+    const own = ownNow();
     if ('reason' in own) {
       say(`Couldn't rename it: ${own.reason}`);
       return;
     }
     const key = untoldKey(session, own.space.id);
     // What the row shows from here on is this name or the one it has now.
-    const shown = row?.name ?? name;
+    const shown = current?.spaces.find((entry) => sameSpace(entry.key, space))?.name ?? name;
     const remember = (partial: boolean): void => {
       if (partial) untold.current.set(key, { shown, name });
       else untold.current.delete(key);
     };
     try {
-      const reply = await managementPort.request(target, { type: 'rename', space: own.space.id, name });
+      const reply = await managementPort.request(target, { type: 'rename', space: own.space.id, name }, { isCurrent: () => 'space' in ownNow() });
       if (reply.type === 'refused') say(`Couldn't rename it: ${reply.message}`);
       else if (reply.type === 'commit_unknown' || reply.type === 'rename_incomplete') {
         remember(true);
         say(reply.message);
       } else remember(false);
     } catch (cause) {
-      if (!(cause instanceof ManagementFailure && cause.effect === 'not_sent')) remember(true);
-      say(`Couldn't rename it: ${errorText(cause)}`);
+      const unsent = cause instanceof ManagementFailure && cause.effect === 'not_sent';
+      if (!unsent) remember(true);
+      const now = ownNow();
+      say(`Couldn't rename it: ${unsent && 'reason' in now ? now.reason : errorText(cause)}`);
     }
   };
   const endRowName = (row: RailRow, text: string | null | undefined, how: RenameEnd): void => {
