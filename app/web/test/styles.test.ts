@@ -173,13 +173,14 @@ describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
       // Two kinds of query are allowed. In shell.css, once: a tab's × hides only where a pointer can hover
-      // to bring it back. In tracker.css, by size alone: the popup is laid out anew where it is low or narrow.
+      // to bring it back. In tracker.css and webPage.css, by size
+      // alone: the popup, and the line over a web page, are laid out anew where they are low or narrow.
       const hoverRule = /@media \(hover: hover\) \{\s*\.tab-wrap:not\(:hover\)[^{}]*> \.tab-close \{[^{}]*\}\s*\}/;
       const stripped = stripComments(css);
       // Only on its own, not inside another: each block is taken out whole, and what is in it is looked at too.
       const sizeQuery = /^@(?:container|media) \((?:min|max)-(?:width|height): \d+px\) \{\n((?: .*\n|\n)*)\}$/gm;
       const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '')
-        : file === 'src/shell/tracker.css' ? stripped.replace(sizeQuery, '$1') : stripped;
+        : ['src/shell/tracker.css', 'src/shell/webPage.css'].includes(file) ? stripped.replace(sizeQuery, '$1') : stripped;
       expect(flat, file).not.toMatch(/@(?:media|supports|layer|container)/);
     }
     expect(rules.some((r) => r.declarations['box-sizing'] !== undefined && /^(?:\*|html|body)$/.test(r.selector))).toBe(
@@ -670,7 +671,9 @@ describe('About', () => {
 });
 
 describe('a narrow tile', () => {
-  it('keeps the menu of a web page in it: what stands before the menu gives way', () => {
+  // What this comes to at every width, test/manual/web-pages.html and app-urls.html?check measure.
+  it('keeps the menu of a web page in it, and the words on the sandbox whole', () => {
+    expect(declarations('.web-head .web-unsandboxed').flex).toBe('none');
     expect(declarations('.web-menu').flex).toBe('none');
     for (const part of ['.web-title', '.web-by', '.web-head .web-reach']) {
       expect(declarations(part), part).toMatchObject({ overflow: 'hidden', flex: expect.stringMatching(/^[01] 1 /) as string });

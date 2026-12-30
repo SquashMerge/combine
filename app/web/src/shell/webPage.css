@@ -37,6 +37,10 @@ html[data-web-hole] .layout,
   height: 100%;
 }
 
+.web-page {
+  container-type: inline-size;
+}
+
 .web-tile > .web-page {
   flex: 1 1 0;
   min-height: 0;
@@ -198,7 +202,7 @@ html[data-web-hole] .layout,
   font-size: 12px;
 }
 
-/* Two of them and the menu are wider than a narrow tile, which would cut the menu off. */
+/* The sites give way in a narrow tile, which would else cut the menu off. */
 .web-head .web-reach {
   display: block;
   flex: 0 1 auto;
@@ -212,6 +216,11 @@ html[data-web-hole] .layout,
   white-space: nowrap;
 }
 
+/* That there is no sandbox is never cut short. */
+.web-head .web-unsandboxed {
+  flex: none;
+}
+
 .web-reach[data-any="true"],
 .web-sites[data-any="true"] strong {
   color: var(--amber);
@@ -221,6 +230,37 @@ html[data-web-hole] .layout,
   flex: none;
   min-height: 24px;
   padding: 0 8px;
+}
+
+/* In a tile as narrow as they get, an app's buttons, the word on the sandbox and the menu don't fit on
+   one line: the last ones take the next. The page's name is on its tab as well. */
+@container (max-width: 340px) {
+  .web-head {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px 8px;
+  }
+
+  .web-head > :is(.web-globe, .web-by:not([data-agent="true"])) {
+    display: none;
+  }
+
+  .web-head > .web-title {
+    flex: 1 1 0;
+  }
+
+  .web-head > .web-by[data-agent="true"] {
+    flex: 1 1 70px;
+  }
+
+  .web-head > .web-reach {
+    max-width: 100%;
+    padding: 0 4px;
+  }
+
+  .web-head > .web-menu {
+    margin-left: auto;
+  }
 }
 
 .web-row {

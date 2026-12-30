@@ -39,7 +39,8 @@ export function isCovered(hole: HTMLElement, rect: Rect): boolean {
 export function lyingOver(hole: HTMLElement, step = 8): Element[] {
   const { left, top, right, bottom } = hole.getBoundingClientRect();
   const along = (from: number, to: number): number[] =>
-    [...Array.from({ length: Math.ceil((to - from) / step) }, (_, at) => from + at * step + 0.5), to - 0.5];
+    // The last step can end past the edge, where what is beside the hole would be met.
+    [...Array.from({ length: Math.ceil((to - from) / step) }, (_, at) => from + at * step + 0.5).filter((at) => at < to), to - 0.5];
   const found = new Set<Element>();
   for (const x of along(left, right)) {
     for (const y of along(top, bottom)) {

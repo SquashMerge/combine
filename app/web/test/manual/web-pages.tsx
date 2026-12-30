@@ -31,6 +31,7 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { HOST_A, agent, space, terminal } from '../support/snapshots';
 import { trackerHost } from '../support/trackerItems';
+import { headFaults } from './headFits';
 
 const QUERY = new URLSearchParams(location.search);
 const HERE = '/src/widgets';
@@ -178,6 +179,13 @@ async function checks(): Promise<void> {
   divider.setAttribute('data-dragging', 'true'); await wait();
   add('a dragged divider puts the page under', under(), under());
   divider.removeAttribute('data-dragging'); await wait(); compare('the drag ended', false);
+  for (const [state, event] of [['loaded', LOADED[1]!], ['without sandbox', { type: 'loaded', version: 'v1', unsandboxed: true }],
+    ['under an agent', { type: 'driven', agent: 'builder · fix the release board' }]] as const) {
+    web.say('board', event);
+    await wait();
+    const faults = await headFaults(document.querySelector<HTMLElement>('[data-tile-id="t2"]')!);
+    add(`all of the page's line is in reach at every width: ${state}`, faults.length === 0, faults);
+  }
   const pass = results.every((one) => one.pass);
   const out = document.getElementById('result')!;
   out.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto;background:#fff;color:#000;margin:0';

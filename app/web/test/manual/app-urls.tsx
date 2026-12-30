@@ -1,7 +1,7 @@
 /**
  * App URLs in the Web tab, in a real layout engine (#520): `?scene=` and a name in `SCENES` draws one
  * state to look at, with `&light`. A striped box stands for the page's native view. `&press=` opens
- * something by its label first. All apps are made up.
+ * something by its label first. `?check` with a scene tells whether an app's line fits at every width. All apps are made up.
  */
 import { createRoot } from 'react-dom/client';
 import '../../src/shell/fonts';
@@ -21,6 +21,7 @@ import { MemoryAppUrlPort } from '../support/memoryAppUrlPort';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
 import { HOST_A, HOST_B } from '../support/snapshots';
+import { headFaults } from './headFits';
 
 const QUERY = new URLSearchParams(location.search);
 const SPACE = '/src/widgets';
@@ -96,3 +97,10 @@ createRoot(document.getElementById('root')!).render(
 setTimeout(() => port.list(HOST_A, SPACE, scene.urls, scene.problem ?? null), 50);
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find((one) => one.getAttribute('aria-label') === label || one.textContent === label);
 (QUERY.get('press') ?? '').split('|').filter((label) => label !== '').forEach((label, at) => setTimeout(() => button(label)?.click(), 400 + at * 150));
+if (QUERY.has('check')) setTimeout(() => void headFaults(document.querySelector<HTMLElement>('.tile')!).then((faults) => {
+  const out = document.createElement('pre');
+  out.id = 'result';
+  out.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto;background:#fff;color:#000;margin:0';
+  out.textContent = `${faults.length === 0 ? 'PASS' : 'FAIL'}\n${faults.join('\n')}`;
+  document.body.append(out);
+}), 600);
