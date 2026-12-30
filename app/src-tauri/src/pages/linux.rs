@@ -96,6 +96,8 @@ pub const MARK: &str = "combine-linux-pages-probe";
 pub struct Needs {
     /// The engine's features that have to be there to be switched off.
     pub features_off: Vec<&'static str>,
+    /// For an app URL's page: off where the engine has them.
+    pub app_features_off: Vec<&'static str>,
     /// The engine's list of what a page may reach. Without one it has no filter.
     pub rule_list: fn(&PageKey, &PageHosts) -> Option<String>,
     /// The same for an app URL's page: what may take its place.
@@ -119,6 +121,7 @@ impl Needs {
             // One connects to where a link leads as soon as it is clicked, also by a script. The
             // other goes where a site sends it on to, and nothing is asked about that.
             features_off: vec!["LinkPreconnect", "WebSocket"],
+            app_features_off: vec!["LinkPreconnect"],
             // The page may write there at a click without asking anybody.
             copy_off: vec!["AsyncClipboardAPI"],
             rule_list: |key, hosts| Some(rule_list(key, hosts)),

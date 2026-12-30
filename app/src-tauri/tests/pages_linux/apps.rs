@@ -13,7 +13,7 @@ use combine_app::pages::address::PageRef;
 use combine_app::pages::apps::{app_page, AppState, AppsQueue, Ways};
 use combine_app::pages::console::Level;
 use combine_app::pages::drive::{Drives, Times, COPIES_MAX};
-use combine_app::pages::engine::Go;
+use combine_app::pages::engine::{Go, TOO_SLOW};
 use combine_app::pages::linux::Needs;
 use combine_app::pages::service::PageState;
 use combine_protocol::{AppUrl, ClientMessage, HostId, PageReport, PageTarget};
@@ -459,7 +459,11 @@ pub fn no_filter_no_app(app: &App, _: &Net, dir: &Path) {
         "can't be kept",
     );
     let held = hold("WebKitWebProcess", 18);
-    opens(good(), "nothing answered");
+    let slow = Needs {
+        start_time: Duration::from_secs(3),
+        ..good()
+    };
+    opens(slow, TOO_SLOW);
     drop(held);
 
     // The same for an agent's hidden page.
@@ -482,6 +486,15 @@ pub fn no_filter_no_app(app: &App, _: &Net, dir: &Path) {
     assert_eq!((dev.connections(), dev.take_heard()), (0, vec![]));
     drives.stop();
 
+    // An engine without the switch for what a pressed link connects to shows the app all the same.
+    let other_engine = Needs {
+        app_features_off: vec!["NoSuchFeature"],
+        ..good()
+    };
+    let rig = Rig::with(app, dir, other_engine);
+    rig.open(dev.port);
+    rig.shows(&rig.loaded(), "first");
+    drop(rig);
     let rig = Rig::new(app, dir);
     rig.open(dev.port);
     rig.loaded();

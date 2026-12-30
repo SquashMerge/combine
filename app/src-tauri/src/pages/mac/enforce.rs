@@ -12,6 +12,7 @@ use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKPreferences};
 
 use super::super::engine::ViewId;
 use super::super::service::EngineReports;
+use super::super::switches::Switches;
 use super::border::{answer, error_text, text};
 
 /// Features that would show something of the system over the page or do something after it ended.
@@ -26,8 +27,14 @@ const ALSO_OFF: [&str; 7] = [
     "PrivateClickMeasurementEnabled",
 ];
 
-/// Switches off the features `needed`, and says which one it couldn't.
-pub fn switch_off(preferences: &WKPreferences, needed: &[&str]) -> Result<(), String> {
+/// Switches off the features `needed`, and those `if_there` where the engine has them. Says which
+/// one it couldn't.
+pub fn switch_off(
+    preferences: &WKPreferences,
+    needed: &[&str],
+    if_there: &[&str],
+) -> Result<(), String> {
+    let mut switches = Switches::new(needed, if_there);
     // SAFETY: each private call is made only when the engine has it, with the types it takes: a
     // list of features, a feature's name, and a feature's switch.
     unsafe {
@@ -37,27 +44,27 @@ pub fn switch_off(preferences: &WKPreferences, needed: &[&str]) -> Result<(), St
             || !preferences.respondsToSelector(sel!(_setEnabled:forFeature:))
             || !preferences.respondsToSelector(sel!(_isEnabledForFeature:))
         {
-            return Err("this macOS doesn't let Combine switch off web features".to_owned());
+            // It has none of these switches.
+            return if needed.is_empty() {
+                Ok(())
+            } else {
+                Err("this macOS doesn't let Combine switch off web features".to_owned())
+            };
         }
         let features: Retained<NSArray<AnyObject>> = msg_send![class, _features];
-        let mut missing: Vec<&str> = needed.to_vec();
         for feature in &features {
             let key: Retained<NSString> = msg_send![&*feature, key];
             let key = text(&key, 256);
-            if !needed.contains(&key.as_str()) && !ALSO_OFF.contains(&key.as_str()) {
+            if !switches.has(&key) && !ALSO_OFF.contains(&key.as_str()) {
                 continue;
             }
             let _: () = msg_send![preferences, _setEnabled: false, forFeature: &*feature];
             let on: bool = msg_send![preferences, _isEnabledForFeature: &*feature];
-            if !on {
-                missing.retain(|name| *name != key);
-            }
-        }
-        match missing.first() {
-            Some(name) => Err(format!("this macOS can't switch off {name} for a page")),
-            None => Ok(()),
+            switches.seen(&key, on);
         }
     }
+    let ended = switches.end();
+    ended.map_err(|name| format!("this macOS can't switch off {name} for a page"))
 }
 
 /// Undoes what wry switches on for every view.

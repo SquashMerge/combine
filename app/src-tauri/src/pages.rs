@@ -35,6 +35,12 @@ pub mod shield;
 pub mod shrink;
 pub mod steps;
 pub mod stores;
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-pages")
+))]
+mod switches;
 
 #[cfg(test)]
 mod live_tests;

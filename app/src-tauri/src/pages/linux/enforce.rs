@@ -11,6 +11,7 @@ use gtk::glib::{self, gobject_ffi};
 use webkit2gtk::{Settings, SettingsExt, UserContentManager};
 use webkit2gtk_sys as sys;
 
+use super::super::switches::Switches;
 use super::border::caught;
 
 /// Features that connect past both kinds of rules. Off for a page that is held to its sites, where
@@ -54,34 +55,28 @@ pub fn settings(also: &[&str], needed: &[&str]) -> Result<Settings, String> {
     if settings.enables_webrtc() {
         return Err("this WebKitGTK can't switch off WebRTC for a page".to_owned());
     }
-    let mut missing: Vec<&str> = needed.to_vec();
+    let off = [&OFF[..], also].concat();
+    let mut switches = Switches::new(needed, &off);
     // SAFETY: calls of WebKitGTK 2.42 with what they take. The list is freed once, and what it
     // holds isn't used afterwards.
     unsafe {
         let raw: *mut sys::WebKitSettings = settings.to_glib_none().0;
         let all = sys::webkit_settings_get_all_features();
-        let mut stays = None;
         for at in 0..sys::webkit_feature_list_get_length(all) {
             let feature = sys::webkit_feature_list_get(all, at);
             let name = CStr::from_ptr(sys::webkit_feature_get_identifier(feature));
-            let Some(name) = name
-                .to_str()
-                .ok()
-                .filter(|name| OFF.contains(name) || also.contains(name) || needed.contains(name))
-            else {
+            let Some(name) = name.to_str().ok().filter(|name| switches.has(name)) else {
                 continue;
             };
             sys::webkit_settings_set_feature_enabled(raw, feature, glib::ffi::GFALSE);
-            if sys::webkit_settings_get_feature_enabled(raw, feature) != glib::ffi::GFALSE {
-                stays = Some(name.to_owned());
-            }
-            missing.retain(|other| *other != name);
+            let is_on = sys::webkit_settings_get_feature_enabled(raw, feature);
+            switches.seen(name, is_on != glib::ffi::GFALSE);
         }
         sys::webkit_feature_list_unref(all);
-        match stays.as_deref().or(missing.first().copied()) {
-            Some(name) => Err(format!("this WebKitGTK can't switch off {name} for a page")),
-            None => Ok(settings),
-        }
+    }
+    match switches.end() {
+        Err(name) => Err(format!("this WebKitGTK can't switch off {name} for a page")),
+        Ok(()) => Ok(settings),
     }
 }
 

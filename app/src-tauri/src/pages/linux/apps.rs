@@ -42,8 +42,6 @@ use super::{
 };
 
 const NOT_THERE: &str = "A page can't go to";
-/// The engine connects to a link's site as it is pressed, before the filter is asked.
-const CONNECTS_FIRST: &str = "LinkPreconnect";
 const NOT_IN_FORCE: &str = "they are not in force";
 const WHERE: &str = "location.href";
 
@@ -443,8 +441,8 @@ impl Shared {
         } else {
             &[]
         };
-        let settings =
-            enforce::settings(&[CONNECTS_FIRST], needed).map_err(OpenError::NotEnforced)?;
+        let settings = enforce::settings(&self.needs.app_features_off, needed)
+            .map_err(OpenError::NotEnforced)?;
         let kept = self.keep(content.store)?;
         let voice = Voice {
             view,

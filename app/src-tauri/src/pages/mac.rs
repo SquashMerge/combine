@@ -696,7 +696,7 @@ impl Shared {
         };
         // SAFETY: as above.
         let preferences = unsafe { config.preferences() };
-        if let Err(text) = enforce::switch_off(&preferences, &self.needs.features_off) {
+        if let Err(text) = enforce::switch_off(&preferences, &self.needs.features_off, &[]) {
             self.say(view, ViewEvent::NotOpened(OpenError::NotEnforced(text)));
             return;
         }
