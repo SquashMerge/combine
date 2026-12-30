@@ -3,7 +3,7 @@ import {
   type MouseEvent,
   type ReactNode,
   useId,
-  useLayoutEffect,
+  useEffect, useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -492,6 +492,19 @@ export function SpaceRail({
     opened: new Set(),
     closed: new Set(),
   });
+  // A terminal's name is edited: the list it is in stays open after, for the focus and what is said.
+  const edited = actions?.renamed ?? null;
+  useEffect(() => {
+    if (edited === null || edited.terminal === null) return;
+    const id = spaceKeyId(edited.space);
+    const inView = selected !== null && sameSpace(selected, edited.space);
+    setDisclosure((current) => {
+      if (current.opened.has(id) || (inView && !current.closed.has(id))) return current;
+      const closed = new Set(current.closed);
+      closed.delete(id);
+      return { opened: new Set(current.opened).add(id), closed };
+    });
+  }, [edited]);
   const toggleSpace = (id: string, expanded: boolean): void => {
     setDisclosure((current) => {
       const opened = new Set(current.opened);

@@ -736,6 +736,126 @@ describe('renaming from the rail', () => {
     expect(document.querySelector('.rail-name-fault')?.textContent).toContain("Can't rename it: ");
   });
 
+  it.each([
+    ['another core has the same folder', { connectionNumber: '2' as DecimalU64, backend: { id: 'herdr-core', instance: 'core-b' } }, 'Its host has reconnected'],
+    ['the host has reconnected', { connectionNumber: '2' as DecimalU64 }, 'Its host has reconnected'],
+    ['the connection is lost', { connection: { kind: 'reconnecting', attempt: 1 }, spacesLive: false }, "mac isn't connected"],
+  ] as [string, Partial<HostView>, string][])('ends with a notice when %s, and sends nothing', async (_, over, reason) => {
+    const { actions, asked, show } = await mount({ [ALPHA]: [claude] }, [sp1]);
+    for (const row of [() => nameOf(ALPHA), () => termRow('hc:t1')]) {
+      await show({ [ALPHA]: [claude] });
+      await rightClick(row());
+      await pick('Rename…');
+      await type('Draft');
+      await show({ [ALPHA]: [claude] }, over);
+      expect(screen.queryByRole('textbox', { name: /^(Space|Terminal) name$/ })).toBeNull();
+      expect(within(spaceRow(ALPHA)).getByRole('alert').textContent).toContain(`Couldn't rename it: ${reason}`);
+      expect(spaceRow(ALPHA).contains(document.activeElement)).toBe(true);
+    }
+    expect(asked).toEqual([]);
+    expect(actions.calls).toEqual([]);
+  });
+
+  it('is for the herdr space it began with', async () => {
+    const spaces = [sp1];
+    const { asked } = await mount({ [ALPHA]: [] }, spaces);
+    await rightClick(nameOf(ALPHA));
+    await pick('Rename…');
+    await type('New');
+    spaces[0] = herdr('sp7', ALPHA);
+    await key('Enter');
+    expect(asked).toEqual([]);
+    expect(screen.getByRole('alert').textContent).toContain('herdr has another space for it now');
+  });
+
+  it('keeps what is said at one row while another is renamed', async () => {
+    const { asked } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1, herdr('sp2', BETA)]);
+    const start = async (path: string) => {
+      await rightClick(nameOf(path));
+      await pick('Rename…');
+    };
+    await start(ALPHA);
+    await type('A');
+    await key('Enter');
+    await start(BETA);
+    await type(' ');
+    await key('Enter');
+    await asked[0]!.answer({ type: 'refused', code: 'layout_conflict', message: 'Try again.' });
+    expect(within(spaceRow(BETA)).getByRole('alert').textContent).toContain('A space needs a name.');
+    await type('B');
+    expect(within(spaceRow(BETA)).queryByRole('alert')).toBeNull();
+    await key('Escape');
+    expect(within(spaceRow(ALPHA)).getByRole('alert').textContent).toContain('Try again.');
+    await start(ALPHA);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('sends nothing of a longer name of which only the start is listed', async () => {
+    const cut = `${'x'.repeat(63)}…`;
+    const { actions } = await mount({ [ALPHA]: [{ ...claude, name: cut }] }, [sp1]);
+    const enter = async (text: string) => {
+      await rightClick(termRow('hc:t1'));
+      await pick('Rename…');
+      expect(field().value).toBe(cut);
+      await type(text);
+      await key('Enter');
+    };
+    await enter(cut.slice(0, -1));
+    expect(screen.queryByRole('textbox', { name: 'Terminal name' })).toBeNull();
+    await enter(`${cut}y`);
+    expect(screen.getByRole('alert').textContent).toContain('longer than is shown');
+    await key('Escape');
+    expect(actions.calls).toEqual([]);
+    await enter('x'.repeat(70));
+    expect(renamed(actions)).toEqual([['renameTerminal', ALPHA, 'hc:t1', 'x'.repeat(70)]]);
+  });
+
+  it('gives a name again, left as it is, after a rename that did not reach all', async () => {
+    const { asked, show } = await mount({ [ALPHA]: [claude] }, [sp1]);
+    const start = async () => {
+      await rightClick(nameOf(ALPHA));
+      await pick('Rename…');
+    };
+    await start();
+    await type('New');
+    await key('Enter');
+    await asked[0]!.answer({ type: 'rename_incomplete', space: { ...sp1, name: 'New' }, message: 'Not all.' });
+    // Whether the row shows the old name still or the new one.
+    for (const [n, shown] of ['alpha', 'New'].entries()) {
+      await show({}, { spaces: [space(HOST_A, ALPHA, [claude], shown)] });
+      await start();
+      expect(field().value).toBe('New');
+      await key('Enter');
+      expect(asked[n + 1]!.op).toEqual({ type: 'rename', space: 'sp1', name: 'New' });
+      await asked[n + 1]!.answer(n === 0 ? { type: 'rename_incomplete', space: { ...sp1, name: 'New' }, message: 'Not all.' }
+        : { type: 'renamed', space: { ...sp1, name: 'New' } });
+    }
+    // Now nothing is left to be done.
+    await start();
+    await key('Enter');
+    expect(asked).toHaveLength(3);
+  });
+
+  it('leaves a list that the palette opened open, for the focus and what is said', async () => {
+    const { actions } = await mount({ [ALPHA]: [claude] }, [sp1]);
+    const run = async () => {
+      if (termRow('hc:t1') !== null) fireEvent.click(screen.getByRole('button', { name: 'Terminals in alpha' }));
+      expect(termRow('hc:t1')).toBeNull();
+      await act(async () => { fireEvent.keyDown(window, { key: 'k', metaKey: true }); });
+      const option = screen.getAllByRole('option').find((each) => each.querySelector('.label')?.textContent === 'Rename terminal…: claude')!;
+      await act(async () => { fireEvent.click(option, { detail: 1 }); });
+    };
+    await run();
+    await key('Escape');
+    expect(document.activeElement).toBe(termRow('hc:t1').querySelector('.terminal-entry'));
+    await run();
+    actions.fail('The core is gone.', 'internal');
+    await type('x');
+    await key('Enter');
+    expect(document.activeElement).toBe(termRow('hc:t1').querySelector('.terminal-entry'));
+    expect(termRow('hc:t1').querySelector('[role="alert"]')!.textContent).toContain('The core is gone.');
+  });
+
   it('ends with its row, and the focus stays in the rail', async () => {
     const { actions, show } = await mount({ [ALPHA]: [claude, term('hc:t2', 'codex', 'running')] }, [sp1]);
     await rightClick(termRow('hc:t2'));

@@ -20,8 +20,8 @@ use tokio::time::{sleep, timeout_at, Instant};
 use super::adopted_tab::visit_membership;
 use super::connection::Connection;
 use super::jsonrpc::{
-    address_of, is_remote, place, raw_object, raw_response, term_id, RpcError, HERDR_SPACE_LABEL,
-    WHERE_LABEL, WHERE_SEPARATOR,
+    address_of, is_remote, place, raw_object, raw_response, term_id, told_from_tab, RpcError,
+    HERDR_SPACE_LABEL, WHERE_LABEL, WHERE_SEPARATOR,
 };
 use super::Env;
 use crate::model::{folder_name, plain_name, NAME_LABEL_MAX_BYTES};
@@ -255,7 +255,7 @@ impl Manager<'_> {
             };
             match cas {
                 Cas::Acknowledged => {
-                    return Ok(if self.relabel(&layout, id, &old, name).await {
+                    return Ok(if self.relabel(id, &old, name).await {
                         Reply::Renamed { space }
                     } else {
                         rename_incomplete(space)
@@ -269,17 +269,11 @@ impl Manager<'_> {
     }
 
     /// Whether the space's terminals now say its new name, also those that said nothing of where
-    /// they are. The tab is the document's; a terminal it has no tab for keeps the one it says.
-    async fn relabel(&self, layout: &Layout<'_>, id: &str, old: &str, name: &str) -> bool {
+    /// they are.
+    async fn relabel(&self, id: &str, old: &str, name: &str) -> bool {
         #[derive(Deserialize)]
         struct List {
-            terminals: Vec<Record>,
-        }
-        #[derive(Deserialize)]
-        struct Record {
-            address: String,
-            #[serde(default)]
-            labels: BTreeMap<String, String>,
+            terminals: Vec<Labelled>,
         }
 
         let Ok(peer) = self.open(Instant::now() + PHASE).await else {
@@ -292,36 +286,10 @@ impl Manager<'_> {
             return false;
         };
         let mut all = true;
-        for Record { address, labels } in list.terminals {
-            let here = labels
-                .get(HERDR_SPACE_LABEL)
-                .is_some_and(|space| space == id)
-                && layout.owners.get(&address).is_none_or(|owner| owner == id);
-            if !here || is_remote(&address) {
-                continue;
+        for terminal in list.terminals {
+            if terminal.is_in(id) && !is_remote(&terminal.address) {
+                all &= peer.tell(&terminal.address, id, old, name).await;
             }
-            let said = labels.get(WHERE_LABEL).map_or("", String::as_str);
-            // The old name may hold a separator of its own.
-            let tab = layout
-                .tabs
-                .get(&address)
-                .map(String::as_str)
-                .or_else(|| said.strip_prefix(old)?.strip_prefix(WHERE_SEPARATOR))
-                .or_else(|| said.split_once(WHERE_SEPARATOR).map(|(_, tab)| tab))
-                .unwrap_or("");
-            let Some(new) = place(name, tab) else {
-                all = false;
-                continue;
-            };
-            if new == said {
-                continue;
-            }
-            let params = json!({ "terminal": address, "labels": { WHERE_LABEL: new } });
-            all &= match peer.call("terminal.label", params).await {
-                Ok(_) => true,
-                Err(CallFailure::Refused(error)) => is_error(&error, -32000, "not_found"),
-                Err(_) => false,
-            };
         }
         all
     }
@@ -636,9 +604,7 @@ fn name_fits(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(char::is_control)
-        && format!("{name}{WHERE_SEPARATOR}")
-            .split_once(WHERE_SEPARATOR)
-            .is_some_and(|(space, _)| space == name)
+        && told_from_tab(name)
 }
 
 fn rename_incomplete(space: ManagedSpace) -> Reply {
@@ -823,6 +789,55 @@ impl Peer {
             .map_err(|_| Refusal::Unavailable)
     }
 
+    /// Writes the space's new name in the `where` of one terminal, unless that has gone to another
+    /// space since: the document and the terminal are both read right before, and either may be
+    /// the first to say so. The tab is the document's; a terminal it has no tab for keeps the one
+    /// it says. Whether nothing is left to be done.
+    async fn tell(&self, address: &str, id: &str, old: &str, name: &str) -> bool {
+        let Ok(document) = self.document().await else {
+            return false;
+        };
+        let Ok(layout) = document.layout() else {
+            return false;
+        };
+        // Closed or named again since: whoever did that says so to its terminals.
+        let named = layout.find(id).is_ok_and(|entry| entry.name == name);
+        if !named || layout.owners.get(address).is_some_and(|owner| owner != id) {
+            return true;
+        }
+        let gone = |failure: &CallFailure| matches!(failure, CallFailure::Refused(error) if is_error(error, -32000, "not_found"));
+        let params = json!({ "terminal": address });
+        let terminal = match self.call("terminal.get", params).await {
+            Ok(reply) => match serde_json::from_str::<Labelled>(reply.get()) {
+                Ok(terminal) if terminal.address == address => terminal,
+                _ => return false,
+            },
+            Err(failure) => return gone(&failure),
+        };
+        if !terminal.is_in(id) {
+            return true;
+        }
+        let said = terminal.labels.get(WHERE_LABEL).map_or("", String::as_str);
+        // The old name may hold a separator of its own.
+        let tab = layout
+            .tabs
+            .get(address)
+            .map(String::as_str)
+            .or_else(|| said.strip_prefix(old)?.strip_prefix(WHERE_SEPARATOR))
+            .or_else(|| said.split_once(WHERE_SEPARATOR).map(|(_, tab)| tab))
+            .unwrap_or("");
+        // One whose tab no place can hold goes without: an empty label is taken away.
+        let new = place(name, tab).unwrap_or_default();
+        if new == said {
+            return true;
+        }
+        let params = json!({ "terminal": address, "labels": { WHERE_LABEL: new } });
+        match self.call("terminal.label", params).await {
+            Ok(_) => true,
+            Err(failure) => gone(&failure),
+        }
+    }
+
     async fn terminal(&self, address: &str) -> Result<Option<TerminalFacts>, Refusal> {
         match self
             .call("terminal.get", json!({ "terminal": address }))
@@ -929,6 +944,21 @@ fn known_refusal(error: &RpcError, kinds: &[&str]) -> bool {
 struct Document {
     value: Box<RawValue>,
     version: u64,
+}
+
+/// A terminal as far as a rename looks at it.
+#[derive(Deserialize)]
+struct Labelled {
+    address: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+impl Labelled {
+    fn is_in(&self, space: &str) -> bool {
+        let label = self.labels.get(HERDR_SPACE_LABEL);
+        label.is_some_and(|label| label == space)
+    }
 }
 
 struct Layout<'a> {

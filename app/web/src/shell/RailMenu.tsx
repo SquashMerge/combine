@@ -2,7 +2,7 @@ import { type MouseEvent, useEffect, useRef, useState } from 'react';
 import { Menu, MenuItem, MenuSeparator } from '../controls/Menu';
 import { dropClick } from '../controls/dropClick';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
-import { nameFault } from '../model/rowNames';
+import { isOnlyCut, nameFault } from '../model/rowNames';
 import type { TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
@@ -43,10 +43,12 @@ export interface RailActions {
   onRename?: ((row: RailRow, session: ActionSession | null) => void) | undefined;
   /** The row whose name is being edited. */
   renamed: RailRow | null;
+  /** The name a space was given when not all of it was told, while its row may show either one. */
+  givenName: (space: SpaceKey, shown: string) => string | null;
   /** `text` is null when nothing is to be sent. */
   onRenamed: (row: RailRow, text: string | null, how: RenameEnd) => void;
-  /** Why the last rename came to nothing, or did only a part. */
-  renameFault: (RailRow & { message: string }) | null;
+  /** Why the row's last rename came to nothing, or did only a part. */
+  renameFault: (row: RailRow) => string | null;
   onRenameFault: (row: RailRow, message: string | null) => void;
   /** Why a terminal of the space in view can't be shown in the focused tile, or null. */
   tileRefusal: (terminal: TermId) => string | null;
@@ -155,31 +157,34 @@ const FIELD = {
   terminal: { label: 'Terminal name', title: 'Enter keeps the name and Escape cancels. An empty name goes back to the one it had without yours.' },
 } as const;
 
+export const railRowId = ({ space, terminal }: RailRow): string => JSON.stringify([spaceKeyId(space), terminal]);
 const faultId = ({ space, terminal }: RailRow): string => `rename-fault:${spaceKeyId(space)}:${terminal ?? ''}`;
 
 /** The name of a row while it is edited, in its place. */
 export function RailNameField({ row, name, actions }: { row: RailRow; name: string; actions: RailActions }) {
   const of = row.terminal === null ? 'space' : 'terminal';
+  const given = row.terminal === null ? actions.givenName(row.space, name) : null;
   return (
     <RenameField
       className="rail-name"
-      name={name}
+      name={given ?? name}
+      again={given !== null}
       {...FIELD[of]}
-      fault={(text) => nameFault(text, of)}
+      fault={(text) => nameFault(text, of, given === null ? name : '')}
       onFault={(message) => actions.onRenameFault(row, message)}
-      describedBy={sameRow(actions.renameFault, row.space, row.terminal) ? faultId(row) : undefined}
-      onDone={(text, how) => actions.onRenamed(row, text, how)}
+      describedBy={actions.renameFault(row) !== null ? faultId(row) : undefined}
+      onDone={(text, how) => actions.onRenamed(row, text !== null && given === null && isOnlyCut(text, name) ? null : text, how)}
     />
   );
 }
 
 /** What became of the row's rename, under the row, until it is dismissed or another begins. */
 export function RailNameFault({ row, actions }: { row: RailRow; actions: RailActions | undefined }) {
-  const fault = actions?.renameFault ?? null;
-  if (actions === undefined || fault === null || !sameRow(fault, row.space, row.terminal)) return null;
+  const fault = actions?.renameFault(row) ?? null;
+  if (actions === undefined || fault === null) return null;
   return (
     <p className="rail-name-fault" role="alert" id={faultId(row)}>
-      <span>{fault.message}</span>
+      <span>{fault}</span>
       {!sameRow(actions.renamed, row.space, row.terminal) && (
         <button type="button" className="popup-close" aria-label="Dismiss" title="Dismiss" onClick={() => actions.onRenameFault(row, null)}>
           <span aria-hidden="true">×</span>

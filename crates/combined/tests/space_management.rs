@@ -197,7 +197,13 @@ impl Core {
                     return FrameReply::Error(-32000, "not_found");
                 };
                 for (key, value) in params["labels"].as_object().unwrap() {
-                    record["labels"][key] = value.clone();
+                    // As the core does: an empty value takes the label away.
+                    let labels = record["labels"].as_object_mut().unwrap();
+                    if value == "" {
+                        labels.remove(key);
+                    } else {
+                        labels.insert(key.clone(), value.clone());
+                    }
                 }
                 let answer = record.clone();
                 self.effects.push(("terminal.label", params));
@@ -2380,6 +2386,92 @@ fn a_terminal_that_went_to_another_space_meanwhile_keeps_its_place() {
 }
 
 #[test]
+fn a_terminal_that_moves_while_the_others_are_told_keeps_its_place() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    let spaces = |moved: bool| {
+        let mut one = vec![tab("tb1", "t1"), tab("tb2", "t2"), tab("tb3", "t3")];
+        let two = if moved { vec![one.remove(1)] } else { vec![] };
+        vec![space("sp1", "/work", one), space("sp2", "/other", two)]
+    };
+    let set = |rig: &Rig| {
+        rig.layout(
+            spaces(false),
+            vec![
+                placed("t1", "sp1", Some("sp1 / 1")),
+                placed("t2", "sp1", Some("sp1 / 2")),
+                placed("t3", "sp1", Some("sp1 / 3")),
+            ],
+        );
+    };
+    // Its labels change while the first one is told.
+    set(&rig);
+    rig.next("terminal.label", |core, request| {
+        core.terminals[1] = placed("t2", "sp2", Some("sp2 / 1"));
+        core.respond(request)
+    });
+    assert!(matches!(
+        call(&mut client, 3, rename("sp1", "New")),
+        Reply::Renamed { .. }
+    ));
+    assert_eq!(places(&rig), ["New / 1", "sp2 / 1", "New / 3"]);
+
+    // Only the document has moved it: right after the name was written, or while the first is told.
+    for (n, at) in ["terminal.list", "terminal.label"].into_iter().enumerate() {
+        set(&rig);
+        rig.next(at, move |core, request| {
+            let mut document: Value = serde_json::from_str(&core.document).unwrap();
+            let name = document["spaces"][0]["name"].clone();
+            document["spaces"] = json!(spaces(true));
+            document["spaces"][0]["name"] = name;
+            core.document = document.to_string();
+            core.respond(request)
+        });
+        assert!(matches!(
+            call(&mut client, 4 + n as u64, rename("sp1", "New")),
+            Reply::Renamed { .. }
+        ));
+        assert_eq!(places(&rig), ["New / 1", "sp1 / 2", "New / 2"], "{at}");
+    }
+}
+
+#[test]
+fn a_space_named_again_meanwhile_is_left_to_that_name() {
+    let rig = Rig::new();
+    let mut client = rig.client();
+    rig.layout(
+        vec![space("sp1", "/work", vec![tab("tb1", "t1")])],
+        vec![placed("t1", "sp1", Some("sp1 / 1"))],
+    );
+    rig.next("terminal.list", |core, request| {
+        core.document = core.document.replace(r#""New""#, r#""Newer""#);
+        core.respond(request)
+    });
+    assert!(matches!(
+        call(&mut client, 3, rename("sp1", "New")),
+        Reply::Renamed { .. }
+    ));
+    assert_eq!(rig.effect_methods(), ["doc.set"]);
+}
+
+#[test]
+fn start_shell_says_no_place_for_a_name_that_would_be_read_as_another() {
+    for (name, place) in [("a / b", None), ("a /", None), ("a/b", Some("a/b / "))] {
+        let rig = Rig::new();
+        let mut entry = space("sp1", rig.folder(), vec![]);
+        entry["name"] = json!(name);
+        rig.layout(vec![entry], vec![]);
+        let mut client = rig.client();
+        let offer = empty_offer(&mut client, 1, "sp1");
+        assert!(matches!(
+            call(&mut client, 2, start("sp1", offer)),
+            Reply::ShellStarted { .. }
+        ));
+        assert_eq!(places(&rig), [json!(place)], "{name}");
+    }
+}
+
+#[test]
 fn a_rename_counts_when_the_places_cannot_be_written() {
     let rig = Rig::new();
     let mut client = rig.client();
@@ -2442,20 +2534,43 @@ fn a_rename_names_terminals_that_say_nothing_of_where_they_are() {
 }
 
 #[test]
-fn a_rename_says_so_when_a_place_would_be_too_long_to_read() {
+fn a_rename_leaves_a_terminal_without_a_place_that_can_not_be_written() {
     let rig = Rig::new();
     let mut client = rig.client();
-    let mut long = tab("tb1", "t1");
-    long["name"] = json!("x".repeat(1024));
+    let named = |id: &str, terminal: &str, name: &str| {
+        let mut tab = tab(id, terminal);
+        tab["name"] = json!(name);
+        tab
+    };
     rig.layout(
-        vec![space("sp1", "/work", vec![long])],
-        vec![placed("t1", "sp1", None)],
+        vec![space(
+            "sp1",
+            "/work",
+            vec![
+                named("tb1", "t1", &"x".repeat(1024)),
+                named("tb2", "t2", "a\nb"),
+                named("tb3", "t3", "Tests"),
+            ],
+        )],
+        vec![
+            placed("t1", "sp1", None),
+            placed("t2", "sp1", Some("sp1 / old")),
+            placed("t3", "sp1", None),
+        ],
     );
+    // It is no failure: another try would find the same.
     assert!(matches!(
         call(&mut client, 3, rename("sp1", "New")),
-        Reply::RenameIncomplete { .. }
+        Reply::Renamed { .. }
     ));
-    assert_eq!(rig.effect_methods(), ["doc.set"]);
+    assert_eq!(
+        places(&rig),
+        [Value::Null, Value::Null, json!("New / Tests")]
+    );
+    assert_eq!(
+        rig.effect_methods(),
+        ["doc.set", "terminal.label", "terminal.label"]
+    );
 }
 
 #[test]
