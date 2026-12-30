@@ -51,6 +51,8 @@ export interface TerminalSummary {
   promptRefusal: string | null;
   /** The folder it runs in. */
   cwd?: string;
+  /** The herdr space it says it is in, by that space's own ID. */
+  herdrSpace?: string | null;
 }
 
 /** A subscribed agent session that is matched to no terminal. */
@@ -285,6 +287,7 @@ function parseTerminal(value: unknown, what: string): TerminalSummary {
     subscribed: parseSubscribed(r['subscribed'], `${what}.subscribed`),
     promptRefusal: nullableStr(r['promptRefusal'], `${what}.promptRefusal`),
     ...(r['cwd'] === undefined ? {} : { cwd: str(r['cwd'], `${what}.cwd`) }),
+    ...(r['herdrSpace'] === undefined ? {} : { herdrSpace: nullableStr(r['herdrSpace'], `${what}.herdrSpace`) }),
   };
 }
 

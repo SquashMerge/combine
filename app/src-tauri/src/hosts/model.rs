@@ -388,6 +388,9 @@ pub struct TerminalSummary {
     pub prompt_refusal: Option<String>,
     /// The folder it runs in, as the daemon names it.
     pub cwd: String,
+    /// The herdr space it says it is in, by that space's own ID, `null` when it names none.
+    /// Always serialized.
+    pub herdr_space: Option<String>,
 }
 
 /// A terminal program's self-reported status. The titles and `changed_ms` of the wire's `AgentInfo`
@@ -626,6 +629,7 @@ mod tests {
             subscribed,
             prompt_refusal: None,
             cwd: "/Users/example/src/trellis".to_string(),
+            herdr_space: Some("sp1".to_string()),
         }
     }
 

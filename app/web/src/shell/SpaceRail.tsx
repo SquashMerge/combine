@@ -1,5 +1,6 @@
 import {
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   useId,
   useLayoutEffect,
@@ -17,6 +18,7 @@ import {
 import {
   type HostView,
   type HostsSnapshot,
+  type SpaceView,
   type TerminalSummary,
   isConnected,
   isLive,
@@ -31,6 +33,7 @@ import { connectionShape, describeConnection } from './connectionText';
 import type { CloseOpener } from './closeQuestion';
 import { moveSpace, sortSpaces } from './order';
 import { useSpaceDrag } from './useSpaceDrag';
+import { type RailActions, type RailEntry, RailMenu } from './RailMenu';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
 import { noRepeat } from './trackerParts';
 import logoUrl from './combine-icon-small.svg';
@@ -87,6 +90,8 @@ interface SpaceRailProps {
   onMoveSpaces?: (hostId: HostId, order: string[]) => void;
   /** Collapses or expands a host's section. Without it the hosts have no disclosure. */
   onToggleHost?: (hostId: HostId, collapsed: boolean) => void;
+  /** What the menus of the rows do. Without it they have none. */
+  actions?: RailActions | undefined;
 }
 
 /** A host's rail choices, kept in its client state file. */
@@ -129,6 +134,7 @@ interface HostSectionProps {
   onToggleHost: SpaceRailProps['onToggleHost'];
   waitingIn: SpaceRailProps['waitingIn'];
   onShowWaiting: SpaceRailProps['onShowWaiting'];
+  actions: RailActions | undefined;
 }
 
 interface FocusedNumber {
@@ -173,6 +179,7 @@ function HostSection({
   onToggleHost,
   waitingIn,
   onShowWaiting,
+  actions,
 }: HostSectionProps) {
   const { connection, hostId } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -219,6 +226,36 @@ function HostSection({
     // The row keeps its node, and React gives the focus back to it; it may now be out of view.
     if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'nearest' });
   });
+  const spaceButton = (path: string): HTMLElement | null =>
+    list.current?.children[ids.indexOf(path)]?.querySelector<HTMLElement>('.space-button') ?? null;
+  const entriesOf = (space: SpaceView, at: number, expanded: boolean, waiting: number): RailEntry[] => {
+    if (actions === undefined) return [];
+    const { key } = space;
+    const away = connected ? null : `${host.name} isn't connected`;
+    const { onAddTerminal } = actions;
+    const step = (to: number) => () => {
+      if (move(key.path, to)) moved.current = spaceButton(key.path);
+    };
+    const closing = actions.closing(key);
+    return [
+      ...(onAddTerminal === undefined ? [] : [
+        { id: 'add', label: 'Add terminal…', reason: away, onPick: () => onAddTerminal(key) }]),
+      ...(waiting === 0 || onShowWaiting === undefined ? [] : [
+        { id: 'waiting', label: `Waiting for you (${waiting})`, onPick: () => onShowWaiting(key, spaceButton(key.path) ?? document.body) }]),
+      ...(onSelectTerminal === undefined ? [] : [{
+        id: 'fold', label: expanded ? 'Collapse' : 'Expand', reason: allSpaces ? 'All spaces is on' : null,
+        onPick: () => onToggleSpace(spaceKeyId(key), expanded),
+      }]),
+      ...(!movable || ids.length < 2 ? [] : [
+        { id: 'up', label: 'Move up', reason: at === 0 ? 'It is the first' : null, onPick: step(at - 1) },
+        { id: 'down', label: 'Move down', reason: at === ids.length - 1 ? 'It is the last' : null, onPick: step(at + 2) }]),
+      { id: 'folder', label: 'Copy folder', onPick: () => actions.onCopy(key.path, 'folder') },
+      ...(closing === null ? [] : [{
+        id: 'close', label: closing.label, reason: away ?? closing.reason, apart: true,
+        onPick: (event: MouseEvent<HTMLElement>) => actions.onCloseSpace(key, spaceButton(key.path), event.detail === 0),
+      }]),
+    ];
+  };
   // The number of a space that goes at 0 leaves the focus it had on the space.
   const focusedNumber = (): FocusedNumber | null => {
     const number = document.activeElement;
@@ -346,6 +383,9 @@ function HostSection({
                   <span className="space-name">{name}</span>
                   {readOnly && <span className="read-only">read-only</span>}
                 </button>
+                {actions !== undefined && (
+                  <RailMenu label={name} entries={() => entriesOf(space, index, expanded, waiting)} onOpen={() => actions.onSpaceMenu(space.key)} />
+                )}
                 {parts.length > 0 && (
                   <span className="space-attention">
                     <AttentionParts parts={parts} />
@@ -381,6 +421,8 @@ function HostSection({
                       : undefined
                   }
                   busy={busyTerminals}
+                  inView={isSelected}
+                  actions={actions}
                 />
               )}
             </li>
@@ -429,6 +471,7 @@ export function SpaceRail({
   rails,
   onMoveSpaces,
   onToggleHost,
+  actions,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
   const [disclosure, setDisclosure] = useState<Disclosure>({
@@ -506,6 +549,7 @@ export function SpaceRail({
             onToggleHost={onToggleHost}
             waitingIn={waitingIn}
             onShowWaiting={onShowWaiting}
+            actions={actions}
           />
         ))
       )}

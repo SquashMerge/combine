@@ -72,7 +72,16 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
         subscribed: info.subscribed,
         prompt_refusal: info.prompt_refusal.clone(),
         cwd: info.cwd.clone(),
+        herdr_space: herdr_space(info),
     }
+}
+
+/// The usable `herdr.space` label, by the daemon's own rule: not blank, at most 1 KiB.
+fn herdr_space(info: &TerminalInfo) -> Option<String> {
+    info.labels
+        .get("herdr.space")
+        .filter(|id| id.len() <= 1024 && !is_blank(id))
+        .cloned()
 }
 
 /// The daemon's name for the terminal (it reads the labels and makes the name one plain line),
@@ -185,6 +194,17 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_names_its_herdr_space_when_the_label_is_usable() {
+        let named = |labels: &[(&str, &str)]| {
+            one(info("t1", &["zsh"], labels, WireState::Exited)).herdr_space
+        };
+        assert_eq!(named(&[("herdr.space", "sp1")]).as_deref(), Some("sp1"));
+        assert_eq!(named(&[]), None);
+        assert_eq!(named(&[("herdr.space", " \t")]), None);
+        assert_eq!(named(&[("herdr.space", &"x".repeat(1025))]), None);
+    }
+
+    #[test]
     fn maps_spaces_and_terminals() {
         let list = Terminals {
             request: None,
@@ -220,6 +240,7 @@ mod tests {
                         subscribed: None,
                         prompt_refusal: None,
                         cwd: "/work".to_string(),
+                        herdr_space: None,
                     },
                     TerminalSummary {
                         id: TermId("t2".to_string()),
@@ -230,6 +251,7 @@ mod tests {
                         subscribed: None,
                         prompt_refusal: None,
                         cwd: "/work".to_string(),
+                        herdr_space: None,
                     },
                 ],
                 sessions: Vec::new(),

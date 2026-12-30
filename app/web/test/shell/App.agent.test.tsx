@@ -228,7 +228,7 @@ describe('App agent status', () => {
     await push(first.hostsPort, hostsOf({ agents: { t1: agent('done', { turn: '4' as DecimalU64 }) }, revision: 2 }));
     expect(attention()).toBe('1 done');
     fireEvent.click(spaceButton('alpha'));
-    fireEvent.click(within(document.querySelector('[data-term-id="t1"]') as HTMLElement).getByRole('button'));
+    fireEvent.click(within(document.querySelector('[data-term-id="t1"]') as HTMLElement).getByRole('button', { name: /^build/ }));
     await act(async () => {});
     expect(attention()).toBeNull();
     await push(first.hostsPort, hostsOf({ agents: { t1: agent('done', { turn: '4' as DecimalU64 }) }, revision: 3 }));

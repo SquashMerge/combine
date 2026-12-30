@@ -89,7 +89,9 @@ import { type DetailScope, type DetailView, type PanelSummary, closedPanelLabel,
 import { findViewRows, focusGivenBack, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
-import { type DescribeOption, describeOption, existingTerminalRows, pinTarget, trackerOption, webOption } from '../model/tileChooser';
+import {
+  type DescribeOption, ALREADY_OPEN, UNPINNABLE, describeOption, existingTerminalRows, pinTarget, trackerOption, webOption,
+} from '../model/tileChooser';
 import { waitingRows } from '../model/tracker';
 import {
   type ActionSession,
@@ -100,7 +102,9 @@ import {
 } from '../model/terminalActions';
 import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
 import { guideUrl } from '../model/setup';
-import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
+import {
+  type ManagedSpace, type ManagementTarget, managementTarget, managementTargetIsCurrent, spaceEnd,
+} from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
   TRACKER_TAB,
@@ -164,6 +168,8 @@ import {
   recordsModalQueue,
 } from './recordsModalQueue';
 import { orderToStore } from './order';
+import { sortSpaces } from './order';
+import type { RailActions } from './RailMenu';
 import { type HostRail, SpaceRail } from './SpaceRail';
 import { TrackerPopup } from './TrackerPopup';
 import { useItemPresses } from './trackerPresses';
@@ -176,8 +182,8 @@ import { TRACKER_TILE_STATE, TrackerTile } from './TrackerTile';
 import { useWebPages } from './useWebPages';
 import { WebTile } from './WebTile';
 import {
-  type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
-  DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
+  type Closing, type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceGone, type SpaceNotice,
+  DependentEndList, END_FIRST, SpaceManagement, SpaceManagementNotice, useShellRecovery,
 } from './SpaceManagement';
 import { Plugins, type PluginsOpening } from './Plugins';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
@@ -290,7 +296,29 @@ interface ManagementView {
   mode: ManagementMode;
   host: HostId | null;
   opener: HTMLElement | null;
+  /** The question about one space of the rail, in place of the list. */
+  closing?: Closing | undefined;
 }
+
+/** A closed space whose finished terminals still keep its row in the rail. */
+interface Leaving {
+  space: SpaceKey;
+  expected: ActionSession;
+  /** Those that ended with it: they go once they are listed as finished. */
+  ended: ReadonlySet<TermId>;
+  sent: Set<TermId>;
+  /** Where the view goes once the row is gone, the nearest first. */
+  neighbours: readonly SpaceKey[];
+}
+const LEAVING_MS = 15_000;
+
+/** What a menu of the rail asked for in a space that was not in view: done once the host watches it. */
+type RailRequest = { space: SpaceKey } & (
+  | { kind: 'add-terminal' }
+  | { kind: 'take-input'; terminal: TermId }
+  | { kind: 'stop-events'; terminal: TermId; session: ActionSession }
+  | { kind: 'action'; terminal: TerminalSummary; action: TerminalActionKind; opener: CloseOpener; session: ActionSession }
+);
 
 interface PluginsView {
   id: number;
@@ -2666,15 +2694,16 @@ export function App({
     [actionableTerminal],
   );
 
-  function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null) {
+  function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null, closing?: Closing): boolean {
     if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null || shownTabQuestion !== null
         || approveTarget !== null || shownChooser !== null || shownPicker !== null || shownMovePicker !== null
-        || pluginsViewRef.current !== null) return;
+        || pluginsViewRef.current !== null) return false;
     competeWithDetail();
     endChoices();
-    const view = { id: ++nextManagementId.current, mode, host, opener: managementViewRef.current?.opener ?? opener };
+    const view = { id: ++nextManagementId.current, mode, host, opener: managementViewRef.current?.opener ?? opener, closing };
     managementViewRef.current = view;
     setManagementView(view);
+    return true;
   }
 
   function dismissManagement() {
@@ -2827,6 +2856,198 @@ export function App({
     },
     [askEnd, removeTerminal],
   );
+
+  // What herdr has on the host whose menu, or the palette, was opened last. Never asked before that.
+  const [herdrSpaces, setHerdrSpaces] = useState<{ target: ManagementTarget; spaces: readonly ManagedSpace[] } | null>(null);
+  const spacesRead = useRef<Promise<void> | null>(null);
+  // A host answers one management request at a time on a connection, so the others wait for that read.
+  const managementPort = useMemo((): SpaceManagementPort | undefined => spaceManagementPort === undefined ? undefined : {
+    hostsChanged: (hosts) => spaceManagementPort.hostsChanged(hosts),
+    request: (target, op, options) => spacesRead.current === null ? spaceManagementPort.request(target, op, options)
+      : spacesRead.current.then(() => spaceManagementPort.request(target, op, options)),
+  }, [spaceManagementPort]);
+  const readHerdrSpaces = (space: SpaceKey): void => {
+    const target = managementTarget(currentHosts()?.hosts.find((host) => host.hostId === space.hostId));
+    if (spaceManagementPort === undefined || target === null || spacesRead.current !== null || managementViewRef.current !== null) return;
+    setHerdrSpaces(null);
+    const read = spaceManagementPort.request(target, { type: 'inventory' }).then((reply) => {
+      if (!mounted.current) return;
+      if (reply.type === 'inventory') setHerdrSpaces({ target, spaces: reply.spaces });
+      else if (reply.type === 'refused' && reply.code === 'layout_missing') setHerdrSpaces({ target, spaces: [] });
+      // Else the entry stays as it is, and picking it says what is wrong.
+    }, () => undefined).finally(() => { spacesRead.current = null; });
+    spacesRead.current = read;
+  };
+
+  const closingOf = (space: SpaceKey): ReturnType<RailActions['closing']> => {
+    const host = snapshot?.hosts.find((entry) => entry.hostId === space.hostId);
+    const row = host?.spaces.find((entry) => sameSpace(entry.key, space));
+    if (spaceManagementPort === undefined || host === undefined || row === undefined
+        || (host.backend !== null && host.backend.id !== 'herdr-core')) return null;
+    const label = 'Close space…';
+    if (managementTarget(host) === null) return { label, reason: 'Its host has not sent its terminals yet' };
+    if (herdrSpaces === null || snapshot === null || !managementTargetIsCurrent(snapshot, herdrSpaces.target)
+        || herdrSpaces.target.hostId !== space.hostId) return { label, reason: null };
+    const end = spaceEnd(host, row, herdrSpaces.spaces);
+    if (end.kind === 'running') return { label, reason: END_FIRST };
+    if (end.kind !== 'remove') return { label, reason: null };
+    return terminalActionPort === undefined ? null
+      : { label: 'Remove from the list…', reason: row.terminals.length === 0 ? 'It has no finished terminals' : null };
+  };
+
+  const spaceButton = (space: SpaceKey): HTMLElement | null => [...document.querySelectorAll<HTMLElement>('li[data-space-id]')]
+    .find((row) => row.dataset['spaceId'] === spaceKeyId(space))?.querySelector<HTMLElement>('.space-button') ?? null;
+
+  const askCloseSpace = (space: SpaceKey, opener: HTMLElement | null, key: boolean): void => {
+    const row = currentHosts()?.hosts.find((host) => host.hostId === space.hostId)?.spaces.find((entry) => sameSpace(entry.key, space));
+    if (row === undefined || !openManagement('manage', space.hostId, opener, { space, name: row.name, keyHeld: key && enterDown.current })) return;
+    // The host removes terminals only in the space it is watched for.
+    if (selectedRef.current === null || !sameSpace(selectedRef.current, space)) selectSpaceFromPalette(space);
+  };
+
+  const [leaving, setLeaving] = useState<Leaving | null>(null);
+  const clearSpace = (gone: SpaceGone, asked: SpaceKey | undefined): void => {
+    const hosts = currentHosts()?.hosts ?? [];
+    const host = hosts.find((entry) => entry.hostId === gone.hostId);
+    const ended = new Set(gone.terminals);
+    const space = selectedRef.current;
+    const row = space === null ? undefined : host?.spaces.find((entry) => sameSpace(entry.key, space));
+    if (host === undefined || space === null || terminalActionPort === undefined) return;
+    // From Manage the space may be any: only the one in view can be cleared.
+    if (asked !== undefined ? !sameSpace(asked, space)
+      : row?.terminals.some((terminal) => ended.has(terminal.id) || terminal.herdrSpace === gone.space) !== true) return;
+    const rows = sortSpaces(host.spaces, rails.get(gone.hostId)?.spaceOrder ?? []).map((entry) => entry.key);
+    const at = rows.findIndex((entry) => sameSpace(entry, space));
+    setLeaving({
+      space, expected: gone.expected, ended, sent: new Set(),
+      neighbours: [...rows.slice(at + 1), ...rows.slice(0, Math.max(at, 0)).reverse(),
+        ...hosts.filter((entry) => entry !== host && isConnected(entry)).flatMap((entry) => entry.spaces.map((other) => other.key))],
+    });
+  };
+  useEffect(() => {
+    if (leaving === null) return;
+    const timer = setTimeout(() => setLeaving((current) => current === leaving ? null : current), LEAVING_MS);
+    return () => clearTimeout(timer);
+  }, [leaving]);
+  useEffect(() => {
+    if (leaving === null || snapshot === null) return;
+    const { space, ended, sent } = leaving;
+    const host = snapshot.hosts.find((entry) => entry.hostId === space.hostId);
+    const session = host === undefined ? null : actionSessionOf(host);
+    if (selected === null || !sameSpace(selected, space) || session === null || !sameSession(session, leaving.expected)) {
+      setLeaving(null);
+      return;
+    }
+    const row = host?.spaces.find((entry) => sameSpace(entry.key, space));
+    if (row === undefined) {
+      setLeaving(null);
+      const next = leaving.neighbours.find((other) => snapshot.hosts.some((entry) => entry.spaces.some((listed) => sameSpace(listed.key, other))));
+      if (next !== undefined) selectSpaceFromPalette(next);
+      if (focusIsNowhere()) ((next === undefined ? null : spaceButton(next)) ?? managementTrigger.current)?.focus();
+      return;
+    }
+    // One at a time: the host takes only a few at once.
+    if ((layout.snapshot === null && layout.error === null)
+        || row.terminals.some((terminal) => busyTerminals.has(terminalKey(space.hostId, terminal.id)))) return;
+    const alone = row.terminals.every((terminal) => terminal.state === 'exited' || ended.has(terminal.id));
+    const finished = row.terminals.find((terminal) => terminal.state === 'exited' && !sent.has(terminal.id)
+      && (alone || ended.has(terminal.id)));
+    if (finished === undefined) return;
+    sent.add(finished.id);
+    sendTerminalAction('remove', space, finished.id, finished.name, session);
+  }, [leaving, snapshot, selected, layout.snapshot, layout.error, busyTerminals]);
+
+  const showInFocusedTile = (space: SpaceKey, terminal: TermId): void => {
+    const host = currentHosts()?.hosts.find((entry) => entry.hostId === space.hostId);
+    const tile = restoredTiles?.focusedTile;
+    if (host === undefined || tile === undefined) return;
+    endChoices();
+    agent.viewed(terminalKey(space.hostId, terminal));
+    pinExistingTerminal(space, tile, terminal, actionSessionOf(host), () => undefined);
+  };
+  /** Shows the terminal and takes input there: where it is pinned, in the active terminal's tile, or in the focused one. */
+  const takeInput = (space: SpaceKey, terminal: TermId): void => {
+    const live = layout.snapshot;
+    const instance = terminalTabs?.backend?.instance ?? null;
+    const tab = instance === null ? null : terminalTabId(instance, terminal);
+    if (live === null || restoredTiles === null || offline !== null || tab === null) return;
+    const { id: layoutTab, root } = shownTabOf(space, live.tabs);
+    const focused = layoutTiles(root).get(restoredTiles.focusedTile);
+    const follows = focused !== undefined
+      && shownPanel({ id: restoredTiles.focusedTile, ...focused }, restoredTiles.activeTabs) === ACTIVE_TERMINAL_TAB;
+    const pinned = panelHolder(live.tabs, layoutTab, tab);
+    const holder = pinned ?? (follows ? restoredTiles.focusedTile : panelHolder(live.tabs, layoutTab, ACTIVE_TERMINAL_TAB));
+    if (holder === null) {
+      showInFocusedTile(space, terminal);
+      return;
+    }
+    endChoices();
+    agent.viewed(terminalKey(space.hostId, terminal));
+    recordSelection(space, terminal);
+    focusInLayout(space, live.tabs, holder, pinned === null ? ACTIVE_TERMINAL_TAB : tab);
+    requestFocus(space, { tile: holder, terminal });
+  };
+
+  const [railRequest, setRailRequest] = useState<RailRequest | null>(null);
+  const runRailRequest = (request: RailRequest): void => {
+    const { space } = request;
+    if (request.kind === 'add-terminal') openAddTerminal(space);
+    else if (request.kind === 'take-input') takeInput(space, request.terminal);
+    else if (request.kind === 'stop-events') stopEvents(space, request.terminal, request.session);
+    else onTerminalAction(space, request.terminal, request.action, request.opener, request.session);
+  };
+  /** Selects the request's space first, where it is not in view. */
+  const askInRail = (request: RailRequest): void => {
+    if (selected !== null && sameSpace(selected, request.space)) {
+      runRailRequest(request);
+      return;
+    }
+    if (request.kind === 'take-input') {
+      endChoices();
+      selectTerminal(request.space, request.terminal);
+    } else selectSpaceFromPalette(request.space);
+    setRailRequest(request);
+  };
+  useEffect(() => {
+    if (railRequest === null) return;
+    if (selected === null || !sameSpace(selected, railRequest.space)) setRailRequest(null);
+    else if (layout.error !== null || (layout.snapshot !== null && (railRequest.kind !== 'take-input' || restoredTiles !== null))) {
+      setRailRequest(null);
+      runRailRequest(railRequest);
+    }
+  }, [railRequest, selected, layout.snapshot, layout.error, restoredTiles]);
+
+  const sessionOf = (space: SpaceKey): ActionSession | null => {
+    const host = snapshot?.hosts.find((entry) => entry.hostId === space.hostId);
+    return host === undefined ? null : actionSessionOf(host);
+  };
+  const railActions: RailActions = {
+    onSpaceMenu: readHerdrSpaces,
+    closing: closingOf,
+    onCloseSpace: askCloseSpace,
+    onAddTerminal: spawnPort === undefined ? undefined : (space) => askInRail({ kind: 'add-terminal', space }),
+    tileRefusal: (terminal) => {
+      const instance = terminalTabs?.backend?.instance ?? null;
+      const tab = instance === null ? null : terminalTabId(instance, terminal);
+      if (!layoutEditable || shownLayoutTab === null || restoredTiles === null) return "The layout can't be changed now";
+      if (tab === null) return UNPINNABLE;
+      return [...layoutTiles(shownLayoutTab.root).values()].some((tile) => tile.panels.includes(tab)) ? ALREADY_OPEN : null;
+    },
+    onShowInFocusedTile: showInFocusedTile,
+    onTakeInput: (space, terminal) => askInRail({ kind: 'take-input', space, terminal }),
+    onStopEvents: (space, terminal) => {
+      const session = sessionOf(space);
+      if (session !== null) askInRail({ kind: 'stop-events', space, terminal, session });
+    },
+    onEnd: terminalActionPort === undefined ? undefined
+      : (space, terminal, action, opener, session) => askInRail({ kind: 'action', space, terminal, action, opener, session }),
+    onCopy: (text, what) => {
+      Promise.resolve(navigator.clipboard?.writeText(text) ?? Promise.reject(new Error('there is no clipboard here'))).catch((cause: unknown) => {
+        if (mounted.current) setPanelActionError(`Couldn't copy the ${what}: ${errorText(cause)}`);
+      });
+    },
+  };
+  const paletteClosing = selected === null || !hostConnected ? null : closingOf(selected);
 
   // The end question is dropped, as a Cancel, once its terminal stops running or leaves the list,
   // its host isn't connected, or the list stops being a live one of the session that showed it (a
@@ -3338,6 +3559,7 @@ export function App({
         rails={rails}
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
+        actions={railActions}
         tracker={hasTracker ? (
           <TrackerSection {...trackerProps} space={selected} onOpen={trackerPopup.openFromRail} state={trackerRail} onState={setTrackerRail} />
         ) : undefined}
@@ -3544,6 +3766,9 @@ export function App({
         }}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
+        closeSpace={selected === null || paletteClosing === null || paletteClosing.reason !== null ? null : { space: selected, label: paletteClosing.label }}
+        onCloseSpace={(space, opener) => askCloseSpace(space, spaceButton(space), opener === 'key')}
+        onShown={() => { if (selected !== null) readHerdrSpaces(selected); }}
         onAddPanel={(space, tile, opener) => openChooser(space, tile, opener === 'key' && enterDown.current)}
         onOpenFile={openFilePicker}
         terminalActions={terminalActionSpace}
@@ -3803,14 +4028,14 @@ export function App({
         </div>
       )}
     </div>
-    {managementView !== null && spaceManagementPort !== undefined && (
+    {managementView !== null && managementPort !== undefined && (
       <SpaceManagement
         key={managementView.id}
         initialMode={managementView.mode}
         initialHost={managementView.host}
         snapshot={snapshot}
         currentHosts={currentHosts}
-        port={spaceManagementPort}
+        port={managementPort}
         isOpen={() => managementViewRef.current === managementView}
         enterHeld={() => enterDown.current}
         renderNotices={renderManagementNotices}
@@ -3818,6 +4043,9 @@ export function App({
         shellRecovery={shellRecovery}
         onNotice={reportSpaceNotice}
         onDismiss={dismissManagement}
+        closing={managementView.closing}
+        onSeveral={(host) => openManagement('manage', host, null)}
+        onGone={(gone) => clearSpace(gone, managementView.closing?.space)}
       />
     )}
     {pluginsView !== null && pluginManagementPort !== undefined && (

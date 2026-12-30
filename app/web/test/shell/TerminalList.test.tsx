@@ -211,6 +211,7 @@ describe('the rail’s nested terminals', () => {
     expect([...row.children].map((child) => child.className)).toEqual([
       'space-disclosure',
       'space-button',
+      'rail-more',
       'button-primary add-terminal',
     ]);
     await act(async () => {

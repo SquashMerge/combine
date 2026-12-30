@@ -68,6 +68,23 @@
   color: var(--text-muted);
 }
 
+.popup-item[data-danger]:not([data-disabled]) {
+  color: var(--danger);
+}
+
+/* Why a dimmed one can't be done now. */
+.popup-reason {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.popup-separator {
+  flex: none;
+  height: 1px;
+  margin: 4px 0;
+  background: var(--control-border);
+}
+
 /* The choice that holds: a check in the space every choice leaves for it. */
 .popup-item:is([role="menuitemradio"], [role="option"]) {
   padding-left: 28px;

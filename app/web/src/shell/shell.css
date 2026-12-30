@@ -504,6 +504,25 @@ nav[aria-label="Spaces"] section[data-connection] > button {
   color: var(--text);
 }
 
+/* The menu of a row in the rail. On a space's row it lies on the end of the name's button, which its
+   margins make up for: nothing moves when it shows, and no name is narrower for it. */
+.rail-more {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  margin: 0 4px 0 -32px;
+  padding: 0;
+  border: 0;
+  color: transparent;
+}
+
+:is(.space-row, .space-terminals > li):is(:hover, :focus-within) > .rail-more,
+.rail-more[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--raised);
+}
+
 .space-button {
   flex: 1 1 0;
   min-width: 0;
@@ -1166,6 +1185,37 @@ li[data-dimmed="true"] > .terminal-entry .name {
   padding: 0;
   border: 0;
   color: transparent;
+}
+
+/* With a menu, the row ends in a column of its own: the menu's button, and under it the action's. */
+.space-terminals > li:has(> .rail-more) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 24px;
+  gap: 0;
+}
+
+.space-terminals > li:has(> .rail-more) > :is(.terminal-entry, .events-mark) {
+  grid-row: 1 / span 2;
+}
+
+.space-terminals > li > .rail-more {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  margin: 0;
+  background: none;
+}
+
+.space-terminals > li:has(> .terminal-action) > .rail-more {
+  grid-row: 1;
+}
+
+.space-terminals > li > .rail-more ~ .terminal-action {
+  grid-column: 3;
+  grid-row: 2;
+}
+
+.space-terminals > li > .rail-more ~ .events-mark {
+  margin-left: 4px;
 }
 
 .space-terminals > li:hover > .terminal-action,
