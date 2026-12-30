@@ -41,10 +41,11 @@ export interface RailActions {
   /** Whether this app can rename a space, and why this one can't be now. */
   renamingSpace: (space: SpaceKey) => { reason: string | null } | null;
   onRename?: ((row: RailRow, session: ActionSession | null) => void) | undefined;
-  /** The row whose name is being edited; `given` is the name a space was given when not all of it was told. */
-  renamed: (RailRow & { given: string | null }) | null;
-  /** `text` is null when nothing is to be sent. */
-  onRenamed: (row: RailRow, text: string | null, how: RenameEnd) => void;
+  /** The row whose name is being edited; `given` is the name a space was given when not all of it was told,
+      undefined as long as the host has not said which space it is. */
+  renamed: (RailRow & { given: string | null | undefined }) | null;
+  /** `text` is null when nothing is to be sent, and undefined when `given` is, if there is one. */
+  onRenamed: (row: RailRow, text: string | null | undefined, how: RenameEnd) => void;
   /** Why the row's last rename came to nothing, or did only a part. */
   renameFault: (row: RailRow) => string | null;
   onRenameFault: (row: RailRow, message: string | null) => void;
@@ -162,17 +163,19 @@ const faultId = ({ space, terminal }: RailRow): string => `rename-fault:${spaceK
 export function RailNameField({ row, name, actions }: { row: RailRow; name: string; actions: RailActions }) {
   const of = row.terminal === null ? 'space' : 'terminal';
   // As the field opened: the list may name the row anew while it is edited.
-  const [{ given, listed }] = useState({ given: actions.renamed?.given ?? null, listed: name });
+  const [listed] = useState(name);
+  const given = actions.renamed?.given;
   return (
     <RenameField
       className="rail-name"
-      name={given ?? listed}
-      again={given !== null}
+      name={listed}
+      again={given ?? null}
+      againUnknown={given === undefined}
       {...FIELD[of]}
-      fault={(text) => nameFault(text, of, given === null ? listed : '')}
+      fault={(text) => (text === given ? null : nameFault(text, of, listed))}
       onFault={(message) => actions.onRenameFault(row, message)}
       describedBy={actions.renameFault(row) !== null ? faultId(row) : undefined}
-      onDone={(text, how) => actions.onRenamed(row, text !== null && given === null && isOnlyCut(text, listed) ? null : text, how)}
+      onDone={(text, how) => actions.onRenamed(row, typeof text === 'string' && text !== given && isOnlyCut(text, listed) ? null : text, how)}
     />
   );
 }

@@ -322,13 +322,19 @@ const RECONNECTED = 'Its host has reconnected';
 /** What herdr has on a host, or why that isn't known. */
 type HerdrRead = { target: ManagementTarget; spaces: readonly ManagedSpace[] } | string;
 
+interface Settled {
+  own: SpaceEnd | string;
+  /** The name the space was given before, when not all of it may have got that. */
+  given: string | null;
+}
+
 interface EditedRow extends RailRow {
   /** The session it was asked on. */
   session: ActionSession | null;
   /** What herdr had for a space's row then. Null for a terminal's. */
-  herdr: Promise<SpaceEnd | string> | null;
-  /** The name the space was given before, when not all of it may have got that. */
-  given: string | null;
+  settled: Promise<Settled> | null;
+  /** As in `settled`, and undefined until then. */
+  given: string | null | undefined;
 }
 const untoldKey = (session: ActionSession, herdr: string): string => JSON.stringify([sessionKey(session), herdr]);
 
@@ -3054,7 +3060,7 @@ export function App({
   // for something else.
   const [editedRow, setEditedRow] = useState<EditedRow | null>(null);
   // The names that spaces were given and that not all of their terminals may say, by session and herdr ID.
-  const [untold, setUntold] = useState<ReadonlyMap<string, { shown: string; name: string }>>(new Map());
+  const untold = useRef(new Map<string, { shown: string; name: string }>());
   const [renameFaults, setRenameFaults] = useState<ReadonlyMap<string, string>>(new Map());
   const sayAtRow = (row: RailRow, message: string | null): void => setRenameFaults((current) => {
     const faults = new Map(current);
@@ -3067,25 +3073,32 @@ export function App({
     changeHostRail(row.space.hostId, { collapsed: false });
     setRenameFaults(new Map());
     if (row.terminal !== null) {
-      setEditedRow({ ...row, session, herdr: null, given: null });
+      setEditedRow({ ...row, session, settled: null, given: null });
       return;
     }
     const current = currentHosts();
     const host = current?.hosts.find((entry) => entry.hostId === row.space.hostId);
     const listed = host?.spaces.find((entry) => sameSpace(entry.key, row.space));
     if (host === undefined || listed === undefined) return;
-    const own = (read: HerdrRead): SpaceEnd | string => (typeof read === 'string' ? read : spaceEnd(host, listed, read.spaces));
-    const known = herdrSpaces !== null && herdrSpaces.target.hostId === row.space.hostId
-      && managementTargetIsCurrent(current, herdrSpaces.target) ? own(herdrSpaces) : null;
     const asked = managementTarget(host)?.expected ?? null;
-    const before = asked !== null && known !== null && typeof known !== 'string' && known.kind === 'close'
-      ? untold.get(untoldKey(asked, known.space.id)) : undefined;
-    setEditedRow({
-      ...row, session: asked,
-      // Enter waits for the answer that is under way.
-      herdr: known === null ? readHerdrSpaces(row.space).then(own) : Promise.resolve(known),
-      given: before !== undefined && (listed.name === before.shown || isListedAs(before.name, listed.name)) ? before.name : null,
-    });
+    const settle = (read: HerdrRead): Settled => {
+      if (typeof read === 'string') return { own: read, given: null };
+      const own = spaceEnd(host, listed, read.spaces);
+      const before = asked !== null && own.kind === 'close' ? untold.current.get(untoldKey(asked, own.space.id)) : undefined;
+      const given = before !== undefined && (listed.name === before.shown || isListedAs(before.name, listed.name)) ? before.name : null;
+      return { own, given };
+    };
+    const known = herdrSpaces !== null && herdrSpaces.target.hostId === row.space.hostId
+      && managementTargetIsCurrent(current, herdrSpaces.target) ? settle(herdrSpaces) : null;
+    // Enter waits for the answer that is under way.
+    const settled = known === null ? readHerdrSpaces(row.space).then(settle) : Promise.resolve(known);
+    const edit: EditedRow = { ...row, session: asked, settled, given: known?.given };
+    setEditedRow(edit);
+    if (known === null) {
+      void settled.then(({ given }) => {
+        if (mounted.current) setEditedRow((current) => (current === edit ? { ...edit, given } : current));
+      });
+    }
   };
   const rowElement = ({ space, terminal }: RailRow): HTMLElement | null => {
     if (terminal === null) return spaceButton(space);
@@ -3093,32 +3106,30 @@ export function App({
     return [...(list?.querySelectorAll<HTMLElement>('li[data-term-id]') ?? [])]
       .find((each) => each.dataset['termId'] === terminal)?.querySelector<HTMLElement>('button.terminal-entry') ?? null;
   };
-  const renameSpace = async ({ space, session, herdr }: EditedRow, name: string): Promise<void> => {
+  /** Without `typed` the name it was given before is sent again, if there is one. */
+  const renameSpace = async ({ space, session, settled }: EditedRow, typed: string | undefined): Promise<void> => {
     const say = (message: string): void => {
       if (mounted.current) sayAtRow({ space, terminal: null }, message);
     };
-    const own = await herdr;
+    const { own, given } = await settled ?? { own: NOT_SENT, given: null };
+    const name = typed ?? given;
+    if (name === null) return;
     const current = currentHosts()?.hosts.find((host) => host.hostId === space.hostId);
     const target = managementTarget(current);
     if (managementPort === undefined || target === null || session === null || !sameSession(session, target.expected)) {
       say(`Couldn't rename it: ${target === null ? NOT_SENT : RECONNECTED}`);
       return;
     }
-    if (own === null || typeof own === 'string' || own.kind !== 'close') {
-      say(`Couldn't rename it: ${own === null || typeof own === 'string' ? own ?? NOT_SENT : unrenamable(own) ?? NOT_SENT}`);
+    if (typeof own === 'string' || own.kind !== 'close') {
+      say(`Couldn't rename it: ${typeof own === 'string' ? own : unrenamable(own) ?? NOT_SENT}`);
       return;
     }
     const key = untoldKey(session, own.space.id);
     // What the row shows from here on is this name or the one it has now.
     const shown = current?.spaces.find((entry) => sameSpace(entry.key, space))?.name ?? name;
     const remember = (partial: boolean): void => {
-      if (!mounted.current) return;
-      setUntold((names) => {
-        const rest = new Map(names);
-        if (partial) rest.set(key, { shown, name });
-        else rest.delete(key);
-        return rest;
-      });
+      if (partial) untold.current.set(key, { shown, name });
+      else untold.current.delete(key);
     };
     try {
       const reply = await managementPort.request(target, { type: 'rename', space: own.space.id, name });
@@ -3132,18 +3143,18 @@ export function App({
       say(`Couldn't rename it: ${errorText(cause)}`);
     }
   };
-  const endRowName = (row: RailRow, text: string | null, how: RenameEnd): void => {
+  const endRowName = (row: RailRow, text: string | null | undefined, how: RenameEnd): void => {
     if (editedRow === null || !sameRow(editedRow, row.space, row.terminal)) return;
     setEditedRow(null);
     if (how === 'key') focusRow.current = row;
     if (text === null) return;
     const { space, terminal } = row;
-    const name = text.trim();
+    const name = text?.trim();
     if (terminal === null) {
       void renameSpace(editedRow, name);
       return;
     }
-    if (terminalActionPort === undefined || editedRow.session === null) return;
+    if (terminalActionPort === undefined || editedRow.session === null || name === undefined) return;
     terminalActionPort.renameTerminal(space.hostId, space.path, terminal, name, editedRow.session).catch((cause: unknown) => {
       if (mounted.current) sayAtRow({ space, terminal }, `Couldn't rename it: ${errorText(cause)}`);
     });

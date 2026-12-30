@@ -835,6 +835,62 @@ describe('renaming from the rail', () => {
     expect(asked[1]!.op).toEqual({ type: 'rename', space: 'sp1', name: long });
   });
 
+  it('offers the name again when the host says only later which space it is', async () => {
+    const { asked } = await mount({ [ALPHA]: [] }, null);
+    const start = async () => {
+      await rightClick(nameOf(ALPHA));
+      await pick('Rename…');
+    };
+    const answer = () => asked.at(-1)!.answer({ type: 'inventory', spaces: [sp1] });
+    const partial = () => asked.at(-1)!.answer({ type: 'rename_incomplete', space: { ...sp1, name: 'New' }, message: 'Not all.' });
+    const sent = () => asked.map((each) => each.op).filter((op) => op.type === 'rename').map((op) => op.name);
+    await start();
+    await type('New');
+    await answer();
+    // What was typed stays.
+    expect(field().value).toBe('New');
+    await key('Enter');
+    await partial();
+    expect(sent()).toEqual(['New']);
+    // The field takes it, selected.
+    await start();
+    expect(field().value).toBe('alpha');
+    await answer();
+    expect([field().value, field().selectionStart, field().selectionEnd]).toEqual(['New', 0, 3]);
+    await key('Enter');
+    await partial();
+    expect(sent()).toEqual(['New', 'New']);
+    // An Enter that was quicker decides with the answer; Escape sends nothing, nor does what was typed back.
+    await start();
+    await key('Enter');
+    expect(sent()).toHaveLength(2);
+    await answer();
+    expect(sent()).toEqual(['New', 'New', 'New']);
+    await partial();
+    await start();
+    await key('Escape');
+    await answer();
+    await start();
+    await type('x');
+    await type('alpha');
+    await answer();
+    expect(field().value).toBe('alpha');
+    await key('Enter');
+    expect(sent()).toHaveLength(3);
+  });
+
+  it('sends nothing for an untouched name when there is none to give again', async () => {
+    const { asked } = await mount({ [ALPHA]: [] }, null);
+    for (const end of [() => asked.at(-1)!.answer({ type: 'inventory', spaces: [sp1] }), () => asked.at(-1)!.fail('No answer.')]) {
+      await rightClick(nameOf(ALPHA));
+      await pick('Rename…');
+      await key('Enter');
+      await end();
+    }
+    expect(asked.map((each) => each.op.type)).toEqual(['inventory', 'inventory']);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it.each([
     ['another herdr space has the row', 'sp7', {}],
     ['the host has reconnected', 'sp1', { connectionNumber: '2' as DecimalU64 }],
