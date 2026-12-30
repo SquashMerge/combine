@@ -43,9 +43,9 @@ impl AppEngine for MacEngine {
             }
             match shared.build_app(view, &content, mtm) {
                 Ok(native) => shared.shown(view, native, mtm),
-                Err(text) => {
+                Err(error) => {
                     state.views.borrow_mut().remove(&view);
-                    shared.say(view, ViewEvent::NotOpened(OpenError::Engine(text)));
+                    shared.say(view, ViewEvent::NotOpened(error));
                 }
             }
         });
@@ -86,18 +86,19 @@ impl Shared {
         view: ViewId,
         content: &AppContent,
         mtm: MainThreadMarker,
-    ) -> Result<Native, String> {
+    ) -> Result<Native, OpenError> {
+        let failed = |why: &str| OpenError::Engine(why.to_owned());
         let system = system_version();
         if system < self.needs.system {
-            return Err(format!(
+            return Err(OpenError::Engine(format!(
                 "macOS {system} has no data store for a page of its own"
-            ));
+            )));
         }
         let state = self.state.get(mtm);
         // SAFETY: plain getters of a live view.
         let parent = unsafe { state.app.superview() }
             .filter(|parent| parent.window().is_some())
-            .ok_or("Combine's window is gone")?;
+            .ok_or_else(|| failed("Combine's window is gone"))?;
         // SAFETY: made on the main thread; macOS 14 has a data store by identifier.
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
@@ -111,8 +112,10 @@ impl Shared {
             config.setWebsiteDataStore(&store);
             // What shows something of the system is off as in any page. Where the engine can't be
             // told, its asking is still refused. The network is the app's, WebRTC included, but no
-            // connection is made to another site as its link is pressed.
-            let _ = enforce::switch_off(&config.preferences(), &["LinkPreconnect"]);
+            // connection is made to another site as its link is pressed, where the engine has a
+            // switch for that.
+            enforce::switch_off(&config.preferences(), &[], &["LinkPreconnect"])
+                .map_err(OpenError::NotEnforced)?;
             config
         };
         self.listen(view, &config, mtm);
@@ -127,7 +130,7 @@ impl Shared {
             .with_initialization_script(CONSOLE_SCRIPT)
             .with_drag_drop_handler(no_files(view, self.reports.clone()))
             .build_as_child(&Parent(parent))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| OpenError::Engine(error.to_string()))?;
         let web: Retained<WKWebView> = native.webview().into_super();
         // While the window is resized it stays where it is from the top.
         web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
@@ -150,7 +153,7 @@ impl Shared {
             .is_copy()
             .then(|| Title::of(view, web.clone(), self.reports.clone(), mtm));
         if load(&web, &content.address).is_none() {
-            return Err("the page has no address".to_owned());
+            return Err(failed("the page has no address"));
         }
         Ok(Native {
             view: native,
