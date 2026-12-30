@@ -157,6 +157,20 @@ describe('the menus of the rail', () => {
     expect(entries()).toContain("(End terminal…mac isn't connected)");
   });
 
+  it('take the click that comes after Ctrl and a press, which opened the menu', async () => {
+    await mount({ [ALPHA]: [], [BETA]: [] });
+    const row = nameOf(BETA);
+    const opened = act(async () => { fireEvent.contextMenu(row, { button: 0, ctrlKey: true, clientX: 20, clientY: 30 }); });
+    await opened;
+    expect(screen.getByRole('menu')).toBeTruthy();
+    // A menu that opens upwards lies above the pointer, so the release is one on the row.
+    await act(async () => { fireEvent.click(row, { ctrlKey: true, detail: 1 }); });
+    expect(selectedPath()).toBe(ALPHA);
+    // Only that one: the next is a click again.
+    await act(async () => { fireEvent.mouseDown(row); fireEvent.click(row, { detail: 1 }); });
+    expect(selectedPath()).toBe(BETA);
+  });
+
   it('copy the folder, and the address as hc takes it', async () => {
     const writeText = vi.fn(async () => undefined);
     vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
@@ -204,6 +218,27 @@ describe('the menus of the rail', () => {
     expect(screen.getByRole('alertdialog').textContent).toContain('End terminal?');
     await press('End');
     expect(removed(actions)).toEqual([['endTerminal', BETA, 'hc:t1']]);
+  });
+
+  it.each([
+    ['another connection', { connectionNumber: '2' as DecimalU64 }],
+    ['another core', { backend: { id: 'herdr-core', instance: 'core-b' } }],
+  ])('do nothing to a terminal of %s, also when the press began before', async (_, over) => {
+    const { actions, show } = await mount({ [ALPHA]: [term('hc:t2', 'old build', 'exited')] });
+    await rightClick(termRow('hc:t2'));
+    const entry = screen.getByRole('menuitem', { name: 'Remove terminal' });
+    fireEvent.pointerDown(entry);
+    fireEvent.mouseDown(entry);
+    await show({ [ALPHA]: [term('hc:t2', 'another', 'exited')] }, over);
+    fireEvent.mouseUp(entry);
+    await act(async () => { fireEvent.click(entry, { detail: 1 }); });
+    expect(actions.calls).toEqual([]);
+    expect(entries().at(-1)).toBe('(Remove terminalIts host has reconnected)');
+    // Opened again it is about the one that is listed now.
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+    await rightClick(termRow('hc:t2'));
+    await pick('Remove terminal');
+    expect(removed(actions)).toEqual([['removeTerminal', ALPHA, 'hc:t2']]);
   });
 
   it('stop the events of a terminal of another space, and drop what was asked for when another space is picked first', async () => {
@@ -288,6 +323,18 @@ describe('closing a space from the rail', () => {
     expect(selectedPath()).toBe(ALPHA);
   });
 
+  it('leaves a terminal that was started after the close, also when it has finished', async () => {
+    const { actions, asked, show } = await mount({ [ALPHA]: [claude, old], [BETA]: [] }, [sp1]);
+    await rightClick(nameOf(ALPHA));
+    await pick('Close space…');
+    await asked[0]!.answer(preview(sp1, ['hc:t1']));
+    await press('Close space');
+    await asked[1]!.answer({ type: 'closed', space: sp1, ended_count: 1 });
+    await show({ [ALPHA]: [term('hc:t9', 'make', 'exited'), { ...claude, state: 'exited' }, old], [BETA]: [] });
+    await show({ [ALPHA]: [term('hc:t9', 'make', 'exited')], [BETA]: [] });
+    expect(removed(actions).map(([, , terminal]) => terminal).sort()).toEqual(['hc:t1', 'hc:t2']);
+  });
+
   it('gives the focus back to the row on Cancel, and keeps the space it selected', async () => {
     const beta = herdr('sp2', `${BETA}/`);
     const { asked } = await mount({ [ALPHA]: [claude], [BETA]: [] }, [sp1, beta]);
@@ -346,6 +393,18 @@ describe('closing a space from the rail', () => {
     await asked[1]!.answer({ type: 'closed', space: sp1, ended_count: 1 });
     await show({ [ALPHA]: [{ ...claude, state: 'exited' }], [BETA]: [] });
     expect(removed(actions)).toEqual([['removeTerminal', ALPHA, 'hc:t1']]);
+  });
+
+  it('removes only the finished terminals the question named', async () => {
+    const { actions, show } = await mount({ [ALPHA]: [old] });
+    await rightClick(nameOf(ALPHA));
+    await pick('Remove from the list…');
+    const later = term('hc:t6', 'later', 'exited');
+    await show({ [ALPHA]: [later, old] });
+    expect(within(screen.getByRole('alertdialog')).getAllByRole('listitem').map((each) => each.textContent)).toEqual(['old build']);
+    await press('Remove');
+    await show({ [ALPHA]: [later, term('hc:t7', 'latest', 'exited')] });
+    expect(removed(actions)).toEqual([['removeTerminal', ALPHA, 'hc:t2']]);
   });
 
   it('drops the question about a finished space when something runs there again', async () => {
@@ -413,6 +472,23 @@ describe('closing a space from the rail', () => {
     expect(document.activeElement?.textContent).toBe('Cancel');
     await press('Cancel');
     expect(document.activeElement).toBe(nameOf(ALPHA));
+  });
+
+  it('keeps its place in the palette, and the marked entry, when the host answers', async () => {
+    const { request } = await mount({ [ALPHA]: [term('hc:t1', 'server', 'running')], [BETA]: [] }, null);
+    let answer: (result: ManagementResult) => void = () => undefined;
+    request.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    await act(async () => { fireEvent.keyDown(window, { key: 'k', metaKey: true }); });
+    const labels = () => screen.getAllByRole('option').map((option) => option.querySelector('.label')?.textContent);
+    const marked = () => screen.getByRole('option', { selected: true }).querySelector('.label')?.textContent;
+    const before = labels();
+    for (let at = 0; at < before.indexOf('alpha'); at += 1) fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(marked()).toBe('alpha');
+    await act(async () => answer({ type: 'inventory', spaces: [] }));
+    expect(labels()).toEqual(before);
+    expect(marked()).toBe('alpha');
+    const close = screen.getAllByRole('option').find((option) => option.querySelector('.label')?.textContent === 'Close space…');
+    expect(close?.querySelector('.detail')?.textContent).toBe('alpha · End its terminals first');
   });
 
   it('says Remove from the list in the palette too', async () => {

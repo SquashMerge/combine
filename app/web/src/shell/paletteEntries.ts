@@ -391,7 +391,7 @@ export function buildPaletteEntries(
   spaceOrders: ReadonlyMap<HostId, readonly string[]> = NO_ORDERS,
   includeAbout = false,
   includeSetup = false,
-  closeSpace: { space: SpaceKey; label: string } | null = null,
+  closeSpace: { space: SpaceKey; label: string; reason: string | null } | null = null,
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
@@ -410,7 +410,8 @@ export function buildPaletteEntries(
       id: `close-space:${spaceKeyId(closeSpace.space)}`,
       group: GROUP_PANEL_ACTION,
       label: closeSpace.label,
-      ...described([{ code: folderName(closeSpace.space.path) }]),
+      // Always there, so that no entry moves when the host answers. Picked all the same, it says why not.
+      ...described([{ code: folderName(closeSpace.space.path) }, closeSpace.reason === null ? '' : ` · ${closeSpace.reason}`]),
       action: { kind: 'close-space', space: closeSpace.space },
     });
   }

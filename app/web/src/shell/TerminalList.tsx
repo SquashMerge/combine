@@ -13,6 +13,7 @@ import { type SpaceKey, spaceKeyId } from '../model/space';
 import {
   type ActionSession,
   type TerminalActionKind,
+  sameSession,
   actionSessionOf,
   sessionKey,
   terminalActionFor,
@@ -104,13 +105,17 @@ export function TerminalList({
   const name = space.name;
   const live = isLive(host);
   const sessions = live ? space.sessions : [];
-  const entriesOf = (terminal: TerminalSummary): RailEntry[] => {
+  const entriesOf = (terminal: TerminalSummary, opened: ActionSession | null): RailEntry[] => {
     if (actions === undefined) return [];
     const { key } = space;
     const { onEnd } = actions;
     const session = actionSessionOf(host);
     const away = isConnected(host) ? 'Its host has not sent its terminals yet' : `${host.name} isn't connected`;
     const reason = session === null ? away : null;
+    // After a reconnect the same ID may be another terminal's: what is done to one is only for the
+    // one the menu was opened on, also when a press began before.
+    const same = opened !== null && session !== null && sameSession(opened, session);
+    const other = reason ?? (same ? null : 'Its host has reconnected');
     const action = terminalActionFor(terminal.state);
     const busyNow = host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true;
     const { cwd } = terminal;
@@ -123,15 +128,15 @@ export function TerminalList({
       ...(terminal.state === 'exited' ? [] : [
         { id: 'input', label: 'Take input', reason, onPick: () => actions.onTakeInput(key, terminal.id) }]),
       ...(!live || terminal.subscribed === null ? [] : [
-        { id: 'events', label: 'Stop events', reason, onPick: () => actions.onStopEvents(key, terminal.id) }]),
+        { id: 'events', label: 'Stop events', reason: other, onPick: () => { if (opened !== null) actions.onStopEvents(key, terminal.id, opened); } }]),
       ...(cwd === undefined ? [] : [{ id: 'folder', label: 'Copy folder', onPick: () => actions.onCopy(cwd, 'folder') }]),
       // As `hc` takes it; Combine puts the backend before it.
       { id: 'address', label: 'Copy address', onPick: () => actions.onCopy(terminal.id.replace(/^hc:/, ''), 'address') },
       ...(action === null || onEnd === undefined ? [] : [{
         id: action, label: ACTION_WORDING[action].label, apart: true,
-        reason: reason ?? (busyNow ? 'It is under way' : null),
+        reason: other ?? (busyNow ? 'It is under way' : null),
         onPick: (event: MouseEvent<HTMLElement>) => {
-          if (session !== null) onEnd(key, terminal, action, event.detail === 0 ? 'key' : 'pointer', session);
+          if (opened !== null) onEnd(key, terminal, action, event.detail === 0 ? 'key' : 'pointer', opened);
         },
       }]),
     ];
@@ -190,7 +195,7 @@ export function TerminalList({
                 </span>
               )}
             </button>
-            {actions !== undefined && <RailMenu label={terminal.name} entries={() => entriesOf(terminal)} />}
+            {actions !== undefined && <RailMenu label={terminal.name} session={actionSessionOf(host)} entries={(opened) => entriesOf(terminal, opened)} />}
             {delivery !== null && <EventsMark id={markId} delivery={delivery} />}
             {action !== null && wording !== null && session !== null && (
               <button

@@ -306,6 +306,8 @@ interface Leaving {
   expected: ActionSession;
   /** Those that ended with it: they go once they are listed as finished. */
   ended: ReadonlySet<TermId>;
+  /** All that may go: what the row had then, or what the question about finished ones named. */
+  listed: ReadonlySet<TermId>;
   sent: Set<TermId>;
   /** Where the view goes once the row is gone, the nearest first. */
   neighbours: readonly SpaceKey[];
@@ -2859,24 +2861,30 @@ export function App({
 
   // What herdr has on the host whose menu, or the palette, was opened last. Never asked before that.
   const [herdrSpaces, setHerdrSpaces] = useState<{ target: ManagementTarget; spaces: readonly ManagedSpace[] } | null>(null);
-  const spacesRead = useRef<Promise<void> | null>(null);
-  // A host answers one management request at a time on a connection, so the others wait for that read.
+  const spacesFor = useRef<HostId | null>(null);
+  const spacesRead = useRef(new Map<HostId, Promise<void>>());
+  // A host answers one management request at a time on a connection, so its others wait for that read.
   const managementPort = useMemo((): SpaceManagementPort | undefined => spaceManagementPort === undefined ? undefined : {
     hostsChanged: (hosts) => spaceManagementPort.hostsChanged(hosts),
-    request: (target, op, options) => spacesRead.current === null ? spaceManagementPort.request(target, op, options)
-      : spacesRead.current.then(() => spaceManagementPort.request(target, op, options)),
+    request: (target, op, options) => {
+      const read = spacesRead.current.get(target.hostId);
+      return read === undefined ? spaceManagementPort.request(target, op, options)
+        : read.then(() => spaceManagementPort.request(target, op, options));
+    },
   }, [spaceManagementPort]);
   const readHerdrSpaces = (space: SpaceKey): void => {
     const target = managementTarget(currentHosts()?.hosts.find((host) => host.hostId === space.hostId));
-    if (spaceManagementPort === undefined || target === null || spacesRead.current !== null || managementViewRef.current !== null) return;
+    if (spaceManagementPort === undefined || target === null || managementViewRef.current !== null) return;
+    spacesFor.current = target.hostId;
+    if (spacesRead.current.has(target.hostId)) return;
     setHerdrSpaces(null);
     const read = spaceManagementPort.request(target, { type: 'inventory' }).then((reply) => {
-      if (!mounted.current) return;
+      if (!mounted.current || spacesFor.current !== target.hostId) return;
       if (reply.type === 'inventory') setHerdrSpaces({ target, spaces: reply.spaces });
       else if (reply.type === 'refused' && reply.code === 'layout_missing') setHerdrSpaces({ target, spaces: [] });
       // Else the entry stays as it is, and picking it says what is wrong.
-    }, () => undefined).finally(() => { spacesRead.current = null; });
-    spacesRead.current = read;
+    }, () => undefined).finally(() => { spacesRead.current.delete(target.hostId); });
+    spacesRead.current.set(target.hostId, read);
   };
 
   const closingOf = (space: SpaceKey): ReturnType<RailActions['closing']> => {
@@ -2920,6 +2928,7 @@ export function App({
     const at = rows.findIndex((entry) => sameSpace(entry, space));
     setLeaving({
       space, expected: gone.expected, ended, sent: new Set(),
+      listed: new Set([...ended, ...(gone.space === null ? [] : row?.terminals.map((terminal) => terminal.id) ?? [])]),
       neighbours: [...rows.slice(at + 1), ...rows.slice(0, Math.max(at, 0)).reverse(),
         ...hosts.filter((entry) => entry !== host && isConnected(entry)).flatMap((entry) => entry.spaces.map((other) => other.key))],
     });
@@ -2931,7 +2940,7 @@ export function App({
   }, [leaving]);
   useEffect(() => {
     if (leaving === null || snapshot === null) return;
-    const { space, ended, sent } = leaving;
+    const { space, ended, listed, sent } = leaving;
     const host = snapshot.hosts.find((entry) => entry.hostId === space.hostId);
     const session = host === undefined ? null : actionSessionOf(host);
     if (selected === null || !sameSpace(selected, space) || session === null || !sameSession(session, leaving.expected)) {
@@ -2950,7 +2959,7 @@ export function App({
     if ((layout.snapshot === null && layout.error === null)
         || row.terminals.some((terminal) => busyTerminals.has(terminalKey(space.hostId, terminal.id)))) return;
     const alone = row.terminals.every((terminal) => terminal.state === 'exited' || ended.has(terminal.id));
-    const finished = row.terminals.find((terminal) => terminal.state === 'exited' && !sent.has(terminal.id)
+    const finished = row.terminals.find((terminal) => terminal.state === 'exited' && listed.has(terminal.id) && !sent.has(terminal.id)
       && (alone || ended.has(terminal.id)));
     if (finished === undefined) return;
     sent.add(finished.id);
@@ -3017,10 +3026,6 @@ export function App({
     }
   }, [railRequest, selected, layout.snapshot, layout.error, restoredTiles]);
 
-  const sessionOf = (space: SpaceKey): ActionSession | null => {
-    const host = snapshot?.hosts.find((entry) => entry.hostId === space.hostId);
-    return host === undefined ? null : actionSessionOf(host);
-  };
   const railActions: RailActions = {
     onSpaceMenu: readHerdrSpaces,
     closing: closingOf,
@@ -3035,10 +3040,7 @@ export function App({
     },
     onShowInFocusedTile: showInFocusedTile,
     onTakeInput: (space, terminal) => askInRail({ kind: 'take-input', space, terminal }),
-    onStopEvents: (space, terminal) => {
-      const session = sessionOf(space);
-      if (session !== null) askInRail({ kind: 'stop-events', space, terminal, session });
-    },
+    onStopEvents: (space, terminal, session) => askInRail({ kind: 'stop-events', space, terminal, session }),
     onEnd: terminalActionPort === undefined ? undefined
       : (space, terminal, action, opener, session) => askInRail({ kind: 'action', space, terminal, action, opener, session }),
     onCopy: (text, what) => {
@@ -3766,7 +3768,7 @@ export function App({
         }}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
-        closeSpace={selected === null || paletteClosing === null || paletteClosing.reason !== null ? null : { space: selected, label: paletteClosing.label }}
+        closeSpace={selected === null || paletteClosing === null ? null : { space: selected, ...paletteClosing }}
         onCloseSpace={(space, opener) => askCloseSpace(space, spaceButton(space), opener === 'key')}
         onShown={() => { if (selected !== null) readHerdrSpaces(selected); }}
         onAddPanel={(space, tile, opener) => openChooser(space, tile, opener === 'key' && enterDown.current)}
