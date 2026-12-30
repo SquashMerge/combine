@@ -256,7 +256,7 @@ export function LayoutTabs({
                     title={`Enter keeps the name and Escape cancels. An empty name goes back to Tab ${index + 1}.`}
                     name={tab.name ?? ''}
                     clip={clipTabName}
-                    onDone={(text, how) => onRenamed(tab.id, text, how)}
+                    onDone={(text, how) => onRenamed(tab.id, text ?? null, how)}
                   />
                 ) : (
                   <>

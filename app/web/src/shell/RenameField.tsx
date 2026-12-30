@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 
 /** Whether a key or leaving the field ended a rename. */
@@ -15,24 +15,29 @@ interface RenameFieldProps {
   fault?: (text: string) => string | null;
   /** Told what `fault` said, and null as soon as the text changes. */
   onFault?: (reason: string | null) => void;
-  /** The name was given before and may not have arrived everywhere: left as it is, it is given again. */
-  again?: boolean;
+  /** A name given before that may not have arrived everywhere, or null: the field offers it in place of
+      `name`, and left as it is, it is given again. */
+  again?: string | null;
+  /** Whether `again` isn't known yet. */
+  againUnknown?: boolean;
   /** The ID of the shown reason. */
   describedBy?: string | undefined;
-  /** `text` is null when the rename is cancelled, or the name was left as it was. */
-  onDone: (text: string | null, how: RenameEnd) => void;
+  /** `text` is null when the rename is cancelled, or the name was left as it was, and undefined when it
+      was left before `again` was known. */
+  onDone: (text: string | null | undefined, how: RenameEnd) => void;
 }
 
 const asTyped = (text: string): string => text;
 
 /** A name edited in its place: Enter keeps it, Escape cancels, leaving the field keeps it. */
 export function RenameField({
-  className, name, label, title, clip = asTyped, fault, onFault, again = false, describedBy, onDone,
+  className, name, label, title, clip = asTyped, fault, onFault, again: offered = null, againUnknown: unknown = false, describedBy, onDone,
 }: RenameFieldProps) {
   const field = useRef<HTMLInputElement>(null);
   // Another window may rename it while the field is open: untouched means as it opened.
-  const opened = useRef(again ? null : name);
-  const [value, setValue] = useState(name);
+  const opened = useRef(offered === null ? name : null);
+  const [value, setValue] = useState(offered ?? name);
+  const touched = useRef(false);
   const done = useRef(false);
 
   // In an effect, not `autoFocus`: the palette or the menu that asked for the rename gives the focus
@@ -42,8 +47,28 @@ export function RenameField({
     field.current?.select();
   }, []);
 
+  // Known only now: nothing changes under what the user has typed.
+  const adopted = useRef(false);
+  useLayoutEffect(() => {
+    if (offered === null || opened.current === null || touched.current) return;
+    opened.current = null;
+    // The same text stays as it is, and what is typed next isn't selected.
+    adopted.current = offered !== value;
+    setValue(offered);
+  }, [offered]);
+  useLayoutEffect(() => {
+    if (!adopted.current || document.activeElement !== field.current) return;
+    adopted.current = false;
+    field.current?.select();
+  }, [value]);
+
   function end(text: string | null, how: RenameEnd): void {
     if (done.current) return;
+    if (text !== null && unknown && !touched.current) {
+      done.current = true;
+      onDone(undefined, how);
+      return;
+    }
     const kept = text === opened.current ? null : text;
     const reason = kept === null ? null : (fault?.(kept) ?? null);
     onFault?.(reason);
@@ -78,7 +103,9 @@ export function RenameField({
       spellCheck={false}
       autoComplete="off"
       value={value}
+      onCompositionStart={() => { touched.current = true; }}
       onChange={(event) => {
+        touched.current = true;
         // Cutting the text while an input method composes it would break the composition.
         const composing = (event.nativeEvent as InputEvent).isComposing;
         setValue(composing ? event.target.value : clip(event.target.value));
