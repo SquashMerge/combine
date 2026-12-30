@@ -3059,6 +3059,8 @@ export function App({
   // The row whose name is edited. What is renamed is settled as the field opens: later the row may stand
   // for something else.
   const [editedRow, setEditedRow] = useState<EditedRow | null>(null);
+  const editedNow = useRef(editedRow);
+  editedNow.current = editedRow;
   // The names that spaces were given and that not all of their terminals may say, by session and herdr ID.
   const untold = useRef(new Map<string, { shown: string; name: string }>());
   const [renameFaults, setRenameFaults] = useState<ReadonlyMap<string, string>>(new Map());
@@ -3095,8 +3097,17 @@ export function App({
     const edit: EditedRow = { ...row, session: asked, settled, given: known?.given };
     setEditedRow(edit);
     if (known === null) {
-      void settled.then(({ given }) => {
-        if (mounted.current) setEditedRow((current) => (current === edit ? { ...edit, given } : current));
+      void settled.then(({ own, given }) => {
+        if (!mounted.current || editedNow.current !== edit) return;
+        const reason = typeof own === 'string' ? null : unrenamable(own);
+        if (reason === null) {
+          setEditedRow({ ...edit, given });
+          return;
+        }
+        // Rename… would have been dimmed, had the host said so before.
+        if (document.activeElement?.classList.contains('rail-name') === true) focusRow.current = row;
+        setEditedRow(null);
+        sayAtRow(row, `Can't rename it: ${reason}`);
       });
     }
   };

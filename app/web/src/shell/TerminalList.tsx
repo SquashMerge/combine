@@ -22,6 +22,7 @@ import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/State
 import type { CloseOpener } from './closeQuestion';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
 import { noRepeat } from './trackerParts';
+import type { NameDoubleClick } from './useNameDoubleClick';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
 
@@ -48,6 +49,7 @@ interface TerminalListProps {
   inView?: boolean;
   /** What the menus of the rows do. Without it they have none. */
   actions?: RailActions | undefined;
+  onNameDoubleClick?: NameDoubleClick | undefined;
 }
 
 const ACTION_WORDING = {
@@ -91,6 +93,7 @@ export function TerminalList({
   busy,
   inView = false,
   actions,
+  onNameDoubleClick,
 }: TerminalListProps) {
   // The button a press began on, with its action and the session of its list, kept until a click.
   // A button that outlived a change of either (it shouldn't, being keyed on both) answers for the
@@ -205,6 +208,7 @@ export function TerminalList({
                 data-agent={badge?.state}
                 aria-label={`${terminal.name}, ${terminal.command}, ${terminal.state}${badge === null ? '' : `, agent ${badge.text}`}`}
                 onClick={() => onSelectTerminal(space.key, terminal.id)}
+                onDoubleClick={(event) => onNameDoubleClick?.(event, () => entriesOf(terminal, actionSessionOf(host)))}
                 // The Enter that ended a rename may still be held.
                 onKeyDown={noRepeat}
               >

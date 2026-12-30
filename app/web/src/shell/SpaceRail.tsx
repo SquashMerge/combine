@@ -36,6 +36,7 @@ import { useSpaceDrag } from './useSpaceDrag';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
 import { noRepeat } from './trackerParts';
+import { type NameDoubleClick, useNameDoubleClick } from './useNameDoubleClick';
 import logoUrl from './combine-icon-small.svg';
 
 interface SpaceRailProps {
@@ -135,6 +136,7 @@ interface HostSectionProps {
   waitingIn: SpaceRailProps['waitingIn'];
   onShowWaiting: SpaceRailProps['onShowWaiting'];
   actions: RailActions | undefined;
+  onNameDoubleClick: NameDoubleClick;
 }
 
 interface FocusedNumber {
@@ -180,6 +182,7 @@ function HostSection({
   waitingIn,
   onShowWaiting,
   actions,
+  onNameDoubleClick,
 }: HostSectionProps) {
   const { connection, hostId } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -386,6 +389,7 @@ function HostSection({
                   onClick={(event) => {
                     if (!swallowClick(event)) onSelect(space.key);
                   }}
+                  onDoubleClick={(event) => onNameDoubleClick(event, () => entriesOf(space, index, expanded, waiting))}
                   onKeyDown={(event) => {
                     // The Enter that ended a rename may still be held.
                     noRepeat(event);
@@ -437,6 +441,7 @@ function HostSection({
                   busy={busyTerminals}
                   inView={isSelected}
                   actions={actions}
+                  onNameDoubleClick={onNameDoubleClick}
                 />
               )}
             </li>
@@ -488,6 +493,7 @@ export function SpaceRail({
   actions,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
+  const onNameDoubleClick = useNameDoubleClick();
   const [disclosure, setDisclosure] = useState<Disclosure>({
     opened: new Set(),
     closed: new Set(),
@@ -577,6 +583,7 @@ export function SpaceRail({
             waitingIn={waitingIn}
             onShowWaiting={onShowWaiting}
             actions={actions}
+            onNameDoubleClick={onNameDoubleClick}
           />
         ))
       )}
