@@ -382,8 +382,20 @@ impl Engine for LinuxEngine {
                 return answer(None);
             };
             match &script {
-                Script::Change(_) if !shield.is_guarded() => answer(Some(steps::replaced())),
-                Script::Find(_) | Script::Change(_) => scripts::run(&web, &script, answer),
+                Script::Find(_) => scripts::run(&web, &script, answer),
+                Script::Change(_) => {
+                    let page = web.clone();
+                    let still = may.clone();
+                    scripts::guarded(&web, &shield, still, move |is_guarded| {
+                        if !may() {
+                            answer(None);
+                        } else if is_guarded {
+                            scripts::run(&page, &script, answer);
+                        } else {
+                            answer(Some(steps::replaced()));
+                        }
+                    });
+                }
                 Script::Guard(call) if !steps::guards(call) => {
                     shield.release();
                     scripts::run(&web, &script, answer);
@@ -398,10 +410,10 @@ impl Engine for LinuxEngine {
                             return answer(None);
                         }
                         // The next document may be the one that answers. It counts as not guarded.
-                        let document = own.document();
+                        let documents = own.documents();
                         scripts::run(&web, &script, move |said| {
                             if said.is_some() && may() {
-                                own.guards(document);
+                                own.guards(documents);
                             }
                             answer(said);
                         });
@@ -420,13 +432,20 @@ impl Engine for LinuxEngine {
 
     fn input(&self, view: ViewId, input: Input, hold: Arc<Hold>, made: InputMade) {
         self.run_for(view, move |shared| {
-            // The user's own events come on this thread too, so none can be between these two.
-            let found = shared.native(view).zip(shared.shield(view));
-            match found.filter(|_| hold.ended().is_none()) {
-                Some((_, shield)) if !shield.is_guarded() => made(Err(NotMade::Replaced)),
-                Some((native, _)) => input::make(&native, &shared.stage.keyboard, &input, made),
-                None => made(Err(NotMade::No)),
-            }
+            let Some((web, shield)) = shared.native(view).zip(shared.shield(view)) else {
+                return made(Err(NotMade::No));
+            };
+            let shared = Rc::clone(shared);
+            let still = Arc::clone(&hold);
+            let may = move || still.ended().is_none();
+            scripts::guarded(&web, &shield, may, move |is_guarded| {
+                // The user's own events come on this thread too, so none can be between these two.
+                match shared.native(view).filter(|_| hold.ended().is_none()) {
+                    None => made(Err(NotMade::No)),
+                    Some(_) if !is_guarded => made(Err(NotMade::Replaced)),
+                    Some(web) => input::make(&web, &shared.stage.keyboard, &input, made),
+                }
+            });
         });
     }
 

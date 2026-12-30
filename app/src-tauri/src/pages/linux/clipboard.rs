@@ -25,6 +25,13 @@ const CONFIRMS_WITHIN: Duration = Duration::from_secs(1);
 /// Gets whether the clipboard is safe from the page.
 type Safe = Box<dyn FnOnce(bool)>;
 
+/// The documents that a view had: the page's own, and the frames' that a step can reach into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Documents {
+    page: u64,
+    frames: u64,
+}
+
 /// What keeps the clipboard from the page of one view.
 pub struct Shield {
     view: ViewId,
@@ -33,9 +40,9 @@ pub struct Shield {
     /// Who waits for the frames, by a number.
     waits: RefCell<Vec<(u64, Safe)>>,
     last: Cell<u64>,
-    /// How many documents the view had, and which of them our script has guarded.
-    document: Cell<u64>,
-    guarded: Cell<Option<u64>>,
+    /// How many there were so far, and how many when our script guarded what was there.
+    documents: Cell<Documents>,
+    guarded: Cell<Option<Documents>>,
 }
 
 impl Shield {
@@ -60,7 +67,7 @@ impl Shield {
             frames: RefCell::new(Frames::new(copy)),
             waits: RefCell::default(),
             last: Cell::default(),
-            document: Cell::default(),
+            documents: Cell::default(),
             guarded: Cell::default(),
         });
         let own = Rc::downgrade(&this);
@@ -81,7 +88,9 @@ impl Shield {
         web.connect_load_changed(move |_, event| {
             if let Some(own) = own.upgrade().filter(|_| event == LoadEvent::Committed) {
                 answer(own.view, &own.reports, (), || {
-                    own.document.set(own.document.get() + 1);
+                    let mut documents = own.documents.get();
+                    documents.page += 1;
+                    own.documents.set(documents);
                     own.frames.borrow_mut().renewed();
                 });
             }
@@ -95,6 +104,11 @@ impl Shield {
         let Some(said) = super::text(&value, MESSAGE_MAX).and_then(|text| said(&text)) else {
             return;
         };
+        if self.frames.borrow().is_new(&said) {
+            let mut documents = self.documents.get();
+            documents.frames += 1;
+            self.documents.set(documents);
+        }
         let answers = self.frames.borrow_mut().hear(said, to);
         give(answers);
         if self.is_safe() {
@@ -107,19 +121,24 @@ impl Shield {
         self.frames.borrow().is_safe()
     }
 
-    /// The document that is there, by its number.
-    pub fn document(&self) -> u64 {
-        self.document.get()
+    pub fn documents(&self) -> Documents {
+        self.documents.get()
     }
 
-    /// Our script says that it guards the page. It was sent to `document`.
-    pub fn guards(&self, document: u64) {
-        self.guarded.set(Some(document));
+    /// Our script says that it guards the page. `documents` were there when it was sent.
+    pub fn guards(&self, documents: Documents) {
+        self.guarded.set(Some(documents));
     }
 
-    /// Whether the document that is there is the one that was guarded.
+    /// Whether no document has come since the page was guarded.
     pub fn is_guarded(&self) -> bool {
-        self.guarded.get() == Some(self.document.get())
+        self.guarded.get() == Some(self.documents.get())
+    }
+
+    /// Whether the page is still the one that was guarded, whatever its frames are.
+    pub fn is_same_page(&self) -> bool {
+        let guarded = self.guarded.get();
+        guarded.is_some_and(|guarded| guarded.page == self.documents.get().page)
     }
 
     /// An agent uses the page. `then` hears once every frame is on, or that one isn't in time.

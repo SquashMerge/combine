@@ -176,7 +176,7 @@ fn point(view: &WebView, x: f64, y: f64, kinds: &[EventType]) -> bool {
 }
 
 /// What GTK does in a text field for a key, by its signals, and whether each has an answer.
-const DOES: [(&str, bool); 15] = [
+const DOES: [(&str, bool); 17] = [
     ("copy-clipboard", false),
     ("cut-clipboard", false),
     ("paste-clipboard", false),
@@ -184,6 +184,8 @@ const DOES: [(&str, bool); 15] = [
     ("delete-from-cursor", false),
     ("insert-at-cursor", false),
     ("insert-emoji", false),
+    ("move-focus", false),
+    ("grab-focus", false),
     ("move-cursor", false),
     ("move-viewport", false),
     ("select-all", false),
@@ -195,10 +197,13 @@ const DOES: [(&str, bool); 15] = [
 ];
 
 /// Whether a key is for the clipboard as GTK has it, which the user may have changed: its Emacs keys
-/// paste with Control+Y. WebKit asks GTK the same way, by a text view that nobody sees. Nothing is
-/// done here: each signal is stopped before GTK does what it says.
-fn is_for_the_clipboard(event: &gdk::EventKey) -> bool {
+/// paste with Control+Y. WebKit asks GTK the same way, by a text view in the page's that nobody sees.
+/// Nothing is done here: the signals that a key may stand for are stopped before GTK does what they
+/// say.
+fn is_for_the_clipboard(view: &WebView, event: &gdk::EventKey) -> bool {
     let field = gtk::TextView::new();
+    // The user's keys may be those of a text view in a window alone.
+    field.set_parent(view);
     let found = Rc::new(Cell::new(false));
     for (name, answers) in DOES {
         // Some came with a later GTK 3.
@@ -224,6 +229,7 @@ fn is_for_the_clipboard(event: &gdk::EventKey) -> bool {
             event.to_glib_none().0.cast_mut(),
         );
     }
+    field.unparent();
     found.get()
 }
 
@@ -260,7 +266,7 @@ fn key(view: &WebView, keyboard: &Keyboard, kind: EventType, key: &Key) -> Resul
     let Some(pressed) = made.downcast_ref::<gdk::EventKey>() else {
         return Err(NotMade::No);
     };
-    if kind == EventType::KeyPress && is_for_the_clipboard(pressed) {
+    if kind == EventType::KeyPress && is_for_the_clipboard(view, pressed) {
         return Err(NotMade::Clipboard);
     }
     keyboard.made(view, pressed);

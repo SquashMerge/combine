@@ -1018,7 +1018,9 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
             "<title>{name}</title><body style='margin: 0' onkeydown='window.hit = event.key'
               onpointerdown='window.hit = 1'><input autofocus
               onkeydown='if (event.key === \"Enter\") location.href = \"index.html\"'>
-            <select><option>a<option>b</select> <a href='two.html'>Go</a>"
+            <select aria-label=outer><option>a<option>b</select> <a href='two.html'>Go</a>
+            <iframe srcdoc='<select aria-label=inner><option>c<option>d</select>'
+              style='width: 100px; height: 40px; border: 0'></iframe>"
         )
     };
     let files = [("index.html", page("one")), ("two.html", page("two"))];
@@ -1068,8 +1070,8 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
             Input::Text("words".to_owned()),
         ]
     };
-    let choose = || {
-        let call = json!({ "what": "choose", "text": "a", "value": "b", "until": u64::MAX });
+    let choose = |now: &str, value: &str| {
+        let call = json!({ "what": "choose", "text": now, "value": value, "until": u64::MAX });
         runs_script(Script::Change(call.to_string()))
     };
     for input in all() {
@@ -1084,7 +1086,7 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
     for input in all() {
         assert_eq!(makes(input.clone()), Err(NotMade::Replaced), "{input:?}");
     }
-    assert!(choose().contains("another document"));
+    assert!(choose("outer", "b").contains("another document"));
     app.wait(Duration::from_millis(300));
     assert_eq!(app.js(&shown, got), json!([null, "", "a"]));
     // Once it is guarded, they come.
@@ -1093,6 +1095,29 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
         assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
     }
     assert!(app.until(|| app.js(&shown, got)[0] != json!(null)));
+    let said = choose("inner", "d");
+    assert!(!said.contains("error"), "{said}");
+    let frame =
+        "const frame = document.querySelector('iframe'); const inner = frame.contentDocument;
+        return [inner.querySelector('select').value,
+          frame.contentWindow[Symbol.for('combine.guard')] !== undefined]";
+    assert_eq!(app.js(&shown, frame), json!(["d", true]));
+    // A frame that got another document wasn't guarded. It is before anything is done.
+    let renews = |now: &str| {
+        let text = format!("<select aria-label=inner><option>{now}<option>f</select>");
+        let set = format!("document.querySelector('iframe').srcdoc = '{text}'");
+        app.js(&shown, &set);
+        assert!(app.until(|| app.js(&shown, frame) == json!([now, false])));
+    };
+    renews("e");
+    let said = choose("inner", "f");
+    assert!(!said.contains("error"), "{said}");
+    assert_eq!(app.js(&shown, frame), json!(["f", true]));
+    for input in all() {
+        renews("g");
+        assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
+        assert_eq!(app.js(&shown, frame), json!(["g", true]), "{input:?}");
+    }
     pages.unuse(page_ref("p"), hold);
 
     // In a run: a click on a link before a text, and a key that leads elsewhere.

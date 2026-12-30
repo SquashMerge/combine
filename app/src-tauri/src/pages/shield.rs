@@ -21,6 +21,9 @@ pub struct Said {
     id: String,
     /// Whether it is the page's own document, and not a frame's.
     main: bool,
+    /// Whether the document around it can look into it: what an agent does may reach in there.
+    #[serde(default)]
+    near: bool,
     #[serde(default)]
     on: bool,
     /// It goes, and is on from then on.
@@ -86,6 +89,11 @@ impl<R> Frames<R> {
         }
     }
 
+    /// Whether a document that an agent's step may reach into speaks for the first time.
+    pub fn is_new(&self, said: &Said) -> bool {
+        said.near && !said.gone && !self.all.contains_key(&said.id)
+    }
+
     /// Hears a document. `asks` is the way to answer it.
     pub fn hear(&mut self, said: Said, asks: R) -> Answers<R> {
         if said.gone {
@@ -149,6 +157,7 @@ mod tests {
         Said {
             id: id.to_owned(),
             main: id.starts_with("main"),
+            near: false,
             on,
             gone: false,
         }
@@ -224,6 +233,27 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_in_reach_is_new_once() {
+        let near = |id: &str, on: bool| Said {
+            near: true,
+            ..say(id, on)
+        };
+        let mut frames = Frames::new(false);
+        frames.hear(say("main", true), 1);
+        assert!(frames.is_new(&near("a", true)));
+        frames.hear(near("a", true), 2);
+        assert!(!frames.is_new(&near("a", false)));
+        assert!(frames.is_new(&near("b", true)), "it took a's place");
+        // Another site's frame is out of reach, and one that goes isn't new.
+        assert!(!frames.is_new(&say("c", true)));
+        let goes = Said {
+            gone: true,
+            ..near("d", true)
+        };
+        assert!(!frames.is_new(&goes));
+    }
+
+    #[test]
     fn another_document_takes_the_frames_of_the_last_along() {
         let mut frames = Frames::new(false);
         frames.hear(say("main", true), 1);
@@ -248,8 +278,8 @@ mod tests {
     fn only_the_scripts_own_words_are_read() {
         let text = r#"{"id":"1-2","main":true,"on":true}"#;
         assert!(said(text).is_some_and(|said| said.main && said.on && !said.gone));
-        let text = r#"{"id":"1-2","main":false,"gone":true}"#;
-        assert!(said(text).is_some_and(|said| said.gone && !said.on));
+        let text = r#"{"id":"1-2","main":false,"near":true,"gone":true}"#;
+        assert!(said(text).is_some_and(|said| said.gone && said.near && !said.on));
         for text in ["", "{}", "[]", r#"{"id":1,"main":true}"#] {
             assert_eq!(said(text), None, "{text}");
         }
