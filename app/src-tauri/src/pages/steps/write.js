@@ -12,7 +12,8 @@ const now = () => {
     // Some kinds of field have no such thing, and say null.
     return [el.value, el.selectionStart, el.selectionEnd];
   }
-  const { anchorOffset, focusOffset, isCollapsed } = ask('getSelection');
+  // A frame that the page took away as it got the text has none.
+  const { anchorOffset, focusOffset, isCollapsed } = ask('getSelection') ?? {};
   return [el.innerHTML, anchorOffset, focusOffset, isCollapsed];
 };
 const before = now();

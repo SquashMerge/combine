@@ -305,7 +305,7 @@ pub fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
 const FIELDS: &str = r#"<!doctype html><title>fields</title>
   <input aria-label="Full" maxlength="2" value="ab"> <input aria-label="Nearly" maxlength="3" value="ab">
   <img name="execCommand"> <img name="queryCommandEnabled"> <input aria-label="Same" value="ab"> <input aria-label="Vetoed" value="ab"> <input aria-label="Own" value="ab">
-  <div id="host"></div> <iframe style="height: 60px"></iframe>
+  <div id="host"></div> <iframe style="height: 60px"></iframe> <iframe id="goes" style="height: 60px"></iframe>
   <script>
     const field = (name) => document.querySelector(`[aria-label=${name}]`);
     field("Vetoed").addEventListener("beforeinput", (event) => event.preventDefault());
@@ -322,7 +322,16 @@ const FIELDS: &str = r#"<!doctype html><title>fields</title>
       inner.innerHTML = "<input aria-label=InFrame value=ab>";
       window.ready = true;
     };
-    frame.srcdoc = "<div id=host></div>";
+    // A frame that the page takes away as its text comes.
+    const goes = document.getElementById("goes");
+    goes.onload = () => {
+      goes.contentDocument.querySelector("div").addEventListener("input", (event) => {
+        window.went = event.target.textContent;
+        goes.remove();
+      });
+      frame.srcdoc = "<div id=host></div>";
+    };
+    goes.srcdoc = "<div contenteditable role=textbox aria-label=Goes>ab</div>";
     window.values = () => [...["Full", "Nearly", "Same", "Vetoed", "Own"].map(field),
       root.querySelector("iframe").contentDocument.querySelector("input"),
       frame.contentDocument.getElementById("host").shadowRoot.querySelector("input")].map((one) => one.value);
@@ -355,11 +364,13 @@ pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copi
             typed("Same", "ab", true),
             typed("InShadow", "c", false),
             typed("InFrame", "c", false),
+            typed("Goes", "cd", true),
         ],
     );
     let values = "return values()";
     let now = json!(["ab", "abc", "ab", "ab", "abC", "abc", "abc"]);
     assert_eq!(app.js(&copy, values), now);
+    assert_eq!(app.js(&copy, "return window.went"), json!("cd"));
 
     let full = typed("Full", "c", false);
     let vetoed = typed("Vetoed", "c", false);
