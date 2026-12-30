@@ -121,7 +121,6 @@ describe('fonts', () => {
   it('sets mono and display text at the sites that need them', () => {
     for (const selector of [
       '.terminal-entry .command',
-      '.add-terminal .command',
       '.terminal-panel__backend',
       '.terminal-panel__switcher',
       '.view-panel-snippet',
@@ -173,14 +172,13 @@ describe('comments on a Markdown document', () => {
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
-      // Three kinds of query are allowed. In shell.css, once each: a tab's × hides only where a pointer can hover
-      // to bring it back, and a select is the browser's own where the system forces its colours. In tracker.css, by size alone: the popup is laid out anew where it is low or narrow.
+      // Two kinds of query are allowed. In shell.css, once: a tab's × hides only where a pointer can hover
+      // to bring it back. In tracker.css, by size alone: the popup is laid out anew where it is low or narrow.
       const hoverRule = /@media \(hover: hover\) \{\s*\.tab-wrap:not\(:hover\)[^{}]*> \.tab-close \{[^{}]*\}\s*\}/;
-      const forcedSelect = /@media \(forced-colors: active\) \{\s*select \{\s*appearance: auto;\s*\}\s*\}/;
       const stripped = stripComments(css);
       // Only on its own, not inside another: each block is taken out whole, and what is in it is looked at too.
       const sizeQuery = /^@(?:container|media) \((?:min|max)-(?:width|height): \d+px\) \{\n((?: .*\n|\n)*)\}$/gm;
-      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '').replace(forcedSelect, '')
+      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '')
         : file === 'src/shell/tracker.css' ? stripped.replace(sizeQuery, '$1') : stripped;
       expect(flat, file).not.toMatch(/@(?:media|supports|layer|container)/);
     }
@@ -246,11 +244,9 @@ describe('controls', () => {
   const own = (selector: string) => rules.find((r) => r.selector === selector)?.declarations ?? {};
 
   it('draws every control itself, since macOS draws its own without colour in a window that is not active', () => {
-    for (const selector of [marks, 'select', 'input[type="search"]']) expect(own(selector).appearance, selector).toBe('none');
-    // A shorthand would take the arrow from a select.
-    for (const r of rules.filter((found) => selectorList(found).some((s) => /select\)?$/.test(s)) && found.selector !== 'select')) {
-      expect(r.declarations.background, `${r.file}: ${r.selector}`).toBeUndefined();
-    }
+    for (const selector of [marks, 'input[type="search"]']) expect(own(selector).appearance, selector).toBe('none');
+    // Its select is a button with a list (controls/Select.tsx), so none of the browser's is left.
+    expect(filesUnder(srcRoot, ['.tsx']).filter((path) => /<select\b/.test(read(path)))).toEqual([]);
   });
 
   it('tells what is chosen by a mark, not by colour alone', () => {
@@ -280,8 +276,7 @@ describe('rail', () => {
   });
 
   // jsdom does no layout, so these pin the rules that keep a long unbroken folder name inside the
-  // 280 px rail: the name is cut on one line, the + never shrinks under it, and the menu and its
-  // folder detail stay within the row while template commands wrap rather than being cut.
+  // 280 px rail: the name is cut on one line, and the + never shrinks under it.
   it('cuts a long space name on one line and keeps the + beside it', () => {
     expect(declarations('.space-button')).toMatchObject({ flex: '1 1 0', 'min-width': '0', overflow: 'hidden' });
     expect(declarations('.space-name')).toMatchObject({
@@ -290,7 +285,7 @@ describe('rail', () => {
       'text-overflow': 'ellipsis',
       'white-space': 'nowrap',
     });
-    expect(declarations('.add-terminal .add-terminal__trigger')).toEqual({
+    expect(declarations('.button-primary.add-terminal')).toEqual({
       flex: 'none',
       width: '24px',
       height: '24px',
@@ -300,33 +295,22 @@ describe('rail', () => {
     expect(declarations('.shell > nav')).toMatchObject({ width: '280px', 'overflow-y': 'auto' });
   });
 
-  it('keeps the Add terminal menu within the row and wraps its folder detail', () => {
-    expect(declarations('.space-row .add-terminal [role="menu"]')).toMatchObject({
-      flex: '1 1 100%',
+  it('keeps a menu inside the window and wraps all of its text', () => {
+    expect(declarations('.popup')).toMatchObject({
       'box-sizing': 'border-box',
-      'min-width': '0',
-      'max-width': '100%',
+      'max-width': 'min(320px, var(--available-width))',
+      'max-height': 'var(--available-height)',
+      'overflow-y': 'auto',
+      // Labels, slots, folders, panel IDs, reasons, errors: any may be one unbroken word.
+      'overflow-wrap': 'anywhere',
     });
-    expect(declarations('.add-terminal [role="menu"] button')).toMatchObject({
-      'box-sizing': 'border-box',
-      'min-width': '0',
-      'max-width': '100%',
-    });
-    expect(declarations('.add-terminal [role="menu"] button > *')).toEqual({ 'max-width': '100%' });
-    // All of the menu's text wraps anywhere: labels, slots, folders, panel IDs, reasons, errors.
-    expect(declarations('.add-terminal [role="menu"]')['overflow-wrap']).toBe('anywhere');
-    const menuRules = rules.filter((r) => selectorList(r).some((s) => s.startsWith('.add-terminal')));
-    for (const r of menuRules) {
+    for (const r of rules.filter((found) => selectorList(found).some((s) => /^\.(popup|spawn-menu)/.test(s)))) {
       expect(r.declarations['overflow-wrap'] ?? 'anywhere', r.selector).toBe('anywhere');
       expect(r.declarations['white-space'] ?? 'pre-wrap', r.selector).toMatch(/^(pre-wrap|normal)$/);
       expect(r.declarations['word-break'], r.selector).toBeUndefined();
       expect(r.declarations['text-overflow'], r.selector).toBeUndefined();
     }
-    expect(declarations('.add-terminal .command')).toMatchObject({
-      'white-space': 'pre-wrap',
-      'overflow-wrap': 'anywhere',
-    });
-    expect(declarations('.add-terminal .command')).not.toHaveProperty('text-overflow');
+    expect(declarations('.spawn-menu .command')['white-space']).toBe('pre-wrap');
   });
 
   it('keeps the terminal action beside its entry, hidden until the row is hovered or focused', () => {
@@ -499,7 +483,7 @@ describe('focus and opacity', () => {
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
-        ':is(input, select, textarea):is(:disabled, [aria-disabled="true"]) = var(--disabled-opacity)',
+        ':is(input, textarea):is(:disabled, [aria-disabled="true"]) = var(--disabled-opacity)',
         '[role="tab"][data-dragging="true"], .tile[data-dragging="true"] > .tile-bar = var(--disabled-opacity)',
       ].sort(),
     );

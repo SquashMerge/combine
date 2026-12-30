@@ -125,7 +125,7 @@ it('opens from the rail for the selected host and gives the focus back', async (
   click(opener);
   expect(screenDialog()).not.toBeNull();
   expect(shell().hasAttribute('inert')).toBe(true);
-  expect((screen.getByTestId('plugins-host') as HTMLSelectElement).value).toBe(HOST_A);
+  expect((screen.getByTestId('plugins-host') as HTMLButtonElement).value).toBe(HOST_A);
   await waitFor(() => expect(sent()).toEqual([{ type: 'list' }]));
   await answer(listed);
   expect(screen.getByText('No plugins installed.')).toBeTruthy();

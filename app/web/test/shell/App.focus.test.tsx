@@ -28,6 +28,7 @@ import {
 import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
 import { item } from '../support/trackerItems';
+import { chooseIn } from '../support/select';
 
 // Selecting a space or a terminal puts the keyboard focus in the terminal (#295), and nothing
 // automatic ever does.
@@ -238,7 +239,7 @@ describe('App focus on a user choice (#295)', () => {
   it('picking a terminal from the follow-active dropdown focuses it once it is live', async () => {
     const { terminalPort, fake } = await mountApp();
     const old = await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     const instance = await goLive(fake, stream, 8);
@@ -251,7 +252,7 @@ describe('App focus on a user choice (#295)', () => {
     const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     const oldStream = await streamFor(terminalPort, 'term-1');
     const old = await goLive(fake, oldStream, 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     expect(old.focused).toBe(false);
     // The re-pin's own reply: the watch was request 1, the re-pin is request 2.
@@ -573,7 +574,7 @@ describe('App focus request ends on a window blur, a retired attach or a refused
   it('a refused re-pin ends its request: a later layout showing that terminal in the tile takes no focus', async () => {
     const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const mutate = layoutPort.calls.findIndex((call) => call.kind === 'mutate');
     expect(mutate).toBeGreaterThan(-1);
@@ -595,7 +596,7 @@ describe('App focus request ends on a window blur, a retired attach or a refused
   it('a layout that goes offline ends a re-pin\'s request: the layout shown again later takes no focus', async () => {
     const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
     await act(async () => {});
@@ -613,7 +614,7 @@ describe('App focus request and event ordering (#295)', () => {
   async function pickOnPinnedTab(): Promise<Mounted> {
     const mounted = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     await goLive(mounted.fake, await streamFor(mounted.terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     expect(mounted.layoutPort.calls.filter((call) => call.kind === 'mutate')).toHaveLength(1);
     return mounted;
@@ -650,7 +651,7 @@ describe('App focus request and event ordering (#295)', () => {
   it('a layout disconnect batched with a fresh layout ends a follow-active pick waiting for its attach', async () => {
     const { layoutPort, terminalPort, fake } = await mountApp();
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     act(() => {
@@ -742,7 +743,7 @@ describe('App focus request made stale in the commit that would deliver it (#295
       });
       return request;
     });
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const revised = layoutOf(ALPHA, tile('main', [pin('term-2')]), '2');
     // The re-pin's own reply (request 2) arrives before the call's promise gives its request ID.
@@ -802,7 +803,7 @@ describe('App focus request made stale in the commit that would deliver it (#295
   it('a follow-active pick waiting for its attach takes no focus when a layout disconnect and its started share a batch', async () => {
     const { layoutPort, terminalPort, fake } = await mountApp();
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     await act(async () => {
@@ -841,7 +842,7 @@ describe('App focus request checked as it is claimed (#295)', () => {
   it('a layout disconnect handled before the started of a pick waiting in its panel ends the claim', async () => {
     const { layoutPort, terminalPort, fake } = await mountApp();
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     act(() => stream.emit(attachedEvent(1, 8)));
@@ -865,7 +866,7 @@ describe('App focus request checked as it is claimed (#295)', () => {
   async function claimAfter(event: (mounted: Mounted) => void, over: { state?: ClientState; layout?: LayoutSnapshot } = {}) {
     const mounted = await mountApp(over);
     await goLive(mounted.fake, await streamFor(mounted.terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(mounted.terminalPort, 'term-2');
     act(() => stream.emit(attachedEvent(1, 8)));
@@ -938,7 +939,7 @@ describe('App focus request checked as it is claimed (#295)', () => {
   it('control: with no disconnect, the same started takes the focus as it is claimed', async () => {
     const { terminalPort, fake } = await mountApp();
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     act(() => stream.emit(attachedEvent(1, 8)));
@@ -1000,7 +1001,7 @@ describe('App selection takes input (#311)', () => {
     const { terminalPort, fake } = await mountApp();
     const oldStream = await streamFor(terminalPort, 'term-1');
     await goLive(fake, oldStream, 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     await liveOwnedByOther(stream, 8);
@@ -1011,7 +1012,7 @@ describe('App selection takes input (#311)', () => {
   it('an ownership delivered after the instance took the focus and the App let the request go still takes input, once', async () => {
     const { terminalPort, fake } = await mountApp();
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     sizeTerminalViews();
@@ -1073,7 +1074,7 @@ describe('App selection takes input (#311)', () => {
     // The same terminal, picked in t2's follow-active dropdown.
     const switchers = screen.getAllByTestId('terminal-switcher');
     expect(switchers).toHaveLength(2);
-    fireEvent.change(switchers[1] as HTMLElement, { target: { value: 'term-2' } });
+    chooseIn(switchers[1] as HTMLElement, 'term-2');
     await act(async () => {});
     const newer = await streamFor(terminalPort, 'term-2');
     expect(newer).not.toBe(old);
@@ -1113,7 +1114,7 @@ describe('App selection takes input (#311)', () => {
   it("picking a terminal from a pinned tab's dropdown takes input for it once the re-pin is shown", async () => {
     const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2'), '2' as DecimalU64));
     await act(async () => {});

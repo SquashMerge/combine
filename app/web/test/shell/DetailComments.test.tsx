@@ -12,6 +12,7 @@ import { DIFFS, type FileRecord, file, files, layOut, lineAt, row, settle } from
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { agent, HOST_A } from '../support/snapshots';
+import { chooseIn } from '../support/select';
 
 const SPACE = '/src/alpha';
 const SUBJECT = { id: 'pr/12', label: 'acme/widgets#12' };
@@ -146,7 +147,7 @@ const question = () => screen.queryByTestId('detail-close-question');
 const drafts = () => screen.queryAllByTestId('detail-draft');
 const cards = () => [...document.querySelectorAll<HTMLElement>('[data-comment]')];
 const strip = () => screen.getByTestId('detail-comments');
-const agentSelect = () => screen.getByRole<HTMLSelectElement>('combobox', { name: 'Agent' });
+const agentSelect = () => screen.getByRole<HTMLButtonElement>('combobox', { name: 'Agent' });
 const escape = async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); await flush(); };
 const outside = async () => {
   const backdrop = document.querySelector('.detail-modal-backdrop')!;
@@ -640,7 +641,7 @@ describe('61: the agent', () => {
     await app.offer({ lastAgent: CODEX.id });
     await comment(5, 'And this?');
     expect(agentSelect().value).toBe(CLAUDE.id);
-    fireEvent.change(agentSelect(), { target: { value: CODEX.id } });
+    chooseIn(agentSelect(), CODEX.id);
     await click('Send 2 to Codex');
     expect(app.prompts.calls.map(({ terminal }) => terminal)).toEqual([CODEX.id]);
   });
@@ -654,7 +655,7 @@ describe('61: the agent', () => {
     const app = await open({ space: offered(at) });
     await comment(3, 'Why?');
     await app.offer({ ...at, ...then, agents: [...('agents' in then ? then.agents : [CLAUDE, CODEX])] });
-    expect(agentSelect().selectedOptions[0]!.textContent).toBe('Choose an agent');
+    expect(agentSelect().textContent).toBe('Choose an agent');
     await click('Send 1');
     expect(app.prompts.calls).toEqual([]);
   });

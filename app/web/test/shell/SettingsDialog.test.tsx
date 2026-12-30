@@ -7,6 +7,7 @@ import { SettingsDialog } from '../../src/shell/SettingsDialog';
 import { type LookController, createLookController } from '../../src/shell/lookController';
 import { FakeMediaQuery } from '../support/fakeMediaQuery';
 import { MemoryLookPort } from '../support/memoryLookPort';
+import { chooseIn } from '../support/select';
 
 const present = (revision: number, over: Partial<HerdrLook> = {}): HerdrLookReport => ({
   revision,
@@ -97,7 +98,8 @@ describe('SettingsDialog', () => {
     expect(dialog.getAttribute('aria-busy')).toBe('true');
     expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(true);
     expect(document.activeElement).toBe(dialog);
-    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    fireEvent.keyDown(screen.getByLabelText('Theme'), { key: 'ArrowDown' });
+    expect(screen.queryByRole('listbox')).toBeNull();
     expect(look.getLook().theme.name).toBe('ink');
     await act(async () => {
       port.release();
@@ -106,14 +108,14 @@ describe('SettingsDialog', () => {
     expect(dialog.getAttribute('aria-busy')).toBe('false');
     expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: 'Follow herdr' }));
     expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'ink', font_size: 20 });
-    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    chooseIn(screen.getByLabelText('Theme'), 'paper');
     expect(look.getLook().theme.name).toBe('paper');
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_size: 20 });
     expect(look.getLook().theme.name).toBe('paper');
-    expect((screen.getByLabelText('Theme') as HTMLSelectElement).value).toBe('paper');
+    expect((screen.getByLabelText('Theme') as HTMLButtonElement).value).toBe('paper');
   });
 
   it("gates the form while the opening reload's save of a pending change is held", async () => {
@@ -131,7 +133,8 @@ describe('SettingsDialog', () => {
     });
     expect(port.heldSaveCount()).toBe(1);
     expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(true);
-    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    fireEvent.keyDown(screen.getByLabelText('Theme'), { key: 'ArrowDown' });
+    expect(screen.queryByRole('listbox')).toBeNull();
     expect(look.getLook().theme.name).toBe('ink');
     await act(async () => {
       port.releaseSaves();
@@ -139,7 +142,7 @@ describe('SettingsDialog', () => {
     });
     expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(false);
     expect(look.getState().settings.theme).toBe('ink');
-    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    chooseIn(screen.getByLabelText('Theme'), 'paper');
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
@@ -162,7 +165,7 @@ describe('SettingsDialog', () => {
       port.releaseSaves(1);
     });
     await waitFor(() => expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(false));
-    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    chooseIn(screen.getByLabelText('Theme'), 'paper');
     await act(async () => {
       const flushing = look.flush();
       port.releaseSaves();
@@ -214,7 +217,7 @@ describe('SettingsDialog', () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(false);
-    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    chooseIn(screen.getByLabelText('Theme'), 'paper');
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
@@ -399,7 +402,7 @@ describe('SettingsDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
     fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
     expect(Object.keys(look.getState().settings.themes ?? {}).sort()).toEqual(['custom', 'custom-2']);
-    expect((screen.getByLabelText('Custom theme') as HTMLSelectElement).value).toBe('custom-2');
+    expect((screen.getByLabelText('Custom theme') as HTMLButtonElement).value).toBe('custom-2');
     const remove = screen.getByRole('button', { name: 'Delete theme' });
     remove.focus();
     fireEvent.click(remove);
@@ -409,6 +412,9 @@ describe('SettingsDialog', () => {
     expect(document.activeElement).toBe(screen.getByLabelText('Theme'));
     pressEnter();
     expect(Object.keys(look.getState().settings.themes ?? {})).toEqual(['custom']);
+    // The first closes the list that Enter opened.
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
@@ -445,7 +451,7 @@ describe('SettingsDialog', () => {
     const look = await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } }));
     fireEvent.click(screen.getByRole('radio', { name: 'Light and dark (follows the system)' }));
     expect(look.getState().settings.theme).toEqual({ light: 'paper', dark: 'ink' });
-    fireEvent.change(screen.getByLabelText('Light theme'), { target: { value: 'moss' } });
+    chooseIn(screen.getByLabelText('Light theme'), 'moss');
     expect(look.getState().settings.theme).toEqual({ light: 'moss', dark: 'ink' });
     fireEvent.click(screen.getByRole('button', { name: 'Customize dark theme' }));
     expect(look.getState().settings.theme).toEqual({ light: 'moss', dark: 'custom' });

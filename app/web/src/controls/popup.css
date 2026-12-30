@@ -1,0 +1,115 @@
+/* Menus and the lists of selects: one look for both, over everything, inside the window. The library
+   places `.popup-place` and says how much room there is. */
+.popup-place {
+  z-index: 200;
+}
+
+.popup {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 144px;
+  max-width: min(320px, var(--available-width));
+  max-height: var(--available-height);
+  padding: 4px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  box-shadow: var(--float);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.popup [role="group"] {
+  display: contents;
+}
+
+/* As wide as its field at least, so the value and the choices line up. */
+.popup-options {
+  min-width: max(144px, var(--anchor-width));
+}
+
+.popup-item {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: default;
+  user-select: none;
+}
+
+/* The one a key or the pointer is on: raised, with a bar, as in the palette. */
+.popup-item[data-highlighted] {
+  background: var(--raised);
+  box-shadow: inset 2px 0 0 var(--lavender);
+}
+
+.popup-item:focus-visible {
+  outline-offset: -2px;
+}
+
+.popup-item[data-disabled] {
+  color: var(--text-muted);
+}
+
+/* The choice that holds: a check in the space every choice leaves for it. */
+.popup-item:is([role="menuitemradio"], [role="option"]) {
+  padding-left: 28px;
+}
+
+.popup-item:is([aria-checked="true"], [aria-selected="true"])::before {
+  content: "✓";
+  position: absolute;
+  top: 6px;
+  left: 10px;
+}
+
+.popup p {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text-muted);
+}
+
+.popup p[role="alert"] {
+  color: var(--danger);
+}
+
+/* The field: what was chosen, with an arrow. Where it is used it has the frame of the fields beside it. */
+.select-field {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 0 28px 0 10px;
+  text-align: left;
+  font-weight: 400;
+}
+
+.select-field::after {
+  content: "";
+  position: absolute;
+  right: 11px;
+  top: calc(50% - 5px);
+  width: 6px;
+  height: 6px;
+  border: solid var(--text-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.select-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

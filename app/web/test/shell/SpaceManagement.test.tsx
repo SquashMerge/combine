@@ -18,6 +18,7 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
+import { chooseIn } from '../support/select';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
@@ -85,7 +86,7 @@ async function mount(selected: HostId | null = HOST_A, hosts = [local, remote], 
 
 const button = (name: string, node: HTMLElement = document.body) => within(node).getByRole('button', { name }) as HTMLButtonElement;
 const click = (name: string, node?: HTMLElement) => fireEvent.click(button(name, node), { detail: 1 });
-const selectHost = (hostId: HostId) => fireEvent.change(screen.getByTestId('space-management-host'), { target: { value: hostId } });
+const selectHost = (hostId: HostId) => chooseIn(screen.getByTestId('space-management-host'), hostId);
 const text = (selector: string, value: string) => fireEvent.change(screen.getByTestId(selector), { target: { value } });
 const row = (spaceId = managed.id) => document.querySelector<HTMLElement>(`[data-space-id="${spaceId}"]`)!;
 
@@ -399,7 +400,7 @@ it('labels a space that has no name or no folder', async () => {
 it('defaults to the connected host of the selected folder', async () => {
   await mount(HOST_B);
   await openNewThroughBrowse(HOST_B);
-  expect((screen.getByTestId('space-management-host') as HTMLSelectElement).value).toBe(HOST_B);
+  expect((screen.getByTestId('space-management-host') as HTMLButtonElement).value).toBe(HOST_B);
 });
 
 it('shows_exact_close_preview', async () => {
@@ -621,7 +622,7 @@ it.each(['not_started', 'unknown'])('reports_uncertainty_without_replay for inco
   expect(screen.getByRole('alert').textContent).toContain(shell === 'not_started'
     ? 'The shell did not start.' : 'The shell may have started; its outcome is unknown.');
   expect(screen.getByRole('dialog', { name: 'New space' })).toBeTruthy();
-  expect((screen.getByTestId('space-management-host') as HTMLSelectElement).value).toBe(HOST_B);
+  expect((screen.getByTestId('space-management-host') as HTMLButtonElement).value).toBe(HOST_B);
   expect(screen.queryByTestId('space-start-shell')).toBeNull();
   expect(calls).toHaveLength(2);
 });

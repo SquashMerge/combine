@@ -187,6 +187,13 @@ packages = ["@tauri-apps/*"]
 reason = "Only app/web/src/ipc/ calls Tauri; everything else goes through it."
 
 [[js_import]]
+id = "base-ui-only-in-controls"
+in = ["app/web/src/**"]
+except = ["app/web/src/controls/**"]
+packages = ["@base-ui/*"]
+reason = "Menus and selects come from app/web/src/controls/, the one place that knows the library."
+
+[[js_import]]
 id = "no-webview-shell-or-fs-plugin"
 in = ["**"]
 packages = ["@tauri-apps/plugin-shell", "@tauri-apps/plugin-fs"]

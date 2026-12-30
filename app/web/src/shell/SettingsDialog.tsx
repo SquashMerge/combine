@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { Select } from '../controls/Select';
 import type { KeyboardEvent } from 'react';
 import {
   type AppSettings,
@@ -117,7 +118,7 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
     if (sheet === null) return;
     if (refocusTheme.current) {
       refocusTheme.current = false;
-      const selector = themeSection.current?.querySelector<HTMLElement>('select:not(:disabled)');
+      const selector = themeSection.current?.querySelector<HTMLElement>('.select-field:not(:disabled)');
       if (selector) {
         selector.focus();
         return;
@@ -254,13 +255,8 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
       <div className="settings-row">
         <label>
           <span>{label}</span>
-          <select value={value} onChange={(event) => onChange(event.target.value)}>
-            {themeNames.map((name) => (
-              <option key={name} value={name}>
-                {titleCase(name)}
-              </option>
-            ))}
-          </select>
+          <Select disabled={locked || gated} value={value} onChange={onChange}
+            options={themeNames.map((name) => ({ value: name, label: titleCase(name) }))} />
         </label>
         <button
           type="button"
@@ -481,13 +477,8 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
               <div className="settings-row">
                 <label>
                   <span>Custom theme</span>
-                  <select value={editedName} onChange={(event) => setEditing(event.target.value)}>
-                    {customNames.map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                  </select>
+                  <Select disabled={locked || gated} value={editedName} onChange={setEditing}
+                    options={customNames.map((name) => ({ value: name, label: name }))} />
                 </label>
                 <button type="button" onClick={() => deleteTheme(editedName)}>
                   Delete theme

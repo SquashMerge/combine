@@ -20,6 +20,7 @@ import {
   type MemoryTerminalStream,
 } from '../support/memoryTerminalPort';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { choicesOf, chooseIn } from '../support/select';
 
 const TERM = parseTermId('term-1');
 const label = { name: 'build', host: 'mini', state: 'running' };
@@ -232,13 +233,12 @@ describe('TerminalPanel', () => {
         onSwitch,
       },
     });
-    const select = screen.getByRole('combobox', { name: 'Terminal' }) as HTMLSelectElement;
+    const select = screen.getByRole('combobox', { name: 'Terminal' }) as HTMLButtonElement;
     expect(select.value).toBe('term-1');
-    const taken = screen.getByRole('option', { name: 'taken' }) as HTMLOptionElement;
-    expect(taken.disabled).toBe(true);
-    expect(taken.title).toBe('Already open');
-    expect((screen.getByRole('option', { name: 'logs' }) as HTMLOptionElement).title).toBe('');
-    fireEvent.change(select, { target: { value: 'term-2' } });
+    expect(choicesOf(select)).toMatchObject([
+      {}, { textContent: 'logs', disabled: false, title: '' }, { textContent: 'taken', disabled: true, title: 'Already open' },
+    ]);
+    chooseIn(select, 'term-2');
     expect(onSwitch).toHaveBeenCalledWith('term-2');
   });
 

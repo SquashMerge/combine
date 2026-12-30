@@ -32,6 +32,7 @@ import {
 } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { chooseIn } from '../support/select';
 
 const ALPHA = '/src/alpha';
 const BETA = '/src/beta';
@@ -521,7 +522,7 @@ describe('App layout tabs: what a switch ends', () => {
       tabs: [layoutTab('main', tile('t1', [ACTIVE_TERMINAL_TAB])), layoutTab('lt-1', tile('r1', [ACTIVE_TERMINAL_TAB]))],
     });
     await goLive(await streams(app, 1), 7);
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     await act(async () => {});
     const chosen = await streams(app, 2);
     await goToTab('Tab 2');

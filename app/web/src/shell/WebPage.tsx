@@ -2,7 +2,8 @@
  * One web page in a tile (#458): what it is and may reach, the place its native view is drawn at, and
  * what stands there while it isn't. The page can draw none of this, so it can't pass for Combine.
  */
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Menu, MenuItem } from '../controls/Menu';
 import type { OpenUrlPort } from '../ipc/port';
 import type { PanelSummary } from '../model/panels';
 import type { PageConsoleLine, PageRef } from '../model/webPage';
@@ -55,30 +56,7 @@ function restFocus(hole: Element): void {
   else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 }
 
-/** The next item of an open menu, for its arrow keys. */
-function moveInMenu(event: KeyboardEvent<HTMLElement>): void {
-  const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
-  if (step === 0) return;
-  event.preventDefault();
-  const items = [...event.currentTarget.querySelectorAll('button')];
-  const at = items.findIndex((item) => item === document.activeElement);
-  items[(at + step + items.length) % items.length]?.focus();
-}
-
-const EDGE = 8;
-
-/** Puts a menu at its button, on the side with room for it. It lies over the tile, which may be lower. */
-function placeMenu(menu: HTMLElement, button: HTMLElement): void {
-  const { top, bottom, right } = button.getBoundingClientRect();
-  const [above, below] = [top - EDGE, window.innerHeight - bottom - EDGE];
-  const up = menu.scrollHeight > below && above > below;
-  menu.style.top = up ? 'auto' : `${bottom}px`;
-  menu.style.bottom = up ? `${window.innerHeight - top}px` : 'auto';
-  menu.style.right = `${Math.max(EDGE, document.documentElement.clientWidth - right)}px`;
-  menu.style.maxHeight = `${Math.max(0, up ? above : below)}px`;
-}
-
-interface MenuItem {
+interface PageAction {
   label: string;
   title?: string | undefined;
   disabled?: boolean;
@@ -86,65 +64,23 @@ interface MenuItem {
 }
 
 /** A button with a short menu under it. The menu lies over the page, which goes below for it. */
-export function WebMenu({ label, text, items }: { label: string; text: string; items: readonly MenuItem[] }) {
+export function WebMenu({ label, text, items }: { label: string; text: string; items: readonly PageAction[] }) {
   const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
-  const menu = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (!open) return;
-    if (menu.current !== null && button.current !== null) placeMenu(menu.current, button.current);
-    menu.current?.querySelector('button')?.focus();
-    const outside = (event: Event): void => {
-      if (event.target instanceof Node && root.current?.contains(event.target) !== true) setOpen(false);
-    };
-    document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('focusin', outside);
-    // A press on a page of its own view reaches no element here; Combine's page loses the focus.
-    const left = (): void => setOpen(false);
-    window.addEventListener('blur', left);
-    window.addEventListener('resize', left);
-    return () => {
-      document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('focusin', outside);
-      window.removeEventListener('blur', left);
-      window.removeEventListener('resize', left);
-    };
-  }, [open]);
+  const close = (): void => setOpen(false);
   return (
-    // A press moves no focus: WebKit would take it from the menu to what lies around it, which
-    // closes the menu before the button is let go.
-    <div className="web-menu" ref={root} onMouseDown={(event) => event.preventDefault()}>
-      <button ref={button} type="button" aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open} onClick={() => {
-        if (open) button.current?.focus();
-        setOpen(!open);
-      }}>{text}</button>
-      {open && (
-        <div
-          ref={menu}
-          role="menu"
-          aria-label={label}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.preventDefault();
-              event.stopPropagation();
-              setOpen(false);
-              button.current?.focus();
-            } else moveInMenu(event);
-          }}
-        >
-          {items.map(({ label: name, title, disabled = false, act }) => (
-            <button key={name} type="button" role="menuitem" title={title} aria-disabled={disabled || undefined} onClick={() => {
-              // Not `disabled`: WebKit tells no element of a press on such a button, and moves the focus.
-              if (disabled) return;
-              setOpen(false);
-              button.current?.focus();
-              act();
-            }}>{name}</button>
-          ))}
-        </div>
-      )}
-    </div>
+    <>
+      <button ref={button} type="button" className="web-menu" aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open}
+        onClick={() => setOpen(!open)}>{text}</button>
+      <Menu open={open} onClose={close} button={button} label={label} align="end">
+        {items.map(({ label: name, title, disabled, act }) => (
+          <MenuItem key={name} title={title} disabled={disabled} onPick={() => {
+            close();
+            act();
+          }}>{name}</MenuItem>
+        ))}
+      </Menu>
+    </>
   );
 }
 

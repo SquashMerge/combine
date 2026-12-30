@@ -15,6 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { Select } from '../controls/Select';
 import type { DecimalU64, TermId } from '../model/ids';
 import {
   type CommentBox,
@@ -197,22 +198,18 @@ interface AgentSelectProps {
 export function AgentSelect({ space, value, none, disabled, seen, onChoose }: AgentSelectProps) {
   const shown = value === undefined || (value === null && none === null) ? CHOOSE : (value ?? NONE);
   return (
-    <select
+    <Select
       aria-label="Agent"
       data-testid="thread-agent"
       value={shown}
+      placeholder="Choose an agent"
       disabled={disabled}
-      onChange={(event) => {
-        const terminal = event.target.value === NONE ? null : (event.target.value as TermId);
-        onChoose({ terminal, seen, instance: space.instance });
-      }}
-    >
-      {shown === CHOOSE && <option value={CHOOSE} disabled>Choose an agent</option>}
-      {space.agents.map((agent) => (
-        <option key={agent.id} value={agent.id}>{agent.name}</option>
-      ))}
-      {none !== null && <option value={NONE}>{none}</option>}
-    </select>
+      options={[
+        ...space.agents.map((agent) => ({ value: agent.id as string, label: agent.name })),
+        ...(none === null ? [] : [{ value: NONE, label: none }]),
+      ]}
+      onChange={(next) => onChoose({ terminal: next === NONE ? null : (next as TermId), seen, instance: space.instance })}
+    />
   );
 }
 

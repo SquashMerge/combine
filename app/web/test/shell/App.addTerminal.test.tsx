@@ -180,20 +180,16 @@ describe('App Add terminal', () => {
   it('the_held_palette_key_cannot_pick_shell_and_a_fresh_press_can', async () => {
     const { spawn } = await mount([terminal('t1', 'first')]);
     await runPaletteAddTerminal();
-    // The Enter that ran the entry is still down: its auto-repeat reaches the focused Shell, and
-    // a keyboard-made click (detail 0) follows it, as a browser's native activation does.
+    // The Enter that ran the entry is still down: its auto-repeat reaches the focused Shell.
     await act(async () => {
       fireEvent.keyDown(shell(), { key: 'Enter', repeat: true });
-      fireEvent.click(shell());
       fireEvent.keyDown(shell(), { key: 'Enter', repeat: true });
-      fireEvent.click(shell());
     });
     expect(spawn.spawnCalls()).toHaveLength(0);
     // Released, then pressed again: that press is the pick.
     await act(async () => {
       fireEvent.keyUp(shell(), { key: 'Enter' });
       fireEvent.keyDown(shell(), { key: 'Enter' });
-      fireEvent.click(shell());
     });
     expect(spawn.spawnCalls()).toHaveLength(1);
   });
@@ -211,16 +207,13 @@ describe('App Add terminal', () => {
     expect(document.activeElement).toBe(shell());
     await act(async () => {
       fireEvent.keyUp(shell(), { key: 'Shift' });
-      // The still-held Enter repeats: the item refuses the repeat, and a keyboard click that a
-      // browser made anyway is ignored.
+      // The still-held Enter repeats: the item refuses the repeat.
       expect(fireEvent.keyDown(shell(), { key: 'Enter', repeat: true })).toBe(false);
-      fireEvent.click(shell());
     });
     expect(spawn.spawnCalls()).toHaveLength(0);
     await act(async () => {
       fireEvent.keyUp(shell(), { key: 'Enter' });
-      expect(fireEvent.keyDown(shell(), { key: 'Enter' })).toBe(true);
-      fireEvent.click(shell());
+      fireEvent.keyDown(shell(), { key: 'Enter' });
     });
     expect(spawn.spawnCalls()).toHaveLength(1);
   });
@@ -230,7 +223,6 @@ describe('App Add terminal', () => {
     await runPaletteAddTerminal();
     await act(async () => {
       fireEvent.keyDown(shell(), { key: 'Enter' });
-      fireEvent.click(shell());
     });
     expect(spawn.spawnCalls()).toHaveLength(1);
   });

@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SpaceKey } from '../../src/model/space';
 import type { TemplateList, TerminalTemplate } from '../../src/model/spawn';
+import { Menu } from '../../src/controls/Menu';
 import { SpawnSourceItems } from '../../src/shell/SpawnSourceItems';
 import type { Listing } from '../../src/shell/useSpawnSources';
 
@@ -31,22 +32,25 @@ function mount(
   over: { disabled?: boolean; starting?: string | null; spawnError?: string | null } = {},
 ) {
   const onPick = vi.fn();
-  render(
+  const items = (
     <SpawnSourceItems
       space={alpha}
       sources={{ listing, starting: over.starting ?? null, spawnError: over.spawnError ?? null }}
       variant={variant}
       disabled={over.disabled ?? false}
       onPick={onPick}
-    />,
+    />
   );
+  render(variant === 'menu'
+    ? <Menu open onClose={() => undefined} button={{ current: null }} label="Add terminal">{items}</Menu>
+    : items);
   return onPick;
 }
 
 afterEach(cleanup);
 
 describe('SpawnSourceItems menu variant', () => {
-  it('renders menu items with real disabled and picks Shell and a template', () => {
+  it('renders disabled menu items and picks Shell and a template', () => {
     const onPick = mount(
       'menu',
       loaded({ skipped: [{ panel: 'broken', reason: 'bad manifest' }] }),
@@ -54,11 +58,12 @@ describe('SpawnSourceItems menu variant', () => {
     );
     const items = screen.getAllByRole('menuitem');
     expect(items).toHaveLength(3);
-    expect((items[0] as HTMLButtonElement).disabled).toBe(true);
+    expect(items[0]?.getAttribute('aria-disabled')).toBe('true');
+    for (const item of items) fireEvent.click(item);
     expect(items[0]?.textContent).toBe('Shell Shell in alpha');
     expect(items[1]?.textContent).toContain('in /work');
     expect(items[2]?.getAttribute('aria-disabled')).toBe('true');
-    expect(items[2]?.getAttribute('data-dimmed')).toBe('true');
+    expect(items[2]?.hasAttribute('data-disabled')).toBe(true);
     expect(onPick).not.toHaveBeenCalled();
   });
 

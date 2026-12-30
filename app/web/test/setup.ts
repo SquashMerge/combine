@@ -23,6 +23,16 @@ if (typeof Element !== 'undefined') {
   Element.prototype.releasePointerCapture = () => {};
 }
 
+// jsdom lays nothing out: menus and lists watch the size of their button and bring a choice into view.
+if (typeof window !== 'undefined') {
+  window.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  Element.prototype.scrollIntoView ??= () => {};
+}
+
 // The shell picks its shortcut modifier from `navigator.platform`, which jsdom leaves empty.
 // Suites run as macOS, the app's main platform; a test for another platform sets its own.
 if (typeof window !== 'undefined') beforeEach(() => setPlatform(MAC_PLATFORM));

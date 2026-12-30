@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { Select } from '../controls/Select';
 import type { ReactNode } from 'react';
 import type { HostId } from '../model/ids';
 import type { ParamListing, PanelTypeListing, ScalarValue, SettingsListing } from '../model/panels';
@@ -94,20 +95,15 @@ function Control({ id, param, raw, label, describedBy, disabled, onChange }: Fie
   }
   if (param.enumValues !== null && !fixed) {
     return (
-      <select
-        {...common}
+      <Select
+        id={id}
+        aria-label={label}
+        aria-describedby={describedBy}
+        readOnly={disabled}
         value={raw}
-        onChange={(event) => {
-          if (!disabled) onChange(event.target.value);
-        }}
-      >
-        {raw === '' && <option value="" />}
-        {param.enumValues.map((value) => (
-          <option key={String(value)} value={String(value)}>
-            {String(value)}
-          </option>
-        ))}
-      </select>
+        options={param.enumValues.map((value) => ({ value: String(value), label: String(value) }))}
+        onChange={onChange}
+      />
     );
   }
   return (
@@ -180,7 +176,7 @@ export function PanelParamsForm({
 
   useEffect(() => {
     mounted.current = true;
-    root.current?.querySelector<HTMLElement>('input:not([readonly]):not([disabled]), select')?.focus();
+    root.current?.querySelector<HTMLElement>('input:not([readonly]):not([disabled]), .select-field')?.focus();
     return () => {
       mounted.current = false;
     };

@@ -1,5 +1,5 @@
 /** The Tracker in a tile (#381). */
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
@@ -22,6 +22,7 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, agent, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
 import { AGENT, NOW, WIDGETS, codex, item, trackerHost } from '../support/trackerItems';
+import { chooseIn } from '../support/select';
 
 const HERE = '/src/alpha';
 const BUILD = terminal('term-1', 'build', 'make', 'running');
@@ -96,8 +97,8 @@ async function mountApp(root: LayoutNode | LayoutTab[], focusedTile = 't1', item
 const tileOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"]`)!;
 const list = () => document.querySelector<HTMLElement>('.tracker-tile')!;
 const titles = () => [...(list()?.querySelectorAll('.tracker-title') ?? [])].map((title) => title.textContent);
-const filter = () => within(list()).getByRole('combobox', { name: 'Show' }) as HTMLSelectElement;
-const choose = (value: string) => fireEvent.change(filter(), { target: { value } });
+const filter = () => within(list()).getByRole('combobox', { name: 'Show' }) as HTMLButtonElement;
+const choose = (value: string) => chooseIn(filter(), value);
 const click = async (element: Element) => {
   fireEvent.click(element, { detail: 1 });
   await act(async () => {});
@@ -117,6 +118,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  cleanup();
   document.body.innerHTML = '';
 });
 
@@ -448,7 +450,7 @@ describe('the filter follows', () => {
     expect(titles()).toEqual(['From claude']);
     await push([OTHERS]);
     expect(within(list()).getByRole('status').textContent).toBe('Nothing from claude.');
-    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).toBe(filter());
   });
 
   it('the space selected', async () => {

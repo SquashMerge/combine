@@ -10,6 +10,7 @@ import { ManagementFailure } from '../../src/model/spaceManagement';
 import { LATE_CLICK_MS, Plugins, type PluginsOpening } from '../../src/shell/Plugins';
 import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
 import { HOST_A, HOST_B, host, snapshot } from '../support/snapshots';
+import { choicesOf, chooseIn } from '../support/select';
 
 const connected = { kind: 'connected' } as const;
 const mini = host('mini', HOST_A, connected, [], { id: 'herdr-core', instance: 'core-a' });
@@ -297,7 +298,7 @@ describe('the list', () => {
 
   it('writes out hidden characters in a host name in the picker', () => {
     mount({ hosts: [{ ...mini, name: 'mi\u202Eni' }, other] });
-    expect(screen.getByRole('option', { name: 'mi\\u{202E}ni' })).toBeTruthy();
+    expect(choicesOf(screen.getByTestId('plugins-host'))[0]!.textContent).toBe('mi\\u{202E}ni');
   });
 
   it('escapes what an install review shows, files and skipped files included', async () => {
@@ -890,7 +891,7 @@ describe('outcomes', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'list']);
 
-    fireEvent.change(screen.getByTestId('plugins-host'), { target: { value: HOST_B } });
+    chooseIn(screen.getByTestId('plugins-host'), HOST_B);
     expect(screenUnder.request().target.hostId).toBe(HOST_B);
   });
 
@@ -1093,7 +1094,7 @@ describe('a click meant for the button that was there', () => {
 });
 
 describe('a change that ends while another host is viewed', () => {
-  const choose = (hostId: HostId) => fireEvent.change(screen.getByTestId('plugins-host'), { target: { value: hostId } });
+  const choose = (hostId: HostId) => chooseIn(screen.getByTestId('plugins-host'), hostId);
   const elsewhere = 'A plugin change on mini ended while you viewed another host. Choose mini to see the result.';
   const unknown = "Combine didn't get a clear answer from mini.";
   const installed = 'Uninstalled github 2.2.1.';
@@ -1203,7 +1204,7 @@ describe('a reconnect while a folder is typed', () => {
 
   it('forgets the text for another host', async () => {
     await typing();
-    fireEvent.change(screen.getByTestId('plugins-host'), { target: { value: HOST_B } });
+    chooseIn(screen.getByTestId('plugins-host'), HOST_B);
     expect(field().value).toBe('');
   });
 });

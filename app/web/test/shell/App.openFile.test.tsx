@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
@@ -108,6 +108,7 @@ const withPlan = (id: 't1' | 't2', active: string | null = null): LayoutNode => 
 const newer = (root: LayoutNode): LayoutSnapshot => ({ ...layoutOf(false, root), layoutRevision: '2' as DecimalU64 });
 
 afterEach(() => {
+  cleanup();
   document.body.innerHTML = '';
 });
 

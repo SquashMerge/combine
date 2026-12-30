@@ -79,7 +79,7 @@
 
 .settings-dialog input[type="text"],
 .settings-dialog input[type="number"],
-.settings-dialog select {
+.settings-dialog .select-field {
   box-sizing: border-box;
   width: 100%;
   height: var(--control);

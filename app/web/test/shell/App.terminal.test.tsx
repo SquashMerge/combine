@@ -23,6 +23,7 @@ import {
 } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { choicesOf, chooseIn } from '../support/select';
 
 const PATH = '/src/alpha';
 const INSTANCE = 'core-a';
@@ -212,7 +213,7 @@ describe('App terminal tabs', () => {
   it('dropdown_on_the_follow_active_tab_changes_the_active_terminal', async () => {
     const { layoutPort, clientStatePort } = await mountApp();
     const select = await screen.findByTestId('terminal-switcher');
-    fireEvent.change(select, { target: { value: 'term-2' } });
+    chooseIn(select, 'term-2');
     await act(async () => {});
     expect(spaceWrites(clientStatePort).at(-1)?.activeTerminal).toBe('term-2');
     expect(document.querySelector('[data-term-id="term-2"][aria-current="true"]')).not.toBeNull();
@@ -223,7 +224,7 @@ describe('App terminal tabs', () => {
   it('dropdown_re_pins_a_pinned_tab', async () => {
     const { layoutPort } = await mountApp({ layout: layoutOf(tile('t1', [PIN_1])) });
     const select = await screen.findByTestId('terminal-switcher');
-    fireEvent.change(select, { target: { value: 'term-2' } });
+    chooseIn(select, 'term-2');
     await act(async () => {});
     expect(mutations(layoutPort)).toEqual([
       [
@@ -236,8 +237,8 @@ describe('App terminal tabs', () => {
   it('an_already_open_terminal_is_disabled', async () => {
     await mountApp({ layout: layoutOf(split(tile('t1', [PIN_1]), tile('t2', [PIN_2]))) });
     await screen.findAllByTestId('terminal-panel');
-    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLSelectElement;
-    expect([...select.options].map((o) => [o.textContent, o.disabled])).toEqual([
+    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLButtonElement;
+    expect(choicesOf(select).map((o) => [o.textContent, o.disabled])).toEqual([
       ['build (running)', false],
       ['deploy (already open)', true],
       ['done (exited)', false],

@@ -13,6 +13,7 @@ import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { agent, HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
+import { chooseIn } from '../support/select';
 
 const ALPHA = '/src/alpha';
 const BACKEND: BackendView = { id: 'herdr-core', instance: 'core-a' };
@@ -123,7 +124,7 @@ const ask = () => fireEvent.click(screen.getByRole('button', { name: 'Ask about 
 const field = () => screen.getByTestId('thread-text') as HTMLTextAreaElement;
 const box = () => screen.queryByTestId('thread-text');
 const type = (text: string) => fireEvent.change(field(), { target: { value: text } });
-const select = () => screen.getByTestId('thread-agent') as HTMLSelectElement;
+const select = () => screen.getByTestId('thread-agent') as HTMLButtonElement;
 const sendButton = () => screen.getByTestId('thread-send');
 const off = (element: Element) => element.getAttribute('aria-disabled') === 'true';
 const cmdEnter = () => fireEvent.keyDown(field(), { key: 'Enter', metaKey: true });
@@ -205,7 +206,7 @@ describe('request threads in the window', () => {
     await mountApp();
     ask();
     type('Why?');
-    fireEvent.change(select(), { target: { value: 'term-2' } });
+    chooseIn(select(), 'term-2');
     await goToLayoutTab('Review');
     expect(box()).toBeNull();
     const before = document.activeElement;
@@ -239,7 +240,7 @@ describe('request threads in the window', () => {
   it('offers no agent, and sends none, where the space has none', async () => {
     const app = await mountApp({ terminals: [terminal('term-9', 'shell', 'sh', 'running')] });
     ask();
-    expect(select().selectedOptions[0]?.textContent).toBe('No agent yet');
+    expect(select().textContent).toBe('No agent yet');
     type('Why?');
     cmdEnter();
     expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', key: expect.any(String) });
@@ -276,7 +277,7 @@ describe('request threads in the window', () => {
       ({ from: 'agent' as const, text, atMs: 2, kind, by: bound });
     ask();
     type('Why?');
-    fireEvent.change(select(), { target: { value: 'term-1' } });
+    chooseIn(select(), 'term-1');
     cmdEnter();
     expect(app.panels.threadRequests[0]?.request).toEqual({ space: ALPHA, panel: 'p1', text: 'Why?', terminal: 'term-1', key: expect.any(String) });
     await app.push(thread([request('1', { messages: [mine('queued')], reached: false })]));

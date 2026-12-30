@@ -108,7 +108,7 @@
   margin-block: 8px;
 }
 
-.plugins__field :is(input, select) {
+.plugins__field :is(input, .select-field) {
   box-sizing: border-box;
   width: 100%;
   height: var(--control);

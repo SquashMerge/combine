@@ -4,6 +4,7 @@
  * The filter and the folds are the window's, so they outlive the tile.
  */
 import { memo, useId, useLayoutEffect, useMemo, useRef } from 'react';
+import { Select } from '../controls/Select';
 import type { TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, spaceKeyId } from '../model/space';
@@ -99,16 +100,7 @@ export const TrackerTile = memo(function TrackerTile({
     >
       <div className="tracker-filter">
         <label htmlFor={id}>Show</label>
-        <select
-          id={id}
-          value={filter}
-          onChange={(event) => {
-            const next = event.target.value as TrackerFilter;
-            onState((current) => ({ ...current, filter: next }));
-          }}
-        >
-          {FILTERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-        </select>
+        <Select id={id} value={filter} options={FILTERS} onChange={(next) => onState((current) => ({ ...current, filter: next }))} />
       </div>
       {/* It takes the focus of a row that goes: a key meant for that row must not choose another filter. */}
       <div ref={scroller} className="tracker-body" role="group" aria-label="Tracker" tabIndex={-1}>

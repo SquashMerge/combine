@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { BackendView, HostsSnapshot } from '../../src/model/hosts';
@@ -192,6 +192,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  cleanup();
   document.body.innerHTML = '';
 });
 

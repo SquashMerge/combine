@@ -20,6 +20,7 @@ import {
 import { terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
 import { firstTab, oneTab } from '../support/memoryLayoutPort';
+import { choicesOf, chooseIn } from '../support/select';
 
 const INSTANCE = 'core-a';
 const BACKEND: BackendView = { id: 'herdr-core', instance: INSTANCE };
@@ -354,9 +355,7 @@ describe('TileTree terminal tabs', () => {
     expect(close.title).toBe('Host disconnected');
     const gone = within(bodyOf('t2')).getByRole('button', { name: 'Close' }) as HTMLButtonElement;
     expect(gone.disabled).toBe(true);
-    for (const option of within(panel).getAllByRole('option')) {
-      expect((option as HTMLOptionElement).disabled).toBe(true);
-    }
+    for (const choice of choicesOf(within(panel).getByTestId('terminal-switcher'))) expect(choice.disabled).toBe(true);
   });
 
   it('the follow-active dropdown lists the space terminals and picks without a layout change', async () => {
@@ -365,13 +364,13 @@ describe('TileTree terminal tabs', () => {
       tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [ACTIVE_TERMINAL_TAB])), { onSelectActiveTerminal }, { offline: 'disconnected' }),
     );
     await flush();
-    const select = screen.getByTestId('terminal-switcher') as HTMLSelectElement;
-    expect([...select.options].map((o) => [o.textContent, o.disabled])).toEqual([
+    const select = screen.getByTestId('terminal-switcher') as HTMLButtonElement;
+    expect(choicesOf(select).map((o) => [o.textContent, o.disabled])).toEqual([
       ['build (running)', false],
       ['deploy (idle)', false],
       ['done (exited)', false],
     ]);
-    fireEvent.change(select, { target: { value: 'term-2' } });
+    chooseIn(select, 'term-2');
     expect(onSelectActiveTerminal).toHaveBeenCalledWith('term-2');
   });
 
@@ -381,13 +380,13 @@ describe('TileTree terminal tabs', () => {
       tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1]), tile('t2', [PIN_2])), { onRepinTerminal }),
     );
     await flush();
-    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLSelectElement;
-    expect([...select.options].map((o) => [o.textContent, o.disabled])).toEqual([
+    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLButtonElement;
+    expect(choicesOf(select).map((o) => [o.textContent, o.disabled])).toEqual([
       ['build (running)', false],
       ['deploy (already open)', true],
       ['done (exited)', false],
     ]);
-    fireEvent.change(select, { target: { value: 'term-3' } });
+    chooseIn(select, 'term-3');
     expect(onRepinTerminal).toHaveBeenCalledWith(PIN_1, PIN_3, 't1');
   });
 
@@ -396,15 +395,15 @@ describe('TileTree terminal tabs', () => {
     const ctx = context({ spaceTerminals: [DEPLOY, DONE] });
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1])), { onRepinTerminal }, { ctx }));
     await flush();
-    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLSelectElement;
+    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLButtonElement;
     expect(select.value).toBe('term-1');
-    expect([...select.options].map((o) => [o.value, o.textContent, o.disabled])).toEqual([
+    expect(choicesOf(select).map((o) => [o.value, o.textContent, o.disabled])).toEqual([
       ['term-1', 'build (running)', false],
       ['term-2', 'deploy (idle)', false],
       ['term-3', 'done (exited)', false],
     ]);
-    expect(select.selectedOptions[0]?.value).toBe('term-1');
-    fireEvent.change(select, { target: { value: 'term-2' } });
+    expect(select.value).toBe('term-1');
+    chooseIn(select, 'term-2');
     expect(onRepinTerminal).toHaveBeenCalledWith(PIN_1, PIN_2, 't1');
   });
 
@@ -412,9 +411,9 @@ describe('TileTree terminal tabs', () => {
     const ctx = context({ spaceTerminals: [DEPLOY] });
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [ACTIVE_TERMINAL_TAB])), {}, { ctx }));
     await flush();
-    const select = screen.getByTestId('terminal-switcher') as HTMLSelectElement;
+    const select = screen.getByTestId('terminal-switcher') as HTMLButtonElement;
     expect(select.value).toBe('term-1');
-    expect([...select.options].map((o) => o.value)).toEqual(['term-1', 'term-2']);
+    expect(choicesOf(select).map((o) => o.value)).toEqual(['term-1', 'term-2']);
   });
 
   it('a terminal whose ID is too long to pin is disabled with its own reason, not as already open', async () => {
@@ -422,8 +421,8 @@ describe('TileTree terminal tabs', () => {
     const ctx = context({ spaceTerminals: [BUILD, long] });
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1])), {}, { ctx }));
     await flush();
-    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLSelectElement;
-    const option = [...select.options].find((o) => o.value === long.id) as HTMLOptionElement;
+    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLButtonElement;
+    const option = choicesOf(select).find((o) => o.value === long.id) as HTMLOptionElement;
     expect(option.textContent).toBe("long (can't be pinned)");
     expect(option.disabled).toBe(true);
     expect(option.title).toBe("This terminal can't be pinned: its ID is invalid or too long");
@@ -435,8 +434,8 @@ describe('TileTree terminal tabs', () => {
     const ctx = context({ spaceTerminals: [BUILD, DEPLOY, long] });
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1]), tile('t2', [PIN_2])), {}, { ctx }));
     await flush();
-    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLSelectElement;
-    expect([...select.options].map((o) => [o.value, o.disabled, o.title])).toEqual([
+    const select = within(bodyOf('t1')).getByTestId('terminal-switcher') as HTMLButtonElement;
+    expect(choicesOf(select).map((o) => [o.value, o.disabled, o.title])).toEqual([
       ['term-1', false, ''],
       ['term-2', true, 'Already open in this layout'],
       [long.id, true, "This terminal can't be pinned: its ID is invalid or too long"],
@@ -574,7 +573,7 @@ describe('TileTree terminal focus (#295)', () => {
     };
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', ['p1']), tile('t2', [ACTIVE_TERMINAL_TAB])), handlers));
     await flush();
-    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
     expect(calls).toEqual(['pick t2 term-2', 'select term-2']);
   });
 
@@ -589,11 +588,11 @@ describe('TileTree terminal focus (#295)', () => {
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1])), handlers, { ctx }));
     await flush();
     const select = screen.getByTestId('terminal-switcher');
-    fireEvent.change(select, { target: { value: 'term-3' } });
+    chooseIn(select, 'term-3');
     expect(calls).toEqual([`pick t1 term-3 repin`, `repin ${PIN_1} ${PIN_3} t1`]);
     calls.length = 0;
     // A disabled option can't be picked; a change naming it anyway re-pins nothing and asks for no focus.
-    fireEvent.change(select, { target: { value: long.id } });
+    chooseIn(select, long.id);
     expect(calls).toEqual([]);
   });
 

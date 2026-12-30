@@ -26,6 +26,7 @@ import { MemoryTerminalPort, attachedEvent, cursor, gapEvent, startedEvent } fro
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
 import { ACTIVE_TERMINAL_TAB } from '../../src/model/terminalTabs';
+import { chooseIn } from '../support/select';
 
 const PATH = '/src/alpha';
 const NATIVE = '7' as DecimalU64;
@@ -1197,7 +1198,7 @@ describe('App private detail from the committed row', () => {
         const owner = owners[0]!;
         applied(panels, owner.mutation!);
         owner.update([loadingDetail]);
-        fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+        chooseIn(screen.getByTestId('terminal-switcher'), 'term-2');
         await act(async () => owner.adoption?.());
         expect(owner.retired).toBe(true);
         stream = await waitFor(() => {

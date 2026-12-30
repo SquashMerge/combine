@@ -14,6 +14,7 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
+import { chooseIn } from '../support/select';
 
 const connected = { kind: 'connected' } as const;
 
@@ -204,9 +205,9 @@ describe('App never spawns on its own', () => {
     await screen.findAllByTestId('terminal-panel');
     // A follow-active switch.
     const switchers = screen.getAllByTestId('terminal-switcher');
-    fireEvent.change(switchers[0] as Element, { target: { value: 't2' } });
+    chooseIn(switchers[0] as HTMLElement, 't2');
     // Re-pin (request 2).
-    fireEvent.change(switchers[1] as Element, { target: { value: 't2' } });
+    chooseIn(switchers[1] as HTMLElement, 't2');
     await act(async () => {});
     const a: LayoutNode = { type: 'tile', id: 'a', panels: ['.active-terminal'], active: '.active-terminal' };
     const pair = (b: LayoutNode): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
