@@ -4,6 +4,7 @@
  */
 import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { CloseButton } from '../controls/CloseButton';
+import { dropClick } from '../controls/dropClick';
 import type { OpenUrlPort } from '../ipc/port';
 import { type ShownRecord, findRecord, recordAt, recordName } from '../model/recordFields';
 import type { JsonObject } from '../model/records';
@@ -332,19 +333,6 @@ export function RecordSheet({ panel, view, plain, nowMs, openUrlPort }: {
       )}
     </>
   );
-}
-
-/** Ctrl and a click is a right-click on a Mac, and the click still comes after it: it isn't one on the row. */
-function dropClick(): void {
-  const drop = (event: MouseEvent) => {
-    window.removeEventListener('click', drop, true);
-    window.removeEventListener('mousedown', drop, true);
-    if (event.type === 'mousedown' || !event.ctrlKey) return;
-    event.preventDefault();
-    event.stopPropagation();
-  };
-  window.addEventListener('click', drop, true);
-  window.addEventListener('mousedown', drop, true);
 }
 
 /** What scrolls a panel as a whole: the body of a detail popup. */

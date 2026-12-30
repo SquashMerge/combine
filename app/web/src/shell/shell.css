@@ -536,6 +536,13 @@ nav[aria-label="Spaces"] section[data-connection] > button {
   line-height: 20px;
 }
 
+/* WebKit selects the word under a right click, which opens the row's menu. */
+.space-button,
+.terminal-entry {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 /* One line, cut with an ellipsis: the full folder stays the button's name and its title. */
 .space-name {
   flex: 0 1 auto;

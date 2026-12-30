@@ -2,7 +2,7 @@ import { type ReactNode, type Ref, type RefObject, useEffect, useId, useLayoutEf
 import { CloseButton } from '../controls/CloseButton';
 import { Select } from '../controls/Select';
 import type { SpaceManagementPort } from '../ipc/port';
-import { type HostsSnapshot, isConnected } from '../model/hosts';
+import { type HostsSnapshot, type TerminalSummary, isConnected } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
 import {
   type DependentTerminal, type ManagedSpace, type ManagementRead, type ManagementResult, type ManagementTarget,
@@ -375,8 +375,8 @@ type Inspection = Extract<ManagementResult, { type: 'space_inspection' }>;
 interface PreviewState {
   space: ManagedSpace;
   receipt?: Preview;
-  /** herdr has no such space: only the rail's finished terminals are left of it. */
-  finished?: true;
+  /** herdr has no such space: only these finished terminals of the rail are left of it. */
+  finished?: readonly TerminalSummary[];
 }
 
 function HostManagement({
@@ -537,7 +537,7 @@ function HostManagement({
       const end = spaceEnd(host, row, spaces);
       if (end.kind === 'close') previewClose(end.space);
       else if (end.kind === 'several') onSeveral?.(target.hostId);
-      else if (end.kind === 'remove' && row.terminals.length !== 0) setPreview({ space: { id: '', name: asked.name, folder: asked.space.path }, finished: true });
+      else if (end.kind === 'remove' && row.terminals.length !== 0) setPreview({ space: { id: '', name: asked.name, folder: asked.space.path }, finished: row.terminals });
       else {
         onDismiss();
         report(end.kind === 'running' ? `herdr has no space for ${asked.name}, so it can't be closed. ${END_FIRST}.`
@@ -562,6 +562,8 @@ function HostManagement({
     clearOffers();
     folderProof.current = null;
     setPath(value);
+    // The name follows the folder until the user types one.
+    if (ownName === null) setNameError(null);
     setBrowseError(null);
   }
 
@@ -583,6 +585,7 @@ function HostManagement({
         folderProof.current = reply;
         // The host answers `~` with the whole path.
         setPath(reply.path);
+        if (ownName === null) setNameError(null);
         setDirectory(reply);
         found?.(reply);
       }
@@ -731,18 +734,19 @@ function HostManagement({
   }
 
   const row = closing === undefined ? undefined : rowOf(snapshot, closing);
-  const finished = row?.terminals ?? [];
+  // Those the question names, as it was asked: one that is listed later isn't among them.
+  const finished = (preview?.finished ?? []).filter(({ id }) => row?.terminals.some((terminal) => terminal.id === id) === true);
   // Something runs there again, or it is gone by itself: the question has no answer any more.
-  const moot = preview?.finished === true && (finished.length === 0 || finished.some((terminal) => terminal.state !== 'exited'));
+  const moot = preview?.finished !== undefined && (finished.length === 0 || row?.terminals.some((terminal) => terminal.state !== 'exited') === true);
   useEffect(() => { if (moot) onDismiss(); }, [moot]);
   // Its Cancel is another than the one that had the focus while the host was asked.
-  useLayoutEffect(() => { if (preview?.finished === true) cancel.current?.focus(); }, [preview?.finished]);
+  useLayoutEffect(() => { if (preview?.finished !== undefined) cancel.current?.focus(); }, [preview?.finished]);
 
   const enabled = !writing && readType === null;
   const parentPath = directory?.parent ?? null;
   return (
     <ManagementDialog
-      title={preview?.finished === true ? `Remove ${spaceTitle(preview.space)} from the list?` : preview !== null ? `Close ${spaceTitle(preview.space)}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
+      title={preview?.finished !== undefined ? `Remove ${spaceTitle(preview.space)} from the list?` : preview !== null ? `Close ${spaceTitle(preview.space)}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
       {...(asking ? { description: closeWarning } : {})}
       onEscape={asking ? cancelPreview : onDismiss}
       close={closeButton}
@@ -852,10 +856,10 @@ function HostManagement({
           <button type="button" data-testid="space-create" disabled={!enabled} onClick={create}>Create</button>
         </div>
       )}
-      {preview?.finished === true && (
+      {preview?.finished !== undefined && (
         <div className="space-management__preview">
           <p>{hostName} · {spaceFolder(preview.space)}</p>
-          <p id={closeWarning}>Nothing runs in it any more, and herdr has no space for it. Its finished terminals are removed from the list:</p>
+          <p id={closeWarning}>Nothing runs in it any more, and herdr has no space for it. These finished terminals are removed from the list:</p>
           <ul className="space-management__list" aria-label="Finished terminals">
             {finished.map((terminal) => <li key={terminal.id}>{terminal.name}</li>)}
           </ul>
@@ -871,7 +875,7 @@ function HostManagement({
           </div>
         </div>
       )}
-      {preview !== null && preview.finished !== true && (
+      {preview !== null && preview.finished === undefined && (
         <div className="space-management__preview">
           {writing && <p role="status">Waiting for {hostName}. Dismissing this view will not cancel the request.</p>}
           <p>{hostName} · {spaceFolder(preview.space)}</p>

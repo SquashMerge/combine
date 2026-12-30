@@ -307,6 +307,33 @@ it('names the space after its folder until the user types a name', async () => {
   expect(value('space-name')).toBe('');
 });
 
+it('drops what was wrong with the name once the folder gives one', async () => {
+  await mount();
+  click('New space…');
+  text('space-folder', '/');
+  click('Browse');
+  await result(await call(1, { type: 'browse', path: '/' }), directory('/', [{ name: 'src', path: '/src' }]));
+  click('Create');
+  expect(screen.getByRole('alert').textContent).toContain('Enter a name');
+  click('src');
+  await result(await call(2, { type: 'browse', path: '/src' }), directory('/src', []));
+  expect(value('space-name')).toBe('src');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByTestId('space-name').getAttribute('aria-invalid')).toBe('false');
+});
+
+it('waits for no other host than its own', async () => {
+  await mount();
+  fireEvent.contextMenu(document.querySelector('.space-button')!, { button: 2 });
+  await call(1, { type: 'inventory' });
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+  click('New space…');
+  selectHost(HOST_B);
+  text('space-folder', '/work');
+  click('Browse');
+  await call(2, { type: 'browse', path: '/work' }, HOST_B);
+});
+
 it('browses from the home folder, with the parent folder first', async () => {
   await mount();
   click('New space…');

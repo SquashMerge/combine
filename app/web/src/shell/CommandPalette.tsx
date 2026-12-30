@@ -24,7 +24,7 @@ interface CommandPaletteProps extends PaletteHandlers {
   /** The space whose terminals can be ended or removed (selected, host connected), or null. */
   terminalActions?: SpaceKey | null;
   /** The space in view and what ends it (selected, host connected), or null. */
-  closeSpace?: { space: SpaceKey; label: string } | null;
+  closeSpace?: { space: SpaceKey; label: string; reason: string | null } | null;
   /** The palette opens. */
   onShown?: () => void;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
@@ -54,7 +54,9 @@ function PaletteDialog({
   ...handlers
 }: PaletteDialogProps) {
   const [query, setQuery] = useState('');
-  const [index, setIndex] = useState(0);
+  // The marked entry and its place. It stays marked where the list changes around it, until the user
+  // types or moves on.
+  const [mark, setMark] = useState<{ id: string | null; at: number }>({ id: null, at: 0 });
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLUListElement>(null);
   // The option a pointer press began on and its entry, kept until a click: an option that outlived
@@ -76,7 +78,12 @@ function PaletteDialog({
     [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup, closeSpace],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
-  const active = Math.min(index, Math.max(results.length - 1, 0));
+  const marked = results.findIndex((entry) => entry.id === mark.id);
+  const active = marked !== -1 ? marked : Math.min(mark.at, Math.max(results.length - 1, 0));
+  const activeId = results[active]?.id ?? null;
+  useEffect(() => {
+    if (mark.id !== activeId || mark.at !== active) setMark({ id: activeId, at: active });
+  }, [mark, activeId, active]);
 
   useEffect(() => {
     const previous = document.activeElement;
@@ -91,8 +98,8 @@ function PaletteDialog({
   const activeEntry = results[active];
 
   function moveTo(at: number) {
-    setIndex(at);
     const entry = results[at];
+    setMark({ id: entry?.id ?? null, at });
     if (entry !== undefined) document.getElementById(optionId(entry.id))?.scrollIntoView?.({ block: 'nearest' });
   }
 
@@ -147,7 +154,7 @@ function PaletteDialog({
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
-            setIndex(0);
+            setMark({ id: null, at: 0 });
             if (list.current !== null) list.current.scrollTop = 0;
           }}
         />
@@ -161,7 +168,7 @@ function PaletteDialog({
               data-palette-entry={entry.action.kind}
               // Rows that scroll under a resting pointer get an event too, with no movement.
               onMouseMove={(event) => {
-                if (event.movementX !== 0 || event.movementY !== 0) setIndex(position);
+                if (event.movementX !== 0 || event.movementY !== 0) setMark({ id: entry.id, at: position });
               }}
               onPointerDown={(event) => {
                 pressed.current = { option: event.currentTarget, action: entry.action };
