@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import type { AboutPort, OpenUrlPort } from '../ipc/port';
 import { type HostView, isConnected } from '../model/hosts';
 import type { HostId } from '../model/ids';
@@ -279,7 +280,7 @@ export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRe
           <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>{showsLicense ? 'LICENSE' : 'Set up this Mac'}</h2>
           <div className="about-row">
             {showsLicense && <button type="button" onClick={() => setShowsLicense(false)}>Back</button>}
-            <button type="button" onClick={onClose}>Close</button>
+            <CloseButton onClick={onClose} />
           </div>
         </div>
         {showsLicense ? body : (

@@ -1,4 +1,5 @@
-import { type MouseEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { type MouseEvent, type ReactNode, type Ref, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { CloseButton } from '../controls/CloseButton';
 import { Select } from '../controls/Select';
 import type { PluginManagementPort } from '../ipc/port';
 import { PAGE_LINE } from '../model/approval';
@@ -140,11 +141,13 @@ function onArrow(event: KeyboardEvent, frame: HTMLElement, asking: boolean): voi
   if (target === frame || !frame.contains(target)) scroll.focus();
 }
 
-function Frame({ title, description, onEscape, children }: {
+function Frame({ title, description, onEscape, close, children }: {
   title: ReactNode;
   /** Set while a review is asked: the dialog is then an alert dialog that this describes. */
   description?: string;
   onEscape(): void;
+  /** The ×. */
+  close: { button?: Ref<HTMLButtonElement>; onClick(event: MouseEvent): void };
   children: ReactNode;
 }) {
   const titleId = useId();
@@ -194,7 +197,10 @@ function Frame({ title, description, onEscape, children }: {
         tabIndex={-1}
         onKeyDown={(event) => onKey(event.nativeEvent)}
       >
-        <h2 id={titleId}>{title}</h2>
+        <header className="detail-modal-header">
+          <h2 id={titleId}>{title}</h2>
+          <CloseButton buttonRef={close.button} hidden={asking} onClick={close.onClick} />
+        </header>
         {children}
       </section>
     </div>
@@ -312,7 +318,7 @@ export function Plugins(props: PluginsProps) {
   useLayoutEffect(listShown, [target === null]);
 
   /**
-   * Whether Done or Reload list must not act, which sit where confirm was: for the rest of a
+   * Whether the × or Reload list, which sits where confirm was, must not act: for the rest of a
    * double click begun before they were shown, and just after a problem.
    */
   function strayClick(event: MouseEvent): boolean {
@@ -322,7 +328,7 @@ export function Plugins(props: PluginsProps) {
 
   if (host === undefined || target === null) {
     return (
-      <Frame key={key} title="Plugins" onEscape={onDismiss}>
+      <Frame key={key} title="Plugins" onEscape={onDismiss} close={{ onClick: (event) => { if (!strayClick(event)) onDismiss(); } }}>
         <div className="plugins__view">
           {shown !== null && <Lines lines={shown.lines} error={shown.error} pinned />}
           {elsewhere}
@@ -334,9 +340,6 @@ export function Plugins(props: PluginsProps) {
                 <FolderForm hostName={host.name} draft={folder.current} connected={null} />
               )}
             </div>
-          </div>
-          <div className="confirm-actions">
-            <button type="button" onClick={(event) => { if (!strayClick(event)) onDismiss(); }}>Done</button>
           </div>
         </div>
       </Frame>
@@ -419,7 +422,7 @@ function HostPlugins({
   const heldKey = useRef(false);
   const opener = useRef<HTMLElement | null>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const done = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const noticeReview = useRef<HTMLButtonElement>(null);
   const offerFocus = useRef(false);
   const summary = useId();
@@ -532,7 +535,7 @@ function HostPlugins({
     onNotice({ hostId, lines, error, ...(review === undefined ? {} : { review }) });
     if (!isLive()) return;
     stale.current = true;
-    opener.current = done.current;
+    opener.current = closeButton.current;
     if (review !== undefined) {
       offerFocus.current = true;
       // The key that confirmed, still held, cannot also press the button offered next.
@@ -668,7 +671,7 @@ function HostPlugins({
     const first = takeOpening();
     if (first === null) load();
     else {
-      opener.current = done.current;
+      opener.current = closeButton.current;
       preview(first.preview, first.keyHeld);
     }
   }, []);
@@ -683,7 +686,7 @@ function HostPlugins({
         const focused = document.activeElement;
         if (focused === null || focused === document.body) noticeReview.current?.focus();
       } else if (button.isConnected) button.focus();
-      else done.current?.focus();
+      else closeButton.current?.focus();
     }
   }, [asked?.serial]);
 
@@ -695,7 +698,7 @@ function HostPlugins({
   useLayoutEffect(() => {
     if (asking || list === null) return;
     const focused = document.activeElement;
-    if (focused === document.body) done.current?.focus();
+    if (focused === document.body) closeButton.current?.focus();
     // The rows arrive above the folder field, which a reconnect may have left focused.
     else if (focused?.matches('[data-testid="plugins-folder"]')) focused.scrollIntoView?.({ block: 'nearest' });
   }, [list]);
@@ -724,6 +727,7 @@ function HostPlugins({
       title={view === null ? 'Plugins' : view.title}
       {...(asking ? { description: summary } : {})}
       onEscape={asked === null ? onDismiss : () => { if (!confirming.current) closeReview(); }}
+      close={{ button: closeButton, onClick: (event) => { if (!strayClick(event)) onDismiss(); } }}
     >
       <div className="plugins__view" hidden={asking}>
         {notice !== null && !asking && (
@@ -738,8 +742,8 @@ function HostPlugins({
                   onClick={(event) => {
                     // Nor a second click or a held key carried over from the install.
                     if (event.detail > 1 || (heldKey.current && event.detail === 0)) return;
-                    // The button goes with the notice, so the focus comes back to Done.
-                    ask(notice.review!, done.current, event.detail === 0 && enterHeld());
+                    // The button goes with the notice, so the focus comes back to the ×.
+                    ask(notice.review!, closeButton.current, event.detail === 0 && enterHeld());
                   }}
                 >
                   Review sources
@@ -774,7 +778,6 @@ function HostPlugins({
           >
             Reload list
           </button>
-          <button ref={done} type="button" onClick={(event) => { if (!strayClick(event)) onDismiss(); }}>Done</button>
         </div>
       </div>
       {view !== null && asked !== null && (

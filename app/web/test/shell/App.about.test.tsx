@@ -190,7 +190,7 @@ it('shows both texts whole, with the keyboard, and reads the long one once', asy
   // Tab goes through Back, Close and the text, and round.
   const at = [0, 1, 2, 3].map(() => {
     fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
-    return document.activeElement!.textContent!.slice(0, 5);
+    return (document.activeElement!.getAttribute('title') ?? document.activeElement!.textContent!).slice(0, 5);
   });
   expect(at).toEqual(['Back', 'Close', 'Busin', 'Back']);
   press('Back');

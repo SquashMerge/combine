@@ -684,7 +684,7 @@ describe('plugins screen', () => {
       width: 'min(620px, calc(100vw - 32px))',
     });
     // A title that shrinks is squeezed to nothing by a long review.
-    expect(declarations('.plugins > h2').flex).toBe('none');
+    expect(declarations('.plugins > header').flex).toBe('none');
     expect(declarations('.plugins__body')).toMatchObject({ overflow: 'auto', 'min-height': '0' });
     expect(declarations('.plugins .confirm-actions')).toEqual({ flex: 'none', 'flex-wrap': 'wrap' });
     expect(declarations('.plugins .plugins__body .plugins__command')).toMatchObject({

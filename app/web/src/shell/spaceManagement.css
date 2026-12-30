@@ -9,6 +9,11 @@
   overflow-wrap: anywhere;
 }
 
+.space-management > header {
+  flex: none;
+  margin-bottom: 8px;
+}
+
 .space-management__notices {
   flex: 0 0 auto;
   max-height: 25vh;

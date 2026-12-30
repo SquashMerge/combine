@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type Event } from '@tauri-apps/api/event';
@@ -195,6 +195,21 @@ it('selects_remote_host_and_browses', async () => {
   expect(calls.slice(1).every((request) => request.hostId === HOST_B)).toBe(true);
 });
 
+it.each(['New space…', 'Manage spaces…'])('closes %s with the × alone, before and after a host is chosen', async (name) => {
+  for (const host of [null, HOST_A]) {
+    await mount(null);
+    click(name);
+    if (host !== null) selectHost(host);
+    const dialog = screen.getByRole('dialog');
+    const close = within(dialog).getByRole('button', { name: 'Close' });
+    expect([close.textContent, close.className, close.closest('header') !== null]).toEqual(['×', 'popup-close', true]);
+    expect(within(dialog).queryByRole('button', { name: 'Done' })).toBeNull();
+    fireEvent.click(close);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    cleanup();
+  }
+});
+
 it('creates from a typed folder without Browse', async () => {
   await mount();
   click('New space…');
@@ -247,7 +262,7 @@ it('shows a success in the view, and in the rail only when it arrives later', as
   expect(screen.getByTestId('space-management-notice').textContent)
     .toContain('mac: Created space <Build> in /work and started a shell.');
   await result(await call(3, { type: 'inventory' }), inventory());
-  click('Done');
+  click('Close');
   expect(screen.queryByTestId('space-management-notice')).toBeNull();
   click('Manage spaces…');
   await result(await call(4, { type: 'inventory' }), inventory());
@@ -255,7 +270,7 @@ it('shows a success in the view, and in the rail only when it arrives later', as
   await result(await call(5, { type: 'preview_close' }), preview());
   click('Close space');
   const late = await call(6, { type: 'close' });
-  click('Done');
+  click('Close');
   await result(late, { type: 'closed', space: managed, ended_count: 0 });
   const notice = screen.getByTestId('space-management-notice');
   expect(notice.textContent).toContain('mac: Closed <Build> (/work).');
@@ -271,7 +286,7 @@ it('keeps a success that arrives in the same update as the dismissal', async () 
   await act(async () => {
     emit(create, { result: { type: 'created', space: managed, terminal: 'hc:new' } });
     await Promise.resolve();
-    button('Done').click();
+    button('Close').click();
   });
   expect(screen.queryByTestId('space-management')).toBeNull();
   expect(screen.getByTestId('space-management-notice').textContent).toContain('Created space <Build>');
@@ -331,7 +346,7 @@ it('drops on dismissal only the successes that were at the top of the view', asy
     await result(await call(n, { type: 'preview_close', space: space.id }), preview(space));
     click('Close space');
     const late = await call(n + 1, { type: 'close', space: space.id });
-    click('Done');
+    click('Close');
     await result(late, { type: 'closed', space: { ...space, name: space.id }, ended_count: 0 });
   };
   await closeLate(managed, 2);
@@ -343,7 +358,7 @@ it('drops on dismissal only the successes that were at the top of the view', asy
   expect(texts()).toEqual([expect.stringContaining('Closed sp2')]);
   click('Manage spaces…');
   await result(await call(7, { type: 'inventory' }), { type: 'refused', code: 'layout_unreadable', message: 'Unreadable' });
-  click('Done');
+  click('Close');
   expect(texts()).toEqual([expect.stringContaining('Unreadable')]);
 });
 
@@ -367,7 +382,7 @@ it('keeps a success that was below another when the view opened', async () => {
   await openNewThroughBrowse();
   click('Create');
   const first = await call(2, { type: 'create' });
-  click('Done');
+  click('Close');
   click('Manage spaces…');
   selectHost(HOST_B);
   await result(await call(3, { type: 'inventory' }, HOST_B), inventory());
@@ -375,11 +390,11 @@ it('keeps a success that was below another when the view opened', async () => {
   await result(await call(4, { type: 'preview_close' }, HOST_B), preview());
   click('Close space');
   const second = await call(5, { type: 'close' }, HOST_B);
-  click('Done');
+  click('Close');
   await result(first, { type: 'created', space: managed, terminal: 'hc:new' });
   await result(second, { type: 'closed', space: managed, ended_count: 0 });
   click('Manage spaces…');
-  click('Done');
+  click('Close');
   expect(screen.getAllByTestId('space-management-notice').map((notice) => notice.textContent))
     .toEqual([expect.stringContaining('Created space <Build>')]);
 });
@@ -416,6 +431,8 @@ it('shows_exact_close_preview', async () => {
     { id: 'hc:three', name: 'Third', attention: null },
   ], [dependent]));
   const question = screen.getByRole('alertdialog', { name: 'Close <Build>?' });
+  // A question is answered, so it has no ×.
+  expect(within(question).queryByRole('button', { name: 'Close' })).toBeNull();
   expect(question.textContent).toContain('mac · /work');
   expect(question.textContent).not.toContain('sp2');
   expect(question.textContent).toContain('Closing this space will end the listed terminal sessions.');
@@ -469,7 +486,7 @@ it('cancel_and_escape_are_read_only', async () => {
   click('Cancel');
   expect(document.activeElement).toBe(opener);
   expect(calls.map((request) => request.op?.type)).toEqual(['inventory', 'preview_close', 'preview_close']);
-  click('Done');
+  click('Close');
   expect(document.activeElement).toBe(screen.getByTestId('space-manage'));
 });
 
@@ -572,7 +589,7 @@ it('reports_uncertainty_without_replay after dismissal and does not invent survi
   await openManage();
   const close = await startClose();
   expect(screen.getByText(/Dismissing this view will not cancel/)).toBeTruthy();
-  fireEvent.keyDown(button('Done'), { key: 'Escape' });
+  fireEvent.keyDown(button('Close'), { key: 'Escape' });
   expect(screen.queryByRole('dialog')).toBeNull();
   await act(async () => emit(close, { failure: { code: 'internal', effect: 'unknown', message: 'Lost reply' } }));
   const alert = screen.getByRole('alert');
@@ -726,7 +743,7 @@ it('keeps a known Start target tied to its original pin after an unknown transpo
   await result(await call(2, { type: 'inspect_space', space: managed.id }), empty);
   click('Start shell');
   const start = await call(3, { type: 'start_shell', space: managed.id, offer: OFFER });
-  click('Done');
+  click('Close');
   await act(async () => emit(start, { failure: { effect: 'unknown', code: 'disconnected', message: 'Start reply lost' } }));
   expect(screen.getByRole('alert').textContent).toContain('Start reply lost');
   click('Dismiss notice');
@@ -832,7 +849,7 @@ it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost
     act(() => layout.push(HOST_A, defaultLayoutSnapshot('/now')));
     if (panelPort !== undefined) {
       // From the rail, where the move picker can be opened while the precheck is still out.
-      click('Done');
+      click('Close');
       click('Check sessions');
       for (const [index, session] of remaining.entries()) {
         const op = { terminal: session.id, created_ms: session.created_ms };
@@ -861,7 +878,7 @@ it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost
       return;
     }
     if (caseName === 'Plugins opened meanwhile') {
-      click('Done');
+      click('Close');
       click('Check sessions');
       for (const [index, session] of remaining.entries()) {
         const op = { terminal: session.id, created_ms: session.created_ms };
