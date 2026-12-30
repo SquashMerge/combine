@@ -248,9 +248,11 @@ fn news(way: Way) -> WayNews {
         Way::NobodyAnswers => WayNews::NobodyAnswers,
         Way::Blocked(why) => WayNews::Blocked(match why {
             NoWay::Taken { port, by } => Blocked::Taken(AppState::PortTaken { port, by }),
-            NoWay::OtherHost { port, host } => {
-                Blocked::Taken(AppState::PortOfHost { port, host: host.0 })
-            }
+            NoWay::OtherHost { port, host, stays } => Blocked::Taken(AppState::PortOfHost {
+                port,
+                host: host.0,
+                stays,
+            }),
             NoWay::NotAllowed { port } => Blocked::For(AppState::PortNotAllowed { port }),
             NoWay::Removed => Blocked::For(AppState::Removed),
             NoWay::NotApproved => Blocked::For(AppState::NotApproved),
@@ -476,6 +478,7 @@ mod tests {
         let held = NoWay::OtherHost {
             port,
             host: host(first),
+            stays: false,
         };
         assert_eq!(what, Way::Blocked(held), "{case}");
         of(second_tab).close(refused);
@@ -541,7 +544,16 @@ mod tests {
                 by: Some("node".to_owned()),
             },
             AppState::PortTaken { port, by: None },
-            AppState::PortOfHost { port, host: host() },
+            AppState::PortOfHost {
+                port,
+                host: host(),
+                stays: false,
+            },
+            AppState::PortOfHost {
+                port,
+                host: host(),
+                stays: true,
+            },
             AppState::PortNotAllowed { port: 80 },
             AppState::Removed,
             AppState::NotApproved,

@@ -2,6 +2,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { type AppUrl, readAddress, readPorts, sameAddress } from '../model/appUrls';
 import { errorOf } from './AppPage';
+import { hereName } from './platform';
 import { useBackdropPress } from './useBackdropPress';
 
 interface AppUrlDialogProps {
@@ -77,7 +78,7 @@ export function AppUrlDialog({ app, host, onSave, onClose }: AppUrlDialogProps) 
         {field('name', 'Name', name, setName, null)}
         {field('url', 'Address', url, setUrl, `As a program on ${host.name} would open it. It must be on localhost, 127.0.0.1 or [::1].`)}
         {app !== null && url.trim() !== '' && !sameAddress(readAddress(url), app.url) && (
-          <p role="status">Another address, also just another path, starts anew: what the page saved on this Mac, sign-ins included, is deleted.</p>
+          <p role="status">Another address, also just another path, starts anew: what the page saved on this {hereName()}, sign-ins included, is deleted.</p>
         )}
         {field('ports', 'Other ports (optional)', ports, setPorts, "Ports the page itself connects to, such as its API's: 4000, 5173.")}
         <p className="web-detail">Saved in the project&apos;s settings, so that others who open it have the tab too.</p>

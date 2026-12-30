@@ -9,6 +9,7 @@ import { pageFace, type PagePhase } from '../model/webPanel';
 import type { AppUrls } from '../panels/appUrls';
 import type { WebPages } from '../panels/webPages';
 import { ConfirmDialog } from './ConfirmDialog';
+import { hereName } from './platform';
 import { Globe, isUnsandboxed, PageConsole, PageHangs, PageLink, Unsandboxed, useModal, usePageHole, WebMenu } from './WebPage';
 
 export interface AppPageProps {
@@ -128,7 +129,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
       {question === 'clear' && (
         <ConfirmDialog
           title="Clear page data?"
-          text={`What ${app.name} has saved on this Mac is deleted: cookies, sign-ins and settings. The app itself isn't touched.`}
+          text={`What ${app.name} has saved on this ${hereName()} is deleted: cookies, sign-ins and settings. The app itself isn't touched.`}
           confirmLabel="Clear"
           danger
           onCancel={() => setQuestion(null)}
@@ -141,7 +142,7 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
       {question !== null && question !== 'clear' && (
         <ConfirmDialog
           title={`Remove ${app.name}?`}
-          text="Its tab goes from this space for everyone who uses its settings, and what the page saved on this Mac is deleted. The app itself isn't touched."
+          text={`Its tab goes from this space for everyone who uses its settings, and what the page saved on this ${hereName()} is deleted. The app itself isn't touched.`}
           confirmLabel="Remove"
           danger
           onCancel={() => setQuestion(null)}
@@ -168,7 +169,7 @@ function OpenApp({ pages, apps, page, app, host, nameOfHost, onFocusTile, openUr
   const trouble = phase.type === 'app' ? phase.trouble : null;
   const face = pageFace(phase, null, host);
   const said = trouble !== null
-    ? troubleText(trouble, view.at?.address ?? app.url, host.name, nameOfHost)
+    ? troubleText(trouble, view.at?.address ?? app.url, host.name, hereName(), nameOfHost)
     : face.type === 'words' ? face : null;
   // The other page's port is free a moment after it was stopped.
   const [again, setAgain] = useState(0);

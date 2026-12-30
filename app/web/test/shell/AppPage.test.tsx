@@ -282,7 +282,7 @@ describe('the page', () => {
       act(() => port.list(HOST_B, SPACE, [SHOP, ADMIN]));
       const second = render(tile(other));
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      act(() => web.say(PANEL, { type: 'app', app: { type: 'port_of_host', port: 3000, hostId: HOST_A } }));
+      act(() => web.say(PANEL, { type: 'app', app: { type: 'port_of_host', port: 3000, hostId: HOST_A, stays: false } }));
       expect(second.container.textContent).toContain('is in use for an app on studio');
       fireEvent.click(within(second.container).getByRole('button', { name: 'Open this one instead' }));
       expect(web.of('drop', PANEL)).toEqual([{ call: 'drop', panel: PANEL, opened: 2 }]);

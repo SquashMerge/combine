@@ -30,7 +30,8 @@ export type AppUrlsEvent =
 export type AppState =
   | { type: 'nobody_answers' }
   | { type: 'port_taken'; port: number; by: string | null }
-  | { type: 'port_of_host'; port: number; hostId: HostId }
+  /** `stays` when it isn't open any more, but keeps the port until Combine quits. */
+  | { type: 'port_of_host'; port: number; hostId: HostId; stays: boolean }
   | { type: 'port_not_allowed'; port: number }
   | { type: 'removed' }
   | { type: 'not_approved' }
@@ -116,7 +117,7 @@ export function parseAppState(value: unknown): AppState {
     case 'port_taken':
       return { type, port: port(state['port']), by: state['by'] === null ? null : text(state['by'], 'app URL port holder') };
     case 'port_of_host':
-      return { type, port: port(state['port']), hostId: parseHostId(state['hostId']) };
+      return { type, port: port(state['port']), hostId: parseHostId(state['hostId']), stays: flag(state['stays'], 'app URL port that stays') };
     case 'port_not_allowed':
       return { type, port: port(state['port']) };
     case 'failed':
@@ -157,29 +158,33 @@ export const grantOf = ({ url, ports }: AppUrl): string => [url, ...ports].join(
 
 export type TroubleOffer = 'retry' | 'instead' | null;
 
+/** What the user calls the computer they look from. */
+export type Here = 'Mac' | 'computer';
+
 /** What stands in the page's place, and what may be done about it. */
-export function troubleText(trouble: AppTrouble, url: string, host: string, nameOf: (hostId: HostId) => string): { text: string; detail: string | null; offer: TroubleOffer } {
+export function troubleText(trouble: AppTrouble, url: string, host: string, here: Here, nameOf: (hostId: HostId) => string): { text: string; detail: string | null; offer: TroubleOffer } {
   const say = (words: string, offer: TroubleOffer = null, detail: string | null = null) => ({ text: words, detail, offer });
   switch (trouble.type) {
     case 'nobody_answers':
       return say(`Nothing is answering on ${shortAddress(url)} on ${host}.`, 'retry', 'The page opens by itself once the app runs.');
     case 'port_taken':
       return say(
-        `${trouble.by ?? 'Another program'} on this Mac already uses port ${trouble.port}, which this page needs.`, 'retry',
+        `${trouble.by ?? 'Another program'} on this ${here} already uses port ${trouble.port}, which this page needs.`, 'retry',
         'The page opens by itself once the port is free.',
       );
     case 'port_of_host':
+      if (trouble.stays) return say(`Port ${trouble.port} stays with the app on ${nameOf(trouble.hostId)} until you quit Combine.`);
       return say(
-        `Port ${trouble.port} on this Mac is in use for an app on ${nameOf(trouble.hostId)}. Only one of the two can be open at a time.`, 'instead',
+        `Port ${trouble.port} on this ${here} is in use for an app on ${nameOf(trouble.hostId)}. Only one of the two can be open at a time.`, 'instead',
       );
     case 'port_not_allowed':
-      return say(`This Mac doesn't let Combine use port ${trouble.port}. Run the app on a port from 1024 on.`, 'retry');
+      return say(`This ${here} doesn't let Combine use port ${trouble.port}. Run the app on a port from 1024 on.`, 'retry');
     case 'removed':
       return say("This address isn't in the space's settings any more.");
     case 'not_approved':
       return say('This address waits for you to allow it.');
     case 'certificate':
-      return say("This Mac doesn't trust the app's certificate. Combine can't open such an address yet; use http instead.", 'retry');
+      return say(`This ${here} doesn't trust the app's certificate. Combine can't open such an address yet; use http instead.`, 'retry');
     case 'failed':
       return say("The page couldn't be opened.", 'retry', trouble.text);
   }

@@ -36,7 +36,7 @@ const SCENES: Record<string, Scene> = {
   first: { urls: [{ ...SHOP, allowed: false }, ADMIN] },
   nobody: { urls: [SHOP], events: [app({ type: 'nobody_answers' })] },
   taken: { urls: [SHOP], events: [app({ type: 'port_taken', port: 3000, by: 'node' })] },
-  other: { urls: [SHOP], events: [app({ type: 'port_of_host', port: 3000, hostId: HOST_B as HostId })] },
+  other: { urls: [SHOP], events: [app({ type: 'port_of_host', port: 3000, hostId: HOST_B as HostId, stays: false })] },
   certificate: { urls: [SHOP], events: [app({ type: 'certificate' })] },
   failed: { urls: [SHOP], events: [app({ type: 'failed', text: 'too many HTTP redirects' })] },
   away: { urls: [SHOP], events: [{ type: 'waiting' }], away: true },
