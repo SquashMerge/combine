@@ -39,6 +39,12 @@
   margin-bottom: 12px;
 }
 
+/* Level with the field before it. */
+.space-management__toolbar > .space-management__field ~ button {
+  min-height: var(--control);
+  margin-block: 8px;
+}
+
 /* The rail's three actions share one row, filling its width; larger text may still wrap them. */
 .space-management__triggers > button {
   flex: 1 1 auto;
@@ -57,12 +63,16 @@
 .space-management__field :is(input, select) {
   box-sizing: border-box;
   width: 100%;
-  padding: 6px 8px;
+  height: var(--control);
   font: inherit;
   color: var(--text);
-  background: var(--ink);
+  background-color: transparent;
   border: 1px solid var(--control-border);
-  border-radius: 6px;
+  border-radius: 8px;
+}
+
+.space-management__field input {
+  padding: 0 10px;
 }
 
 .space-management__list {

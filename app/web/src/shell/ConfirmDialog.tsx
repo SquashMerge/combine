@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { useBackdropPress } from './useBackdropPress';
+import { useHideRest } from './useHideRest';
 
 interface ConfirmDialogProps {
   title: string;
@@ -53,6 +54,7 @@ export function ConfirmDialog({
   const [holding, setHolding] = useState(keyHeld);
 
   const backdropPress = useBackdropPress(onCancel);
+  useHideRest(backdrop);
   const opened = useRef(over);
   useEffect(() => {
     const previous = opened.current === undefined ? document.activeElement : opened.current.from;

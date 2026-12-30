@@ -133,10 +133,11 @@ html[data-web-hole] .layout,
 }
 
 .app-url-field input {
-  min-height: 34px;
+  box-sizing: border-box;
+  height: var(--control);
   padding: 0 10px;
   color: var(--text);
-  background: var(--raised);
+  background: transparent;
   border: 1px solid var(--control-border);
   border-radius: 8px;
 }
@@ -236,12 +237,14 @@ html[data-web-hole] .layout,
   padding: 4px;
   overflow-y: auto;
   color: var(--text);
-  background: var(--raised);
+  background: var(--surface);
   border: 1px solid var(--control-border);
   border-radius: 8px;
+  box-shadow: var(--float);
 }
 
 .web-menu [role="menuitem"] {
+  border-radius: 6px;
   justify-content: flex-start;
   min-height: 32px;
   border: 0;
@@ -320,7 +323,8 @@ html[data-web-hole] .layout,
 
 .web-card h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: 16px;
+  line-height: 24px;
 }
 
 .web-card .web-changed {

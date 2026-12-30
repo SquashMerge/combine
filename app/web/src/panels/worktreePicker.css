@@ -15,10 +15,10 @@
   min-height: 28px;
   margin: 8px;
   padding: 0 8px;
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   border: 1px solid var(--control-border);
-  border-radius: 6px;
+  border-radius: 8px;
 }
 
 .worktree-list {
@@ -39,7 +39,7 @@
 
 .worktree-row:hover,
 .worktree-row[data-active] {
-  background: var(--surface);
+  background: var(--raised);
 }
 
 .worktree-row[data-active] {

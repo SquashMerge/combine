@@ -21,9 +21,10 @@
   box-sizing: border-box;
   width: 320px;
   height: var(--sheet-room);
-  background: var(--raised);
+  background: var(--surface);
   border: 1px solid var(--control-border);
   border-radius: 8px;
+  box-shadow: var(--float);
   font-family: var(--font-ui);
   font-size: 13px;
   line-height: 18px;
@@ -45,7 +46,7 @@
   position: relative;
   flex: none;
   padding: 8px 12px;
-  border-bottom: 1px solid var(--control-border);
+  border-bottom: 1px solid var(--line);
 }
 
 /* In the corner, though it comes after the copy button in the Tab order. */
@@ -53,10 +54,6 @@
   position: absolute;
   top: 5px;
   right: 8px;
-}
-
-.record-sheet-head .popup-close:hover {
-  background: var(--surface);
 }
 
 .record-sheet-head h3,
@@ -112,19 +109,21 @@
   gap: 2px;
   max-width: 280px;
   padding: 4px;
-  background: var(--raised);
+  background: var(--surface);
   border: 1px solid var(--control-border);
   border-radius: 8px;
+  box-shadow: var(--float);
 }
 
 .record-menu button {
   justify-content: flex-start;
   border: 0;
+  border-radius: 6px;
 }
 
 .record-menu button:hover,
 .record-menu button:focus-visible {
-  background: var(--surface);
+  background: var(--raised);
 }
 
 .record-menu p {

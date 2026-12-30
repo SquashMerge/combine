@@ -61,6 +61,8 @@ const IN_USE: readonly Pair[] = [
   { kind: 'text', fg: '--lavender', bg: '--diff-changed' },
   { kind: 'text', fg: '--success', bg: '--raised' },
   { kind: 'text', fg: '--amber', bg: '--surface' },
+  { kind: 'text', fg: '--lavender', bg: '--raised' },
+  { kind: 'text', fg: '--amber', bg: '--raised' },
   { kind: 'ui', fg: '--success', bg: '--diff-added' },
   { kind: 'ui', fg: '--text-muted', bg: '--diff-removed' },
   { kind: 'ui', fg: '--lavender', bg: '--diff-changed' },

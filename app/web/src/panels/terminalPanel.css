@@ -73,18 +73,13 @@
 }
 
 .terminal-panel__switcher {
-  appearance: none;
   height: 28px;
-  padding: 0 28px 0 10px;
   border: 1px solid var(--control-border);
   border-radius: 8px;
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 13px;
-  background:
-    linear-gradient(45deg, transparent 50%, var(--text-muted) 50%) right 14px center / 5px 5px no-repeat,
-    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%) right 9px center / 5px 5px no-repeat,
-    var(--raised);
+  background-color: transparent;
 }
 
 .terminal-panel__badge {

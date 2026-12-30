@@ -213,10 +213,11 @@
   box-sizing: border-box;
   width: 340px;
   max-width: calc(100% - 16px);
-  background: var(--raised);
+  background: var(--surface);
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 8px;
+  box-shadow: var(--float);
   overflow-wrap: anywhere;
 }
 
@@ -229,11 +230,12 @@
   justify-content: flex-start;
   min-height: 32px;
   border: 0;
+  border-radius: 6px;
   text-align: left;
 }
 
 .changes-menu button:hover:not([aria-disabled="true"]) {
-  background: var(--surface);
+  background: var(--raised);
 }
 
 /* The choice that holds: a check in the space every item leaves for it. */
@@ -291,10 +293,10 @@
   width: 100%;
   min-height: 28px;
   padding: 0 8px;
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   border: 1px solid var(--control-border);
-  border-radius: 6px;
+  border-radius: 8px;
 }
 
 .changes-dialog p {
