@@ -306,3 +306,21 @@ export function spaceEnd(host: HostView, row: SpaceView, spaces: readonly Manage
   if (own[0] !== undefined) return { kind: 'close', space: own[0] };
   return { kind: row.terminals.some((terminal) => terminal.state !== 'exited') ? 'running' : 'remove' };
 }
+
+export const ANOTHER_SPACE = 'Its row stands for another herdr space now';
+
+/**
+ * The herdr space that the name of a row is for, or why there is none. `began` is what the row named
+ * as the edit began, or the space it was for then; empty when nothing has said so yet. This alone
+ * chooses it: for a menu, as the edit begins, and again before the name is sent.
+ */
+export function nameTarget(
+  host: HostView, row: SpaceView, spaces: readonly ManagedSpace[], began: readonly string[],
+): { space: ManagedSpace } | { reason: string } {
+  if (standsForAnother(row, began)) return { reason: ANOTHER_SPACE };
+  const end = spaceEnd(host, row, spaces);
+  if (end.kind === 'several') return { reason: 'Several herdr spaces share its folder' };
+  if (end.kind !== 'close') return { reason: 'herdr has no space for it, so it has its folder’s name' };
+  // Its own is gone, and another has the folder.
+  return began.length > 0 && !began.includes(end.space.id) ? { reason: ANOTHER_SPACE } : { space: end.space };
+}
