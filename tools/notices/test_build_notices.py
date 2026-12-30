@@ -29,7 +29,7 @@ MIT_BODY = (
     b"included in all copies.\n"
 )
 APACHE_BODY = b"Apache License\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n"
-DAEMON = ("combined", "combine@0.2.1")
+DAEMON = ("combined", "combine@0.3.0")
 APP = ("combine-app",)
 
 # A stand-in for cargo: it logs its arguments, insists on --frozen, and prints the fixture's
@@ -60,7 +60,7 @@ if args[0] == "metadata":
     sys.stdout.write((root / "cargo-metadata.json").read_text())
 elif args[0] == "tree":
     specs = tuple(args[i + 1] for i, a in enumerate(args) if a == "-p")
-    build = {("combined", "combine@0.2.1"): "daemon", ("combine-app",): "app"}[specs]
+    build = {("combined", "combine@0.3.0"): "daemon", ("combine-app",): "app"}[specs]
     target = args[args.index("--target") + 1]
     lines = (root / "cargo-tree" / ("%s-%s.txt" % (build, target))).read_text().splitlines(True)
     if "no-proc-macro" in args[args.index("-e") + 1].split(","):
@@ -176,8 +176,8 @@ class RustFixture:
     def member(self, name):
         return {
             "name": name,
-            "version": "0.2.1",
-            "id": "path+file:///ws/%s#0.2.1" % name,
+            "version": "0.3.0",
+            "id": "path+file:///ws/%s#0.3.0" % name,
             "source": None,
             "license": "BUSL-1.1",
             "license_file": None,
@@ -202,8 +202,8 @@ class RustFixture:
         roots = {"daemon": ("combined", "combine"), "app": ("combine-app",)}[build]
         lines = []
         for root_name in roots:
-            lines.append("%s v0.2.1 (/ws/%s)" % (root_name, root_name))
-            lines.append("combine-protocol v0.2.1 (/ws/combine-protocol)")
+            lines.append("%s v0.3.0 (/ws/%s)" % (root_name, root_name))
+            lines.append("combine-protocol v0.3.0 (/ws/combine-protocol)")
             for crate in self.crates.values():
                 if target in crate["builds"].get(build, ()):
                     package = crate["package"]
@@ -481,7 +481,7 @@ class RustCratesTest(ScratchTest):
             ],
         )
         section = self.section()
-        for absent in ("unified", "devonly", "derive", "xtask", "combine-protocol 0.2.1", "\ncombined 0.2.1"):
+        for absent in ("unified", "devonly", "derive", "xtask", "combine-protocol 0.3.0", "\ncombined 0.3.0"):
             self.assertNotIn(absent, section)
 
     def test_cargo_calls_mirror_the_release_builds(self):
@@ -492,7 +492,7 @@ class RustCratesTest(ScratchTest):
             calls,
             ["metadata --format-version 1 --frozen "
              + " ".join("--filter-platform %s" % t for t in TARGETS)]
-            + [tree % (t, "-p combined -p combine@0.2.1") for t in TARGETS]
+            + [tree % (t, "-p combined -p combine@0.3.0") for t in TARGETS]
             + [tree % (t, "-p combine-app") for t in TARGETS],
         )
 

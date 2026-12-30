@@ -44,7 +44,7 @@ webkit2gtk = { version = "=3.1.0", features = ["v2_40"] }
 webkit2gtk-sys = { version = "=3.1.0", features = ["v2_42"] }
 
 [dev-dependencies]
-combined = { path = "../../crates/combined", version = "=0.2.1", features = ["test-support"] }
+combined = { path = "../../crates/combined", version = "=0.3.0", features = ["test-support"] }
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 regex = "=1.13.2"
 # The made-up sites pages_mac reaches are https, with a certificate it makes.

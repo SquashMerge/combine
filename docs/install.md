@@ -8,7 +8,7 @@ Combine has three parts:
 
 One machine can be both an agent host and a client.
 
-**On a Mac, start with the app** (from 0.3.0 on): it can install the rest there, see [Set up this Mac from the app](#set-up-this-mac-from-the-app). For other machines, for Linux, and to do it by hand, follow steps 1 through 6 in order: install `combined`, `combine`, herdr-core and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
+**On a Mac, start with the app:** it can install the rest there, see [Set up this Mac from the app](#set-up-this-mac-from-the-app). For other machines, for Linux, and to do it by hand, follow steps 1 through 6 in order: install `combined`, `combine`, herdr-core and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
 
@@ -40,7 +40,7 @@ On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal alw
 
 ## Set up this Mac from the app
 
-From 0.3.0 on, `Combine.app` brings along everything a Mac needs to run agents, for that Mac's processor.
+`Combine.app` brings along everything a Mac needs to run agents, for that Mac's processor.
 
 1. [Install the app](#macos) and open it.
 2. In the left rail, click **Set up this Mac**. It is also in the **Combine** menu and in the command palette (Cmd+K).
@@ -68,19 +68,10 @@ Then go on with [Open your first panel](#open-your-first-panel).
 
 ## 1. Install `combined` and `combine`
 
-**With 0.2.1, install herdr-core first** if the host has none, and start it:
+Pick the release version and your host's target. In a fresh download directory, use the block below to verify the tarball against `SHA256SUMS`, unpack it, and run its `install-cli` helper. The helper puts both binaries and their matching `combine-starters` directory in `~/.local/bin`, and [herdr-core](#herdr-core) too if the machine has none. It doesn't start the daemon or herdr-core, and it grants no approvals. The same steps replace a previous install; don't copy just the `combine` binary or merge the starter directories by hand. The app bundle alone doesn't install the host CLI.
 
 ```sh
-curl -fsSL https://releases.herdr.dev/core/install.sh | sh
-~/.local/bin/herdr-core server start
-```
-
-From 0.3.0 on you don't need this: the archive brings herdr-core along, and the daemon starts it ([below](#herdr-core)).
-
-Pick the release version and your host's target. In a fresh download directory, use the block below to verify the tarball against `SHA256SUMS`, unpack it, and run its `install-cli` helper. The helper puts both binaries and their matching `combine-starters` directory in `~/.local/bin`, and from 0.3.0 on herdr-core too if the machine has none. It doesn't start the daemon or herdr-core, and it grants no approvals. The same steps replace a previous install; don't copy just the `combine` binary or merge the starter directories by hand. The app bundle alone doesn't install the host CLI.
-
-```sh
-version=0.2.1
+version=0.3.0
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 base=https://github.com/SquashMerge/combine/releases/download/v$version
 (
@@ -102,7 +93,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
-When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.2.1 (protocol 29)` and `combine 0.2.1 (protocol 29)`.
+When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.3.0 (protocol 33)` and `combine 0.3.0 (protocol 33)`.
 
 Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. An interrupted install can also leave a `.combine-install.` folder with a random ending there; delete it once no installer is running. A CLI with missing or mismatched starter resources refuses setup.
 
@@ -112,7 +103,7 @@ The tarball also includes `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's lic
 
 ### herdr-core
 
-This is for 0.3.0 and later. After Combine's own files, `install-cli` looks for `herdr-core` on your `PATH`, in `~/.local/bin` and in Homebrew's folders:
+After Combine's own files, `install-cli` looks for `herdr-core` on your `PATH`, in `~/.local/bin` and in Homebrew's folders:
 
 - **None there:** it installs the bundled one, unchanged from herdr-core's own release, as herdr-core's own installer does. That is `~/.local/bin/herdr-core`, on macOS a link into the signed `Herdr Core.app` in `~/.local/share/herdr-core`, and `hc` if you have no other `hc`. From then on it is yours: `herdr-core update` updates it, and Combine never does.
 - **0.1.23 or newer:** it is used as it is.
@@ -164,7 +155,7 @@ Set `herdr_core_socket` if herdr-core runs in a non-default session, or if your 
 
 ## 3. Run the daemon as a service
 
-The daemon should run whenever you are logged in, and start again when it stops. From 0.3.0 on it starts herdr-core if that isn't running. When it can't, it exits 3 and the service manager retries every 10 seconds. 0.2.1 only connects: it exits 3 whenever no core answers. If you [set this Mac up from the app](#set-up-this-mac-from-the-app), the service is there already. Otherwise Combine installs none; you run these commands.
+The daemon should run whenever you are logged in, and start again when it stops. It starts herdr-core if that isn't running. When it can't, it exits 3 and the service manager retries every 10 seconds. If you [set this Mac up from the app](#set-up-this-mac-from-the-app), the service is there already. Otherwise Combine installs none; you run these commands.
 
 ### macOS: launchd
 
@@ -223,7 +214,7 @@ A systemd user service receives `XDG_RUNTIME_DIR`, so it finds the default core'
 Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and verify it against `SHA256SUMS`. The script unpacks into a staging folder beside the destination and swaps `Combine.app` into place only after verifying it exists; if the move fails, it restores the previous copy. As above, the subshell stops at the first failure:
 
 ```sh
-version=0.2.1
+version=0.3.0
 arch=aarch64          # or x86_64
 apps=/Applications    # or ~/Applications
 base=https://github.com/SquashMerge/combine/releases/download/v$version
@@ -267,7 +258,7 @@ The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents
 On Debian or Ubuntu take the Debian package, elsewhere the AppImage. The package uses your system's WebKitGTK, which gets its security fixes from your system. The AppImage carries its own WebKitGTK, which gets security fixes only with Combine's releases. It has no AppArmor profile, so on Ubuntu 23.10 and later its web pages go without WebKit's sandbox. Check the file against `SHA256SUMS`, and only then install it:
 
 ```sh
-version=0.2.1
+version=0.3.0
 target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
 kind=deb                           # or AppImage
 base=https://github.com/SquashMerge/combine/releases/download/v$version
@@ -293,7 +284,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.
 
-When the app install worked, opening Combine shows its window with `Combine isn’t connected to a machine yet.` and the path of `hosts.json` in the left rail (`No hosts yet.` up to 0.2.1) until you complete step 5.
+When the app install worked, opening Combine shows its window with `Combine isn’t connected to a machine yet.` and the path of `hosts.json` in the left rail until you complete step 5.
 
 ## 5. Add hosts
 
@@ -342,20 +333,20 @@ On each agent host:
 
 ```sh
 herdr-core server status                       # core is running
-~/.local/bin/combined --version               # combined 0.2.1 (protocol 29)
+~/.local/bin/combined --version               # combined 0.3.0 (protocol 33)
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
 
 That is the default socket path; use your own if `daemon.json` sets `socket` or `data_dir` (see step 2). When it worked, the file is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach or start herdr-core, exit 2 a configuration or lock problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. Combine 0.2.1 speaks protocol 29:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. Combine 0.3.0 speaks protocol 33:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":29}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":33}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-When it worked, the reply contains `"type":"welcome"`, `"protocol_version":29` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
+When it worked, the reply contains `"type":"welcome"`, `"protocol_version":33` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
 
 ### Open your first panel
 
@@ -403,20 +394,30 @@ Rerun the tarball install from [step 1](#1-install-combined-and-combine) (which 
 
 The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together when a release changes the protocol version; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host, where `client` is the app.
 
-### From 0.2.0 to 0.2.1
+### From 0.2 to 0.3
 
-0.2.1 fixes a security problem in the app: a web page panel could connect to a site it doesn't name, through a link that its own script clicked. On every client, quit Combine, install the 0.2.1 app ([step 4](#4-install-the-app)) and open it again. An app that is still running stays the old version.
+0.2.0 and 0.2.1 speak protocol 29 and 0.3.0 speaks protocol 33, so they don't connect to each other. Upgrade the app and the daemon on every host in one go. Your terminals and agents keep running meanwhile, and nothing needs approving again: the starter plugins are the same releases as in 0.2.
 
-Both versions speak protocol 29, so a 0.2.1 app works with a 0.2.0 daemon and you can upgrade the hosts later. Nothing needs approving again.
+0.3.0 also closes a gap in web page panels: a page could reach a site it doesn't name, if a site it does name redirected its WebSocket there. Web pages have no WebSocket any more, so one that used it has to load its data another way. [App URLs](guide.md#your-running-app-as-a-tab) keep it. If you come from 0.2.0, you also get 0.2.1's fix for links that a page's own script clicked.
 
-### From 0.1.0 to 0.2
+1. **On each agent host,** install `combined` and `combine` 0.3.0 together ([step 1](#1-install-combined-and-combine)) and restart the service. herdr-core stays as it is. If `install-cli` says that yours is older than 0.1.23, run the command it prints: this daemon starts herdr-core when it isn't running, but not an older one.
+2. **On every client,** quit Combine, install the 0.3.0 app ([step 4](#4-install-the-app)) and open it. On Linux, the `.deb` now needs WebKitGTK 2.50 or newer.
+3. **Reconnect the agents.** `combine mcp` ends when the daemon restarts and doesn't reconnect by itself. In an agent that was running, restart its `combine` MCP server, or the agent.
 
-Go straight to 0.2.1.
+**While versions are mixed,** the host shows why it doesn't connect. The 0.3.0 app shows `protocol version mismatch: client 33, daemon 29` for a host that still runs 0.2: upgrade it, then click **Retry** under its name. A 0.2 app shows `client 29, daemon 33` for a host you have upgraded: upgrade that app. An app that is still running stays the old version until you quit it.
 
-0.1.0 speaks protocol 23 and 0.2.1 speaks protocol 29, so they don't connect to each other. Upgrade the app and the daemon on every host in one go. Your terminals and agents keep running meanwhile.
+**Set up this Mac** doesn't upgrade. On a Mac that runs 0.2, follow the steps above.
 
-1. **On each agent host,** install `combined` and `combine` 0.2.1 together ([step 1](#1-install-combined-and-combine)) and restart the service. An older `combine` or `combined` refuses some of the files the newer one writes.
-2. **On your client,** quit Combine, install the 0.2.1 app ([step 4](#4-install-the-app)) and open it. A host that still runs 0.1.0 shows `protocol version mismatch: client 29, daemon 23`: upgrade it, then click **Retry** under its name. The 0.1.0 app shows `client 23, daemon 29` for a host you have upgraded.
+**Going back to 0.2** isn't supported. 0.2 refuses a plugin that brings its own page or asks for a longer run (`time_limit_secs`), and a settings file in which a CLI source has a `timeout_ms` over 8000.
+
+### From 0.1.0 to 0.3
+
+Go straight to 0.3.0.
+
+0.1.0 speaks protocol 23 and 0.3.0 speaks protocol 33, so they don't connect to each other. Upgrade the app and the daemon on every host in one go. Your terminals and agents keep running meanwhile.
+
+1. **On each agent host,** install `combined` and `combine` 0.3.0 together ([step 1](#1-install-combined-and-combine)) and restart the service. An older `combine` or `combined` refuses some of the files the newer one writes.
+2. **On your client,** quit Combine, install the 0.3.0 app ([step 4](#4-install-the-app)) and open it. A host that still runs 0.1.0 shows `protocol version mismatch: client 33, daemon 23`: upgrade it, then click **Retry** under its name. The 0.1.0 app shows `client 23, daemon 33` for a host you have upgraded.
 3. **Let the new daemon see your panels before you update a plugin.** Approving a plugin's panels together works only for panels that this run of the daemon has found approved with the old plugin. After its restart the daemon reads the panels of the spaces in the rail by itself, which can take a moment. Open the spaces whose panels matter to you and check that they show their data. Don't run `combine plugin setup` before the restart, and don't restart the daemon again before step 5 is done: either way the panels ask one by one.
 4. **Update the starter plugins.** Click **Plugins…**, choose the host and click **Review update** on each starter. GitHub goes from 2.2.1 to 2.5.0, Jira from 2.1.1 to 2.2.0 and Linear from 1.0.1 to 1.1.0. GitHub's review names four new sources that read from GitHub: `github-pr-files`, `github-pr-review`, `github-branch-pr` and `github-file`. The sources you approved before stay approved. If the review offers **Also approve the N panels you already use**, tick it to do step 5 for those panels at once. If a project pins the starter, copy the plugin hash under **Show files** before you confirm: step 5 needs it.
 5. **Approve the panels again.** An update makes a plugin's panels ask for your approval.
@@ -425,7 +426,7 @@ Go straight to 0.2.1.
    - Any other panel, and the detail popups and **Reviews** in Local changes, ask when you open them: click **Review and approve** there.
 6. **Reconnect the agents.** `combine mcp` ends when the daemon restarts and doesn't reconnect by itself. In an agent that was running, restart its `combine` MCP server, or the agent.
 
-**Going back to 0.1.0** isn't supported. 0.1.0 can't read some files once 0.2.0 has used its new features:
+**Going back to 0.1.0** isn't supported. 0.1.0 can't read some files once a newer Combine has used its new features:
 
 - **On the host:** the layout of a space with more than one layout tab or a named one, and `~/.config/combine/trust.json` with the approval of a web page or of a detail popup for every space.
 - **On your client:** the app's `hosts/<host-id>.json`, once a space of that host has had a second layout tab. The 0.1.0 app then uses its defaults for that host, such as the order of spaces, and saves nothing for it.
