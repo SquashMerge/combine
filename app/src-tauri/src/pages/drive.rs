@@ -22,7 +22,7 @@ use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
 use super::console::{cut, Console, ConsoleLine, Level};
 use super::engine::{Picture, Place, TOO_SLOW};
 use super::hold::{Hold, HoldEnd};
-#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+#[cfg(target_os = "linux")]
 use super::linux::scheme::desktop_is_light;
 use super::needs::{Approved, Loan, PagesHandle};
 use super::sdk::Theme;
@@ -1085,7 +1085,7 @@ fn hidden_page(
 }
 
 /// On macOS a page's media query has the scheme it was asked for in.
-#[cfg(not(all(target_os = "linux", feature = "linux-pages")))]
+#[cfg(not(target_os = "linux"))]
 fn desktop_is_light() -> bool {
     false
 }

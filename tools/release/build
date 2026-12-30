@@ -175,8 +175,7 @@ for target in $targets; do
   COPYFILE_DISABLE=1 tar --format ustar -C "$scratch" -czf "$out/$name.tar.gz" "$name"
   check_dist "$out/$name.tar.gz"
 
-  # The app: Tauri builds the bundle from app/web/dist without the features csp-probe
-  # and linux-pages.
+  # The app: Tauri builds the bundle from app/web/dist without the feature csp-probe.
   case $target in
     *-apple-darwin)
       # The app carries the same daemon archive, to set up the Mac it runs on (SPEC.md, "Setting up
@@ -220,7 +219,7 @@ for target in $targets; do
       chmod 0755 "$out/Combine-$version-$target.AppImage"
       ;;
   esac
-  if grep -a -q -e COMBINE_CSP_PROBE_OUT -e COMBINE_CSP_PROBE_DATA -e combine-linux-pages-probe "$shipped"; then
+  if grep -a -q -e COMBINE_CSP_PROBE_OUT -e COMBINE_CSP_PROBE_DATA "$shipped"; then
     echo "build: probe code in the shipped app $shipped" >&2
     exit 1
   fi

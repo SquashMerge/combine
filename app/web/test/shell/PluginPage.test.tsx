@@ -73,7 +73,7 @@ describe('where pages cannot be shown', () => {
   it('without pages the tile says why', () => {
     const view = render(tile(panel({ plugin: { withoutPages: null } })));
     say({ type: 'failed', problem: NO_ENGINE });
-    expect(screen.getByText('Web pages are shown on a Mac only.')).toBeTruthy();
+    expect(screen.getByText("Combine can't show web pages here.")).toBeTruthy();
     expect(screen.queryByRole('button', { name: /instead/ })).toBeNull();
     view.rerender(tile(panel()));
     expect(button('Show "Layers" instead').disabled).toBe(false);

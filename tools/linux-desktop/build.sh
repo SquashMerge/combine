@@ -8,17 +8,10 @@ cd /src
 tar -xf -
 npm ci --prefix app/web --ignore-scripts
 npm run build --prefix app/web
-# `custom-protocol` makes the app carry its own page, as `tauri build` does. Web pages on Linux are
-# behind `linux-pages` until they are whole; a checkout without that feature has none, or has them on.
-features=tauri/custom-protocol
-if grep -q '^linux-pages *=' app/src-tauri/Cargo.toml; then
-  features=$features,combine-app/linux-pages
-else
-  echo "build: this checkout has no linux-pages feature"
-fi
+# `custom-protocol` makes the app carry its own page, as `tauri build` does.
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cargo build --locked --release -p combined -p "combine@$version"
-cargo build --locked --release -p combine-app --features "$features"
+cargo build --locked --release -p combine-app --features tauri/custom-protocol
 target=$(rustc -vV | sed -n 's/^host: //p')
 rm -rf /tmp/core && mkdir /tmp/core
 python3 -I -B tools/release/herdr_core.py fetch --pin tools/release/herdr-core.pin --target "$target" --out /tmp/core

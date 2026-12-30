@@ -87,10 +87,6 @@ const START_TIME: Duration = Duration::from_secs(45);
 /// How long the check that the rules are in force may take from then on.
 const CHECK_TIME: Duration = Duration::from_secs(15);
 
-/// Found in a program that was built with this module, which none that is given out may be.
-/// `tools/verify` and `tools/release/build` look for it.
-pub const MARK: &str = "combine-linux-pages-probe";
-
 /// What a page can't do without. The defaults are the app's; a test asks for other ones.
 #[derive(Debug, Clone)]
 pub struct Needs {
@@ -268,7 +264,6 @@ impl LinuxEngine {
             in_use: RefCell::default(),
         };
         ENGINES.with_borrow_mut(|all| all.insert(number, Rc::new(shared)));
-        eprintln!("web pages on Linux are being tried ({MARK})");
         Ok(LinuxEngine { on_main, number })
     }
 

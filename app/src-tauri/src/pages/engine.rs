@@ -403,17 +403,12 @@ pub trait AppEngine: Engine {
     fn lead(&self, view: ViewId, address: String, step: u64);
 }
 
-/// For a platform without an engine: it refuses everything.
+/// For an app whose window has no view for pages: it refuses everything.
 pub struct NoEngine;
 
 impl Engine for NoEngine {
     fn supported(&self) -> Result<(), NotSupported> {
         Err(NotSupported::Platform)
-    }
-    fn refuses(&self) -> Option<String> {
-        // One built with `linux-pages` may run beside this one, and the files are the same.
-        let is_theirs = cfg!(all(target_os = "linux", not(feature = "linux-pages")));
-        is_theirs.then(|| "Web pages are shown on a Mac only.".to_owned())
     }
     fn open(&self, _: ViewId, _: PageContent, _: Place, _: bool) {}
     fn place(&self, _: ViewId, _: Place) {}

@@ -2,7 +2,7 @@
 
 A panel type with `page` is drawn by your own HTML, CSS and JavaScript, which come with the plugin. Its loader fetches the data, and the page draws it. Use one when no record type, kind or View can show it, such as a board, a map or a layer tree. The skill `skill://combine/web-pages/SKILL.md` says how pages look and behave; this file says what is different for a plugin's page.
 
-The app shows pages on a Mac with macOS 14 or later, and not on Linux yet. Give a plain panel type beside it, as `without_pages` does here.
+The app shows pages on Linux and on a Mac with macOS 14 or later. For an older Mac give a plain panel type beside it, as `without_pages` does here.
 
 ## A whole example
 

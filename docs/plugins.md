@@ -276,7 +276,7 @@ For the complete node, binding and action grammar, see [crates/combined/src/mcp_
 
 A panel type can bring its own web page instead of a View. Your loader fetches the data as usual, and your HTML, CSS and JavaScript draw it. Use this when a table, a log, a chart or a View can't show it: a board, a map, a tree of layers. If a View can, prefer the View: it looks like the rest of Combine and needs no code of yours in the app.
 
-The app shows pages on a Mac with **macOS 14 or later**. On an older Mac and in Combine for Linux it shows none yet, so also give a plain panel type for those, as `without_pages` does below. The plugin's host can be a Mac or Linux.
+The app shows pages on a Mac with **macOS 14 or later** and on Linux. On an older Mac it shows none, so also give a plain panel type for those, as `without_pages` does below. The plugin's host can be a Mac or Linux.
 
 ### A small example
 
@@ -411,7 +411,7 @@ A panel type has exactly one of `kind`, `produces` and `page`. With `page`:
 - **`page`**: a folder of your plugin with an `index.html` in it. Two panel types may use the same folder. Keep loaders and kind files out of it.
 - **`selects`** and **`follows`**: the selection keys your page may set, and those it is told of. At most 4 each, of lower-case letters, digits and `_`, starting with a letter.
 - **`loads_for`**: those of `follows` for which your loader runs again when the user selects something else. The loader finds the values in `ctx.state`. It also runs with nothing selected, when `ctx.state` is `{}`: return something to choose from. Can't be combined with `refresh.on_event`.
-- **`without_pages`**: another panel type of your plugin, one without `page`. Where Combine can't show pages, such as on Linux or on a Mac before macOS 14, it offers that one with a button.
+- **`without_pages`**: another panel type of your plugin, one without `page`. Where Combine can't show pages, such as on a Mac before macOS 14, it offers that one with a button.
 - `params`, `refresh` and `time_limit_secs` work as for any panel. `min_minor`, `paging`, `columns`, `x_axis` and `reads` can't be used, and a page can't be a tab of the detail popup.
 
 Sizes: at most **1 MiB** for one file of a page and **3 MiB** for all page files of the plugin. They count among its 64 files, but not against the limits for its other files. What the loader returns is at most **960 KiB**.

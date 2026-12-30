@@ -208,7 +208,7 @@ describe('what stands in the page’s place', () => {
   const failed = (problem: PageProblem): PageEvent => ({ type: 'failed', problem });
   it.each<[string, PageEvent, string, string | null]>([
     ['loading', { type: 'loading', version: 'v2' }, 'Loading the page…', null],
-    ['another system', failed({ type: 'not_supported', why: { type: 'platform' } }), 'Web pages are shown on a Mac only.', null],
+    ['another system', failed({ type: 'not_supported', why: { type: 'platform' } }), "Combine can't show web pages here.", null],
     ['an older macOS', failed({ type: 'not_supported', why: { type: 'system', needs: 14, has: 13 } }),
       'Web pages need macOS 14 or later. This Mac has macOS 13.', null],
     ['rules that do not hold', failed({ type: 'not_enforced', text: 'no list' }), "Combine can't hold the page to its sites here, so it wasn't opened.", 'Try again'],

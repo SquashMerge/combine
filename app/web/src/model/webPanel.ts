@@ -49,7 +49,7 @@ function problemFace(problem: PageProblem, plugins: boolean): PageFace {
   switch (problem.type) {
     case 'not_supported':
       return problem.why.type === 'platform'
-        ? words('Web pages are shown on a Mac only.')
+        ? words("Combine can't show web pages here.")
         : words(`Web pages need macOS ${problem.why.needs} or later. This Mac has macOS ${problem.why.has}.`);
     case 'not_enforced':
       return words(plugins ? "Combine can't keep the page off the internet here, so it wasn't opened."
