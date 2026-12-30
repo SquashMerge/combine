@@ -40,27 +40,25 @@ pub fn switch_off(
     unsafe {
         let class = class!(WKPreferences);
         let lists: bool = msg_send![class, respondsToSelector: sel!(_features)];
-        if !lists
-            || !preferences.respondsToSelector(sel!(_setEnabled:forFeature:))
-            || !preferences.respondsToSelector(sel!(_isEnabledForFeature:))
-        {
-            // It has none of these switches.
-            return if needed.is_empty() {
-                Ok(())
-            } else {
-                Err("this macOS doesn't let Combine switch off web features".to_owned())
-            };
-        }
-        let features: Retained<NSArray<AnyObject>> = msg_send![class, _features];
+        // Without a list there are no switches.
+        let features: Retained<NSArray<AnyObject>> = if lists {
+            msg_send![class, _features]
+        } else {
+            NSArray::new()
+        };
+        let can_switch = preferences.respondsToSelector(sel!(_setEnabled:forFeature:))
+            && preferences.respondsToSelector(sel!(_isEnabledForFeature:));
         for feature in &features {
             let key: Retained<NSString> = msg_send![&*feature, key];
             let key = text(&key, 256);
             if !switches.has(&key) && !ALSO_OFF.contains(&key.as_str()) {
                 continue;
             }
-            let _: () = msg_send![preferences, _setEnabled: false, forFeature: &*feature];
-            let on: bool = msg_send![preferences, _isEnabledForFeature: &*feature];
-            switches.seen(&key, on);
+            let is_on = can_switch.then(|| {
+                let _: () = msg_send![preferences, _setEnabled: false, forFeature: &*feature];
+                msg_send![preferences, _isEnabledForFeature: &*feature]
+            });
+            switches.seen(&key, is_on);
         }
     }
     let ended = switches.end();

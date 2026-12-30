@@ -1,6 +1,7 @@
 //! Where an app's page is, and whose load is under way. WebKitGTK tells of loads without saying who
 //! asked for one, so an agent's `go` puts a number in its request, which is seen again wherever the
-//! engine shows that request, also after a redirect. The page's own loads never have it.
+//! engine shows that request, also after a redirect. The page's own loads have none, but
+//! Back and Reload may send an older one again, which is no step's any more.
 //!
 //! The number says which `go` it is and nothing else: the program sees it too, so it proves nothing.
 
