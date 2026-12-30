@@ -96,8 +96,8 @@ fn set_state(server: &PanelServer, term: &TermId, state: AgentState) {
     set_app_state(server, term, APP, state);
 }
 
-/// As [`set_state`], for a terminal that runs `app`. The wait sees the state only, so give
-/// one the terminal isn't in yet.
+/// As [`set_state`], for a terminal that runs `app`. The wait sees the state and the app, so
+/// change one of them.
 fn set_app_state(server: &PanelServer, term: &TermId, app: &str, state: AgentState) {
     server.control.set_agent(
         term,
@@ -111,7 +111,10 @@ fn set_app_state(server: &PanelServer, term: &TermId, app: &str, state: AgentSta
             .iter()
             .rev()
             .find(|event| event.topic == "agent.status" && payload(event)["terminal"] == term.0)
-            .is_some_and(|event| payload(event)["status"]["state"] == word(state))
+            .is_some_and(|event| {
+                let status = &payload(event)["status"];
+                status["state"] == word(state) && status["app"] == app
+            })
     });
 }
 
@@ -516,13 +519,16 @@ fn no_delivery_line_holds_a_payload_msg_or_title() {
         "agent/note",
         json!({"x": "SECRET-PAYLOAD-163"}),
     );
-    wait_until(ANSWER_WAIT, || {
-        server
-            .control
-            .prompts()
-            .iter()
-            .any(|prompt| prompt.text.contains("SECRET-PAYLOAD-163"))
-    });
+    // The status and the note are both delivered, together or not.
+    let delivered = |secret: &str| {
+        let prompts = server.control.prompts();
+        prompts.iter().any(|prompt| prompt.text.contains(secret))
+    };
+    assert!(
+        wait_until(ANSWER_WAIT, || delivered("SECRET-MSG-163")
+            && delivered("SECRET-PAYLOAD-163")),
+        "the status or the note was never delivered"
+    );
     server.wait_audit(result_of("ok"));
 
     let prompts: String = server
