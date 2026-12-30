@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { useBackdropPress } from './useBackdropPress';
-import { useHideRest } from './useHideRest';
+import { useOpenQuestion } from './useOpenQuestion';
 
 interface ConfirmDialogProps {
   title: string;
@@ -54,15 +54,7 @@ export function ConfirmDialog({
   const [holding, setHolding] = useState(keyHeld);
 
   const backdropPress = useBackdropPress(onCancel);
-  useHideRest(backdrop);
-  const opened = useRef(over);
-  useEffect(() => {
-    const previous = opened.current === undefined ? document.activeElement : opened.current.from;
-    cancel.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement) previous.focus();
-    };
-  }, []);
+  useOpenQuestion(backdrop, cancel, over);
 
   // The release of Enter, or a fresh press of an activation key (not an auto-repeat), ends the hold;
   // other keys, such as a modifier let go, don't. Capture runs before a focused button turns the

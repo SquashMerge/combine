@@ -132,10 +132,6 @@
   margin: 0;
 }
 
-.panel-params input[type="checkbox"]:focus-visible {
-  outline-offset: 2px;
-}
-
 .panel-params-choice > :not(input, label) {
   grid-column: 2;
 }

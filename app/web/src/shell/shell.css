@@ -64,6 +64,8 @@ input:is([type="checkbox"], [type="radio"]) {
   border: 1px solid var(--control-border);
   border-radius: 4px;
   vertical-align: -3px;
+  /* Its bottom edge is its baseline, ticked or not, so it stays where it is beside its label. */
+  contain: layout;
 }
 
 input[type="radio"] {
@@ -92,7 +94,7 @@ input[type="radio"]:checked::before {
   border-radius: 50%;
 }
 
-input:is([type="checkbox"], [type="radio"]):disabled {
+:is(input, select, textarea):is(:disabled, [aria-disabled="true"]) {
   opacity: var(--disabled-opacity);
 }
 
@@ -112,6 +114,13 @@ select {
   background-repeat: no-repeat;
   background-size: 5px 5px;
   text-overflow: ellipsis;
+}
+
+/* A palette the system forces draws no gradient, so no arrow: there the select is the browser's own. */
+@media (forced-colors: active) {
+  select {
+    appearance: auto;
+  }
 }
 
 code,
@@ -135,6 +144,11 @@ code {
 .tile :focus-visible,
 .palette :focus-visible {
   outline-offset: -2px;
+}
+
+/* A box or dot is filled with the ring's colour once it is chosen, so the ring is outside it everywhere. */
+input:is([type="checkbox"], [type="radio"]):focus-visible {
+  outline-offset: 2px;
 }
 
 button {
