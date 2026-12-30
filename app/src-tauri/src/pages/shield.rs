@@ -21,7 +21,7 @@ pub struct Said {
     id: String,
     /// Whether it is the page's own document, and not a frame's.
     main: bool,
-    /// Whether the document around it can look into it: what an agent does may reach in there.
+    /// Whether the page's own document can look into it: what an agent does may reach in there.
     #[serde(default)]
     near: bool,
     #[serde(default)]

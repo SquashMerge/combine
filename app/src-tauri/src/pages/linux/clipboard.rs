@@ -25,11 +25,13 @@ const CONFIRMS_WITHIN: Duration = Duration::from_secs(1);
 /// Gets whether the clipboard is safe from the page.
 type Safe = Box<dyn FnOnce(bool)>;
 
-/// The documents that a view had: the page's own, and the frames' that a step can reach into.
+/// The documents that a view had: the page's own, and the frames' that a step can reach into. Also
+/// how often it was given back to the user, so what an agent asked before that counts no more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Documents {
     page: u64,
     frames: u64,
+    given_back: u64,
 }
 
 /// What keeps the clipboard from the page of one view.
@@ -135,10 +137,11 @@ impl Shield {
         self.guarded.get() == Some(self.documents.get())
     }
 
-    /// Whether the page is still the one that was guarded, whatever its frames are.
+    /// Whether the page is still the one that was guarded for this agent, whatever its frames are.
     pub fn is_same_page(&self) -> bool {
         let guarded = self.guarded.get();
-        guarded.is_some_and(|guarded| guarded.page == self.documents.get().page)
+        let now = self.documents.get();
+        guarded.is_some_and(|was| (was.page, was.given_back) == (now.page, now.given_back))
     }
 
     /// An agent uses the page. `then` hears once every frame is on, or that one isn't in time.
@@ -168,7 +171,9 @@ impl Shield {
 
     /// The page is the user's again.
     pub fn release(&self) {
-        self.guarded.set(None);
+        let mut documents = self.documents.get();
+        documents.given_back += 1;
+        self.documents.set(documents);
         let answers = self.frames.borrow_mut().hold(false);
         give(answers);
         for (_, then) in self.waits.take() {

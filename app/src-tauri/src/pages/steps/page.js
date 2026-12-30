@@ -1,5 +1,5 @@
 // Finds things in a page for an agent. Runs as the body of a function in a world of its own, which
-// the page's scripts can't see into: `call` says what to do. Answers JSON.
+// the page's scripts can't see into: `call` says what to do. Answers JSON. `walk.js` comes before it.
 const { what, numbers, ...args } = JSON.parse(call);
 const TEXT_MAX = 32000;
 // As many as a call has numbers for.
@@ -20,15 +20,6 @@ let next = numbers;
 // A cut may go through an emoji, and half of one is no text that can be told.
 const first = (text, max) => text.slice(0, max).toWellFormed();
 const cut = (text, max) => { const s = String(text ?? '').replace(/\s+/g, ' ').trim(); return s.length > max ? first(s, max) + '…' : s.toWellFormed(); };
-const inside = (frame) => { try { return frame.contentDocument; } catch { return null; } };
-const under = (el) => el.shadowRoot ?? (el.localName === 'iframe' ? inside(el) : null);
-function* all(root) {
-  for (const el of root.querySelectorAll('*')) {
-    yield el;
-    const more = under(el);
-    if (more !== null && more !== undefined) yield* all(more);
-  }
-}
 /** Where an element is in the main frame's terms. */
 function box(el) {
   const { left, top, width, height } = el.getBoundingClientRect();

@@ -834,7 +834,9 @@ pub fn user_takes_over(app: &App, dir: &Path) {
     let copies = &rig.copies(dir, times);
     let page = "<title>its title</title><input>
         <button onclick='window.hit = (window.hit ?? 0) + 1'>Count</button>
-        <script>onclick = onkeydown = () => console.log('what the user did')</script>";
+        <div id=host hidden></div>
+        <script>onclick = onkeydown = () => console.log('what the user did');
+          document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<iframe srcdoc=x></iframe>'</script>";
     rig.put("p", &[], &[("index.html", page)]);
     let runs = Runs {
         app,
@@ -844,7 +846,10 @@ pub fn user_takes_over(app: &App, dir: &Path) {
     runs.act(1, SHOWN, vec![press("Count")]);
     assert_eq!(runs.refused(1), PageRefusal::NotShown);
     let shown = rig.shown("p");
-    let native = "return /native code/.test(document.execCommand)";
+    // In a frame that is in a shadow root too: a step can reach in there.
+    let native =
+        "const inner = document.getElementById('host').shadowRoot.firstChild.contentDocument;
+        return [document, inner].map((one) => /native code/.test(one.execCommand))";
     let driven = |wanted: Option<&str>| {
         rig.event(
             "p",
@@ -879,7 +884,10 @@ pub fn user_takes_over(app: &App, dir: &Path) {
         let slow = || vec![first.clone(), wait(4_000), press("Count")];
         for (run, by) in [(3, "click"), (4, "key"), (5, "stop")] {
             runs.act(run, SHOWN, slow());
-            assert!(app.until(|| app.js(&shown, native) == json!(false)), "{by}");
+            assert!(
+                app.until(|| app.js(&shown, native) == json!([false, false])),
+                "{by}"
+            );
             // The first step is done by then.
             app.wait(Duration::from_millis(700));
             let began = Instant::now();
@@ -903,7 +911,7 @@ pub fn user_takes_over(app: &App, dir: &Path) {
             // It is left alone for a while, and works as before.
             runs.act(run + 10, SHOWN, vec![press("Count")]);
             assert_eq!(runs.refused(run + 10), PageRefusal::UserTookOver);
-            assert!(app.until(|| app.js(&shown, native) == json!(true)));
+            assert!(app.until(|| app.js(&shown, native) == json!([true, true])));
             app.wait(Duration::from_millis(1_100));
             if by == "click" {
                 app.js(&shown, "document.querySelector('input').focus()");
@@ -940,9 +948,9 @@ pub fn user_takes_over(app: &App, dir: &Path) {
     };
     hold.end(HoldEnd::Stopped);
     assert!(!guards(Some(Arc::clone(&hold))));
-    assert_eq!(app.js(&shown, native), json!(true));
+    assert_eq!(app.js(&shown, native), json!([true, true]));
     assert!(guards(None));
-    assert_eq!(app.js(&shown, native), json!(false));
+    assert_eq!(app.js(&shown, native), json!([false, false]));
     pages.unuse(page_ref("p"), hold);
 
     // Loaded anew, hidden or closed between two steps.

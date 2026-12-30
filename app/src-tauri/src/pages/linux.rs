@@ -59,6 +59,7 @@ use self::enforce::Filter;
 pub use self::keyboard::shortcuts;
 use self::overlay::Stage;
 use self::ping::Ping;
+use self::scripts::Kept;
 use self::scroll::Scroll;
 use super::address::{PageKey, StoreId, SCHEME};
 use super::calls::Calls;
@@ -399,14 +400,11 @@ impl Engine for LinuxEngine {
                 Script::Change(_) => {
                     let page = web.clone();
                     let still = may.clone();
-                    scripts::guarded(&web, &shield, still, move |is_guarded| {
-                        if !may() {
-                            answer(None);
-                        } else if is_guarded {
-                            scripts::run(&page, &script, answer);
-                        } else {
-                            answer(Some(steps::replaced()));
-                        }
+                    scripts::guarded(&web, &shield, still, move |kept| match kept {
+                        _ if !may() => answer(None),
+                        Kept::Guarded => scripts::run(&page, &script, answer),
+                        Kept::Not => answer(Some(steps::unguarded())),
+                        Kept::Replaced => answer(Some(steps::replaced())),
                     });
                 }
                 Script::Guard(call) if !steps::guards(call) => {
@@ -448,15 +446,27 @@ impl Engine for LinuxEngine {
             let Some((web, shield)) = shared.native(view).zip(shared.shield(view)) else {
                 return made(Err(NotMade::No));
             };
+            // A key that is down in the page has to come up there, whatever came into it, and also
+            // when the page is too busy to answer.
+            if matches!(input, Input::KeyUp(_)) && hold.ended().is_none() {
+                if !scripts::guard_ahead(&web, &shield) {
+                    return made(Err(NotMade::Replaced));
+                }
+                return input::make(&web, &shared.stage.keyboard, &input, made);
+            }
             let shared = Rc::clone(shared);
             let still = Arc::clone(&hold);
             let may = move || still.ended().is_none();
-            scripts::guarded(&web, &shield, may, move |is_guarded| {
+            scripts::guarded(&web, &shield, may, move |kept| {
                 // The user's own events come on this thread too, so none can be between these two.
-                match shared.native(view).filter(|_| hold.ended().is_none()) {
-                    None => made(Err(NotMade::No)),
-                    Some(_) if !is_guarded => made(Err(NotMade::Replaced)),
-                    Some(web) => input::make(&web, &shared.stage.keyboard, &input, made),
+                let web = shared.native(view).filter(|_| hold.ended().is_none());
+                let Some(web) = web else {
+                    return made(Err(NotMade::No));
+                };
+                match kept {
+                    Kept::Guarded => input::make(&web, &shared.stage.keyboard, &input, made),
+                    Kept::Not => made(Err(NotMade::Unguarded)),
+                    Kept::Replaced => made(Err(NotMade::Replaced)),
                 }
             });
         });

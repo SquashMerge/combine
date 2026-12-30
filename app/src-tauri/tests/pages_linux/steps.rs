@@ -28,7 +28,7 @@ use super::pages::host::{host, page_ref};
 use super::pages::runs::{
     ask, ask_for, control, hit, press, read_all, wait, write, Runs, FORM, USUAL,
 };
-use super::window::{key, stand_in, terminal, MOMENT};
+use super::window::{drawing, key, stand_in, terminal, Stopped, MOMENT};
 
 const TEST: PageTarget = PageTarget::Test;
 const SHOWN: PageTarget = PageTarget::Shown;
@@ -829,7 +829,9 @@ pub fn user_takes_over(app: &App, _: &Net, dir: &Path) {
     let copies = &rig.copies(dir, times);
     let page = "<title>its title</title><input>
         <button onclick='window.hit = (window.hit ?? 0) + 1'>Count</button>
-        <script>onclick = onkeydown = () => console.log('what the user did')</script>";
+        <div id=host hidden></div>
+        <script>onclick = onkeydown = () => console.log('what the user did');
+          document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<iframe srcdoc=x></iframe>'</script>";
     rig.put("p", &[], &[("index.html", page)]);
     let runs = Runs {
         app,
@@ -839,7 +841,10 @@ pub fn user_takes_over(app: &App, _: &Net, dir: &Path) {
     runs.act(1, SHOWN, vec![press("Count")]);
     assert_eq!(runs.refused(1), PageRefusal::NotShown);
     let shown = rig.shown("p");
-    let native = "return /native code/.test(document.execCommand)";
+    // In a frame that is in a shadow root too: a step can reach in there.
+    let native =
+        "const inner = document.getElementById('host').shadowRoot.firstChild.contentDocument;
+        return [document, inner].map((one) => /native code/.test(one.execCommand))";
     let driven = |wanted: Option<&str>| {
         rig.event(
             "p",
@@ -873,7 +878,10 @@ pub fn user_takes_over(app: &App, _: &Net, dir: &Path) {
     let slow = || vec![first.clone(), wait(4_000), press("Count")];
     for (run, by) in [(3, "click"), (4, "key"), (5, "stop")] {
         runs.act(run, SHOWN, slow());
-        assert!(app.until(|| app.js(&shown, native) == json!(false)), "{by}");
+        assert!(
+            app.until(|| app.js(&shown, native) == json!([false, false])),
+            "{by}"
+        );
         // The first step is done by then.
         app.wait(Duration::from_millis(700));
         let began = Instant::now();
@@ -897,7 +905,7 @@ pub fn user_takes_over(app: &App, _: &Net, dir: &Path) {
         // It is left alone for a while, and works as before.
         runs.act(run + 10, SHOWN, vec![press("Count")]);
         assert_eq!(runs.refused(run + 10), PageRefusal::UserTookOver);
-        assert!(app.until(|| app.js(&shown, native) == json!(true)));
+        assert!(app.until(|| app.js(&shown, native) == json!([true, true])));
         app.wait(Duration::from_millis(1_100));
         if by == "click" {
             app.js(&shown, "document.querySelector('input').focus()");
@@ -933,9 +941,9 @@ pub fn user_takes_over(app: &App, _: &Net, dir: &Path) {
     };
     hold.end(HoldEnd::Stopped);
     assert!(!guards(Some(Arc::clone(&hold))));
-    assert_eq!(app.js(&shown, native), json!(true));
+    assert_eq!(app.js(&shown, native), json!([true, true]));
     assert!(guards(None));
-    assert_eq!(app.js(&shown, native), json!(false));
+    assert_eq!(app.js(&shown, native), json!([false, false]));
     pages.unuse(page_ref("p"), hold);
 
     // Loaded anew, hidden or closed between two steps.
@@ -1013,6 +1021,7 @@ fn came<T>(app: &App, told: &mpsc::Receiver<T>) -> T {
 
 /// A step belongs to the document that was guarded for it. One that took its place gets nothing.
 pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
+    let others = drawing();
     let rig = Rig::new(app, dir);
     let copies = &rig.copies(dir, Times::default());
     let page = |name: &str| {
@@ -1022,7 +1031,9 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
               onkeydown='if (event.key === \"Enter\") location.href = \"index.html\"'>
             <select aria-label=outer><option>a<option>b</select> <a href='two.html'>Go</a>
             <iframe srcdoc='<select aria-label=inner><option>c<option>d</select>'
-              style='width: 100px; height: 40px; border: 0'></iframe>"
+              style='width: 100px; height: 40px; border: 0'></iframe><div id=host></div>
+            <script>document.getElementById('host').attachShadow({{ mode: 'open' }}).innerHTML =
+              '<iframe srcdoc=x style=\"width: 100px; height: 40px\"></iframe>'</script>"
         )
     };
     let files = [("index.html", page("one")), ("two.html", page("two"))];
@@ -1100,27 +1111,98 @@ pub fn a_step_stays_in_its_document(app: &App, _: &Net, dir: &Path) {
     assert!(app.until(|| app.js(&shown, got)[0] != json!(null)));
     let said = choose("inner", "d");
     assert!(!said.contains("error"), "{said}");
-    let frame =
-        "const frame = document.querySelector('iframe'); const inner = frame.contentDocument;
-        return [inner.querySelector('select').value,
-          frame.contentWindow[Symbol.for('combine.guard')] !== undefined]";
-    assert_eq!(app.js(&shown, frame), json!(["d", true]));
+    // The second one is in a shadow root.
+    let frames = "const frames = [document, document.getElementById('host').shadowRoot]
+          .map((root) => root.querySelector('iframe'));
+        return frames.map(({ contentDocument, contentWindow }) => [
+          contentDocument.querySelector('select')?.value ?? null,
+          contentWindow[Symbol.for('combine.guard')] !== undefined])";
+    assert_eq!(app.js(&shown, frames), json!([["d", true], [null, true]]));
     // A frame that got another document wasn't guarded. It is before anything is done.
-    let renews = |now: &str| {
-        let text = format!("<select aria-label=inner><option>{now}<option>f</select>");
-        let set = format!("document.querySelector('iframe').srcdoc = '{text}'");
+    let renews = |place: usize, now: &str| {
+        let root = ["document", "document.getElementById('host').shadowRoot"][place];
+        let text = format!("<select aria-label=inner{place}><option>{now}<option>f</select>");
+        let set = format!("{root}.querySelector('iframe').srcdoc = '{text}'");
         app.js(&shown, &set);
-        assert!(app.until(|| app.js(&shown, frame) == json!([now, false])));
+        assert!(app.until(|| app.js(&shown, frames)[place] == json!([now, false])));
     };
-    renews("e");
-    let said = choose("inner", "f");
-    assert!(!said.contains("error"), "{said}");
-    assert_eq!(app.js(&shown, frame), json!(["f", true]));
-    for input in all() {
-        renews("g");
-        assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
-        assert_eq!(app.js(&shown, frame), json!(["g", true]), "{input:?}");
+    for place in [0, 1] {
+        renews(place, "e");
+        let said = choose(&format!("inner{place}"), "f");
+        assert!(!said.contains("error"), "{said}");
+        assert_eq!(app.js(&shown, frames)[place], json!(["f", true]));
+        for input in all() {
+            renews(place, "g");
+            assert_eq!(makes(input.clone()), Ok(()), "{input:?}");
+            assert_eq!(
+                app.js(&shown, frames)[place],
+                json!(["g", true]),
+                "{input:?}"
+            );
+        }
     }
+    // A key that is let go is one too, though it waits for nothing.
+    let z = parse_key("z").expect("a key");
+    assert_eq!(makes(Input::KeyDown(z.clone())), Ok(()));
+    renews(0, "g");
+    assert_eq!(makes(Input::KeyUp(z.clone())), Ok(()));
+    assert!(app.until(|| app.js(&shown, frames)[0] == json!(["g", true])));
+
+    // The page answers only when the agent's run is over. Nothing of that run is done any more.
+    let gives_back = || {
+        let off = Script::Guard(json!({ "on": false }).to_string());
+        pages.script(view, off, None, Box::new(|_| {}));
+    };
+    let click = Input::Click { x, y };
+    app.js(&shown, "window.hit = null");
+    let stopped = Stopped::since(&others);
+    let (tell, told) = mpsc::channel();
+    let on = Script::Guard(json!({ "on": true }).to_string());
+    let answer = Box::new(move |answer: Option<String>| tell.send(answer).unwrap());
+    pages.script(view, on, Some(Arc::clone(&hold)), answer);
+    app.wait(Duration::from_millis(100));
+    gives_back();
+    app.wait(Duration::from_millis(100));
+    drop(stopped);
+    came(app, &told);
+    assert_eq!(makes(click.clone()), Err(NotMade::Replaced));
+    guards();
+    renews(0, "i");
+    let stopped = Stopped::since(&others);
+    let (tell, told) = mpsc::channel();
+    let made = Box::new(move |made| tell.send(made).unwrap());
+    pages.input(view, click, Arc::clone(&hold), made);
+    app.wait(Duration::from_millis(300));
+    assert!(told.try_recv().is_err(), "it waits for the page");
+    gives_back();
+    app.wait(Duration::from_millis(100));
+    drop(stopped);
+    assert_eq!(came(app, &told), Err(NotMade::Replaced));
+    app.wait(Duration::from_millis(300));
+    assert_eq!(app.js(&shown, "return window.hit"), json!(null));
+    guards();
+
+    // One that can't be guarded comes while a key is down. The key comes up, and nothing else is
+    // done.
+    app.js(
+        &shown,
+        "window.keys = []; document.activeElement.blur();
+        for (const kind of ['keydown', 'keyup']) addEventListener(kind, (event) => keys.push(kind), true)",
+    );
+    assert_eq!(makes(Input::KeyDown(z.clone())), Ok(()));
+    renews(0, "h");
+    app.js(
+        &shown,
+        "Object.freeze(document.querySelector('iframe').contentWindow.Document.prototype)",
+    );
+    assert_eq!(makes(Input::KeyUp(z.clone())), Ok(()));
+    let keys = "return keys";
+    assert!(app.until(|| app.js(&shown, keys) == json!(["keydown", "keyup"])));
+    for input in all() {
+        assert_eq!(makes(input.clone()), Err(NotMade::Unguarded), "{input:?}");
+    }
+    assert!(choose("outer", "b").contains("couldn't be protected"));
+    assert_eq!(app.js(&shown, keys), json!(["keydown", "keyup"]));
     pages.unuse(page_ref("p"), hold);
 
     // In a run: a click on a link before a text, and a key that leads elsewhere.

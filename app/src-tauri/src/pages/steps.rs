@@ -22,9 +22,12 @@ use super::needs::PagesHandle;
 /// The script that finds things in a page, and the one that keeps the page from the clipboard and
 /// the system's pickers meanwhile.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub const FIND: &str = include_str!("steps/page.js");
+pub const FIND: &str = concat!(include_str!("steps/walk.js"), include_str!("steps/page.js"));
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub const GUARD: &str = include_str!("steps/guard.js");
+pub const GUARD: &str = concat!(
+    include_str!("steps/walk.js"),
+    include_str!("steps/guard.js")
+);
 
 /// The name of the world [`FIND`] runs in.
 pub const AGENT_WORLD: &str = "combine.agent";
@@ -223,6 +226,7 @@ impl Held {
         self.make(input)?.map_err(|why| match why {
             NotMade::No => step("this system takes no such event"),
             NotMade::Replaced => step(REPLACED),
+            NotMade::Unguarded => step(UNGUARDED),
             NotMade::Clipboard => step(CLIPBOARD),
         })
     }

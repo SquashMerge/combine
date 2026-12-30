@@ -744,7 +744,7 @@ fn held_while_the_keyboard_moves(app: &App, rig: &Rig, page: &WebView) {
 }
 
 /// The processes that draw pages and run their scripts.
-fn drawing() -> BTreeSet<u32> {
+pub fn drawing() -> BTreeSet<u32> {
     let all = std::fs::read_dir("/proc").expect("the processes").flatten();
     let ids = all.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
     // The system cuts the name after 15 bytes.
@@ -760,10 +760,10 @@ const TYPES_WITHIN: Duration = Duration::from_secs(180);
 
 /// The processes of all pages that came since, which do nothing until this is dropped. So a page
 /// answers late, however long the user takes meanwhile.
-struct Stopped(BTreeSet<u32>);
+pub struct Stopped(BTreeSet<u32>);
 
 impl Stopped {
-    fn since(others: &BTreeSet<u32>) -> Stopped {
+    pub fn since(others: &BTreeSet<u32>) -> Stopped {
         let own: BTreeSet<u32> = drawing().difference(others).copied().collect();
         assert!(!own.is_empty(), "no process of a page");
         own.iter().for_each(|process| signal(*process, "STOP"));

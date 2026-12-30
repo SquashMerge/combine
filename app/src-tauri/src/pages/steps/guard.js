@@ -33,8 +33,6 @@ const guard = (window) => {
   }
 };
 const windows = [window];
-for (const at of windows) for (const frame of at.document.querySelectorAll('iframe')) {
-  try { if (frame.contentDocument !== null) windows.push(frame.contentWindow); } catch { /* another site's */ }
-}
+for (const el of all(document)) if (el.localName === 'iframe' && inside(el) !== null) windows.push(el.contentWindow);
 for (const at of windows) { if (JSON.parse(call).on) guard(at); else at[key]?.(); }
 return '{}';
