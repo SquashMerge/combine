@@ -429,14 +429,17 @@ impl Keyboard {
 
     /// Looks at a key that is pressed, before any view gets it.
     fn pressed(&self, event: &EventKey) -> Propagation {
-        let Some(view) = self.window.focused_widget() else {
-            return Propagation::Proceed;
-        };
-        let (at, code) = (address(&view), event.hardware_keycode());
+        let view = self.window.focused_widget();
+        let at = view.as_ref().map_or(NOBODY, address);
+        let code = event.hardware_keycode();
         let page = self.page(at);
         let held = event.state() & gtk::accelerator_get_default_mod_mask();
         if self.is_again(event) {
-            return self.came_back(event, &view, page.as_deref(), held);
+            // Also when nothing has the keyboard: the view that sent it waits for it.
+            return self.came_back(event, page.as_deref(), held);
+        }
+        if view.is_none() {
+            return Propagation::Proceed;
         }
         self.all_but(at);
         let down_in = self.held.borrow().get(&code).copied();
@@ -470,13 +473,7 @@ impl Keyboard {
 
     /// A key that a page did nothing with is there again. When the keyboard has moved on since, if
     /// only away and back, it wasn't meant for where the user is now.
-    fn came_back(
-        &self,
-        event: &EventKey,
-        view: &gtk::Widget,
-        page: Option<&Page>,
-        held: ModifierType,
-    ) -> Propagation {
+    fn came_back(&self, event: &EventKey, page: Option<&Page>, held: ModifierType) -> Propagation {
         // The view that sent it waits for it, and would take its next key for it.
         let settle = |view: Option<WebView>| view.map(|view| view.event(event));
         let from = self.given.borrow_mut().again(&self.key(event));
@@ -492,7 +489,7 @@ impl Keyboard {
         }
         let is_escape = event.keyval() == keys::constants::Escape && held.is_empty();
         if let Some(page) = page.filter(|_| is_escape) {
-            settle(view.clone().downcast().ok());
+            settle(self.view(page.at));
             self.take_back();
             page.say(ViewEvent::LeftByKey);
             return Propagation::Stop;
