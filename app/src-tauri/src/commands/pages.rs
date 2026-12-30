@@ -286,7 +286,7 @@ pub(super) const APP_STORES: &str = "app-stores.json";
 pub struct PagesFolder {
     path: PathBuf,
     /// This Combine's right to it, or why it hasn't got it. macOS keeps the stores by itself.
-    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[cfg(target_os = "linux")]
     owned: Result<crate::pages::linux::owner::Owned, String>,
 }
 
@@ -295,7 +295,7 @@ impl PagesFolder {
     pub fn take(data_dir: &Path) -> PagesFolder {
         let path = data_dir.join("pages");
         PagesFolder {
-            #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+            #[cfg(target_os = "linux")]
             owned: crate::pages::linux::owner::own(&path, std::time::Duration::from_secs(3))
                 .inspect(|owned| owned.tidy(&[PAGE_STORES, APP_STORES]))
                 .inspect_err(|why| eprintln!("web pages don't work: {why}")),
@@ -305,16 +305,15 @@ impl PagesFolder {
 
     /// Where a list of stores is. None when it isn't this Combine's to read.
     pub(super) fn list(&self, name: &str) -> Option<PathBuf> {
-        #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+        #[cfg(target_os = "linux")]
         let is_ours = self.owned.is_ok();
-        // A build for Linux that draws no page may run beside one that does.
-        #[cfg(not(all(target_os = "linux", feature = "linux-pages")))]
-        let is_ours = cfg!(target_os = "macos");
+        #[cfg(target_os = "macos")]
+        let is_ours = true;
         is_ours.then(|| self.path.join(name))
     }
 
     /// The engine of a Combine that hasn't got the folder.
-    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[cfg(target_os = "linux")]
     fn refusing(&self, reports: &EngineReports) -> Option<Box<dyn AppEngine>> {
         let why = self.owned.as_ref().err()?.clone();
         let reports = reports.clone();
@@ -366,7 +365,7 @@ pub(super) fn engine(
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+#[cfg(target_os = "linux")]
 pub(super) fn engine(
     app: &AppHandle,
     reports: EngineReports,
@@ -403,17 +402,6 @@ pub(super) fn engine(
             Box::new(NoEngine)
         }
     }
-}
-
-/// Linux has none until all of it is there (#555).
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "linux-pages"))))]
-pub(super) fn engine<R: Runtime>(
-    _: &AppHandle<R>,
-    _: EngineReports,
-    _: PathBuf,
-    _: &PagesFolder,
-) -> Box<dyn AppEngine> {
-    Box::new(NoEngine)
 }
 
 /// Starts the pages. `queue` is the one the host connections already report to.
@@ -690,17 +678,6 @@ mod tests {
         serde_json::from_str(&text).expect("fixture is JSON")
     }
 
-    /// Until slice 6 of #555 turns it round.
-    #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "linux-pages"))))]
-    #[test]
-    fn a_build_for_linux_that_is_given_out_draws_no_page() {
-        let app = tauri::test::mock_app();
-        let folder = PagesFolder::take(Path::new("/nowhere"));
-        let reports = PagesQueue::default().engine();
-        let engine = engine(app.handle(), reports, PathBuf::new(), &folder);
-        assert_eq!(engine.supported(), Err(NotSupported::Platform));
-    }
-
     /// The pages the user has open and the agents' copies, started as the app starts them.
     #[cfg(target_os = "linux")]
     mod started {
@@ -783,52 +760,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(feature = "linux-pages")))]
-    #[test]
-    fn a_build_without_the_pages_leaves_the_files_of_one_that_has_them() {
-        use crate::pages::address::PageKey;
-        use crate::pages::stores::Stores;
-        use std::fs;
-
-        let data = combined::testing::ShortTempDir::new();
-        let pages = data.path().join("pages");
-        fs::create_dir_all(&pages).expect("a folder");
-        let lock = fs::File::create(pages.join("lock")).expect("a file");
-        lock.try_lock().expect("it is free");
-        let page = page("h".to_owned(), "/s".to_owned(), "p".to_owned());
-        let mut files = started::unfinished(data.path()).to_vec();
-        for list in [PAGE_STORES, APP_STORES] {
-            let list = pages.join(list);
-            let mut stores = Stores::load(&list);
-            let key = PageKey::new(&page, "record");
-            stores.of(&page, &key, false).expect("a store");
-            // One is to be deleted.
-            stores.renew(&page).expect("a new one");
-            files.push(list);
-        }
-        let read = || {
-            files
-                .iter()
-                .map(|file| fs::read(file).expect("it is there"))
-        };
-        let before: Vec<Vec<u8>> = read().collect();
-
-        let folder = PagesFolder::take(data.path());
-        assert!(folder.list(PAGE_STORES).is_none() && folder.list(APP_STORES).is_none());
-        let app = tauri::test::mock_app();
-        let draws =
-            |reports: EngineReports, rules: PathBuf| engine(app.handle(), reports, rules, &folder);
-        let runs = started::start(data.path(), &folder, &draws);
-        // Its answer comes after all it does at its start.
-        let why = runs.pages.clear(page).expect_err("it says why");
-        assert_eq!(why, "Web pages are shown on a Mac only.");
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(read().eq(before));
-        let there = fs::read_dir(&pages).expect("a folder").count();
-        assert_eq!(there, 3, "the lock and the two lists");
-    }
-
-    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_combine_without_the_pages_leaves_the_files_of_the_one_that_has_them() {
         let data = combined::testing::ShortTempDir::new();
@@ -863,7 +795,7 @@ mod tests {
         drop(has);
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-pages"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_start_deletes_what_was_left_unless_another_combine_runs() {
         use crate::pages::address::PageKey;
@@ -1116,7 +1048,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-pages")))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn combines_shortcuts_are_the_webviews() {
         #[cfg(target_os = "macos")]

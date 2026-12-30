@@ -107,14 +107,14 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts, labelled fields) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of what happens in the space (see [The Events panel](#the-events-panel)); runs no loader and needs no approval |
 | **Project file** | **Open file…** in the command palette, or agent (`show_file`) | A Markdown file of your project, in the same form as a note. The panel follows the file as it is saved; closing or removing the panel never changes the file |
-| **Web page** | Agent (`create_panel` with `renderer: "web"`) or `.workspace/panels/` | A page of your project's own HTML, CSS and JavaScript files (macOS 14 or later). See [Web pages](#web-pages) |
+| **Web page** | Agent (`create_panel` with `renderer: "web"`) or `.workspace/panels/` | A page of your project's own HTML, CSS and JavaScript files (Linux, or macOS 14 or later). See [Web pages](#web-pages) |
 | **Local changes** | Panel picker (**Built-in → Local changes**) or `create_panel` with `combine@1/changes` | The diff of the project's files against a branch or commit, read by the daemon with `git`; needs no approval |
 
 ### Web pages
 
 An agent can build a page for you: an explainer, a small tool, a dashboard. It opens in the tile you chose. To see all pages of a space in one place, click a tile's `+` and pick **Web**, or run **Show the web pages here** in the command palette.
 
-Web pages need the app on macOS 14 or later. They have been tried on macOS 27 only: an older version may lack a control Combine needs to hold a page to its sites, and then the page doesn't open and says why.
+Web pages need the app on Linux or on macOS 14 or later. On macOS they have been tried on macOS 27 only: an older version may lack a control Combine needs to hold a page to its sites, and then the page doesn't open and says why. On Linux a page also gets WebKit's sandbox where the system allows it. Elsewhere the line under the page says **without sandbox**; the page is held to its sites all the same.
 
 - **What it may reach:** the button above the page names its sites. `any site` means the whole internet. A page can't reach Combine, your terminals or your files. A web page has no WebSocket: the engine follows a socket's redirect to sites the page didn't name.
 - **Approval:** a page an agent made on that host opens by itself. One that came with a repository asks first: check who made it and its sites, then press **Open page**, which takes a press once the card has been there for a second. Tick **Allow changes** to let later versions open too. To take it back, choose **Stop allowing this page** in the `⋯` menu.
@@ -130,7 +130,7 @@ Web pages need the app on macOS 14 or later. They have been tried on macOS 27 on
 
 If your project runs a local server, its page can be a fixed tab in **Web**. Press **Add app URL…** there, and enter a name and the address as you would on the machine the project is on, such as `http://localhost:3000`.
 
-This needs the app on macOS 14 or later too. It has been tried on macOS 27 only, so a page may not open on an older version.
+This needs the app on Linux or on macOS 14 or later too. On macOS it has been tried on macOS 27 only, so a page may not open on an older version.
 
 - **Another machine:** `localhost` is the machine the space is on. The page works as if you sat there, live reload included. Combine doesn't start the app: when nothing answers, the tab says so and opens the page once the app runs.
 - **Other ports:** if the page itself calls another port, such as an API on 4000, add it under **Other ports**.
@@ -614,7 +614,7 @@ d="$(git rev-parse --git-common-dir)" && mkdir -p "$d/info" && printf '\n.worksp
 
 - **Closing a space and last-moment terminals:** **Close space…** previews the terminals currently in the space and their dependents, then closes only after you confirm. If another terminal is started from a session in that space at the last moment, closing the space can end that terminal too.
 - **Direct records tables don't page in the app:** only kind panels with a View show **Load more**; direct `produces` tables show only their first page.
-- **Linux differences:** no web pages or app URLs in the app, no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).
+- **Linux differences:** no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).
 
 ## Troubleshooting
 

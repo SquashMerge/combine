@@ -384,13 +384,13 @@ impl PagesQueue {
     }
 
     /// Hears what a view says, as the service does for each it opens. For tests.
-    #[cfg(any(test, feature = "linux-pages"))]
+    #[cfg(any(test, target_os = "linux"))]
     pub fn admit(&self, view: ViewId) {
         self.0.admit(view);
     }
 
     /// What the engine reported next, if anything. For tests.
-    #[cfg(any(test, feature = "linux-pages"))]
+    #[cfg(any(test, target_os = "linux"))]
     pub fn reported(&self) -> Option<EngineEvent> {
         match self.0.next(Some(Instant::now()))? {
             Message::Engine(event) => Some(event),

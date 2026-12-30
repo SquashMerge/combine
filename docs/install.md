@@ -29,7 +29,7 @@ Combine is source-available under the [Business Source License 1.1](../LICENSE) 
 
 Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#4-install-the-app).
 
-On Linux, the app shows no [web pages](guide.md#web-pages) or [app URLs](guide.md#your-running-app-as-a-tab), which need macOS 14 or later. It has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Its app shortcuts use Ctrl where macOS uses Cmd (Ctrl+K for the command palette), and links open in your browser through the system's `xdg-open` (see [Requirements](#requirements)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
+On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Its app shortcuts use Ctrl where macOS uses Cmd (Ctrl+K for the command palette), and links open in your browser through the system's `xdg-open` (see [Requirements](#requirements)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
 
 ## Requirements
 

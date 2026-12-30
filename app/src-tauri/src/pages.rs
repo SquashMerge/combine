@@ -18,7 +18,7 @@ pub mod fetch;
 pub mod gesture;
 pub mod hold;
 pub mod links;
-#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -35,11 +35,7 @@ pub mod shield;
 pub mod shrink;
 pub mod steps;
 pub mod stores;
-#[cfg(any(
-    test,
-    target_os = "macos",
-    all(target_os = "linux", feature = "linux-pages")
-))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 mod switches;
 
 #[cfg(test)]

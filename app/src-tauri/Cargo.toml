@@ -8,9 +8,6 @@ repository.workspace = true
 
 [features]
 csp-probe = []
-# Web pages on Linux, until all of it is there (#555). Never in a build that is given out: what has it
-# holds a text that tools/verify and tools/release/build refuse.
-linux-pages = []
 
 [dependencies]
 combine-protocol = { path = "../../crates/combine-protocol" }
@@ -67,7 +64,6 @@ harness = false
 name = "pages_linux"
 path = "tests/pages_linux/main.rs"
 harness = false
-required-features = ["linux-pages"]
 
 # The whole app starts, as an app of its own that never shows a window. It has its own main too: the
 # menu wants the main thread.

@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use super::address::PageRef;
 use super::engine::{Input, Key, NotMade, Script, ViewId};
 use super::hold::{Hold, HoldEnd};
-#[cfg(all(target_os = "linux", feature = "linux-pages"))]
+#[cfg(target_os = "linux")]
 use super::linux::input::refused;
 use super::needs::PagesHandle;
 
@@ -63,7 +63,7 @@ pub fn replaced() -> String {
 }
 
 /// Why no page gets this key from an agent, if so. On macOS the clipboard's keys are Command's.
-#[cfg(not(all(target_os = "linux", feature = "linux-pages")))]
+#[cfg(not(target_os = "linux"))]
 fn refused(_: &Key) -> Option<String> {
     None
 }

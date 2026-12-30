@@ -134,7 +134,7 @@ impl fmt::Display for PageDriveError {
             }
             PageDriveError::AppGone => "the Combine app disconnected before it answered",
             PageDriveError::NotSupported => {
-                "the Combine app in use doesn't show web pages: that needs a Mac with macOS 14 or later"
+                "the Combine app in use doesn't show web pages. On a Mac that needs macOS 14 or later"
             }
             PageDriveError::Busy => {
                 "other agents are using this page or the app's test copies, or your last call isn't over. Try again in a few minutes"

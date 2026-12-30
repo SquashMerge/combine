@@ -299,7 +299,7 @@ only=${COMBINE_PAGES_DISPLAY-}
 case $only in '' | x11 | wayland) ;; *) die "COMBINE_PAGES_DISPLAY is x11 or wayland" ;; esac
 program=${COMBINE_PAGES_PROGRAM-}
 if [ -z "$program" ]; then
-  program=$(cargo test --locked -p combine-app --features linux-pages --test pages_linux --no-run \
+  program=$(cargo test --locked -p combine-app --test pages_linux --no-run \
     --message-format=json | python3 -I -c '
 import json, sys
 made = [json.loads(line) for line in sys.stdin if line.startswith("{")]

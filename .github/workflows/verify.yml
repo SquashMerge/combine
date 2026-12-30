@@ -240,11 +240,10 @@ jobs:
       - name: "rust: tests"
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
-      - name: "rust: shipped daemon and app, without test-support, csp-probe or linux-pages"
+      - name: "rust: shipped daemon and app, without test-support or csp-probe"
         run: |
           cargo clippy -p combined -p combine-app --all-targets --locked -- -D warnings
           cargo test -p combined --locked --test shipped_build
-          cargo test -p combine-app --locked --lib commands::pages
 
       - name: "frontend: npm ci, typecheck, tests"
         run: |

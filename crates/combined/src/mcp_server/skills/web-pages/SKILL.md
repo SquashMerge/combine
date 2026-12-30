@@ -6,10 +6,10 @@ description: Make a web page as a Combine panel, with your own HTML, CSS and Jav
 
 A web page is a panel whose content is a folder of files that you write: HTML, CSS, JavaScript, images, fonts and data. Prefer a Mermaid or Markdown panel when one says it: see `skill://combine/panels/SKILL.md`.
 
-The app shows a page on a Mac with macOS 14 or later, in the tile you placed it in and in the tab **Web**, which lists the space's pages.
+The app shows a page on Linux and on a Mac with macOS 14 or later, in the tile you placed it in and in the tab **Web**, which lists the space's pages.
 
 - The page takes the keyboard only when the user clicks it. `focus()` and `autofocus` don't take it from the terminal they type in.
-- Combine keeps ⌘K, ⌘, and ⇧⌘[ and ⇧⌘]. Escape goes to the page first, and leaves it if the page doesn't use it (`preventDefault`).
+- Combine keeps ⌘K, ⌘, and ⇧⌘[ and ⇧⌘] (Ctrl instead of ⌘ on Linux). Escape goes to the page first, and leaves it if the page doesn't use it (`preventDefault`).
 - A link doesn't open in the page: Combine shows its address, with a button that opens it in the browser. Downloads, new windows, `alert` and printing are refused.
 - What the page logs, and what Combine refused, is in a line under it that the user can read. You get the same lines from `page_check`.
 - After you change the files, the page loads the new version by itself, scrolled to where it was. While the user or you use the page, and for 10 seconds after, it waits. What the page held in memory is gone after a load: save what should last.
@@ -114,7 +114,7 @@ combine.theme.addEventListener("change", redraw);
 ```
 
 - `combine.save(value)` keeps one JSON value, at most 1 MB, and replaces the one before. It is stored on this host with the panel, so it outlasts reloads, new versions and restarts. `combine.load()` gives it back, or `undefined` when nothing was saved.
-- Use it for what the user makes or picks in the page. `localStorage` stays on the user's Mac only, and **Clear page data…** deletes it.
+- Use it for what the user makes or picks in the page. `localStorage` stays on the user's computer only, and **Clear page data…** deletes it.
 - In the app on Linux, private files (`navigator.storage.getDirectory`) fail with a `TypeError`, and so does a cache's `put` with a name that isn't an `http` or `https` address.
 - A save doesn't reload the page or ask for approval. Of saves made while one is on its way only the last is sent. With the page open in two windows the last save wins whole, and the other window doesn't hear of it.
 - Both fail with an `Error` whose `code` is `offline` (the host isn't connected), `too_large`, `too_many`, `not_allowed`, `failed` or `ended`. Show the user when a save failed. **A load that failed isn't "nothing saved":** only `undefined` means that. If you start empty after an error, the next save replaces what the user had, so say what happened and don't save until a load worked.
