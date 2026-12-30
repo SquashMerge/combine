@@ -37,7 +37,7 @@ const topOf = (name: Element): number => name.getBoundingClientRect().top;
 
 /** Whether `target` is in the rail's list, and in no button but a row's. */
 function onRow(target: EventTarget | null): target is Element {
-  if (!(target instanceof Element) || target.closest('nav[aria-label="Spaces"]') === null || target.closest('.tracker-tile') !== null) return false;
+  if (!(target instanceof Element) || target.closest('nav[aria-label="Spaces"] li[data-space-id]') === null) return false;
   const control = target.closest('button, a, input, [tabindex]');
   return control === null || control.matches('.space-button, .terminal-entry');
 }
@@ -70,8 +70,8 @@ interface Claim {
  */
 export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null): NameClicks {
   const first = useRef<First | null>(null);
-  /** The name the second press was on, or belongs to; none once it has turned into a drag. */
-  const second = useRef<{ name: Element | null; at: Place } | null>(null);
+  /** The second press: the name it is on, and the one it belongs to. None once it has turned into a drag. */
+  const second = useRef<{ on: Element; name: Element; at: Place } | null>(null);
   const claim = useRef<Claim | null>(null);
   const drawn = useRef({ snapshot, selected });
   drawn.current = { snapshot, selected };
@@ -100,12 +100,12 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
       if (event.detail !== 2 || click === null || !plain(event)) return;
       const at = placeOf(event);
       const on = nameAt(event.target);
-      second.current = { name: on, at };
+      if (on !== null) second.current = { on, name: on, at };
       if (on === click.name || click.put == null || !onRow(event.target) || far(at, click.at)) return;
       // Moved by something else since. When the name is gone, the press does nothing.
       if (click.name.isConnected && topOf(click.name) !== click.put) return;
       claim.current = { name: click.name, on: event.target.closest('button') ?? event.target, clicked: false };
-      second.current = { name: click.name, at };
+      if (on !== null) second.current = { on, name: click.name, at };
       event.preventDefault();
       event.stopPropagation();
     };
@@ -114,11 +114,12 @@ export function useNameClicks(snapshot: HostsSnapshot, selected: SpaceKey | null
     };
     const onPointerUp = (event: Event): void => {
       const { current } = claim;
-      const on = current?.on ?? second.current?.name;
-      // Let go elsewhere: the browser may still make a double click, on what holds both places.
-      if (on == null || !(event.target instanceof Node && on.contains(event.target))) cancel();
+      // Let go beside the name: the browser may still make a double click, on what holds both places.
+      if (nameAt(event.target) !== second.current?.on) second.current = null;
+      if (current === null) return;
+      if (!(event.target instanceof Node && current.on.contains(event.target))) drop();
       // Its click comes in the same task, if one comes: a node that was moved gets none.
-      else if (current !== null) setTimeout(() => { if (claim.current === current) drop(); });
+      else setTimeout(() => { if (claim.current === current) drop(); });
     };
     const onClick = (event: Pointed): void => {
       // A key, or what stands for one, is no press.

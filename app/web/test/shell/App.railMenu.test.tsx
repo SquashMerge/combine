@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState } from '../../src/model/clientState';
 import type { HostView, TerminalSummary } from '../../src/model/hosts';
@@ -756,6 +756,72 @@ describe('renaming from the rail', () => {
     expect(actions.calls).toEqual([]);
   });
 
+  it('ends, and sends nothing, when the row comes to stand for another herdr space', async () => {
+    const other = { [ALPHA]: [{ ...claude, herdrSpace: 'sp9' }] };
+    const said = "Couldn't rename it: Its row stands for another herdr space now";
+    const start = async (how: 'menu' | 'double click') => {
+      if (how === 'menu') {
+        await rightClick(nameOf(ALPHA));
+        await pick('Rename…');
+      } else {
+        const name = nameOf(ALPHA).querySelector('.space-name')!;
+        await act(async () => {
+          for (const detail of [1, 2]) {
+            fireEvent.mouseDown(name, { button: 0, detail });
+            fireEvent.pointerUp(name, { button: 0 });
+            fireEvent.click(name, { detail });
+          }
+          fireEvent.doubleClick(name, { detail: 2 });
+        });
+      }
+      await type('New');
+    };
+    for (const how of ['menu', 'double click'] as const) {
+      const { asked, show } = await mount({ [ALPHA]: [claude] }, null);
+      const inventory = (id: string) => asked.at(-1)!.answer({ type: 'inventory', spaces: [herdr(id, ALPHA)] });
+      const sent = () => asked.filter((each) => each.op.type !== 'inventory').map((each) => each.op);
+      // Enter waits for the answer, and the folder is another's by then; or the row alone has changed.
+      for (const answer of ['sp9', 'sp1']) {
+        await start(how);
+        await key('Enter');
+        await show(other);
+        await inventory(answer);
+        expect(screen.getByRole('alert').textContent, how).toContain(said);
+        await show({ [ALPHA]: [claude] });
+      }
+      // The answer alone says so, before the row does.
+      await start(how);
+      await inventory('sp9');
+      expect(screen.queryByRole('textbox', { name: 'Space name' }), how).toBeNull();
+      expect(screen.getByRole('alert').textContent, how).toContain("Can't rename it: Its row stands for another herdr space now");
+      // The row does while the field is open, before the answer and after it.
+      for (const known of [false, true]) {
+        await start(how);
+        if (known) await inventory('sp1');
+        await show(other);
+        expect(screen.queryByRole('textbox', { name: 'Space name' }), how).toBeNull();
+        expect(screen.getByRole('alert').textContent, how).toContain(said);
+        if (!known) await inventory('sp9');
+        await show({ [ALPHA]: [claude] });
+      }
+      expect(sent(), how).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it('is bound by the first answer when the row names no herdr space', async () => {
+    const { asked, show } = await mount({ [ALPHA]: [] }, null);
+    await rightClick(nameOf(ALPHA));
+    await pick('Rename…');
+    await type('New');
+    await asked[0]!.answer({ type: 'inventory', spaces: [sp1] });
+    await show({ [ALPHA]: [claude] });
+    expect(field().value).toBe('New');
+    await show({ [ALPHA]: [{ ...claude, herdrSpace: 'sp9' }] });
+    expect(screen.queryByRole('textbox', { name: 'Space name' })).toBeNull();
+    expect(asked).toHaveLength(1);
+  });
+
   it('is for the herdr space it began with', async () => {
     const spaces = [sp1];
     const { asked } = await mount({ [ALPHA]: [] }, spaces);
@@ -1135,6 +1201,32 @@ describe('renaming from the rail', () => {
         expect(spaceRow(BETA).contains(field())).toBe(true);
         await watch(BETA);
         expect(document.activeElement).toBe(field());
+      });
+
+      it('has to be let go on the name it was pressed on, and leaves the row alone all the same', async () => {
+        const build = term('hc:t2', 'build', 'running', 'sp2');
+        await mount({ [ALPHA]: [claude], [BETA]: [build], [GAMMA]: [] }, herdrs);
+        lay();
+        for (const [down, up] of [['.name', '.command'], ['.command', '.command'], ['.command', '.name']] as const) {
+          await click(spaceName(ALPHA), 1);
+          await click(spaceName(BETA), 1);
+          const button = termRow('hc:t2').querySelector('.terminal-entry')!;
+          const seen = vi.fn();
+          button.addEventListener('click', seen);
+          await act(async () => {
+            fireEvent.mouseDown(button.querySelector(down)!, { button: 0, detail: 2 });
+            fireEvent.pointerUp(button.querySelector(up)!, { button: 0 });
+            fireEvent.click(button, { detail: 2 });
+            fireEvent.doubleClick(button, { detail: 2 });
+          });
+          expect(seen, `${down} to ${up}`).not.toHaveBeenCalled();
+          noField();
+        }
+        // Nor on what is blank beside the list.
+        await click(spaceName(ALPHA), 1);
+        await click(spaceName(BETA), 1);
+        await click(document.querySelector('nav[aria-label="Spaces"]')!, 2);
+        noField();
       });
 
       it('leaves a press on a button, outside the list or somewhere else to what it is on', async () => {

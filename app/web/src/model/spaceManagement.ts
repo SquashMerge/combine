@@ -284,14 +284,22 @@ export type SpaceEnd =
   /** herdr has none, and something runs. */
   | { kind: 'running' };
 
+/** The herdr spaces that a row's terminals name. */
+export const herdrIdsOf = (row: SpaceView): string[] => [...new Set(row.terminals.flatMap((terminal) => terminal.herdrSpace ?? []))];
+
+/** Whether a row that stood for one of `began` names only others now. One that names none doesn't say. */
+export function standsForAnother(row: SpaceView, began: readonly string[]): boolean {
+  const now = herdrIdsOf(row);
+  return began.length > 0 && now.length > 0 && !now.some((id) => began.includes(id));
+}
+
 /**
  * The rail's rows are folders and herdr's spaces have IDs of their own. A terminal names its herdr
  * space; one that no listed terminal names is taken for the row of its folder.
  */
 export function spaceEnd(host: HostView, row: SpaceView, spaces: readonly ManagedSpace[]): SpaceEnd {
-  const named = (of: SpaceView) => of.terminals.flatMap((terminal) => terminal.herdrSpace ?? []);
-  const here = new Set(named(row));
-  const elsewhere = new Set(host.spaces.filter((other) => other.key.path !== row.key.path).flatMap(named));
+  const here = new Set(herdrIdsOf(row));
+  const elsewhere = new Set(host.spaces.filter((other) => other.key.path !== row.key.path).flatMap(herdrIdsOf));
   const own = spaces.filter(({ id, folder }) => here.has(id)
     || (!elsewhere.has(id) && (folder.replace(/(.)\/+$/, '$1')) === row.key.path));
   if (own.length > 1) return { kind: 'several' };
