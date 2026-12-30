@@ -796,6 +796,10 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
             r#"{"type":"remove_terminal","request":1,"space":"s","terminal":""#,
         ),
         (
+            "rename_terminal",
+            r#"{"type":"rename_terminal","request":1,"space":"s","terminal":"hc:t1","name":""#,
+        ),
+        (
             "report_render",
             r#"{"type":"report_render","space":"s","revision":1,"status":"render_failed","error":null,"panel":""#,
         ),
@@ -830,6 +834,10 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         (
             "terminal_removed",
             r#"{"type":"terminal_removed","request":1,"space":"s","terminal":""#,
+        ),
+        (
+            "terminal_renamed",
+            r#"{"type":"terminal_renamed","request":1,"space":"s","terminal":""#,
         ),
         (
             "mcp_opened",

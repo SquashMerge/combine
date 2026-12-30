@@ -406,6 +406,7 @@ fn a_foreground_folder_is_located_again_only_when_it_changes() {
 fn spawn_group(spaces: &Spaces, space: &str) -> Option<String> {
     spaces
         .spawn_group(&SpaceId(space.to_string()))
+        .map(|group| group.key.as_str())
         .map(str::to_string)
 }
 
@@ -487,4 +488,36 @@ fn an_unusable_group_key_is_never_a_spawn_group() {
     let mut spaces = spaces(FakeGitProbe::default());
     spaces.apply_list(&[tab("hc:t1", "/a", "/a", &at_bound, "app / one")]);
     assert_eq!(spawn_group(&spaces, "/a"), Some(at_bound));
+}
+
+/// The terminal a space gets keeps the space's name when the one that gave it is gone.
+#[test]
+fn a_spawn_group_carries_the_name_of_the_space() {
+    let id = SpaceId("/work/repo".to_string());
+    let mut spaces = spaces(FakeGitProbe::default().with_repository("/work/repo"));
+    spaces.apply_list(&[tab(
+        "hc:t1",
+        "/work/repo",
+        "/work/repo",
+        "sp1",
+        "My  app / shell",
+    )]);
+    let group = spaces.spawn_group(&id).unwrap().clone();
+    // As written, not made plain, and without the other terminal's tab.
+    assert_eq!(group.space_name.as_deref(), Some("My  app"));
+    assert_eq!(group.tab_name, None);
+
+    let mut second = info("hc:t2", "/work/repo");
+    second.group = Some(group);
+    spaces.apply_list(&[second]);
+    assert_eq!(spaces.spaces()[0].name, "My app");
+
+    spaces.apply_list(&[tab(
+        "hc:t1",
+        "/work/repo",
+        "/work/repo",
+        "sp1",
+        "no separator",
+    )]);
+    assert_eq!(spaces.spawn_group(&id).unwrap().space_name, None);
 }

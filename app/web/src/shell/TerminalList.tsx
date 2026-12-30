@@ -1,4 +1,4 @@
-import { type MouseEvent, useId, useRef } from 'react';
+import { type MouseEvent, type ReactNode, useId, useRef } from 'react';
 import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
 import {
   type HostView,
@@ -20,7 +20,8 @@ import {
 } from '../model/terminalActions';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
 import type { CloseOpener } from './closeQuestion';
-import { type RailActions, type RailEntry, RailMenu } from './RailMenu';
+import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
+import { noRepeat } from './trackerParts';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
 
@@ -108,7 +109,7 @@ export function TerminalList({
   const entriesOf = (terminal: TerminalSummary, opened: ActionSession | null): RailEntry[] => {
     if (actions === undefined) return [];
     const { key } = space;
-    const { onEnd } = actions;
+    const { onEnd, onRename } = actions;
     const session = actionSessionOf(host);
     const away = isConnected(host) ? 'Its host has not sent its terminals yet' : `${host.name} isn't connected`;
     const reason = session === null ? away : null;
@@ -127,6 +128,8 @@ export function TerminalList({
       }] : []),
       ...(terminal.state === 'exited' ? [] : [
         { id: 'input', label: 'Take input', reason, onPick: () => actions.onTakeInput(key, terminal.id) }]),
+      ...(onRename === undefined ? [] : [
+        { id: 'rename', label: 'Rename…', reason: other, onPick: () => onRename({ space: key, terminal: terminal.id }, opened) }]),
       ...(!live || terminal.subscribed === null ? [] : [
         { id: 'events', label: 'Stop events', reason: other, onPick: () => { if (opened !== null) actions.onStopEvents(key, terminal.id, opened); } }]),
       ...(cwd === undefined ? [] : [{ id: 'folder', label: 'Copy folder', onPick: () => actions.onCopy(cwd, 'folder') }]),
@@ -163,6 +166,24 @@ export function TerminalList({
         const delivery = live ? terminal.subscribed : null;
         const marked = delivery !== null;
         const markId = `${markIds}-${terminal.id}`;
+        const parts = (named: ReactNode) => (
+          <>
+            <StateGlyph shape={terminalStateShape(terminal.state)} />
+            {named}
+            <span className="command">{terminal.command}</span>
+            <span className="state">{terminal.state}</span>
+            {badge !== null && (
+              <span
+                className="agent-badge"
+                data-attention={badge.attention ? 'true' : 'false'}
+                title={badge.tooltip ?? undefined}
+              >
+                <StateGlyph shape={agentStateShape(badge.state, badge.attention)} />
+                <span className="agent-word">{badge.text}</span>
+              </span>
+            )}
+          </>
+        );
         return (
           <li
             key={terminal.id}
@@ -172,29 +193,24 @@ export function TerminalList({
             data-actionable={action === null ? undefined : 'true'}
             data-marked={marked ? 'true' : undefined}
           >
-            <button
-              type="button"
-              className="terminal-entry"
-              aria-describedby={marked ? markId : undefined}
-              data-agent={badge?.state}
-              aria-label={`${terminal.name}, ${terminal.command}, ${terminal.state}${badge === null ? '' : `, agent ${badge.text}`}`}
-              onClick={() => onSelectTerminal(space.key, terminal.id)}
-            >
-              <StateGlyph shape={terminalStateShape(terminal.state)} />
-              <span className="name">{terminal.name}</span>
-              <span className="command">{terminal.command}</span>
-              <span className="state">{terminal.state}</span>
-              {badge !== null && (
-                <span
-                  className="agent-badge"
-                  data-attention={badge.attention ? 'true' : 'false'}
-                  title={badge.tooltip ?? undefined}
-                >
-                  <StateGlyph shape={agentStateShape(badge.state, badge.attention)} />
-                  <span className="agent-word">{badge.text}</span>
-                </span>
-              )}
-            </button>
+            {actions !== undefined && sameRow(actions.renamed, space.key, terminal.id) ? (
+              <div className="terminal-entry" data-agent={badge?.state}>
+                {parts(<RailNameField row={{ space: space.key, terminal: terminal.id }} name={terminal.name} actions={actions} />)}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="terminal-entry"
+                aria-describedby={marked ? markId : undefined}
+                data-agent={badge?.state}
+                aria-label={`${terminal.name}, ${terminal.command}, ${terminal.state}${badge === null ? '' : `, agent ${badge.text}`}`}
+                onClick={() => onSelectTerminal(space.key, terminal.id)}
+                // The Enter that ended a rename may still be held.
+                onKeyDown={noRepeat}
+              >
+                {parts(<span className="name">{terminal.name}</span>)}
+              </button>
+            )}
             {actions !== undefined && <RailMenu label={terminal.name} session={actionSessionOf(host)} entries={(opened) => entriesOf(terminal, opened)} />}
             {delivery !== null && <EventsMark id={markId} delivery={delivery} />}
             {action !== null && wording !== null && session !== null && (
@@ -228,6 +244,7 @@ export function TerminalList({
                 <span aria-hidden="true">{wording.glyph}</span>
               </button>
             )}
+            <RailNameFault row={{ space: space.key, terminal: terminal.id }} actions={actions} />
           </li>
         );
       })}

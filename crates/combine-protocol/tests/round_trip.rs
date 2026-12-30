@@ -53,6 +53,7 @@ fn space_management_operations_round_trip() {
         r#"{"type":"inventory"}"#,
         r#"{"type":"browse","path":"/"}"#,
         r#"{"type":"create","folder":"/work","name":"Project"}"#,
+        r#"{"type":"rename","space":"sp1","name":"Build"}"#,
         r#"{"type":"preview_close","space":"sp1"}"#,
         r#"{"type":"close","space":"sp1","offer":18446744073709551615}"#,
         r#"{"type":"inspect_space","space":"sp1"}"#,

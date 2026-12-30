@@ -158,6 +158,7 @@ fn the_client_has_three_new_requests() {
                     "list_files",
                     "get_file_base",
                     "get_snippet",
+                    "rename_terminal",
                 ]
                 .contains(name)
         })

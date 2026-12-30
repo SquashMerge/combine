@@ -3,6 +3,7 @@ import type { KeyboardEvent, RefObject } from 'react';
 import { type LayoutTab, MAX_LAYOUT_TABS } from '../model/layout';
 import { clipTabName, layoutTabLabel } from '../model/layoutTabs';
 import type { CloseOpener } from './closeQuestion';
+import { RenameField } from './RenameField';
 import { useLayoutTabDrag } from './useLayoutTabDrag';
 
 /** The ID of the shown tab's label, and of the tree it labels. */
@@ -28,74 +29,6 @@ export function layoutTabElement(tab: string): HTMLElement | null {
  */
 function ignoreRepeatedEnter(event: KeyboardEvent): void {
   if (event.key === 'Enter' && event.repeat) event.preventDefault();
-}
-
-interface RenameFieldProps {
-  name: string;
-  /** The tab's place, which an empty name goes back to. */
-  place: number;
-  /** `text` is null when the rename is cancelled; `how` says whether a key or leaving ended it. */
-  onDone: (text: string | null, how: 'key' | 'leave') => void;
-}
-
-/** Enter keeps the name, Escape cancels, leaving the field keeps it. */
-function RenameField({ name, place, onDone }: RenameFieldProps) {
-  const field = useRef<HTMLInputElement>(null);
-  // Another window may rename the tab while the field is open: untouched means as it opened.
-  const opened = useRef(name);
-  const [value, setValue] = useState(name);
-  const done = useRef(false);
-
-  // In an effect, not `autoFocus`: the palette that asked for the rename gives the focus back as it
-  // closes, in the same commit, and the field takes it after that.
-  useEffect(() => {
-    field.current?.focus();
-    field.current?.select();
-  }, []);
-
-  function end(text: string | null, how: 'key' | 'leave'): void {
-    if (done.current) return;
-    done.current = true;
-    onDone(text === opened.current ? null : text, how);
-  }
-
-  function onKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
-    // A key while composing is the input method's, Enter and Escape included.
-    if (event.nativeEvent.isComposing || event.keyCode === 229) {
-      event.stopPropagation();
-      return;
-    }
-    // Every other key goes on, so the app's shortcuts work during a rename.
-    if (event.key !== 'Enter' && event.key !== 'Escape') return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (event.repeat) return;
-    end(event.key === 'Enter' ? event.currentTarget.value : null, 'key');
-  }
-
-  return (
-    <input
-      ref={field}
-      type="text"
-      className="layout-tab-name"
-      aria-label="Tab name"
-      title={`Enter keeps the name and Escape cancels. An empty name goes back to Tab ${place}.`}
-      spellCheck={false}
-      autoComplete="off"
-      value={value}
-      onChange={(event) => {
-        // Cutting the text while an input method composes it would break the composition.
-        const composing = (event.nativeEvent as InputEvent).isComposing;
-        setValue(composing ? event.target.value : clipTabName(event.target.value));
-      }}
-      onCompositionEnd={(event) => setValue(clipTabName(event.currentTarget.value))}
-      onKeyDown={onKeyDown}
-      onBlur={(event) => {
-        // A field that still has the focus lost only the window: keep editing.
-        if (document.activeElement !== event.currentTarget) end(event.currentTarget.value, 'leave');
-      }}
-    />
-  );
 }
 
 /** How far an arrow scrolls at least: the narrowest tab. */
@@ -318,8 +251,11 @@ export function LayoutTabs({
               >
                 {renaming === tab.id ? (
                   <RenameField
+                    className="layout-tab-name"
+                    label="Tab name"
+                    title={`Enter keeps the name and Escape cancels. An empty name goes back to Tab ${index + 1}.`}
                     name={tab.name ?? ''}
-                    place={index + 1}
+                    clip={clipTabName}
                     onDone={(text, how) => onRenamed(tab.id, text, how)}
                   />
                 ) : (

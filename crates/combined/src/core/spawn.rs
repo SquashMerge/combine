@@ -22,7 +22,7 @@ use crate::core::panels::{
     valid_panel_folder, CwdRefusal, PanelSkip, TerminalTemplate, MAX_PANELS, PANELS_DIR,
     PANEL_LIST_MAX,
 };
-use crate::model::{ContentHash, SpaceId, SpawnSpec};
+use crate::model::{ContentHash, SpaceId, SpawnSpec, TermGroup};
 use crate::ports::{BackendResult, DirListing, EntryKind, ProjectDirs, StoreError, StoredFile};
 
 /// How many template and spawn requests one connection may have unanswered.
@@ -141,7 +141,7 @@ struct Pending {
     request: RequestId,
     space: SpaceId,
     /// For a spawn, the group the new terminal joins (`SpawnSpec::group`).
-    group: Option<String>,
+    group: Option<TermGroup>,
     step: Step,
 }
 
@@ -214,7 +214,7 @@ impl Spawns {
         space: SpaceId,
         source: SpawnSource,
         listed: bool,
-        group: Option<String>,
+        group: Option<TermGroup>,
     ) {
         let panel = match &source {
             SpawnSource::Shell => None,

@@ -157,6 +157,11 @@ impl TerminalBackend for FakeBackend {
         lock(&self.world).remove(address)
     }
 
+    async fn rename(&self, id: &TermId, name: Option<&str>) -> BackendResult<()> {
+        let address = self.resolve(id)?;
+        lock(&self.world).rename(&address, name)
+    }
+
     async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome> {
         let (index, answer, hold, delivery) = {
             let mut world = lock(&self.world);

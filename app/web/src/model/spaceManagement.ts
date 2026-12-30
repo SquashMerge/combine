@@ -45,12 +45,13 @@ export type ManagementRead =
 
 export type ManagementWrite =
   | { type: 'create'; folder: string; name: string }
+  | { type: 'rename'; space: string; name: string }
   | { type: 'close' | 'start_shell'; space: string; offer: DecimalU64 };
 type ConfirmEndRecovery = { type: 'confirm_end_recovery'; terminal: TermId; folder: string; offer: DecimalU64 };
 export type ManagementOp = ManagementRead | ManagementWrite | ConfirmEndRecovery;
 
 export function isManagementWrite(op: ManagementOp): op is ManagementWrite | ConfirmEndRecovery {
-  return op.type === 'create' || op.type === 'close' || op.type === 'start_shell' || op.type === 'confirm_end_recovery';
+  return op.type === 'create' || op.type === 'rename' || op.type === 'close' || op.type === 'start_shell' || op.type === 'confirm_end_recovery';
 }
 
 export interface PreviewTerminal {
@@ -74,6 +75,8 @@ export type ManagementResult =
   | { type: 'end_recovery'; terminal: TermId; created_ms: DecimalU64; current: boolean }
   | { type: 'end_recovery_preview'; terminal: TermId; offer: DecimalU64; dependents: DependentTerminal[] }
   | { type: 'end_recovery_result'; terminal: TermId; ended: boolean }
+  | { type: 'renamed'; space: ManagedSpace }
+  | { type: 'rename_incomplete'; space: ManagedSpace; message: string }
   | { type: 'refused'; code: string; message: string }
   | { type: 'commit_unknown'; space: ManagedSpace; message: string }
   | { type: 'create_incomplete' | 'start_shell_incomplete'; space: ManagedSpace; shell: 'not_started' | 'unknown'; message: string }
@@ -204,6 +207,12 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
       if (type === 'shell_started') directoryPath(space.folder);
       return { type, space, terminal: parseTermId(row['terminal']) };
     }
+    case 'renamed':
+      if (op.type !== 'rename') break;
+      return { type, space: targetSpace() };
+    case 'rename_incomplete':
+      if (op.type !== 'rename') break;
+      return { type, space: targetSpace(), message: text(row['message']) };
     case 'close_preview': {
       if (op.type !== 'preview_close') break;
       const terminals = rows(row['terminals'], previewTerminal, (item) => item.id);
@@ -240,7 +249,7 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
       if (op.type !== 'confirm_end_recovery' || row['terminal'] !== op.terminal) break;
       return { type, terminal: op.terminal, ended: bool(row['ended']) };
     case 'commit_unknown':
-      if (op.type !== 'create' && op.type !== 'close') break;
+      if (op.type !== 'create' && op.type !== 'close' && op.type !== 'rename') break;
       return { type, space: targetSpace(), message: text(row['message']) };
     case 'create_incomplete':
     case 'start_shell_incomplete': {

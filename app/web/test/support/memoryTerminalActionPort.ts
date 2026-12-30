@@ -8,11 +8,13 @@ import {
 } from '../../src/model/terminalActions';
 
 export interface TerminalActionCall {
-  method: 'endTerminal' | 'removeTerminal' | 'endSubscription';
+  method: 'endTerminal' | 'removeTerminal' | 'renameTerminal' | 'endSubscription';
   hostId: HostId;
   space: string;
   /** The terminal named, or for `endSubscription` the session. */
   terminal: SubscriptionTarget;
+  /** For `renameTerminal`. */
+  name?: string;
   expected: ActionSession;
 }
 
@@ -88,6 +90,11 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
     expected: ActionSession,
   ): Promise<void> {
     this.calls.push({ method: 'removeTerminal', hostId, space, terminal, expected });
+    return this.answer();
+  }
+
+  renameTerminal(hostId: HostId, space: string, terminal: TermId, name: string, expected: ActionSession): Promise<void> {
+    this.calls.push({ method: 'renameTerminal', hostId, space, terminal, name, expected });
     return this.answer();
   }
 

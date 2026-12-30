@@ -47,6 +47,11 @@ tagged_object! {
             path: String,
         },
         "create" => Create { folder: String, name: String },
+        "rename" => Rename {
+            space: String,
+            /// As for `create`, and without " / ", which a terminal's place can't hold.
+            name: String,
+        },
         "preview_close" => PreviewClose { space: String },
         "close" => Close { space: String, offer: u64 },
         "inspect_space" => InspectSpace { space: String },
@@ -99,6 +104,7 @@ tagged_object! {
             truncated: bool,
         },
         "created" => Created { space: ManagedSpace, terminal: TermId },
+        "renamed" => Renamed { space: ManagedSpace },
         "close_preview" => ClosePreview {
             offer: u64,
             space: ManagedSpace,
@@ -127,6 +133,7 @@ tagged_object! {
             shell: ShellOutcome,
             message: String,
         },
+        "rename_incomplete" => RenameIncomplete { space: ManagedSpace, message: String },
         "start_shell_incomplete" => StartShellIncomplete {
             space: ManagedSpace,
             shell: ShellOutcome,

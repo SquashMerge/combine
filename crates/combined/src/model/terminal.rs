@@ -99,11 +99,12 @@ pub struct SpawnSpec {
     pub labels: BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
-    /// The group to start the terminal in: the key of a terminal manager's group, so the
-    /// manager shows the new terminal with the group's others. `None` starts it in no group.
+    /// The group to start the terminal in, a terminal manager's, so the manager shows the new
+    /// terminal with the group's others; its `space_name` is the name the others give the space,
+    /// and its `tab_name` isn't read. `None` starts it in no group.
     /// The backend's adapter writes it the way its manager reads groups; a key
     /// [`TermGroup::usable_key`] refuses is never written.
-    pub group: Option<String>,
+    pub group: Option<TermGroup>,
 }
 
 /// A change after `watch()` was called.

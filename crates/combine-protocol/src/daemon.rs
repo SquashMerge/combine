@@ -92,7 +92,7 @@ pub enum ErrorCode {
     /// The daemon couldn't decode a client frame. The daemon closes.
     Malformed,
     /// Sent in place of `attached` for a terminal the backend doesn't have, and
-    /// for an `end_terminal`, `remove_terminal`, `send_prompt`, `paste_image`
+    /// for an `end_terminal`, `remove_terminal`, `rename_terminal`, `send_prompt`, `paste_image`
     /// or `end_subscription` naming a terminal the space or host doesn't list.
     UnknownTerminal,
     /// The backend couldn't attach. Sent in place of `attached`.
@@ -135,7 +135,7 @@ pub enum ErrorCode {
     BackendMismatch,
     /// A remove_terminal named a terminal whose program still runs; nothing was removed.
     StillRunning,
-    /// The backend refused an end_terminal, remove_terminal or paste_image because the terminal is another machine's.
+    /// The backend refused an end_terminal, remove_terminal, rename_terminal or paste_image because the terminal is another machine's.
     RemoteTerminal,
     /// A `get_panel_result` named a result that is no longer the panel's current one.
     ResultGone,
@@ -1428,6 +1428,16 @@ pub struct TerminalRemoved {
     pub terminal: TermId,
 }
 
+/// The terminal's name was set or taken away, answering a `rename_terminal`
+/// with that `request` (version 33). The host's list brings the name it has
+/// now. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRenamed {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+}
+
 /// The MCP channel is open, answering an `mcp_open` with that `request`.
 /// `space` is the space the caller's panels go to. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1578,6 +1588,7 @@ pub enum DaemonMessage {
     PanelReopened(PanelReopened),
     TerminalEnded(TerminalEnded),
     TerminalRemoved(TerminalRemoved),
+    TerminalRenamed(TerminalRenamed),
     PromptSent(PromptSent),
     PanelThreadDone(PanelThreadDone),
     PanelThread(PanelThreadPush),
@@ -1670,6 +1681,7 @@ impl DaemonMessage {
             Self::PanelReopened(_) => "panel_reopened",
             Self::TerminalEnded(_) => "terminal_ended",
             Self::TerminalRemoved(_) => "terminal_removed",
+            Self::TerminalRenamed(_) => "terminal_renamed",
             Self::PromptSent(_) => "prompt_sent",
             Self::PanelThreadDone(_) => "panel_thread_done",
             Self::PanelThread(_) => "panel_thread",
@@ -1743,7 +1755,7 @@ impl DaemonMessage {
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`, `space_management_result`, `plugin_management_result`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `files`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
-    /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
+    /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`, `terminal_renamed`,
     /// `prompt_sent`, `page_files`, `page_problem`, `page_data`, `page_approved`, `page_revoked`, `page_changed`, `drive_page`, `stop_page_drive`, `page_agent_gone`, `page_part_arrived`, `app_urls`, the answers
     /// about them, every message of a forwarded stream, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
     /// of output.

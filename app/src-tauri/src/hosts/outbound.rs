@@ -75,7 +75,7 @@ pub enum RequestKind {
     Resume,
     Panel,
     Selection,
-    /// `end_terminal`, `remove_terminal`, `send_prompt`, `end_subscription`, `act_on_item`,
+    /// `end_terminal`, `remove_terminal`, `rename_terminal`, `send_prompt`, `end_subscription`, `act_on_item`,
     /// `answer_question` and `paste_image`.
     TerminalAction,
     /// `save_app_urls`, `approve_app_url` and `start_forward`.
@@ -339,6 +339,12 @@ fn space_matches(op: &SpaceManagementOp, outcome: &SpaceManagementOutcome) -> bo
             Op::Close { space, .. },
             Reply::Closed { space: actual, .. }
             | Reply::CloseIncomplete { space: actual, .. }
+            | Reply::CommitUnknown { space: actual, .. },
+        )
+        | (
+            Op::Rename { space, .. },
+            Reply::Renamed { space: actual }
+            | Reply::RenameIncomplete { space: actual, .. }
             | Reply::CommitUnknown { space: actual, .. },
         )
         | (Op::InspectSpace { space }, Reply::SpaceInspection { space: actual, .. })

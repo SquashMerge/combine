@@ -10,6 +10,7 @@ import {
   type ManagementWrite, type RemainingSession, ManagementFailure,
   isBrowsePath, managementTarget, managementTargetIsCurrent, spaceEnd,
 } from '../model/spaceManagement';
+import { nameFault } from '../model/rowNames';
 import { type SpaceKey, folderName, sameSpace } from '../model/space';
 import type { ActionSession } from '../model/terminalActions';
 import { moveTab } from './ApproveSheet';
@@ -736,9 +737,9 @@ function HostManagement({
   }
 
   function checkName(trimmed: string) {
-    const right = trimmed !== '' && new TextEncoder().encode(trimmed).length <= 256 && !/\p{Cc}/u.test(trimmed);
-    if (!right) setNameError('Enter a name of 1–256 bytes without control characters.');
-    return right;
+    const fault = nameFault(trimmed, 'space');
+    if (fault !== null) setNameError(fault);
+    return fault === null;
   }
 
   const row = closing === undefined ? undefined : rowOf(snapshot, closing);

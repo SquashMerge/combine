@@ -28,6 +28,10 @@ pub(super) enum IpcOp {
         folder: String,
         name: String,
     },
+    Rename {
+        space: String,
+        name: String,
+    },
     PreviewClose {
         space: String,
     },
@@ -63,6 +67,7 @@ impl From<IpcOp> for SpaceManagementOp {
             IpcOp::Inventory {} => Self::Inventory {},
             IpcOp::Browse { path } => Self::Browse { path },
             IpcOp::Create { folder, name } => Self::Create { folder, name },
+            IpcOp::Rename { space, name } => Self::Rename { space, name },
             IpcOp::PreviewClose { space } => Self::PreviewClose { space },
             IpcOp::Close { space, offer } => Self::Close {
                 space,
@@ -134,6 +139,13 @@ enum IpcResult {
     Created {
         space: ManagedSpace,
         terminal: TermId,
+    },
+    Renamed {
+        space: ManagedSpace,
+    },
+    RenameIncomplete {
+        space: ManagedSpace,
+        message: String,
     },
     ClosePreview {
         offer: DecimalU64,
@@ -266,6 +278,8 @@ impl From<SpaceManagementOutcome> for IpcResult {
                 shell,
                 message,
             },
+            Wire::Renamed { space } => Self::Renamed { space },
+            Wire::RenameIncomplete { space, message } => Self::RenameIncomplete { space, message },
             Wire::StartShellIncomplete {
                 space,
                 shell,

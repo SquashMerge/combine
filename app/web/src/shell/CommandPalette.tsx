@@ -25,6 +25,8 @@ interface CommandPaletteProps extends PaletteHandlers {
   terminalActions?: SpaceKey | null;
   /** The space in view and what ends it (selected, host connected), or null. */
   closeSpace?: { space: SpaceKey; label: string; reason: string | null } | null;
+  /** The space in view and why it can't be renamed, or null. */
+  renameSpace?: { space: SpaceKey; reason: string | null } | null;
   /** The palette opens. */
   onShown?: () => void;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
@@ -47,6 +49,7 @@ function PaletteDialog({
   addTerminal = null,
   terminalActions = null,
   closeSpace = null,
+  renameSpace = null,
   onShown,
   spaceOrders = NO_ORDERS,
   onClose,
@@ -74,8 +77,9 @@ function PaletteDialog({
         handlers.onOpenAbout !== undefined,
         handlers.onOpenSetup !== undefined,
         closeSpace,
+        renameSpace,
       ),
-    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup, closeSpace],
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup, closeSpace, renameSpace],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const marked = results.findIndex((entry) => entry.id === mark.id);

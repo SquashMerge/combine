@@ -79,6 +79,7 @@ export type ItemAction =
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'removed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
+  | { kind: 'renamed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'prompt_sent'; hostId: string; request: DecimalU64; outcome: PromptOutcome }
   | { kind: 'image_pasted'; hostId: string; request: DecimalU64; path: string }
   | {
@@ -107,6 +108,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
   switch (r['kind']) {
     case 'ended':
     case 'removed':
+    case 'renamed':
       return {
         kind: r['kind'],
         hostId,
@@ -159,7 +161,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       return { kind: 'disconnected', hostId };
     default:
       throw new ModelError(
-        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "question_answered", "error" or "disconnected"',
+        'terminal action event.kind must be "ended", "removed", "renamed", "prompt_sent", "image_pasted", "subscription_ended", "item_set", "question_answered", "error" or "disconnected"',
       );
   }
 }

@@ -556,6 +556,72 @@ nav[aria-label="Spaces"] section[data-connection] > button {
   flex: none;
 }
 
+/* The field takes the place of the name: its row keeps its height, and what follows its place. */
+.space-row > .rail-name {
+  flex: 1 1 0;
+  width: 0;
+  height: 28px;
+  margin: 4px 0;
+  padding: 0 11px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.space-row > .rail-name + .rail-more {
+  margin-left: 0;
+}
+
+/* While its name is edited the row is no button, and keeps a button's box. The field takes the
+   place of the state's word too; its glyph stays. */
+div.terminal-entry {
+  box-sizing: border-box;
+  row-gap: 8px;
+  border-radius: 8px;
+}
+
+div.terminal-entry > .state {
+  visibility: hidden;
+}
+
+.terminal-entry > .rail-name {
+  grid-column: 2 / -1;
+  grid-row: 1;
+  width: calc(100% + 8px);
+  height: 22px;
+  margin: -2px 0 -2px -8px;
+  padding: 0 7px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.rail-name {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rail-name:focus-visible {
+  outline-offset: -1px;
+}
+
+.rail-name-fault {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 4px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.rail-name-fault > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.space-terminals > li > .rail-name-fault {
+  grid-column: 1 / -1;
+}
+
 .space-terminals {
   margin: 4px 0 0 28px;
 }
@@ -794,7 +860,9 @@ button[aria-current="true"] .read-only {
   min-height: 0;
 }
 
-.layout-tab-name {
+/* A name edited in its place. */
+.layout-tab-name,
+.rail-name {
   box-sizing: border-box;
   flex: 1 1 auto;
   width: 160px;

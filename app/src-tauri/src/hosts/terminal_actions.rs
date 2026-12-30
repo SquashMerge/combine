@@ -4,7 +4,7 @@
 
 use combine_protocol::{
     ErrorCode, ImagePasted, ItemSet, PromptSent, QuestionAnswered, RequestId, SubscriptionEnded,
-    TerminalEnded, TerminalRemoved,
+    TerminalEnded, TerminalRemoved, TerminalRenamed,
 };
 
 /// One thing a host's daemon said about an end, remove, prompt, end-subscription or tracker item
@@ -15,6 +15,8 @@ pub enum TerminalActionReply {
     Ended(TerminalEnded),
     /// The daemon removed a terminal from the host's list.
     Removed(TerminalRemoved),
+    /// The daemon set a terminal's name, or took it away.
+    Renamed(TerminalRenamed),
     /// The daemon typed, held or left unsubmitted a prompt.
     PromptSent(PromptSent),
     /// The daemon wrote a pasted image beside the terminal.

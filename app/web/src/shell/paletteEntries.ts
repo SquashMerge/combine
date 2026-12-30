@@ -35,6 +35,8 @@ export type PaletteAction =
   | { kind: 'open-file'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'close-space'; space: SpaceKey }
+  | { kind: 'rename-space'; space: SpaceKey }
+  | { kind: 'rename-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
@@ -71,6 +73,9 @@ export interface PaletteHandlers {
   onAddTerminal?: (space: SpaceKey) => void;
   /** Asks about the space; `opener` says whether Enter ran the entry. */
   onCloseSpace?: (space: SpaceKey, opener: CloseOpener) => void;
+  /** Edits the name in its row of the rail. */
+  onRenameSpace?: (space: SpaceKey) => void;
+  onRenameTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
   /** Opens the move picker for one tab; `opener` says whether Enter ran the entry. */
   onMovePanel?: (space: SpaceKey, tile: string, panel: string, opener: CloseOpener) => void;
   /** Opens the move picker for every tab of the tile. */
@@ -134,6 +139,11 @@ const GROUP_APP = 5;
 
 function described(marked: MarkedText): Pick<PaletteEntry, 'detail' | 'detailMarked'> {
   return { detail: plainText(marked), detailMarked: marked };
+}
+
+/** Always there, so that no entry moves when the host answers. Picked all the same, it says why not. */
+function refusable({ space, reason }: { space: SpaceKey; reason: string | null }): Pick<PaletteEntry, 'detail' | 'detailMarked'> {
+  return described([{ code: folderName(space.path) }, reason === null ? '' : ` · ${reason}`]);
 }
 
 function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
@@ -317,7 +327,7 @@ export function sessionName({ agent, title }: SessionView): string {
 }
 
 /**
- * The entries for the terminals of the space whose terminal actions are on: End terminal… for a
+ * The entries for the terminals of the space whose terminal actions are on: Rename terminal…, End terminal… for a
  * running one, Remove terminal for an exited one, and Stop events for one with an event
  * subscription, whatever its state, and for each session matched to no terminal. Nothing is
  * offered while its host isn't connected, or while its list is the last connection's, kept
@@ -333,6 +343,13 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
       if (!sameSpace(listed.key, space)) continue;
       for (const terminal of listed.terminals) {
         const detail = described([`${host.name} `, { code: listed.name }, ' ', { code: terminal.command }]);
+        entries.push({
+          id: `rename-terminal:${key}:${terminal.id}:${sessionKey(session)}`,
+          group: GROUP_TERMINAL,
+          label: `Rename terminal…: ${terminal.name}`,
+          ...detail,
+          action: { kind: 'rename-terminal', space, terminalId: terminal.id, session },
+        });
         if (terminal.state === 'running' || terminal.state === 'exited') {
           const running = terminal.state === 'running';
           entries.push({
@@ -392,6 +409,7 @@ export function buildPaletteEntries(
   includeAbout = false,
   includeSetup = false,
   closeSpace: { space: SpaceKey; label: string; reason: string | null } | null = null,
+  renameSpace: { space: SpaceKey; reason: string | null } | null = null,
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
@@ -405,13 +423,21 @@ export function buildPaletteEntries(
       action: { kind: 'add-terminal', space: addTerminal },
     });
   }
+  if (renameSpace !== null) {
+    entries.push({
+      id: `rename-space:${spaceKeyId(renameSpace.space)}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Rename space…',
+      ...refusable(renameSpace),
+      action: { kind: 'rename-space', space: renameSpace.space },
+    });
+  }
   if (closeSpace !== null) {
     entries.push({
       id: `close-space:${spaceKeyId(closeSpace.space)}`,
       group: GROUP_PANEL_ACTION,
       label: closeSpace.label,
-      // Always there, so that no entry moves when the host answers. Picked all the same, it says why not.
-      ...described([{ code: folderName(closeSpace.space.path) }, closeSpace.reason === null ? '' : ` · ${closeSpace.reason}`]),
+      ...refusable(closeSpace),
       action: { kind: 'close-space', space: closeSpace.space },
     });
   }
@@ -547,6 +573,12 @@ export function runPaletteAction(
       return;
     case 'close-space':
       handlers.onCloseSpace?.(action.space, opener);
+      return;
+    case 'rename-space':
+      handlers.onRenameSpace?.(action.space);
+      return;
+    case 'rename-terminal':
+      handlers.onRenameTerminal?.(action.space, action.terminalId, action.session);
       return;
     case 'end-terminal':
       handlers.onEndTerminal?.(action.space, action.terminalId, opener, action.session);

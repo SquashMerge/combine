@@ -14,9 +14,10 @@ use crate::client::{
     ClientMessage, ClosePanel, CountWorktree, CreateAndPlace, Detach, EmitEvent, EndSubscription,
     EndTerminal, Focus, GetExecutionManifest, GetFileBase, GetKind, GetPanel, GetPanelResult,
     GetSnippet, Hello, ImageData, Input, ListFiles, ListTemplates, ListWorktrees, McpOpen,
-    MutateLayout, OpenFile, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
-    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SendPrompt,
-    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    MutateLayout, OpenFile, PasteImage, PinPanel, RemoveTerminal, RenameTerminal, ReopenPanel,
+    ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting,
+    SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout,
+    WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, EventEmitted, ExecutionManifest, Facts,
@@ -24,8 +25,8 @@ use crate::daemon::{
     Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested,
     PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
     SelectionCleared, SelectionSet, SettingSaved, Snippet, Spawned, Started, SubscriptionEnded,
-    Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome, WorktreeChosen, WorktreeCount,
-    Worktrees,
+    Templates, TerminalEnded, TerminalRemoved, TerminalRenamed, Terminals, Welcome, WorktreeChosen,
+    WorktreeCount, Worktrees,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -354,6 +355,7 @@ impl sealed::Sealed for ClientMessage {
                     "stream_closed" => Self::StreamClosed(parse::<StreamClosed>(text)?),
                     "paste_image" => Self::PasteImage(parse::<PasteImage>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
+                    "rename_terminal" => Self::RenameTerminal(parse::<RenameTerminal>(text)?),
                     "end_subscription" => Self::EndSubscription(parse::<EndSubscription>(text)?),
                     "mcp_open" => Self::McpOpen(parse::<McpOpen>(text)?),
                     "mcp" => Self::Mcp(parse::<Mcp>(text)?),
@@ -526,6 +528,7 @@ impl sealed::Sealed for DaemonMessage {
                     "stream_closed" => Self::StreamClosed(parse::<StreamClosed>(text)?),
                     "image_pasted" => Self::ImagePasted(parse::<ImagePasted>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),
+                    "terminal_renamed" => Self::TerminalRenamed(parse::<TerminalRenamed>(text)?),
                     "subscription_ended" => {
                         Self::SubscriptionEnded(parse::<SubscriptionEnded>(text)?)
                     }

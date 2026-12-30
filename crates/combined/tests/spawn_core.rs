@@ -8,7 +8,7 @@ use combine_protocol::{DaemonMessage, ErrorCode, RequestId, SkippedPanel, SpawnS
 use combined::core::{
     ConnectionId, PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT,
 };
-use combined::model::{Checkout, ContentHash, SpaceId, SpawnSpec};
+use combined::model::{Checkout, ContentHash, SpaceId, SpawnSpec, TermGroup};
 use combined::ports::{
     BackendError, DirListing, DirRefusal, EntryKind, ListedEntry, ProjectDirs, StoreError,
 };
@@ -758,7 +758,11 @@ fn a_ticket_is_live_until_it_is_answered_or_its_connection_goes() {
 #[test]
 fn a_spawn_carries_the_space_group_whatever_its_source() {
     let (mut spawns, _) = setup();
-    let group = Some("sp1".to_owned());
+    let group = Some(TermGroup {
+        key: "sp1".to_owned(),
+        space_name: Some("app".to_owned()),
+        tab_name: None,
+    });
 
     spawns.spawn_terminal(
         CONN,
@@ -813,7 +817,11 @@ fn a_spawn_carries_the_space_group_whatever_its_source() {
 /// group, and its own labels are still passed on.
 #[test]
 fn only_a_template_at_the_space_root_joins_the_space_group() {
-    let group = Some("sp1".to_owned());
+    let group = Some(TermGroup {
+        key: "sp1".to_owned(),
+        space_name: Some("app".to_owned()),
+        tab_name: None,
+    });
     let bytes_for = |cwd: Option<&str>| {
         let mut template = json!({ "argv": ["claude"], "labels": { "name": "Dev" } });
         if let Some(cwd) = cwd {

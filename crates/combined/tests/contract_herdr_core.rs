@@ -38,7 +38,7 @@ mod two_attachments;
 use std::time::Duration;
 
 use combine_protocol::{OwnershipGeneration, TermId};
-use combined::model::{AgentKind, AgentState, TermEvent, TermState};
+use combined::model::{AgentKind, AgentState, TermEvent, TermGroup, TermState};
 use combined::ports::{AttachOptions, BackendError, CursorRow, PromptOutcome, TerminalBackend};
 use contract::report::{record, Verdict};
 use contract::target::Target;
@@ -1131,8 +1131,12 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
     spec.argv = Vec::new();
     spec.env.clear();
     // As the daemon spawns into a herdr-managed space: the group goes to the core as the
-    // `herdr.space` label and reads back as the same group.
-    spec.group = Some(LANE_GROUP.to_string());
+    // `herdr.space` label, with the space's name in `where`, and reads back as the same group.
+    spec.group = Some(TermGroup {
+        key: LANE_GROUP.to_string(),
+        space_name: Some("Lane space".to_string()),
+        tab_name: None,
+    });
     let term = backend
         .spawn(spec)
         .await
@@ -1161,9 +1165,12 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
         return Err(format!("list() shows the shell {:?}", listed.state));
     }
     for (what, group) in [("created", &info.group), ("listed", &listed.group)] {
-        if group.as_ref().map(|g| g.key.as_str()) != Some(LANE_GROUP) {
+        let read = group
+            .as_ref()
+            .map(|g| (g.key.as_str(), g.space_name.as_deref()));
+        if read != Some((LANE_GROUP, Some("Lane space"))) {
             return Err(format!(
-                "the shell was {what} in the group {group:?}, expected {LANE_GROUP:?}"
+                "the shell was {what} in the group {group:?}, expected {LANE_GROUP:?} of \"Lane space\""
             ));
         }
     }

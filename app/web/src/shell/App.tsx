@@ -103,7 +103,7 @@ import {
 import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
 import { guideUrl } from '../model/setup';
 import {
-  type ManagedSpace, type ManagementTarget, managementTarget, managementTargetIsCurrent, spaceEnd,
+  type ManagedSpace, type ManagementTarget, managementTarget, managementTargetIsCurrent, type SpaceEnd, spaceEnd,
 } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
@@ -169,7 +169,8 @@ import {
 } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { sortSpaces } from './order';
-import type { RailActions } from './RailMenu';
+import { type RailActions, type RailRow, sameRow } from './RailMenu';
+import type { RenameEnd } from './RenameField';
 import { type HostRail, SpaceRail } from './SpaceRail';
 import { TrackerPopup } from './TrackerPopup';
 import { useItemPresses } from './trackerPresses';
@@ -316,9 +317,16 @@ const LEAVING_MS = 15_000;
 const NOT_SENT = 'Its host has not sent its terminals yet';
 
 /** What a menu of the rail asked for in a space that was not in view: done once the host watches it. */
+/** Why the space of a row can't be renamed, by what herdr has for it, or null. */
+function unrenamable({ kind }: SpaceEnd): string | null {
+  if (kind === 'close') return null;
+  return kind === 'several' ? 'Several herdr spaces share its folder' : 'herdr has no space for it, so it has its folder’s name';
+}
+
 type RailRequest = { space: SpaceKey } & (
   | { kind: 'add-terminal' }
   | { kind: 'take-input'; terminal: TermId }
+  | { kind: 'rename'; terminal: TermId; session: ActionSession }
   | { kind: 'stop-events'; terminal: TermId; session: ActionSession }
   | { kind: 'action'; terminal: TerminalSummary; action: TerminalActionKind; opener: CloseOpener; session: ActionSession }
 );
@@ -3006,11 +3014,100 @@ export function App({
     requestFocus(space, { tile: holder, terminal });
   };
 
+  const renamingSpaceOf = (space: SpaceKey): ReturnType<RailActions['renamingSpace']> => {
+    const host = snapshot?.hosts.find((entry) => entry.hostId === space.hostId);
+    const row = host?.spaces.find((entry) => sameSpace(entry.key, space));
+    if (spaceManagementPort === undefined || host === undefined || row === undefined
+        || (host.backend !== null && host.backend.id !== 'herdr-core')) return null;
+    if (managementTarget(host) === null) return { reason: 'Its host has not sent its terminals yet' };
+    if (herdrSpaces === null || snapshot === null || !managementTargetIsCurrent(snapshot, herdrSpaces.target)
+        || herdrSpaces.target.hostId !== space.hostId) return { reason: null };
+    return { reason: unrenamable(spaceEnd(host, row, herdrSpaces.spaces)) };
+  };
+
+  // The row whose name is edited, with the session of the list a terminal's was asked on.
+  const [editedRow, setEditedRow] = useState<(RailRow & { session: ActionSession | null }) | null>(null);
+  const [renameFault, setRenameFault] = useState<(RailRow & { message: string }) | null>(null);
+  const focusRow = useRef<RailRow | null>(null);
+  const editRowName = (row: RailRow, session: ActionSession | null): void => {
+    changeHostRail(row.space.hostId, { collapsed: false });
+    setRenameFault(null);
+    setEditedRow({ ...row, session });
+  };
+  const rowElement = ({ space, terminal }: RailRow): HTMLElement | null => {
+    if (terminal === null) return spaceButton(space);
+    const list = spaceButton(space)?.closest('li[data-space-id]') ?? null;
+    return [...(list?.querySelectorAll<HTMLElement>('li[data-term-id]') ?? [])]
+      .find((each) => each.dataset['termId'] === terminal)?.querySelector<HTMLElement>('button.terminal-entry') ?? null;
+  };
+  const renameSpace = async (space: SpaceKey, name: string): Promise<void> => {
+    const say = (message: string): void => {
+      if (mounted.current) setRenameFault({ space, terminal: null, message });
+    };
+    const target = managementTarget(currentHosts()?.hosts.find((host) => host.hostId === space.hostId));
+    if (managementPort === undefined || target === null) {
+      say('Its host has not sent its terminals yet');
+      return;
+    }
+    try {
+      const listed = await managementPort.request(target, { type: 'inventory' });
+      const host = currentHosts()?.hosts.find((entry) => entry.hostId === space.hostId);
+      const row = host?.spaces.find((entry) => sameSpace(entry.key, space));
+      if (host === undefined || row === undefined) return;
+      if (listed.type !== 'inventory') {
+        say(listed.type === 'refused' ? `Couldn't rename it: ${listed.message}` : 'Unexpected reply from the host.');
+        return;
+      }
+      const own = spaceEnd(host, row, listed.spaces);
+      if (own.kind !== 'close') {
+        say(unrenamable(own) ?? '');
+        return;
+      }
+      const reply = await managementPort.request(target, { type: 'rename', space: own.space.id, name });
+      if (reply.type === 'refused') say(`Couldn't rename it: ${reply.message}`);
+      else if (reply.type === 'commit_unknown' || reply.type === 'rename_incomplete') say(reply.message);
+    } catch (cause) {
+      say(`Couldn't rename it: ${errorText(cause)}`);
+    }
+  };
+  const endRowName = (row: RailRow, text: string | null, how: RenameEnd): void => {
+    if (editedRow === null || !sameRow(editedRow, row.space, row.terminal)) return;
+    setEditedRow(null);
+    if (how === 'key') focusRow.current = row;
+    if (text === null) return;
+    const { space, terminal } = row;
+    const name = text.trim();
+    if (terminal === null) {
+      void renameSpace(space, name);
+      return;
+    }
+    if (terminalActionPort === undefined || editedRow.session === null) return;
+    terminalActionPort.renameTerminal(space.hostId, space.path, terminal, name, editedRow.session).catch((cause: unknown) => {
+      if (mounted.current) setRenameFault({ space, terminal, message: `Couldn't rename it: ${errorText(cause)}` });
+    });
+  };
+  useEffect(() => {
+    const row = focusRow.current;
+    if (editedRow !== null || row === null) return;
+    focusRow.current = null;
+    rowElement(row)?.focus();
+  }, [editedRow]);
+  // A row that leaves the list takes its field along, and the focus that was in it.
+  useEffect(() => {
+    if (editedRow === null) return;
+    const { space, terminal } = editedRow;
+    const listed = snapshot?.hosts.flatMap((host) => host.spaces).find((entry) => sameSpace(entry.key, space));
+    if (listed !== undefined && (terminal === null || listed.terminals.some((each) => each.id === terminal))) return;
+    setEditedRow(null);
+    if (focusIsNowhere()) (spaceButton(space) ?? managementTrigger.current)?.focus();
+  }, [editedRow, snapshot]);
+
   const [railRequest, setRailRequest] = useState<RailRequest | null>(null);
   const runRailRequest = (request: RailRequest): void => {
     const { space } = request;
     if (request.kind === 'add-terminal') openAddTerminal(space);
     else if (request.kind === 'take-input') takeInput(space, request.terminal);
+    else if (request.kind === 'rename') editRowName({ space, terminal: request.terminal }, request.session);
     else if (request.kind === 'stop-events') stopEvents(space, request.terminal, request.session);
     else onTerminalAction(space, request.terminal, request.action, request.opener, request.session);
   };
@@ -3048,6 +3145,17 @@ export function App({
       return [...layoutTiles(shownLayoutTab.root).values()].some((tile) => tile.panels.includes(tab)) ? ALREADY_OPEN : null;
     },
     onShowInFocusedTile: showInFocusedTile,
+    renamingSpace: renamingSpaceOf,
+    onRename: (row, session) => {
+      const { space, terminal } = row;
+      if (terminal === null) editRowName(row, null);
+      // The host renames a terminal only in the space it is watched for.
+      else if (session !== null) askInRail({ kind: 'rename', space, terminal, session });
+    },
+    renamed: editedRow,
+    onRenamed: endRowName,
+    renameFault,
+    onRenameFault: (row, message) => setRenameFault(message === null ? null : { ...row, message }),
     onTakeInput: (space, terminal) => askInRail({ kind: 'take-input', space, terminal }),
     onStopEvents: (space, terminal, session) => askInRail({ kind: 'stop-events', space, terminal, session }),
     onEnd: terminalActionPort === undefined ? undefined
@@ -3059,6 +3167,7 @@ export function App({
     },
   };
   const paletteClosing = selected === null || !hostConnected ? null : closingOf(selected);
+  const paletteRenaming = selected === null || !hostConnected ? null : renamingSpaceOf(selected);
 
   // The end question is dropped, as a Cancel, once its terminal stops running or leaves the list,
   // its host isn't connected, or the list stops being a live one of the session that showed it (a
@@ -3779,6 +3888,16 @@ export function App({
         onAddTerminal={openAddTerminal}
         closeSpace={selected === null || paletteClosing === null ? null : { space: selected, ...paletteClosing }}
         onCloseSpace={(space, opener) => askCloseSpace(space, spaceButton(space), opener === 'key')}
+        renameSpace={selected === null || paletteRenaming === null ? null : { space: selected, ...paletteRenaming }}
+        onRenameSpace={(space) => {
+          const reason = renamingSpaceOf(space)?.reason ?? null;
+          if (reason === null) editRowName({ space, terminal: null }, null);
+          else {
+            changeHostRail(space.hostId, { collapsed: false });
+            setRenameFault({ space, terminal: null, message: `Can't rename it: ${reason}` });
+          }
+        }}
+        onRenameTerminal={(space, terminal, session) => askInRail({ kind: 'rename', space, terminal, session })}
         onShown={() => { if (selected !== null) readHerdrSpaces(selected); }}
         onAddPanel={(space, tile, opener) => openChooser(space, tile, opener === 'key' && enterDown.current)}
         onOpenFile={openFilePicker}

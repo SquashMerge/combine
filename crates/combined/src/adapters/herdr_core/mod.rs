@@ -40,7 +40,7 @@ use self::attachment::Fidelities;
 use self::connection::{CallError, Connection, Opened};
 use self::jsonrpc::{address_of, is_remote, term_id, Hello};
 use self::pair::{OpenError, OpenParams};
-use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
+use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo, NAME_LABEL};
 use crate::ports::{
     AttachOptions, Attachment, BackendError, BackendResult, Capabilities, CursorRow, PromptOutcome,
     PutResult, ReadHostDirectory, SpaceManagementAnswer, SpaceManagementWork, TerminalBackend,
@@ -417,6 +417,23 @@ impl TerminalBackend for HerdrCoreBackend {
             self.call("terminal.rm", json!({"terminal": address})).await,
             id,
         )
+    }
+
+    async fn rename(&self, id: &TermId, name: Option<&str>) -> BackendResult<()> {
+        let address = self.resolve(id)?;
+        // An empty value removes the label.
+        let labels = json!({ NAME_LABEL: name.unwrap_or_default() });
+        match self
+            .call(
+                "terminal.label",
+                json!({"terminal": address, "labels": labels}),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(CallError::Rpc(error)) => Err(error.to_backend_error(id)),
+            Err(error) => Err(error.to_failure()),
+        }
     }
 
     async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome> {

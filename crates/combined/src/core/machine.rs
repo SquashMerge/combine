@@ -41,7 +41,7 @@ const UNEXPECTED_LAYOUT: &str = "unexpected layout message";
 const UNEXPECTED_SPAWN: &str = "unexpected spawn message";
 const UNEXPECTED_PANEL: &str = "panel requests are answered by the server, not by core";
 const UNEXPECTED_TERMINAL_ACTION: &str =
-    "end and remove requests are answered by the server, not by core";
+    "end, remove and rename requests are answered by the server, not by core";
 const UNEXPECTED_PANEL_THREAD: &str = "panel requests aren't served here";
 const UNEXPECTED_ITEM: &str =
     "act_on_item and answer_question are answered by the server, not by core";
@@ -817,6 +817,13 @@ impl Core {
                 ErrorCode::InvalidRequest,
                 UNEXPECTED_TERMINAL_ACTION,
                 Some(remove.request),
+                None,
+            ),
+            ClientMessage::RenameTerminal(rename) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_TERMINAL_ACTION,
+                Some(rename.request),
                 None,
             ),
             // The server answers mcp_open and mcp, records report_render itself, takes the image data of a paste_image and moves the forwarded streams (rpc/server.rs); they never reach core.

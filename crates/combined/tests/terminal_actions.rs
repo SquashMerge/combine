@@ -2,6 +2,7 @@
 
 use combine_protocol::{
     DaemonMessage, ErrorCode, ErrorMessage, RequestId, TermId, TerminalEnded, TerminalRemoved,
+    TerminalRenamed,
 };
 use combined::core::{
     ActionEffect, ActionFacts, ActionTicket, ConnectionId, TerminalAction, TerminalActions,
@@ -88,14 +89,16 @@ fn only_effect(actions: &mut TerminalActions) -> ActionEffect {
 
 fn ticket_of(effect: &ActionEffect) -> ActionTicket {
     match effect {
-        ActionEffect::Kill { ticket, .. } | ActionEffect::Remove { ticket, .. } => *ticket,
+        ActionEffect::Kill { ticket, .. }
+        | ActionEffect::Remove { ticket, .. }
+        | ActionEffect::Rename { ticket, .. } => *ticket,
     }
 }
 
 #[test]
 fn refusals_follow_the_check_order() {
     let cap = format!(
-        "too many end and remove requests in flight; the limit is {MAX_TERMINAL_ACTIONS_IN_FLIGHT}"
+        "too many end, remove and rename requests in flight; the limit is {MAX_TERMINAL_ACTIONS_IN_FLIGHT}"
     );
     let cases: Vec<(&str, TerminalAction, ActionFacts, DaemonMessage)> = vec![
         (
@@ -349,4 +352,86 @@ fn immediate_answers_take_no_slot_and_answered_tickets_free_one() {
     ask(&mut actions, CONN, 50, TerminalAction::End, running());
     assert_eq!(actions.take_effects().len(), 1);
     assert!(actions.take_replies().is_empty());
+}
+
+#[test]
+fn a_rename_is_trimmed_and_an_empty_one_takes_the_name_away() {
+    for (asked, name) in [("  Build ", Some("Build")), (" ", None), ("", None)] {
+        for state in [TermState::Running, TermState::Exited { exit_code: None }] {
+            let mut actions = TerminalActions::new();
+            ask(
+                &mut actions,
+                CONN,
+                4,
+                TerminalAction::Rename(asked.to_owned()),
+                facts(Some(state)),
+            );
+            let effect = only_effect(&mut actions);
+            assert_eq!(
+                effect,
+                ActionEffect::Rename {
+                    ticket: ticket_of(&effect),
+                    terminal: term("fake:t1"),
+                    name: name.map(str::to_owned),
+                }
+            );
+            actions.apply_result(ticket_of(&effect), Ok(()));
+            assert_eq!(
+                actions.take_replies(),
+                vec![(
+                    CONN,
+                    DaemonMessage::TerminalRenamed(TerminalRenamed {
+                        request: RequestId(4),
+                        space: space().0,
+                        terminal: term("fake:t1"),
+                    })
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_that_cannot_be_kept_is_refused_and_a_terminal_that_went_is_unknown() {
+    let mut actions = TerminalActions::new();
+    for name in ["x".repeat(257), "a\nb".to_owned()] {
+        ask(
+            &mut actions,
+            CONN,
+            5,
+            TerminalAction::Rename(name),
+            facts(Some(TermState::Running)),
+        );
+    }
+    assert!(actions.take_effects().is_empty());
+    let refusal = error(
+        5,
+        ErrorCode::InvalidRequest,
+        "a name has at most 256 bytes and no control characters",
+    );
+    assert_eq!(
+        actions.take_replies(),
+        vec![(CONN, refusal.clone()), (CONN, refusal)]
+    );
+
+    ask(
+        &mut actions,
+        CONN,
+        6,
+        TerminalAction::Rename("x".repeat(256)),
+        facts(Some(TermState::Running)),
+    );
+    let ticket = ticket_of(&only_effect(&mut actions));
+    actions.apply_result(ticket, Err(BackendError::UnknownTerminal(term("fake:t1"))));
+    assert_eq!(
+        actions.take_replies(),
+        vec![(
+            CONN,
+            error(
+                6,
+                ErrorCode::UnknownTerminal,
+                "the space lists no such terminal"
+            )
+        )]
+    );
 }

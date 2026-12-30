@@ -1164,6 +1164,20 @@ pub struct RemoveTerminal {
     pub terminal: TermId,
 }
 
+/// Sets the name a terminal is listed under, or takes it away with an empty
+/// one, so that the terminal has the name it had without it (version 33). The
+/// daemon trims it; it is at most 256 bytes and has no control characters. The
+/// daemon answers `terminal_renamed` carrying this `request`, or an `error`
+/// with `unknown_space`, `invalid_request`, `unknown_terminal`,
+/// `remote_terminal` or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameTerminal {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+    pub name: String,
+}
+
 /// Ends the event subscription of a terminal, or of a session with no
 /// terminal, in the space the connection watches. Exactly one of the two is
 /// named; both are always present on the wire (version 24). The daemon answers
@@ -1300,6 +1314,7 @@ pub enum ClientMessage {
     StreamClosed(StreamClosed),
     PasteImage(PasteImage),
     RemoveTerminal(RemoveTerminal),
+    RenameTerminal(RenameTerminal),
     EndSubscription(EndSubscription),
     McpOpen(McpOpen),
     /// One JSON-RPC message for the daemon's MCP server, after `mcp_opened`.
@@ -1394,6 +1409,7 @@ impl ClientMessage {
             Self::StreamData(_) => "stream_data",
             Self::PasteImage(_) => "paste_image",
             Self::RemoveTerminal(_) => "remove_terminal",
+            Self::RenameTerminal(_) => "rename_terminal",
             Self::EndSubscription(_) => "end_subscription",
             Self::McpOpen(_) => "mcp_open",
             Self::Mcp(_) => "mcp",

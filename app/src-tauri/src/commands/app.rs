@@ -109,6 +109,7 @@ macro_rules! with_commands {
             app_urls::forget_app_url,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
+            terminal_actions::rename_terminal,
             terminal_actions::send_prompt,
             terminal_actions::end_subscription,
             terminal_actions::act_on_item,

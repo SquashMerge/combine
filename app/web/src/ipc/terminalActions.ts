@@ -19,6 +19,7 @@ import {
   END_SUBSCRIPTION_COMMAND,
   END_TERMINAL_COMMAND,
   REMOVE_TERMINAL_COMMAND,
+  RENAME_TERMINAL_COMMAND,
   SEND_PROMPT_COMMAND,
   TERMINAL_ACTIONS_EVENT,
 } from './names';
@@ -136,9 +137,10 @@ export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort
     space: string,
     terminal: string,
     expected: ActionSession,
+    more: { name?: string } = {},
   ) {
-    const reply = await request(command, hostId, { hostId, space, terminal, expected });
-    if (reply.kind === 'ended' || reply.kind === 'removed') return;
+    const reply = await request(command, hostId, { hostId, space, terminal, ...more, expected });
+    if (reply.kind === 'ended' || reply.kind === 'removed' || reply.kind === 'renamed') return;
     if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);
     throw new TerminalActionError(null, 'Unexpected reply from the host.');
   }
@@ -205,5 +207,7 @@ export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort
       act(END_TERMINAL_COMMAND, hostId, space, terminal, expected),
     removeTerminal: (hostId, space, terminal, expected) =>
       act(REMOVE_TERMINAL_COMMAND, hostId, space, terminal, expected),
+    renameTerminal: (hostId, space, terminal, name, expected) =>
+      act(RENAME_TERMINAL_COMMAND, hostId, space, terminal, expected, { name }),
   };
 }

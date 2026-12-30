@@ -186,6 +186,17 @@ export interface TerminalActionPort {
     expected: ActionSession,
   ): Promise<void>;
   /**
+   * Gives a terminal, running or exited, this name, or with an empty one takes its own away; on the
+   * same terms as `endTerminal`. The list brings the name it then has.
+   */
+  renameTerminal(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    name: string,
+    expected: ActionSession,
+  ): Promise<void>;
+  /**
    * Ends the event subscription of a terminal, or of a session with no terminal; resolves
    * `ended`, false when there was none, and rejects with TerminalActionError. `expected` binds
    * the call to a session as it does for `endTerminal`.
