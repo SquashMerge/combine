@@ -46,6 +46,8 @@ export interface SpaceGone {
   /** herdr's ID of the space, null when it had none. */
   space: string | null;
   terminals: readonly TermId[];
+  /** Those the question named as ending too, started from one of these: they may be in another row. */
+  dependents: readonly TermId[];
   /** The host's finished terminals as the user said so: of these those in the space's row go too. */
   finished: readonly TermId[];
 }
@@ -693,7 +695,8 @@ function HostManagement({
       writePending.current = false;
       if (reply?.type === 'closed' || reply?.type === 'close_incomplete') {
         onGone?.({ hostId: target.hostId, expected: target.expected, space: reply.space.id,
-          terminals: ending?.terminals.map((terminal) => terminal.id) ?? [], finished: finishedNow });
+          terminals: ending?.terminals.map((terminal) => terminal.id) ?? [],
+          dependents: ending?.dependents.map(({ terminal }) => terminal.id) ?? [], finished: finishedNow });
       }
       if (closing !== undefined) {
         if (isLive()) onDismiss();
@@ -875,7 +878,7 @@ function HostManagement({
             <button type="button" className="button-danger" data-testid="space-confirm-remove" onClick={(event) => {
               if (heldKey.current && event.detail === 0) return;
               onDismiss();
-              onGone?.({ hostId: target.hostId, expected: target.expected, space: null, terminals: finished.map((terminal) => terminal.id), finished: [] });
+              onGone?.({ hostId: target.hostId, expected: target.expected, space: null, terminals: finished.map((terminal) => terminal.id), dependents: [], finished: [] });
             }}>Remove</button>
           </div>
         </div>

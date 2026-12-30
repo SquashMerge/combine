@@ -102,8 +102,9 @@ const pick = (name: string | RegExp, detail = 1) => act(async () => {
 const press = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name }), { detail: 1 }); });
 const removed = (actions: MemoryTerminalActionPort) => actions.calls.map((call) => [call.method, call.space, call.terminal]);
 const selectedPath = () => document.querySelector('.space-button[aria-current="true"]')?.getAttribute('title');
-const preview = (of: ManagedSpace, ids: string[] = []) => ({
-  type: 'close_preview', space: of, offer: OFFER, terminals: ids.map((id) => ({ id, name: id, attention: null })), dependents: [],
+const preview = (of: ManagedSpace, ids: string[] = [], along: string[] = []) => ({
+  type: 'close_preview', space: of, offer: OFFER, terminals: ids.map((id) => ({ id, name: id, attention: null })),
+  dependents: along.map((id) => ({ terminal: { id, name: id, attention: null }, space_name: 'Other' })),
 });
 
 beforeEach(() => { installTerminalDom(); });
@@ -335,6 +336,35 @@ describe('closing a space from the rail', () => {
     await show({ [ALPHA]: [term('hc:t8', 'lint', 'exited'), term('hc:t9', 'make', 'exited'), { ...claude, state: 'exited' }, old], [BETA]: [] });
     await show({ [ALPHA]: [term('hc:t8', 'lint', 'exited'), term('hc:t9', 'make', 'exited')], [BETA]: [] });
     expect(removed(actions).map(([, , terminal]) => terminal).sort()).toEqual(['hc:t1', 'hc:t2']);
+  });
+
+  it('takes along what the question named as ending too, when it is in this row', async () => {
+    const child = term('hc:t5', 'child', 'running', 'sp3');
+    const far = term('hc:t6', 'far child', 'running', 'sp4');
+    const { actions, asked, show } = await mount({ [ALPHA]: [claude, child], [BETA]: [far] }, [sp1]);
+    await rightClick(nameOf(ALPHA));
+    await pick('Close space…');
+    await asked[0]!.answer(preview(sp1, ['hc:t1'], ['hc:t5', 'hc:t6']));
+    await press('Close space');
+    await asked[1]!.answer({ type: 'closed', space: sp1, ended_count: 3 });
+    await show({ [ALPHA]: [{ ...claude, state: 'exited' }, { ...child, state: 'exited' }], [BETA]: [{ ...far, state: 'exited' }] });
+    await show({ [ALPHA]: [{ ...child, state: 'exited' }], [BETA]: [{ ...far, state: 'exited' }] });
+    await show({ [BETA]: [{ ...far, state: 'exited' }] });
+    expect(removed(actions)).toEqual([['removeTerminal', ALPHA, 'hc:t1'], ['removeTerminal', ALPHA, 'hc:t5']]);
+    expect(selectedPath()).toBe(BETA);
+  });
+
+  it('does not take the row in view for the closed one because something in it ended along', async () => {
+    const child = term('hc:t5', 'child', 'running', 'sp3');
+    const { actions, asked, show } = await mount({ [ALPHA]: [child], [BETA]: [claude] }, [sp1]);
+    await press('Manage spaces…');
+    await press('Close space…');
+    await asked[0]!.answer(preview(sp1, ['hc:t1'], ['hc:t5']));
+    await press('Close space');
+    await asked[1]!.answer({ type: 'closed', space: sp1, ended_count: 2 });
+    await show({ [ALPHA]: [{ ...child, state: 'exited' }], [BETA]: [{ ...claude, state: 'exited' }] });
+    expect(selectedPath()).toBe(ALPHA);
+    expect(actions.calls).toEqual([]);
   });
 
   it('gives the focus back to the row on Cancel, and keeps the space it selected', async () => {
