@@ -15,7 +15,7 @@ export class MemoryAboutPort implements AboutPort {
   loadError: Error | null = null;
   notices: () => Promise<string> = async () => 'Third-party notices, whole\n';
   info: AboutInfo = {
-    version: '9.8.7', commit: 'c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00', protocol: 29, system: 'linux x86_64',
+    version: '9.8.7', commit: 'c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00', protocol: 33, system: 'linux x86_64',
     license: LICENSE_TEXT, noticeDue: false,
   };
   private listeners = new Set<() => void>();
