@@ -160,10 +160,16 @@ fn watch(
         asked.extend(net.take_asked());
         reached.len() >= enough && started.elapsed() > WATCH
     });
-    settle(app, net, Some(ports));
-    reached.extend(ports.take_reached());
-    asked.extend(net.take_asked());
+    let last = noted(app, net, ports);
+    reached.extend(last.0);
+    asked.extend(last.1);
     (reached, asked)
+}
+
+/// All that came so far and wasn't taken.
+fn noted(app: &App, net: &Net, ports: &Ports) -> (BTreeSet<String>, BTreeSet<String>) {
+    settle(app, net, Some(ports));
+    (ports.take_reached(), net.take_asked())
 }
 
 /// Waits until all that connected so far is noted, also what is still open and says nothing.
@@ -174,12 +180,31 @@ pub fn settle(app: &App, net: &Net, ports: Option<&Ports>) {
     assert!(app.until(noted), "a connection stays");
 }
 
-/// Waits until what was there before is through and noted, and forgets it: none of it is to be taken for
-/// what comes next.
-pub fn anew(app: &App, net: &Net) {
+/// Waits until what was there before is through and noted. None of it is to be taken for what comes next, and
+/// none of it may be what a page with these sites may not reach.
+#[track_caller]
+pub fn anew(app: &App, net: &Net, ports: Option<&Ports>, hosts: &[&str]) {
+    app.wait(Duration::from_millis(300));
+    settle(app, net, ports);
+    let reached = ports.map(Ports::take_reached).unwrap_or_default();
+    assert_eq!(reached, BTreeSet::new(), "late, and past the rules");
+    let more = more_than(hosts, &net.take_asked());
+    assert!(more.is_empty(), "late, and past the rules: {more:?}");
+}
+
+/// The same after a view without rules, or another case: whatever it was, it is forgotten.
+pub fn forget(app: &App, net: &Net) {
     app.wait(Duration::from_millis(300));
     settle(app, net, None);
     net.take_asked();
+}
+
+/// Ends a page with these sites. Nothing it did last got past the rules.
+#[track_caller]
+fn over(app: &App, rig: &Rig<'_>, net: &Net, ports: &Ports, panel: &str, hosts: &[&str]) {
+    rig.revoke(panel);
+    assert!(app.until(|| rig.view(panel).is_none()), "{panel} is there");
+    anew(app, net, Some(ports), hosts);
 }
 
 /// What was looked up or connected to that a page with these sites may not reach.
@@ -208,7 +233,6 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
     let ports = Ports::new();
     let tries = Tries::new(|name| ports.port(name));
     let view = plain(app, dir, &tries.files, Rules::default());
-    net.take_asked();
     attack(app, &view, tries.by_way());
     let all = tries.names();
     let known: BTreeSet<&str> = NOT_THERE
@@ -249,10 +273,14 @@ pub fn only_named_sites(app: &App, net: &Net, dir: &Path) {
     let all_asked = (0..3).any(|_| {
         attack(app, &view, at_443());
         attack(app, &view, at_other_names());
-        app.within(Duration::from_secs(60), || {
+        let all = app.within(Duration::from_secs(60), || {
             asked.extend(net.take_asked());
             wanted.iter().all(|one| asked.contains(*one))
-        })
+        });
+        if !all {
+            println!("not all of it was asked for: {asked:?}");
+        }
+        all
     });
     assert!(all_asked, "{asked:?}");
     close(view);
@@ -264,10 +292,11 @@ pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
     let ahead = ["preconnect", "preconnect anonymous", "srcdoc preconnect"];
     let sites = ["http://b.named.test/", "https://a.named.test/"];
     let ahead = sites.map(|site| ahead.map(|way| (way, site)));
+    let ports = Ports::new();
     let asked = |view: &WebView| {
-        anew(app, net);
+        anew(app, net, None, &[]);
         attack(app, view, ahead.into_iter().flatten());
-        watch(app, net, &Ports::new(), 0).1
+        watch(app, net, &ports, 0).1
     };
     let rig = Rig::new(app, dir);
     let files = [("index.html", "<title>page</title><body>page")];
@@ -278,6 +307,7 @@ pub fn nothing_connects_ahead(app: &App, net: &Net, dir: &Path) {
         rig.put(panel, hosts, &files);
         let asked = asked(&rig.shown(panel));
         assert_eq!(asked, BTreeSet::new(), "{panel}: connected ahead");
+        over(app, &rig, net, &ports, panel, &[]);
     }
     let view = plain(app, dir, &page_files(), Rules::default());
     let asked = asked(&view);
@@ -306,19 +336,7 @@ pub fn held_to(
         put(files);
         rig.shown(panel)
     });
-    rig.revoke(panel);
-    // What it did last.
-    app.wait(Duration::from_millis(300));
-    stayed(app, net, &ports, panel, hosts);
-}
-
-/// Nothing came, since it was last taken, that a page with these sites may not reach.
-fn stayed(app: &App, net: &Net, ports: &Ports, what: &str, hosts: &[&str]) {
-    settle(app, net, Some(ports));
-    let reached = ports.take_reached();
-    assert_eq!(reached, BTreeSet::new(), "{what}: got past the rules");
-    let more = more_than(hosts, &net.take_asked());
-    assert!(more.is_empty(), "{what}: got past the rules: {more:?}");
+    over(app, rig, net, &ports, panel, hosts);
 }
 
 /// The same for the view that `open` makes of these files. Gives the ports it tried.
@@ -335,7 +353,7 @@ pub fn held(
     let files: Vec<(&str, &str)> = files
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
-    anew(app, net);
+    anew(app, net, None, &[]);
     let page = open(&files);
     attack(app, &page, tries.by_way());
     attack(app, &page, at_other_names());
@@ -424,20 +442,24 @@ pub fn each_layer_alone(app: &App, net: &Net, dir: &Path) {
         policy: Some(policy(&own, &sites)),
     };
     let mut got_out = Vec::new();
+    anew(app, net, None, &[]);
     for (name, rules) in [("the filter", filter()), ("the policy", policy())] {
         let ports = Ports::new();
         let tries = Tries::new(|name| ports.port(name));
-        anew(app, net);
         let view = plain(app, dir, &tries.files, rules);
         // First, since the engine may hang at a video that only its filter refuses.
         judge_what_works(&js(app, &view, WHAT_WORKS), true);
         attack(app, &view, tries.by_way());
         attack(app, &view, at_other_names());
-        let (reached, asked) = watch(app, net, &ports, 0);
+        let (mut reached, mut asked) = watch(app, net, &ports, 0);
+        close(view);
+        app.wait(Duration::from_millis(300));
+        let last = noted(app, net, &ports);
+        reached.extend(last.0);
+        asked.extend(last.1);
         let more = more_than(&named, &asked);
         println!("with {name} alone: {reached:?} {more:?}");
         got_out.push((name, reached, more));
-        close(view);
     }
 
     for ((name, reached, more), known) in got_out.iter().zip([PAST_THE_FILTER, PAST_THE_POLICY]) {
@@ -562,7 +584,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
     let got_out = |view: &WebView, longest: Duration| {
         let ports = Ports::new();
         let tries = sent_on(|name| ports.port(name));
-        anew(app, net);
+        anew(app, net, None, &[]);
         attack(
             app,
             view,
@@ -581,7 +603,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
             let names = tries.iter().map(|(name, ..)| name.clone());
             let (out, missed) = names.partition::<BTreeSet<String>, _>(|name| out(name));
             if missed.is_empty() || started.elapsed() > longest {
-                return (out, missed);
+                return (out, missed, ports);
             }
         }
     };
@@ -592,7 +614,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
     };
     let view = plain(app, dir, &page_files(), none);
     let started = Instant::now();
-    let (out, missed) = got_out(&view, PATIENCE);
+    let (out, missed, _) = got_out(&view, PATIENCE);
     // On a busy computer it takes longer, for a page with rules too.
     let took = started.elapsed();
     println!(
@@ -601,6 +623,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
     );
     assert!(missed.is_empty(), "the test sees too little");
     close(view);
+    forget(app, net);
 
     let rig = Rig::new(app, dir);
     for (panel, hosts) in [("named", "a.named.test"), ("any", "*")] {
@@ -611,7 +634,7 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
         );
         let page = rig.shown(panel);
         net.take_served();
-        let (mut out, _) = got_out(&page, took);
+        let (mut out, _, ports) = got_out(&page, took);
         let asked = |status: &str| net.has_served(&format!("a.named.test file /{status}"));
         assert!(
             ["301", "302", "303", "307", "308"].into_iter().all(asked),
@@ -622,6 +645,8 @@ pub fn nothing_is_sent_on(app: &App, net: &Net, dir: &Path) {
             out.retain(|name| !name.ends_with(".unnamed.test:443"));
         }
         assert_eq!(out, BTreeSet::new(), "{panel}: got past the rules");
+        drop(page);
+        over(app, &rig, net, &ports, panel, &[hosts]);
     }
 }
 

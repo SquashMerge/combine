@@ -21,7 +21,7 @@ use super::drives::copy;
 use super::net::Net;
 use super::pages::host::{key, page_ref};
 use super::pages::runs::{ask, ask_for, hit, press, read_all, write, USUAL};
-use super::reach::{held, held_to};
+use super::reach::{anew, held, held_to};
 use super::steps::wheel;
 use super::window::{has_keyboard, stand_in, terminal, PLACE};
 
@@ -36,7 +36,7 @@ pub fn a_plugin_page_reaches_nothing(app: &App, net: &Net, dir: &Path) {
 
     // An agent's copy of it no more.
     let copies = rig.copies(dir, Times::default());
-    held(app, net, "a copy", &[], |files| {
+    let ports = held(app, net, "a copy", &[], |files| {
         rig.put_plugins("net", "two", files);
         ask(&rig, 1, 9, "net", USUAL);
         copies.report(app, 1);
@@ -71,6 +71,7 @@ pub fn a_plugin_page_reaches_nothing(app: &App, net: &Net, dir: &Path) {
     let theirs = js(app, &other, "return localStorage.mine ?? null;");
     assert_eq!(theirs, Value::Null);
     assert_eq!(app.main_asked.get(), 0);
+    anew(app, net, Some(&ports), &[]);
 
     // Installed again with the same files, its view is another one, and the old one goes.
     let old = page.downgrade();

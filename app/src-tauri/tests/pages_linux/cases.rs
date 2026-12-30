@@ -129,7 +129,7 @@ fn no_page(
     needs: Needs,
     meanwhile: impl FnOnce(&Rig<'_>),
 ) -> Problem {
-    anew(app, net);
+    anew(app, net, None, &[]);
     // A request the engine could make by itself, and one of a script.
     let page = format!(
         "{EMPTY}<img src='https://a.named.test/pic.svg'>\
@@ -343,7 +343,7 @@ pub fn nothing_by_default(app: &App, net: &Net, dir: &Path) {
     ];
     rig.put("p", &["*"], &files);
     let page = rig.shown("p");
-    anew(app, net);
+    anew(app, net, None, &[]);
     let before = app.windows();
     let run = |body: &str| js(app, &page, body);
 
@@ -661,7 +661,7 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
     }
     types_nowhere(app, "a revoked page");
     // What was under way when it ended may still come, and nothing after it.
-    anew(app, net);
+    anew(app, net, None, &["*"]);
     net.take_served();
     app.wait(MOMENT);
     settle(app, net, None);
@@ -680,7 +680,7 @@ pub fn revoked_means_gone(app: &App, net: &Net, dir: &Path) {
         rig.revoke(&panel);
         rig.event(&panel, |state| *state == PageState::NotAllowed);
         assert!(app.until(|| app.views().is_empty()), "{panel} is there");
-        anew(app, net);
+        anew(app, net, None, &["*"]);
         app.wait(Duration::from_millis(300));
         settle(app, net, None);
         assert_eq!(net.take_asked().len(), 0, "{panel} goes on");
