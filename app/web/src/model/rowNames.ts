@@ -8,6 +8,12 @@ export const isRowName = (name: string): boolean =>
 const CUT_MARK = '…';
 const isCut = (listed: string): boolean => listed.endsWith(CUT_MARK) && [...listed].length > 60;
 
+/** Whether a list shows `name` as `listed`: made one plain line, and cut. */
+export function isListedAs(name: string, listed: string): boolean {
+  const plain = name.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim();
+  return plain === listed || (isCut(listed) && plain.startsWith(listed.slice(0, -CUT_MARK.length)));
+}
+
 /** Whether `text` is only what is left of a longer name: to send it would throw the rest away. */
 export const isOnlyCut = (text: string, listed: string): boolean =>
   isCut(listed) && [listed, listed.slice(0, -CUT_MARK.length).trim()].includes(text.trim());

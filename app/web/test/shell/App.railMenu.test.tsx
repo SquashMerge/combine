@@ -764,8 +764,97 @@ describe('renaming from the rail', () => {
     await type('New');
     spaces[0] = herdr('sp7', ALPHA);
     await key('Enter');
-    expect(asked).toEqual([]);
-    expect(screen.getByRole('alert').textContent).toContain('herdr has another space for it now');
+    expect(asked.map((each) => each.op)).toEqual([{ type: 'rename', space: 'sp1', name: 'New' }]);
+    await asked[0]!.answer({ type: 'refused', code: 'space_not_found', message: 'It is gone.' });
+    expect(screen.getByRole('alert').textContent).toContain('It is gone.');
+  });
+
+  it('waits on Enter for the answer the menu asked for, and takes no later one', async () => {
+    const { asked } = await mount({ [ALPHA]: [] }, null);
+    await rightClick(nameOf(ALPHA));
+    await pick('Rename…');
+    await type('New');
+    await key('Enter');
+    expect(asked.map((each) => each.op)).toEqual([{ type: 'inventory' }]);
+    await asked[0]!.answer({ type: 'inventory', spaces: [sp1] });
+    expect(asked.slice(1).map((each) => each.op)).toEqual([{ type: 'rename', space: 'sp1', name: 'New' }]);
+    await asked[1]!.answer({ type: 'renamed', space: { ...sp1, name: 'New' } });
+    // One that can't be read is said, and nothing is sent.
+    await rightClick(nameOf(ALPHA));
+    await pick('Rename…');
+    await type('Newer');
+    await key('Enter');
+    await asked[2]!.fail('No answer.');
+    expect(asked).toHaveLength(3);
+    expect(screen.getByRole('alert').textContent).toContain("Couldn't rename it: No answer.");
+  });
+
+  it('does not take the answer of the session before for its own', async () => {
+    const { asked, show } = await mount({ [ALPHA]: [] }, null);
+    await rightClick(nameOf(ALPHA));
+    await key('Escape');
+    await show({ [ALPHA]: [] }, { connectionNumber: '2' as DecimalU64, backend: { id: 'herdr-core', instance: 'core-b' } });
+    await rightClick(nameOf(ALPHA));
+    await pick('Rename…');
+    await type('New');
+    await key('Enter');
+    expect(asked).toHaveLength(2);
+    await asked[0]!.answer({ type: 'inventory', spaces: [sp1] });
+    expect(asked).toHaveLength(2);
+    await asked[1]!.answer({ type: 'inventory', spaces: [herdr('sp7', ALPHA)] });
+    expect(asked[2]!.op).toEqual({ type: 'rename', space: 'sp7', name: 'New' });
+  });
+
+  it('sends nothing when the host reconnects while Enter waits', async () => {
+    const { asked, show } = await mount({ [ALPHA]: [] }, null);
+    await rightClick(nameOf(ALPHA));
+    await pick('Rename…');
+    await type('New');
+    await key('Enter');
+    await show({ [ALPHA]: [] }, { connectionNumber: '2' as DecimalU64, backend: { id: 'herdr-core', instance: 'core-b' } });
+    await asked[0]!.answer({ type: 'inventory', spaces: [sp1] });
+    expect(asked).toHaveLength(1);
+    expect(screen.getByRole('alert').textContent).toContain('Its host has reconnected');
+  });
+
+  it('gives a long name again after a lost answer, also when the row shows the start of it', async () => {
+    const { asked, show } = await mount({ [ALPHA]: [] }, [sp1]);
+    const start = async () => {
+      await rightClick(nameOf(ALPHA));
+      await pick('Rename…');
+    };
+    const long = 'x'.repeat(100);
+    await start();
+    await type(long);
+    await key('Enter');
+    await asked[0]!.fail('The answer was lost.');
+    await show({}, { spaces: [space(HOST_A, ALPHA, [], `${long.slice(0, 63)}…`)] });
+    await start();
+    expect(field().value).toBe(long);
+    await key('Enter');
+    expect(asked[1]!.op).toEqual({ type: 'rename', space: 'sp1', name: long });
+  });
+
+  it.each([
+    ['another herdr space has the row', 'sp7', {}],
+    ['the host has reconnected', 'sp1', { connectionNumber: '2' as DecimalU64 }],
+  ] as [string, string, Partial<HostView>][])('gives no name again when %s', async (_, id, over) => {
+    const spaces = [sp1];
+    const { asked, show } = await mount({ [ALPHA]: [] }, spaces);
+    const start = async () => {
+      await rightClick(nameOf(ALPHA));
+      await pick('Rename…');
+    };
+    await start();
+    await type('New');
+    await key('Enter');
+    await asked[0]!.answer({ type: 'rename_incomplete', space: { ...sp1, name: 'New' }, message: 'Not all.' });
+    spaces[0] = herdr(id, ALPHA);
+    await show({ [ALPHA]: [] }, over);
+    await start();
+    expect(field().value).toBe('alpha');
+    await key('Enter');
+    expect(asked).toHaveLength(1);
   });
 
   it('keeps what is said at one row while another is renamed', async () => {
@@ -792,7 +881,7 @@ describe('renaming from the rail', () => {
 
   it('sends nothing of a longer name of which only the start is listed', async () => {
     const cut = `${'x'.repeat(63)}…`;
-    const { actions } = await mount({ [ALPHA]: [{ ...claude, name: cut }] }, [sp1]);
+    const { actions, show } = await mount({ [ALPHA]: [{ ...claude, name: cut }] }, [sp1]);
     const enter = async (text: string) => {
       await rightClick(termRow('hc:t1'));
       await pick('Rename…');
@@ -806,6 +895,16 @@ describe('renaming from the rail', () => {
     expect(screen.getByRole('alert').textContent).toContain('longer than is shown');
     await key('Escape');
     expect(actions.calls).toEqual([]);
+    // Also when the row has another name by then: the field still holds the cut one.
+    await rightClick(termRow('hc:t1'));
+    await pick('Rename…');
+    await show({ [ALPHA]: [{ ...claude, name: 'short' }] });
+    await type(`${cut}y`);
+    await key('Enter');
+    expect(screen.getByRole('alert').textContent).toContain('longer than is shown');
+    await key('Escape');
+    expect(actions.calls).toEqual([]);
+    await show({ [ALPHA]: [{ ...claude, name: cut }] });
     await enter('x'.repeat(70));
     expect(renamed(actions)).toEqual([['renameTerminal', ALPHA, 'hc:t1', 'x'.repeat(70)]]);
   });

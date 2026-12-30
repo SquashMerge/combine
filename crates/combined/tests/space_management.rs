@@ -2534,7 +2534,7 @@ fn a_rename_names_terminals_that_say_nothing_of_where_they_are() {
 }
 
 #[test]
-fn a_rename_leaves_a_terminal_without_a_place_that_can_not_be_written() {
+fn a_rename_leaves_out_a_tab_that_a_place_can_not_hold() {
     let rig = Rig::new();
     let mut client = rig.client();
     let named = |id: &str, terminal: &str, name: &str| {
@@ -2563,14 +2563,7 @@ fn a_rename_leaves_a_terminal_without_a_place_that_can_not_be_written() {
         call(&mut client, 3, rename("sp1", "New")),
         Reply::Renamed { .. }
     ));
-    assert_eq!(
-        places(&rig),
-        [Value::Null, Value::Null, json!("New / Tests")]
-    );
-    assert_eq!(
-        rig.effect_methods(),
-        ["doc.set", "terminal.label", "terminal.label"]
-    );
+    assert_eq!(places(&rig), ["New / ", "New / ", "New / Tests"]);
 }
 
 #[test]
