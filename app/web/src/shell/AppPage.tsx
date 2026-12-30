@@ -93,26 +93,28 @@ export const AppPage = memo(function AppPage(props: AppPageProps) {
 
   return (
     <div className="web-page" data-panel-id={ref.panel} data-drawn={app.allowed && here && view.drawn ? 'true' : undefined}>
-      <div className="web-head">
-        {app.allowed && (
-          <span className="web-steps">
-            <button type="button" aria-label="Back" title="Back" disabled={at?.back !== true} onClick={() => step('back')}>‹</button>
-            <button type="button" aria-label="Forward" title="Forward" disabled={at?.forward !== true} onClick={() => step('forward')}>›</button>
-            <button type="button" aria-label="Reload" title="Reload" onClick={() => pages.reload(ref)}>↻</button>
-          </span>
-        )}
-        <Globe />
-        <span className="web-title" title={at?.address ?? app.url}>{shortAddress(at?.address ?? app.url)}</span>
-        <span className="web-by">on {host.name}</span>
-        {unsandboxed && <Unsandboxed open={sandbox} onOpen={setSandbox} />}
-        <WebMenu label="Page actions" text="⋯" items={[
-          { label: 'Edit…', disabled: away !== undefined, title: away, act: onEdit },
-          { label: 'Move left', disabled: first || away !== undefined, title: away, act: () => move(-1) },
-          { label: 'Move right', disabled: last || away !== undefined, title: away, act: () => move(1) },
-          { label: 'Stop the page', disabled: !app.allowed, act: () => pages.stop(ref) },
-          { label: 'Clear page data…', act: () => setQuestion('clear') },
-          { label: 'Remove…', disabled: away !== undefined, title: away, act: () => setQuestion(apps.list(space.hostId, space.path).urls) },
-        ]} />
+      <div className="web-line">
+        <div className="web-head">
+          {app.allowed && (
+            <span className="web-steps">
+              <button type="button" aria-label="Back" title="Back" disabled={at?.back !== true} onClick={() => step('back')}>‹</button>
+              <button type="button" aria-label="Forward" title="Forward" disabled={at?.forward !== true} onClick={() => step('forward')}>›</button>
+              <button type="button" aria-label="Reload" title="Reload" onClick={() => pages.reload(ref)}>↻</button>
+            </span>
+          )}
+          <Globe />
+          <span className="web-title" title={at?.address ?? app.url}>{shortAddress(at?.address ?? app.url)}</span>
+          <span className="web-by">on {host.name}</span>
+          {unsandboxed && <Unsandboxed open={sandbox} onOpen={setSandbox} />}
+          <WebMenu label="Page actions" text="⋯" items={[
+            { label: 'Edit…', disabled: away !== undefined, title: away, act: onEdit },
+            { label: 'Move left', disabled: first || away !== undefined, title: away, act: () => move(-1) },
+            { label: 'Move right', disabled: last || away !== undefined, title: away, act: () => move(1) },
+            { label: 'Stop the page', disabled: !app.allowed, act: () => pages.stop(ref) },
+            { label: 'Clear page data…', act: () => setQuestion('clear') },
+            { label: 'Remove…', disabled: away !== undefined, title: away, act: () => setQuestion(apps.list(space.hostId, space.path).urls) },
+          ]} />
+        </div>
       </div>
       {sandbox && unsandboxed && <div className="web-row"><span>WebKit&apos;s extra sandbox isn&apos;t available here.</span></div>}
       {problem !== null && (
