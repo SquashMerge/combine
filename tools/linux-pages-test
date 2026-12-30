@@ -14,7 +14,9 @@
 # - small scripts that start the engine's programs, so that a test can hold a start back.
 #
 # First a few run where WebKit's sandbox is refused, then all the others where it works. Ubuntu
-# refuses it to most programs, by a setting of the whole system that is put back at the end.
+# refuses it to most programs, by a setting of the whole system. That is changed only on a machine of
+# GitHub's, which is thrown away. Elsewhere the others run without the sandbox then, and the one case
+# that needs it is left out, which is said.
 #
 # Needs: xvfb openbox sway wl-clipboard xclip xdotool dbus iproute2 util-linux openssl bubblewrap
 # xdg-dbus-proxy.
@@ -50,8 +52,12 @@ if [ "${1-}" = --inside ]; then
   work=$(mktemp -d /tmp/linux-pages.XXXXXX)
   screen='' manager=''
   # Whether AppArmor keeps ordinary programs from what the sandbox is made with. Not everywhere.
-  refusal=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-  before=$(cat "$refusal" 2>/dev/null) || before=''
+  rule=kernel.apparmor_restrict_unprivileged_userns
+  refusal=$(sysctl -n "$rule" 2>/dev/null) || refusal=''
+  # Two runs on one machine would get in each other's way, and could leave it switched off.
+  switch() {
+    if [ "${GITHUB_ACTIONS-}" = true ] && [ -n "$refusal" ]; then sysctl -qw "$rule=$1"; fi
+  }
 
   # Ends what a run left behind, such as a page that never stops counting. A number is one
   # of this namespace's, or of the container's, so it can mean no other program.
@@ -65,7 +71,6 @@ if [ "${1-}" = --inside ]; then
 
   leave() {
     end_leftovers
-    if [ -n "$before" ]; then echo "$before" >"$refusal"; fi
     for one in $manager $screen; do kill "$one" 2>/dev/null || :; done
     if [ -z "$alone" ]; then umount "$work/engine" 2>/dev/null || :; fi
     # The engine's own programs may be mounted in there.
@@ -234,7 +239,7 @@ END
   # Without the sandbox: its own case, and what a page is refused and keeps.
   without=sandbox_that_cant_run_ends_nothing
   if [ "$#" -eq 0 ] || as_user "$program" --list "$@" | grep -q "^$without: test\$"; then
-    if [ -n "$before" ]; then echo 1 >"$refusal"; fi
+    switch 1
     fails=''
     if sandbox_works; then
       # Nothing refuses it here, so it fails by itself.
@@ -250,19 +255,23 @@ END
     fi
   fi
 
-  if [ -n "$before" ]; then echo 0 >"$refusal"; fi
+  switch 0
   if sandbox_works; then
     # A page's process can't read our files, so the program that starts it is held back.
     slow WebKitWebProcess "$bwrap" "$work/bwrap"
     set -- "$@" --skip "$without"
     how="in the sandbox"
-  elif [ -n "$alone" ]; then
+  elif [ "${GITHUB_ACTIONS-}" = true ]; then
+    die "bubblewrap doesn't work here"
+  else
     slow WebKitWebProcess "$engine/WebKitWebProcess" "$work/engine/WebKitWebProcess"
     set -- "$@" --skip "$without" --skip sandbox_on
     on_wayland=${on_wayland% sandbox_on}
-    how="without the sandbox, which this container refuses"
-  else
-    die "bubblewrap doesn't work here"
+    how="without the sandbox, which this system refuses"
+    echo "linux-pages-test: sandbox_on is left out, and the others run without the sandbox."
+    if [ "${refusal:-0}" != 0 ]; then
+      echo "To run them in it: sudo sysctl $rule=0, and =$refusal afterwards."
+    fi
   fi
   if [ "$named" -eq 0 ] && [ "$only" = wayland ]; then on_wayland_all
   elif is_asked "$@"; then all_pass "$how" "$@"; fi
@@ -297,5 +306,6 @@ if [ -n "${COMBINE_PAGES_ALONE-}" ]; then
   # Not root's own: the engine and the tests are the ones of a user.
   exec sh tools/linux-pages-test --inside "$program" 65534 65534 "$runs" "$only" "$@"
 fi
-exec sudo env COMBINE_PAGES_PASTES="${COMBINE_PAGES_PASTES:-3}" unshare --net --mount --pid --fork \
+exec sudo env COMBINE_PAGES_PASTES="${COMBINE_PAGES_PASTES:-3}" GITHUB_ACTIONS="${GITHUB_ACTIONS-}" \
+  unshare --net --mount --pid --fork \
   --mount-proc sh "$PWD/tools/linux-pages-test" --inside "$program" "$(id -u)" "$(id -g)" "$runs" "$only" "$@"

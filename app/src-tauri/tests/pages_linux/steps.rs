@@ -13,7 +13,7 @@ use combine_app::pages::needs::Approved;
 use combine_app::pages::sdk::{Feed, Saves};
 use combine_app::pages::serve::PageFolder;
 use combine_app::pages::service::{PageState, PagesQueue};
-use combine_app::pages::steps::parse_key;
+use combine_app::pages::steps::{parse_key, FIND};
 use combine_protocol::{
     PageAt, PageEnd, PageHosts, PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
 };
@@ -714,13 +714,12 @@ pub fn choose_goes_by_a_name(app: &App, _: &Net, dir: &Path) {
     app.js(&copy(app), "size.disabled = false");
 
     // One that the app has given up on changes nothing any more.
-    let script = include_str!("../../src/pages/steps/page.js");
     let late = |until: &str| {
         let body = format!(
             "const call = {{ what: 'choose', numbers: 1, text: 'Size', value: 'Small', until: {until} }};
              const said = new Function('call', {})(JSON.stringify(call));
              return [JSON.parse(said).error ?? null, document.getElementById('size').value]",
-            json!(script)
+            json!(FIND)
         );
         app.js(&copy(app), &body)
     };
