@@ -1,6 +1,6 @@
 import { Menu as Base } from '@base-ui/react/menu';
 import { type MouseEvent, type ReactNode, type Ref, type RefObject, useContext, useEffect, useRef } from 'react';
-import { LeaveContext, OWN_PRESSES, type PopupOwner, usePopupFocus } from './popupFocus';
+import { LeaveContext, OWN_PRESSES, type PopupOwner, usePopupFocus, windowOf } from './popupFocus';
 import './popup.css';
 
 interface MenuProps {
@@ -19,7 +19,7 @@ interface MenuProps {
 }
 
 /**
- * A menu of Combine's: beside its button, over everything, inside the window. This file and
+ * A menu of Combine's: beside its button, over the window it is in. This file and
  * `Select.tsx` are the only ones that know the library under it.
  */
 export function Menu({
@@ -65,7 +65,7 @@ export function Menu({
       }
       onClose();
     }}>
-      <Base.Portal>
+      <Base.Portal className="popup-portal" container={windowOf(button.current)}>
         <Base.Positioner {...OWN_PRESSES} className="popup-place" anchor={button} side={side} align={align} sideOffset={4} collisionPadding={8}
           collisionAvoidance={{ side: 'flip', align: 'shift', fallbackAxisSide: 'end' }}>
           <Content owner={{ open, close: onClose, button, start }} label={label} describedBy={describedBy} className={className}>
@@ -82,10 +82,12 @@ function Content({ owner, label, describedBy, className, children }: {
 }) {
   const popup = useRef<HTMLDivElement>(null);
   const focus = usePopupFocus(popup, owner);
+  // Its types don't name this one for a menu. AddTerminalMenu's test of a reconnect holds it.
+  const away = owner.start === 'away' ? { initialFocus: false } : {};
   return (
     <LeaveContext.Provider value={focus.leave}>
       <Base.Popup ref={popup} className={`popup ${className}`} aria-label={label} aria-describedby={describedBy}
-        finalFocus={false} {...focus.keys}>
+        finalFocus={false} {...away} {...focus.keys}>
         {children}
       </Base.Popup>
     </LeaveContext.Provider>

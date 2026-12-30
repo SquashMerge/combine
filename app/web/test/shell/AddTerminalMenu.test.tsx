@@ -421,6 +421,9 @@ describe('AddTerminalMenu', () => {
       />,
     );
     expect(menu()).toBeNull();
+    // Meanwhile the user types elsewhere. The menu comes back by itself, and takes no focus then.
+    const elsewhere = document.body.appendChild(document.createElement('textarea'));
+    elsewhere.focus();
     port.setList(list({ templates: [template({ panel: 'fresh', title: 'Fresh', hash: HASH_2 })] }));
     await act(async () => {
       view.rerender(
@@ -430,6 +433,9 @@ describe('AddTerminalMenu', () => {
     expect(port.listCalls()).toHaveLength(2);
     expect(screen.getByRole('menuitem', { name: /Fresh/ })).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: /Claude/ })).toBeNull();
+    await act(async () => new Promise((done) => setTimeout(done, 50)));
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
   });
 
   describe('a reconnect while a pick is starting', () => {

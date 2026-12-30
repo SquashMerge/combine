@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { CloseButton } from '../controls/CloseButton';
+import { holds } from '../controls/popupFocus';
 import { Select } from '../controls/Select';
 import type { KeyboardEvent } from 'react';
 import {
@@ -47,7 +48,8 @@ const titleCase = (name: string): string => name.charAt(0).toUpperCase() + name.
 
 function tabStops(root: Element): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(TABBABLE)].filter(
-    (element) => element.tabIndex >= 0 && !element.matches(':disabled'),
+    // Of a group of radio buttons, the one chosen.
+    (element) => element.tabIndex >= 0 && !element.matches(':disabled, input[type="radio"]:not(:checked)'),
   );
 }
 
@@ -128,7 +130,7 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
     const active = document.activeElement;
     // The sheet is modal: focus anywhere outside it, or on a disabled control in it, counts as lost.
     const lost =
-      active === null || !sheet.contains(active) || (active !== sheet && active.matches(':disabled'));
+      active === null || !holds(sheet, active) || (active !== sheet && active.matches(':disabled'));
     const parked = active === sheet && sheetHolds.current;
     if (!lost && !parked) return;
     if (gated) {
@@ -222,24 +224,12 @@ export function SettingsDialog({ controller, onClose, onAbout }: SettingsDialogP
     }
     if (event.key !== 'Tab' || dialog.current === null) return;
     const stops = tabStops(dialog.current);
-    const first = stops[0];
-    const last = stops[stops.length - 1];
-    const active = document.activeElement;
-    // The sheet itself holds the focus while its read is in flight (or after a click on it): Tab and
+    const at = stops.indexOf(document.activeElement as HTMLElement);
+    // Every step of it: WebKit's own Tab passes over buttons, so it would leave the sheet at the ×. The
+    // sheet itself holds the focus while its read is in flight (or after a click on it): Tab and
     // Shift+Tab go to its first and last controls, never to the app behind it.
-    if (active === dialog.current || active === null || !dialog.current.contains(active)) {
-      event.preventDefault();
-      (event.shiftKey ? last : first)?.focus();
-      return;
-    }
-    if (first === undefined || last === undefined) return;
-    if (event.shiftKey && active === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && active === last) {
-      event.preventDefault();
-      first.focus();
-    }
+    event.preventDefault();
+    (event.shiftKey ? stops[at - 1] ?? stops.at(-1) : stops[at + 1] ?? stops[0])?.focus();
   }
 
   function alertFor(field: string) {

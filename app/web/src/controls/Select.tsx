@@ -1,7 +1,7 @@
 import { Select as Base } from '@base-ui/react/select';
 import { CSPProvider } from '@base-ui/react/csp-provider';
 import { type Ref, useRef, useState } from 'react';
-import { OWN_PRESSES, usePopupFocus } from './popupFocus';
+import { OWN_PRESSES, usePopupFocus, windowOf } from './popupFocus';
 import './popup.css';
 
 export interface SelectOption<Value extends string> {
@@ -38,10 +38,12 @@ export function Select<Value extends string>({
   const leave = useRef(() => {});
   const shown = options.find((option) => option.value === value);
   const usable = !disabled && !readOnly;
+  // For good: it doesn't open again by itself once the field can be used.
+  if (open && !usable) setOpen(false);
   return (
     // The library's own style element is for a scrollbar this list keeps, and no page here needs one.
     <CSPProvider disableStyleElements>
-      <Base.Root modal={false} open={open && usable} onOpenChange={(next) => setOpen(next)} value={value} disabled={disabled}
+      <Base.Root modal={false} open={open} onOpenChange={(next) => setOpen(next)} value={value} disabled={disabled}
         readOnly={readOnly} onValueChange={(next) => {
           if (next === null || next === value) return;
           // First, as a menu does: a pick may send the focus on, as to the terminal it shows.
@@ -62,9 +64,9 @@ export function Select<Value extends string>({
           }}>
           <span className="select-value">{shown?.label ?? placeholder}</span>
         </Base.Trigger>
-        <Base.Portal>
+        <Base.Portal className="popup-portal" container={windowOf(field.current)}>
           <Base.Positioner {...OWN_PRESSES} className="popup-place" alignItemWithTrigger={false} side="bottom" align="start" sideOffset={4} collisionPadding={8}>
-            <Options open={open && usable} close={() => setOpen(false)} field={field} leave={leave} options={options} />
+            <Options open={open} close={() => setOpen(false)} field={field} leave={leave} options={options} />
           </Base.Positioner>
         </Base.Portal>
       </Base.Root>

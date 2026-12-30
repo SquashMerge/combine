@@ -15,6 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { holds } from '../controls/popupFocus';
 import { Select } from '../controls/Select';
 import type { DecimalU64, TermId } from '../model/ids';
 import {
@@ -614,7 +615,7 @@ function Box({ threads, space, panel, title, entry, offered, offline, sendHint, 
     const box = root.current;
     return () => {
       // Asked here: the thread around the box may go with it.
-      if (box?.contains(document.activeElement) === true) left.current(ownerOf(box));
+      if (box !== null && holds(box, document.activeElement)) left.current(ownerOf(box));
     };
   }, []);
 

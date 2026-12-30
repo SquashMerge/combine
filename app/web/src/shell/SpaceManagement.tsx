@@ -11,6 +11,7 @@ import {
   isManagementDirectory, managementTarget, managementTargetIsCurrent,
 } from '../model/spaceManagement';
 import { folderName } from '../model/space';
+import { moveTab } from './ApproveSheet';
 import { type EndQuestion, recoveryEndQuestion } from './endQuestion';
 import './spaceManagement.css';
 
@@ -200,15 +201,7 @@ function ManagementDialog({
             event.stopPropagation();
             onEscape();
           } else if (event.key === 'Tab') {
-            const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(
-              'button:not(:disabled), input:not(:disabled), select:not(:disabled)',
-            )].filter((control) => control.closest('[hidden]') === null);
-            const first = controls[0], last = controls.at(-1);
-            const focus = controls.findIndex((control) => control === document.activeElement);
-            if (focus === -1 || (event.shiftKey ? focus === 0 : focus === controls.length - 1)) {
-              event.preventDefault();
-              (event.shiftKey ? last : first)?.focus();
-            }
+            moveTab(event, event.currentTarget);
           } else if (event.repeat && event.target instanceof HTMLButtonElement
                      && (event.key === 'Enter' || event.key === ' ')) {
             event.preventDefault();

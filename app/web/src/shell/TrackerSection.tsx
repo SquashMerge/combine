@@ -3,6 +3,7 @@
  * selected space or of all. The number is always of all. With no items anywhere it draws nothing to see.
  */
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { holds } from '../controls/popupFocus';
 import { type SpaceKey, spaceKeyId } from '../model/space';
 import { type GroupKey, type TrackerEntry, type TrackerView, elsewhereText, emptyText, filterTracker, listedWaiting, waitingText } from '../model/tracker';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
@@ -61,8 +62,10 @@ export const TrackerSection = memo(function TrackerSection({
   const grow = useCallback(() => {
     if (place.current !== null) freeHeight(place.current);
   }, []);
-  const held = useCallback((): boolean => pointerIn.current
-    || place.current?.closest('nav')?.contains(document.activeElement) === true, []);
+  const held = useCallback((): boolean => {
+    const rail = place.current?.closest('nav') ?? null;
+    return pointerIn.current || (rail !== null && holds(rail, document.activeElement));
+  }, []);
   useEffect(() => {
     const rail = place.current?.closest('nav');
     if (!rail) return;

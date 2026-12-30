@@ -7,7 +7,7 @@ import { SettingsDialog } from '../../src/shell/SettingsDialog';
 import { type LookController, createLookController } from '../../src/shell/lookController';
 import { FakeMediaQuery } from '../support/fakeMediaQuery';
 import { MemoryLookPort } from '../support/memoryLookPort';
-import { chooseIn } from '../support/select';
+import { chooseIn, openList } from '../support/select';
 
 const present = (revision: number, over: Partial<HerdrLook> = {}): HerdrLookReport => ({
   revision,
@@ -264,6 +264,41 @@ describe('SettingsDialog', () => {
     fireEvent.click(screen.getByRole('dialog'));
     expect(onClose).toHaveBeenCalledTimes(3);
     document.body.removeChild(outside);
+  });
+
+  it('leaves the focus in an open list when something else changes, and takes it when the form is gated', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false } });
+    const look = await open(port);
+    const theme = document.querySelector<HTMLElement>('.settings-dialog .select-field')!;
+    const list = openList(theme);
+    const choice = document.activeElement!;
+    expect(list.contains(choice)).toBe(true);
+    await act(async () => port.emitHerdr({ revision: 2, status: 'absent', home: '~/other-herdr-home', detail: null, look: null }));
+    expect(screen.getByText(/other-herdr-home/)).toBeTruthy();
+    expect(document.activeElement).toBe(choice);
+    port.holdLoads();
+    await act(async () => void look.reload());
+    expect(theme.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(screen.getByRole('dialog', { name: 'Settings' }));
+    await act(async () => port.release());
+  });
+
+  it('takes every step of Tab itself, from the × and round', async () => {
+    await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false } }));
+    const tab = (shiftKey = false) => {
+      expect(fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey })).toBe(false);
+      return document.activeElement;
+    };
+    const follow = screen.getByRole('checkbox', { name: 'Follow herdr' });
+    const close = screen.getByRole('button', { name: 'Close' });
+    expect(document.activeElement).toBe(follow);
+    expect(tab(true)).toBe(close);
+    expect(tab(true)).toBe(screen.getByLabelText('UI font'));
+    expect(tab()).toBe(close);
+    expect(tab()).toBe(follow);
+    // Of the two radio buttons, the chosen one.
+    expect(tab()).toBe(screen.getByRole('radio', { name: 'One theme' }));
+    expect(tab()).toBe(document.querySelector('.settings-dialog .select-field'));
   });
 
   it('restores the focus on unmount', async () => {

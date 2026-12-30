@@ -121,6 +121,28 @@ describe('App never spawns on its own', () => {
     expect(spawn.spawnCalls()).toHaveLength(0);
   });
 
+  it('a menu that waits for its terminal is under what opens over it', async () => {
+    const { spawn } = await mount();
+    spawn.deferSpawn();
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Add terminal' })));
+    await act(async () => fireEvent.click(screen.getByRole('menuitem', { name: /^Shell/ })));
+    const place = document.querySelector('.popup-place')!;
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const over = document.querySelector('.palette-backdrop')!;
+    // It still waits, in the shell: below the palette (styles.test.ts), and inert when the shell is.
+    expect(screen.getByText('Starting…')).toBeTruthy();
+    expect(place.isConnected).toBe(true);
+    expect(place.closest('.shell-layers > .shell')).not.toBeNull();
+    expect(over.contains(place)).toBe(false);
+    // Refused meanwhile, it can be used again, and the focus stays in the palette.
+    const typing = document.activeElement;
+    await act(async () => spawn.rejectSpawn('no'));
+    expect(place.isConnected).toBe(true);
+    expect(over.contains(typing)).toBe(true);
+    expect(document.activeElement).toBe(typing);
+  });
+
   it('the_palette_has_no_add_terminal_entry_while_the_host_is_down', async () => {
     const { hostsPort } = await mount();
     fireEvent.click(screen.getByRole('button', { name: 'alpha' }));

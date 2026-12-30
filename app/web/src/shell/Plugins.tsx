@@ -12,7 +12,7 @@ import {
 } from '../model/pluginManagement';
 import { ManagementFailure } from '../model/spaceManagement';
 import { visible } from '../model/visibleText';
-import { trapDialogTab } from './ApproveSheet';
+import { moveTab } from './ApproveSheet';
 import './plugins.css';
 
 /*
@@ -162,7 +162,7 @@ function Frame({ title, description, onEscape, close, children }: {
       event.stopPropagation();
       onEscape();
     } else if (event.key === 'Tab') {
-      trapDialogTab(event, root, root);
+      moveTab(event, root);
     } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       onArrow(event, root, asking);
     } else if (event.repeat && event.target instanceof HTMLButtonElement && isActivationKey(event.key)) {
