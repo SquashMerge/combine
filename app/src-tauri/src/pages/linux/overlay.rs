@@ -4,10 +4,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-use gtk::gdk;
 use gtk::glib::object::ObjectType;
 use gtk::prelude::*;
+use gtk::{gdk, glib};
 use webkit2gtk::{WebView, WebViewExt};
 
 use super::super::engine::Place;
@@ -85,9 +86,27 @@ impl Stage {
 
     pub fn add(&self, view: &WebView, place: Place, page: Page) {
         self.keyboard.add(view, page);
+        self.draw_after_menus(view);
         self.places.borrow_mut().insert(key(view), rectangle(place));
         self.overlay.add_overlay(view);
         self.order(view, place);
+    }
+
+    /// The calendar of a page's date field leaves a white box in the window's corner on Wayland, which
+    /// stays until something is drawn there. Such a menu holds a grab of GTK's while it is open.
+    fn draw_after_menus(&self, view: &WebView) {
+        let overlay = self.overlay.downgrade();
+        view.connect_grab_notify(move |_, ended| {
+            if ended {
+                let overlay = overlay.clone();
+                // Once it has closed.
+                glib::timeout_add_local_once(Duration::ZERO, move || {
+                    if let Some(overlay) = overlay.upgrade() {
+                        overlay.queue_draw();
+                    }
+                });
+            }
+        });
     }
 
     pub fn put(&self, view: &WebView, place: Place) {
