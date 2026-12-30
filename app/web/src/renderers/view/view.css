@@ -152,8 +152,8 @@
 
 /* The selection's tint takes from the thinner line. */
 .combine-view__link-label[role="link"]:hover,
-[aria-current="true"] .combine-view__link-label[role="link"],
-[aria-selected="true"] .combine-view__link-label[role="link"] {
+.combine-view__list-item[aria-current="true"] .combine-view__link-label[role="link"],
+.combine-view__table .records-row[aria-selected="true"] .combine-view__link-label[role="link"] {
   text-decoration-color: currentColor;
 }
 
