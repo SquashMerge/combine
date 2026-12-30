@@ -271,6 +271,32 @@ impl<M: From<EngineEvent>> Queue<M> {
         its.into_iter().filter_map(|(_, event)| event).collect()
     }
 
+    /// Takes what a view said that still waits, in its order.
+    pub fn said_by(&self, view: ViewId) -> Vec<EngineEvent> {
+        let mut waiting = self.lock();
+        let Waiting { texts, gates, .. } = &mut *waiting;
+        let Some(gate) = gates.get_mut(&view) else {
+            return Vec::new();
+        };
+        gate.waiting = 0;
+        let mut said = Vec::new();
+        texts.retain_mut(|(of, event)| {
+            if *of != view {
+                return true;
+            }
+            match event.take() {
+                Some(event) => said.push(EngineEvent::View(view, event)),
+                None => {
+                    let last = [gate.at.take(), gate.not_loaded.take()];
+                    let last = last.into_iter().flatten();
+                    said.extend(last.map(|event| EngineEvent::App(view, event)));
+                }
+            }
+            false
+        });
+        said
+    }
+
     /// Takes what an app's page still has to say of its loads.
     pub fn last_of_app(&self, view: ViewId) -> Vec<AppEvent> {
         let mut waiting = self.lock();

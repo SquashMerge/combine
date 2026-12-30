@@ -945,6 +945,7 @@ impl Worker {
                 }
                 Some(Need::Unuse(page, hold)) => self.unuse(&page, &hold),
                 Some(Need::Lines(page, view, said, answer)) => {
+                    self.hear(view);
                     let _ = answer.send(self.lines(&page, view, said));
                 }
                 Some(Need::Go(_, _, _, answer)) => {
@@ -1127,6 +1128,10 @@ impl Worker {
 
     /// Lets an agent use the page's view.
     fn use_page(&mut self, wish: Use) {
+        let tile = self.tiles.get(&wish.page);
+        if let Some(view) = tile.and_then(|tile| tile.view.as_ref()) {
+            self.hear(view.id);
+        }
         let Use {
             page,
             approved,
@@ -1195,6 +1200,14 @@ impl Worker {
             loaded,
             said,
         }));
+    }
+
+    /// Hears at once what a view said so far. An agent's run counts from there, and its report has
+    /// all of it.
+    fn hear(&mut self, view: ViewId) {
+        for event in self.queue.said_by(view) {
+            self.take(event.into());
+        }
     }
 
     fn unuse(&mut self, page: &PageRef, hold: &Arc<Hold>) {
@@ -2740,7 +2753,7 @@ fn page_answer(said: FromHost) -> sdk::Answer {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use combine_protocol::ClosedPanel;
+    use combine_protocol::{ClosedPanel, PageHosts as Sites};
 
     use super::super::console::Level;
     use super::super::testing::{page, version, Call, Rig};
@@ -3503,6 +3516,46 @@ mod tests {
         assert_eq!(rig.state(), PageState::Console { line });
         assert!(matches!(rig.state(), PageState::Failed { .. }));
         assert_eq!(rig.call(), Call::Close(view));
+    }
+
+    #[test]
+    fn a_run_tells_what_was_said_before_it_from_what_was_said_since() {
+        let mut rig = Rig::new();
+        let view = rig.shown("one", &[]);
+        let pages = rig.service.handle();
+        let says = |text: &str| {
+            let line = ConsoleLine::new(Level::Log, text.to_owned(), None, None);
+            rig.view(view, ViewEvent::Console(line));
+        };
+        // The thread stands still at the first line, and the second waits.
+        let waits = rig.held.lock().unwrap();
+        says("before");
+        says("just before");
+        let approved = Approved::Page {
+            record: Record {
+                key: "key".to_owned(),
+                edition: None,
+            },
+            hosts: Sites::default(),
+        };
+        let used = pages.use_page(page("p"), approved, Arc::default(), None);
+        drop(waits);
+        let used = used.recv_timeout(CLEAR_WAIT).unwrap().unwrap();
+        assert_eq!(used.said, 2);
+
+        let waits = rig.held.lock().unwrap();
+        says("since");
+        says("last");
+        rig.view(view, ViewEvent::Title("Done".to_owned()));
+        let lines = std::thread::scope(|scope| {
+            let lines = scope.spawn(|| pages.lines(page("p"), view, used.said));
+            std::thread::sleep(Duration::from_millis(100));
+            drop(waits);
+            lines.join().unwrap().expect("the console")
+        });
+        let texts: Vec<&str> = lines.lines.iter().map(|line| &*line.text).collect();
+        assert_eq!(texts, ["since", "last"]);
+        assert_eq!(lines.title.as_deref(), Some("Done"));
     }
 
     #[test]
