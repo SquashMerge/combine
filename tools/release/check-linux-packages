@@ -20,7 +20,9 @@ die() {
 }
 say() { echo "check-linux-packages: $*"; }
 
-[ "${GITHUB_ACTIONS-}" = true ] || die "this is for a machine that is thrown away"
+# As in tools/linux-pages-test: a runner of ours has GITHUB_ACTIONS too, and is kept.
+[ "${GITHUB_ACTIONS-}" = true ] && [ "${RUNNER_ENVIRONMENT-}" = github-hosted ] ||
+  die "this is for a machine that is thrown away"
 [ "$#" -eq 2 ] || die "usage: check-linux-packages <dist dir> <program>"
 dist=$1 stand_in=$2
 [ -x "$stand_in" ] || die "$stand_in isn't there"

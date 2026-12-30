@@ -15,8 +15,8 @@
 #
 # First a few run where WebKit's sandbox is refused, then all the others where it works. Ubuntu
 # refuses it to most programs, by a setting of the whole system. That is changed only on a machine of
-# GitHub's, which is thrown away. Elsewhere the others run without the sandbox then, and the one case
-# that needs it is left out, which is said.
+# GitHub's own, which is thrown away, and not on a runner of ours. Elsewhere the others run without the
+# sandbox then, and the one case that needs it is left out, which is said.
 #
 # Needs: xvfb openbox sway wl-clipboard xclip xdotool dbus iproute2 util-linux openssl bubblewrap
 # xdg-dbus-proxy.
@@ -57,9 +57,11 @@ if [ "${1-}" = --inside ]; then
   # Whether AppArmor keeps ordinary programs from what the sandbox is made with. Not everywhere.
   rule=kernel.apparmor_restrict_unprivileged_userns
   refusal=$(sysctl -n "$rule" 2>/dev/null) || refusal=''
+  # A runner of ours has GITHUB_ACTIONS too, and is kept.
+  thrown_away() { [ "${GITHUB_ACTIONS-}" = true ] && [ "${RUNNER_ENVIRONMENT-}" = github-hosted ]; }
   # Two runs on one machine would get in each other's way, and could leave it switched off.
   switch() {
-    if [ "${GITHUB_ACTIONS-}" = true ] && [ -n "$refusal" ]; then sysctl -qw "$rule=$1"; fi
+    if thrown_away && [ -n "$refusal" ]; then sysctl -qw "$rule=$1"; fi
   }
 
   # Ends what a run left behind, such as a page that never stops counting. A number is one
@@ -264,7 +266,7 @@ END
     slow WebKitWebProcess "$bwrap" "$work/bwrap"
     set -- "$@" --skip "$without"
     how="in the sandbox"
-  elif [ "${GITHUB_ACTIONS-}" = true ]; then
+  elif thrown_away; then
     die "bubblewrap doesn't work here"
   else
     slow WebKitWebProcess "$engine/WebKitWebProcess" "$work/engine/WebKitWebProcess"
@@ -310,5 +312,5 @@ if [ -n "${COMBINE_PAGES_ALONE-}" ]; then
   exec sh tools/linux-pages-test --inside "$program" 65534 65534 "$runs" "$only" "$@"
 fi
 exec sudo env COMBINE_PAGES_PASTES="${COMBINE_PAGES_PASTES:-3}" GITHUB_ACTIONS="${GITHUB_ACTIONS-}" \
-  unshare --net --mount --pid --fork \
+  RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT-}" unshare --net --mount --pid --fork \
   --mount-proc sh "$PWD/tools/linux-pages-test" --inside "$program" "$(id -u)" "$(id -g)" "$runs" "$only" "$@"
