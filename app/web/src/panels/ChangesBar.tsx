@@ -221,6 +221,9 @@ export function ChangesBar({
   const said = blocked === null ? details : [blocked, ...details];
   const custom = known && value !== AUTOMATIC && value !== LAST_COMMIT;
 
+  // Nor does it open again by itself once reviews can be shown again.
+  if (asking === 'types' && reviews === undefined) setAsking(null);
+
   // The dialog takes the focus in its field. A menu has its own (Menu.tsx).
   useEffect(() => {
     if (open === 'dialog' && focusDialog.current) {

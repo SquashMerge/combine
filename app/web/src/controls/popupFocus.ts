@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type RefObject, type SyntheticEvent, createContext, useEffect, useLayoutEffect, useRef } from 'react';
+import { flushSync } from 'react-dom';
 
 /** What a popup needs of the one who shows it. */
 export interface PopupOwner {
@@ -7,8 +8,11 @@ export interface PopupOwner {
   close: () => void;
   /** What opened the popup, and where the focus goes when nothing better had it. */
   button: RefObject<HTMLElement | null>;
-  /** `item`: the focus starts on the choice that holds, or the first. `list`: on the popup, with none chosen. */
-  start: 'item' | 'list';
+  /**
+   * `item`: the focus starts on the choice that holds, or the first. `list`: on the popup, with none
+   * chosen. `away`: it stays where it is, as nobody asked for the popup now.
+   */
+  start: 'item' | 'list' | 'away';
 }
 
 export const LeaveContext = createContext<() => void>(() => {});
@@ -18,7 +22,37 @@ const stop = (event: SyntheticEvent): void => event.stopPropagation();
  * For the positioner. React hands on what happens in a popup to where its button is, though it isn't
  * in there on screen: a press on a choice would start the drag of a tile's bar, or open a row.
  */
-export const OWN_PRESSES = { onPointerDown: stop, onMouseDown: stop, onClick: stop, onDoubleClick: stop, onContextMenu: stop };
+export const OWN_PRESSES = {
+  onPointerDown: stop, onMouseDown: stop, onClick: stop, onDoubleClick: stop, onContextMenu: stop,
+  // Pressed on the button and let go on a choice: the click is then of what holds both, such as a
+  // window's backdrop, which would close the window.
+  onMouseUpCapture: ({ currentTarget }: SyntheticEvent): void => {
+    const around = windowOf(currentTarget) ?? document.body;
+    const click = (event: Event): void => {
+      if (event.target instanceof Node && event.target.contains(around)) event.stopPropagation();
+    };
+    window.addEventListener('click', click, true);
+    setTimeout(() => window.removeEventListener('click', click, true));
+  },
+};
+
+const WINDOWS = '[class*="-backdrop"], .shell';
+/**
+ * Where a popup is put: in the window of its button, beside the window's own box. So it is under what
+ * lies over that window, inert when the window is, and gone with it. Without a window, on the page.
+ */
+export const windowOf = (element: Element | null): HTMLElement | undefined => element?.closest<HTMLElement>(WINDOWS) ?? undefined;
+
+/** The button of each popup there is. */
+const buttonOf = new WeakMap<Element, Element>();
+/**
+ * Whether `element` is in `box`, or in a menu or list of a button in there. For whoever asks if the
+ * focus is still in what it looks after.
+ */
+export function holds(box: Element, element: Element | null): boolean {
+  const popup = element?.closest('.popup') ?? null;
+  return box.contains((popup === null ? undefined : buttonOf.get(popup)) ?? element);
+}
 
 const isElement = (at: Element | null): at is HTMLElement => at instanceof HTMLElement && at !== document.body;
 
@@ -45,13 +79,17 @@ export function usePopupFocus(popup: RefObject<HTMLElement | null>, { open, clos
   const leaving = useRef(leave);
   leaving.current = leave;
 
+  useLayoutEffect(() => {
+    if (popup.current !== null && button.current !== null) buttonOf.set(popup.current, button.current);
+  });
+
   const from = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     if (open) {
       const active = document.activeElement;
       before.current = isElement(active) ? active : button.current;
       from.current = popup.current;
-      popup.current?.focus({ preventScroll: true });
+      if (first.current !== 'away') popup.current?.focus({ preventScroll: true });
     } else if (from.current !== null) {
       // Not in this effect's cleanup: React puts the focus back to where it was after those.
       leaving.current(undefined, from.current);
@@ -89,11 +127,12 @@ export function usePopupFocus(popup: RefObject<HTMLElement | null>, { open, clos
       event.stopPropagation();
       close();
     } else if (event.key === 'Tab') {
-      // On from the button, as if the popup had never been there.
-      event.stopPropagation();
+      // On from the button, as if the popup had never been there. A window hears it too, and keeps Tab
+      // inside when the button is its last control.
       event.preventBaseUIHandler?.();
       leave(button.current);
-      close();
+      // Closed at once: while it is open, the library's own stops for Tab stand beside the button.
+      flushSync(close);
     } else if ((event.metaKey || event.ctrlKey) && event.key !== 'Meta' && event.key !== 'Control') {
       // A shortcut of the app acts as if the popup was closed first, so what it opens gives the focus
       // back to where it really was.

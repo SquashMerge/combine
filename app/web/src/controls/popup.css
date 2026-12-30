@@ -1,7 +1,14 @@
-/* Menus and the lists of selects: one look for both, over everything, inside the window. The library
-   places `.popup-place` and says how much room there is. */
+/* Menus and the lists of selects: one look for both. They are in the window of their button
+   (`windowOf`): over all that is in it, and under the windows and the palette, which have 100. The
+   library places `.popup-place` and says how much room there is. */
+.popup-portal {
+  display: contents;
+}
+
 .popup-place {
-  z-index: 200;
+  z-index: 90;
+  /* A popup's backdrop may let presses through to the tiles. */
+  pointer-events: auto;
 }
 
 .popup {

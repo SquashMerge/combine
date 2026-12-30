@@ -211,7 +211,7 @@ describe('the rail’s nested terminals', () => {
     expect([...row.children].map((child) => child.className)).toEqual([
       'space-disclosure',
       'space-button',
-      'add-terminal',
+      'button-primary add-terminal',
     ]);
     await act(async () => {
       fireEvent.click(add);
@@ -236,7 +236,9 @@ describe('the rail’s nested terminals', () => {
     });
     expect(add.getAttribute('aria-expanded')).toBe('true');
     const menu = screen.getByRole('menu', { name: 'Add terminal' });
-    expect(menu.closest('li[data-space-id]')).toBe(add.closest('li[data-space-id]'));
+    // In the window the + is in, not in its row.
+    expect(menu.closest('li')).toBeNull();
+    expect(menu.closest('.shell')).toBe(add.closest('.shell'));
     expect(within(menu).getByRole('menuitem', { name: /^Shell/ })).toBeTruthy();
     fireEvent.click(spaceButton('mac', 'zed'));
     expect(within(rail()).getAllByRole('button', { name: 'Add terminal' })).toHaveLength(1);

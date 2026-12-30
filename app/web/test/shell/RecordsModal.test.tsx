@@ -1,12 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { PanelContent, PanelSummary } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { RecordsModal } from '../../src/shell/RecordsModal';
 import type { PanelRequest } from '../../src/model/panelThreads';
 import { ThreadStore, type ShellThreads } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { chooseIn, openList } from '../support/select';
 
 const HOST = 'host-1' as HostId;
 
@@ -366,13 +367,13 @@ describe('RecordsModal requests', () => {
     createdMs: Number(id), updatedMs: Number(id), anchor: null,
   });
 
-  function mountWithThreads() {
+  function mountWithThreads(agents: { id: TermId; name: string }[] = []) {
     const port = new MemoryPanelPort();
     const store = new ThreadStore(port);
     const threads: ShellThreads = {
       store,
       space: () => ({
-        terminals: [], agents: [], lastAgent: null, instance: 'core-a',
+        terminals: [], agents, lastAgent: null, instance: 'core-a',
         session: { connectionNumber: '1' as DecimalU64, instance: 'core-a' },
       }),
     };
@@ -391,7 +392,7 @@ describe('RecordsModal requests', () => {
         kind: 'thread', hostId: HOST, nativeSession: '1' as DecimalU64, space: '/work', panel: 'rec',
         thread: { agent: null, hold: null, otherApp: null, requests, drafts: [] },
       }));
-    return { outside, onClose, push, unmount: () => { view.unmount(); outside.remove(); } };
+    return { outside, onClose, push, close: () => view.unmount(), unmount: () => { view.unmount(); outside.remove(); } };
   }
 
   const button = (name: string) => screen.queryByRole('button', { name }) as HTMLButtonElement | null;
@@ -420,6 +421,20 @@ describe('RecordsModal requests', () => {
     expect(screen.queryByTestId('thread-text')).toBeNull();
     expect(document.activeElement).toBe(button('Ask'));
     expect(app.onClose).not.toHaveBeenCalled();
+    app.unmount();
+  });
+
+  it.each(['picked', 'open'])('gives the focus back to where it was with its list of agents %s', (how) => {
+    const app = mountWithThreads([{ id: 't1' as TermId, name: 'Claude' }, { id: 't2' as TermId, name: 'Codex' }]);
+    fireEvent.click(button('Ask')!);
+    const agent = screen.getByTestId('thread-agent');
+    agent.focus();
+    if (how === 'picked') {
+      chooseIn(agent, 't2');
+      expect(document.activeElement).toBe(agent);
+    } else expect(openList(agent).contains(document.activeElement)).toBe(true);
+    app.close();
+    expect(document.activeElement).toBe(app.outside);
     app.unmount();
   });
 

@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { expect, it, vi } from 'vitest';
 import { Select } from '../../src/controls/Select';
+import { holds } from '../../src/controls/popupFocus';
 import { choicesOf, chooseIn, openList } from '../support/select';
 
 const OPTIONS = [{ value: 'graphite', label: 'Graphite' }, { value: 'ink', label: 'Ink' }, { value: 'paper', label: 'Paper', disabled: true }];
@@ -50,6 +51,40 @@ it('closes with Escape, and only itself', () => {
   expect(field().getAttribute('aria-expanded')).toBe('false');
   expect(document.activeElement).toBe(field());
   expect(onChange).not.toHaveBeenCalled();
+});
+
+it.each(['disabled', 'readOnly'] as const)('stays closed after it was %s while open', (how) => {
+  const view = render(<><input aria-label="Next" /><Form /></>);
+  field().focus();
+  openList(field());
+  view.rerender(<><input aria-label="Next" /><Form {...{ [how]: true }} /></>);
+  expect(field().getAttribute('aria-expanded')).toBe('false');
+  screen.getByRole('textbox', { name: 'Next' }).focus();
+  view.rerender(<><input aria-label="Next" /><Form /></>);
+  expect(field().getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Next' }));
+});
+
+it('is in the window of its field, and a press let go on a choice is no press on the window', () => {
+  const onWindow = vi.fn();
+  render(<div className="some-backdrop" data-testid="window" onClick={onWindow}><section data-testid="box"><Form /></section><input /></div>);
+  const list = openList(field());
+  const [shown, box] = [screen.getByTestId('window'), screen.getByTestId('box')];
+  expect([shown.contains(list), box.contains(list)]).toEqual([true, false]);
+  expect([holds(box, document.activeElement), holds(box, screen.getByRole('textbox')), holds(box, null)]).toEqual([true, false, false]);
+  // The browser's click after it is of what holds both.
+  fireEvent.mouseUp(list.querySelector('[data-value="ink"]')!);
+  fireEvent.click(shown);
+  expect(onWindow).not.toHaveBeenCalled();
+});
+
+it('lets Tab go on from the field', () => {
+  render(<Form />);
+  field().focus();
+  openList(field());
+  expect(fireEvent.keyDown(document.activeElement!, { key: 'Tab' })).toBe(true);
+  expect(field().getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(field());
 });
 
 it('says nothing for the choice it has, and takes none that is disabled', () => {

@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { holds } from '../controls/popupFocus';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import { isUnfinished } from '../model/panelThreads';
@@ -127,7 +128,7 @@ export function RecordsModal({
     return () => {
       const root = dialog.current;
       const previous = cameFrom.current;
-      if (root === null || !root.contains(document.activeElement)) return;
+      if (root === null || !holds(root, document.activeElement)) return;
       if (!(previous instanceof HTMLElement) || !previous.isConnected) return;
       // What arrives never hands a terminal the keys the user is typing here.
       if (byUser.current || previous.closest('.terminal-panel, .xterm') === null) previous.focus();
@@ -137,13 +138,13 @@ export function RecordsModal({
   // Cmd+K is the keyboard's way in from a terminal that keeps Tab for itself.
   const enter = useCallback(() => {
     const root = dialog.current;
-    if (root !== null && !root.contains(document.activeElement)) root.focus();
+    if (root !== null && !holds(root, document.activeElement)) root.focus();
   }, []);
   useGlobalShortcut('k', enter);
 
   function onFocus(event: React.FocusEvent) {
     const from = event.relatedTarget;
-    if (from instanceof Element && !event.currentTarget.contains(from)) cameFrom.current = from;
+    if (from instanceof Element && !holds(event.currentTarget, from)) cameFrom.current = from;
   }
 
   function onKeyDown(event: React.KeyboardEvent) {

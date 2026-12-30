@@ -27,7 +27,7 @@ export function AddTerminalMenu({
 }: AddTerminalMenuProps) {
   const [open, setOpen] = useState(false);
   // Opened with a key the menu starts on its first item, with the pointer on none.
-  const [start, setStart] = useState<'item' | 'list'>('item');
+  const [start, setStart] = useState<'item' | 'list' | 'away'>('item');
   const focusFirst = useRef(false);
   // The focus request had to wait for a starting pick.
   const focusWaited = useRef(false);
@@ -48,6 +48,9 @@ export function AddTerminalMenu({
     focusFirst.current = false;
     setOpen(false);
   }, [selectedId]);
+
+  // It is back with its host, by itself: the user may be typing elsewhere by then.
+  useEffect(() => { if (!connected) setStart('away'); }, [connected]);
 
   function close() {
     // A pick already sent is the user's approval and can't be taken back: the menu stays open
@@ -109,7 +112,7 @@ export function AddTerminalMenu({
     if (waited) {
       const current = document.activeElement;
       const free =
-        current === null || current === document.body || current.closest('.popup') !== null;
+        current === null || current === document.body || current.closest('.spawn-menu') !== null;
       if (!free) return;
     }
     item.focus();

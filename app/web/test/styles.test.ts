@@ -386,6 +386,14 @@ describe('tabs and tiles', () => {
 });
 
 describe('dialog stacking', () => {
+  it('draws a menu over the window it is in, and under every window opened over that', () => {
+    const at = Number(declarations('.popup-place')['z-index']);
+    for (const over of ['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop']) expect(Number(declarations(over)['z-index'])).toBeGreaterThan(at);
+    // One of its own would put the menu in it, and its number against nothing.
+    expect(declarations('.shell')).not.toHaveProperty('z-index');
+    expect(Number(declarations('.record-menu')['z-index'])).toBeLessThan(at);
+  });
+
   it.each(['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop', '.tile-drop-shield'])(
     'stacks %s above every xterm layer, so a click never reaches a terminal canvas',
     (selector) => {

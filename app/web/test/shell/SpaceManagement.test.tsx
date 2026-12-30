@@ -18,7 +18,7 @@ import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
-import { chooseIn } from '../support/select';
+import { chooseIn, openList } from '../support/select';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
@@ -208,6 +208,24 @@ it.each(['New space…', 'Manage spaces…'])('closes %s with the × alone, befo
     expect(screen.queryByRole('dialog')).toBeNull();
     cleanup();
   }
+});
+
+it.each(['New space…', 'Manage spaces…'])('keeps Tab from an open list inside %s', async (name) => {
+  await mount(null);
+  click(name);
+  // Until a host is chosen its field is the last control.
+  const host = screen.getByTestId('space-management-host');
+  const list = openList(host);
+  expect(list.contains(document.activeElement)).toBe(true);
+  expect(fireEvent.keyDown(document.activeElement!, { key: 'Tab' })).toBe(false);
+  expect(host.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(button('Close'));
+  // Back from the ×, and from the list to it.
+  fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true });
+  expect(document.activeElement).toBe(host);
+  openList(host);
+  fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true });
+  expect(document.activeElement).toBe(button('Close'));
 });
 
 it('creates from a typed folder without Browse', async () => {
