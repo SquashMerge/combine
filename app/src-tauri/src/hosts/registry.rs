@@ -67,7 +67,8 @@ impl HostRegistry {
         }
     }
 
-    /// The host was taken out of the list. Nothing of it waits for the user any more.
+    /// The host was taken out of the list. Nothing of it waits for the user any more. It keeps its ID,
+    /// which the store gives no other entry as long as this row is there.
     pub fn set_removed(&mut self, name: &str) {
         if let Some(host) = self.host_mut(name) {
             host.connection = ConnectionState::Removed;
@@ -82,9 +83,13 @@ impl HostRegistry {
         }
     }
 
-    pub fn has_removed(&self) -> bool {
-        let mut hosts = self.hosts.iter();
-        hosts.any(|host| host.connection == ConnectionState::Removed)
+    /// Adds this Mac, in the place of what was taken out: those rows were this Mac's too. It counts
+    /// their connections on, so that no number of an earlier one comes back.
+    pub fn add_this_mac(&mut self, mut host: HostView) {
+        for gone in (self.hosts).extract_if(.., |h| h.connection == ConnectionState::Removed) {
+            host.connection_number.0 += gone.connection_number.0;
+        }
+        self.add(host);
     }
 
     pub fn set_host_id(&mut self, name: &str, host_id: &HostId) {

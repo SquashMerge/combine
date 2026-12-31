@@ -39,7 +39,9 @@ pub trait ThisMac: Send + Sync {
     fn may_add(&self) -> Result<(), String>;
     /// Whether one of the hosts is this Mac, connected or not, and wasn't taken out.
     fn is_host(&self, host: &Host) -> bool;
-    /// Adds it, or has it connect again if it is there.
+    /// Has the host that is this Mac connect again, whatever `hosts.json` is like. None if none is.
+    fn connect_again(&self, host: &Host) -> Option<Result<Joined, String>>;
+    /// Adds it, or has it connect again if it is in `hosts.json`, which must be as the app knows it.
     fn add(&self, host: &Host) -> Result<Joined, String>;
     /// Its entries in `hosts.json`, by the daemon's socket and its ID if that is known.
     fn entries(&self, socket: &str, id: Option<&str>) -> Result<Entries, String>;
@@ -400,7 +402,7 @@ impl Inner {
         }
         if plan.steps.contains(&Step::Host) {
             let hosts = match task {
-                Task::SetUp | Task::Update => self.may_join(&plan),
+                Task::SetUp | Task::Update => self.may_join(task, &plan),
                 Task::Remove => self.list_entries(&mut plan),
             };
             if let Err(why) = hosts {
@@ -412,15 +414,16 @@ impl Inner {
                 };
             }
         }
+        plan.seal();
         self.shown().unpacked = Some(unpacked);
         Now::Planned { plan, changed }
     }
 
     /// Why this Mac couldn't be a host at the end of `plan`. One that is a host already needs no
     /// change of `hosts.json`.
-    fn may_join(&self, plan: &Plan) -> Result<(), String> {
+    fn may_join(&self, task: Task, plan: &Plan) -> Result<(), String> {
         match &plan.host {
-            Some(host) if self.mac.is_host(host) => Ok(()),
+            Some(host) if task == Task::Update && self.mac.is_host(host) => Ok(()),
             _ => self.mac.may_add(),
         }
     }
@@ -482,7 +485,7 @@ impl Inner {
             };
         }
         // Before anything is done: without it the last step would fail.
-        if task != Task::Remove && self.may_join(&plan).is_err() {
+        if task != Task::Remove && self.may_join(task, &plan).is_err() {
             return self.plan(Ok(plan), unpacked, true);
         }
         if plan.plan == Kind::Connect {
@@ -495,7 +498,7 @@ impl Inner {
                     combine,
                     found,
                     ..
-                }) if id == plan.id => {
+                }) if id == plan.helper_id => {
                     unpacked.delete();
                     self.add(&host, combine, found)
                 }
@@ -506,7 +509,7 @@ impl Inner {
         let ended = helper::run(
             &unpacked.release,
             task,
-            &plan.id,
+            &plan.helper_id,
             env,
             &mut |line| self.progress(line),
             &mut || match self.leave_hosts(&plan) {
@@ -596,17 +599,18 @@ impl Inner {
         }
     }
 
-    fn join(&self, host: &Host) -> Result<Joined, String> {
+    fn join(&self, task: Task, host: &Host) -> Result<Joined, String> {
         self.shown().daemon = Some(host.id.clone());
         self.progress(Line::Step(Progress {
             step: Step::Host,
             state: StepState::Running,
         }));
-        self.mac.add(host)
+        let there = (task == Task::Update).then(|| self.mac.connect_again(host));
+        (there.flatten()).unwrap_or_else(|| self.mac.add(host))
     }
 
     fn updated(&self, host: &Host, version: String, found: Vec<Finding>) -> Now {
-        match self.join(host) {
+        match self.join(Task::Update, host) {
             Ok(Joined { name, .. }) => Now::Updated {
                 name,
                 version,
@@ -621,7 +625,7 @@ impl Inner {
     }
 
     fn add(&self, host: &Host, combine: Option<PathBuf>, found: Vec<Finding>) -> Now {
-        match self.join(host) {
+        match self.join(Task::SetUp, host) {
             Ok(Joined { name, already }) => Now::Added {
                 name,
                 already,
@@ -686,4 +690,4 @@ struct Marker {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -14,7 +14,7 @@ use super::StepState::{Done, Failed, MayStillRun, NotStarted};
 use super::*;
 
 const NAME: &str = "combined-9.9.9-test-target";
-const ID: &str = "0f8c2a6e-4b1d-4c5e-9a7b-3d2e1f0a9b8c";
+pub(crate) const ID: &str = "0f8c2a6e-4b1d-4c5e-9a7b-3d2e1f0a9b8c";
 const OWN_MARKER: &str = r#"{"version":"9.9.9","target":"test-target"}"#;
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -41,6 +41,8 @@ struct Hosts {
     entries: Mutex<Entries>,
     /// Is made when this Mac is taken out.
     taken: Option<PathBuf>,
+    /// The app hangs right after that.
+    hangs: bool,
     /// This Mac's own host is connected.
     local: AtomicBool,
     /// A host with this ID is connected.
@@ -79,21 +81,29 @@ impl ThisMac for Mac {
         if let Some(taken) = &self.0.taken {
             fs::write(taken, "").unwrap();
         }
+        if self.0.hangs {
+            thread::sleep(LIMIT);
+        }
         Ok(())
     }
 
-    fn add(&self, host: &Host) -> Result<Joined, String> {
-        if self.is_host(host) {
-            return Ok(Joined {
+    fn connect_again(&self, host: &Host) -> Option<Result<Joined, String>> {
+        self.is_host(host).then(|| {
+            Ok(Joined {
                 name: "Studio".to_owned(),
                 already: true,
-            });
-        }
+            })
+        })
+    }
+
+    fn add(&self, host: &Host) -> Result<Joined, String> {
         self.may_add()?;
-        self.0.added.lock().unwrap().push(host.clone());
-        Ok(Joined {
-            name: "Studio".to_owned(),
-            already: false,
+        self.connect_again(host).unwrap_or_else(|| {
+            self.0.added.lock().unwrap().push(host.clone());
+            Ok(Joined {
+                name: "Studio".to_owned(),
+                already: false,
+            })
         })
     }
 }
@@ -122,7 +132,7 @@ struct Fixture {
     connected: Sender<()>,
 }
 
-fn places(dir: &Path) -> Places {
+pub(crate) fn places(dir: &Path) -> Places {
     Places {
         archive: Some(Archive {
             path: dir.join(format!("{NAME}.tar.gz")),
@@ -195,7 +205,7 @@ fn pack(dir: &Path) {
 }
 
 /// A scratch place with the archive, and what its `combine` finds.
-fn place(plan: &Value) -> ShortTempDir {
+pub(crate) fn place(plan: &Value) -> ShortTempDir {
     let dir = ShortTempDir::new();
     let at = |name: &str| dir.path().join(name);
     for name in ["home", "data", NAME] {
@@ -262,15 +272,23 @@ impl Fixture {
         self.service.state().task
     }
 
+    /// The ID of the plan that is shown.
+    fn id(&self) -> String {
+        match self.service.state().now {
+            Now::Planned { plan, .. } => plan.id,
+            now => panic!("no plan: {now:?}"),
+        }
+    }
+
     fn run(&self) -> Now {
-        self.service.run("p1").unwrap();
+        self.service.run(&self.id()).unwrap();
         self.ended()
     }
 
     /// Starts a run that works, and holds it at its beginning.
     fn held_run(&self) {
         self.write("run", &(HOLD.to_owned() + &whole_run() + DELETE));
-        self.service.run("p1").unwrap();
+        self.service.run(&self.id()).unwrap();
         let began = self.dir.path().join("home/began");
         wait("the run begins", || began.exists());
     }
@@ -372,12 +390,13 @@ fn a_plan_is_run_and_this_mac_added() {
     }
 
     assert!(f.service.run("another").is_err());
+    let id = f.id();
     assert_eq!(f.run(), added(vec![]));
     assert_eq!(f.calls(), ["setup plan", "setup run p1 --delete-archive"]);
     assert_eq!(f.added(), [host()]);
     assert_eq!(f.unpacked(), Vec::<PathBuf>::new());
     assert!(f.marker(), "this Mac isn't connected yet");
-    assert!(f.service.run("p1").is_err(), "a plan is run once");
+    assert!(f.service.run(&id).is_err(), "a plan is run once");
 
     let revisions: Vec<u32> = f.published().iter().map(|state| state.revision).collect();
     assert!(revisions.is_sorted_by(|a, b| a < b), "{revisions:?}");
@@ -399,7 +418,7 @@ fn a_run_shows_its_steps_and_the_end_of_the_output() {
     let lines: String = (0..50).map(|n| line(format!("{n} {long}"))).collect();
     let run = step("running") + &lines + &step("done") + &line("copied".into());
     f.write("run", &(run + HOLD + &whole_run() + DELETE));
-    f.service.run("p1").unwrap();
+    f.service.run(&f.id()).unwrap();
     let (steps, output) = f.progress("copied");
     let done = Progress {
         step: Step::Programs,
@@ -441,7 +460,7 @@ fn a_run_can_answer_with_another_plan_or_a_failure() {
     f.write("run", &format!("echo '{other}'\n"));
     assert_eq!(planned(&f.run()), (Kind::Locked, true, vec![]));
     assert_eq!(f.unpacked().len(), 1, "still the app's");
-    assert!(f.service.run("p1").is_err(), "a locked Mac has no run");
+    assert!(f.service.run(&f.id()).is_err(), "a locked Mac has no run");
 
     // Looking again unpacks anew and deletes what the last plan came from.
     f.look();
@@ -602,7 +621,7 @@ fn hosts_json_is_asked_before_the_plan_and_before_the_run() {
     let refuse = |why: Option<&str>| *f.hosts.refuses.lock().unwrap() = why.map(str::to_owned);
     refuse(Some("it is invalid"));
     assert_eq!(planned(&f.look()), (Kind::Stop, false, vec!["hosts_file"]));
-    assert!(f.service.run("p1").is_err());
+    assert!(f.service.run(&f.id()).is_err());
 
     refuse(None);
     f.look();
@@ -623,6 +642,28 @@ fn hosts_json_is_asked_before_the_plan_and_before_the_run() {
     };
     assert_eq!(f.ended(), expected);
     assert!(f.marker());
+}
+
+/// Only an update does without `hosts.json`: a setup asks it also for a Mac that is a host already.
+#[test]
+fn a_setup_asks_hosts_json_for_a_known_host_too() {
+    let connect = plan("connect", &["host"]);
+    let f = Fixture::new(&connect);
+    f.write("plan--update", &plan("up_to_date", &[]).to_string());
+    f.entries(&["Studio"]);
+    let refuse = |why: Option<&str>| *f.hosts.refuses.lock().unwrap() = why.map(str::to_owned);
+    for look in [Look::SetUp, Look::ThisMac] {
+        refuse(Some("it changed"));
+        let now = f.look_for(look);
+        assert_eq!(planned(&now), (Kind::Stop, false, vec!["hosts_file"]));
+        refuse(None);
+        f.look_for(look);
+        refuse(Some("it changed"));
+        assert_eq!(planned(&f.run()), (Kind::Stop, true, vec!["hosts_file"]));
+        refuse(None);
+        f.look_for(look);
+        assert!(matches!(f.run(), Now::Added { already: true, .. }));
+    }
 }
 
 #[test]
@@ -885,7 +926,7 @@ fn update() -> Value {
     plan
 }
 
-fn removal() -> Value {
+pub(crate) fn removal() -> Value {
     let mut plan = plan("remove", &["host", "remove_service", "remove_programs"]);
     plan["installed"] = json!("9.9.8");
     plan["host"] = json!({"socket": "/nowhere/combined.sock", "id": ID});
@@ -897,7 +938,7 @@ fn removal() -> Value {
 }
 
 /// A removal as the helper does it: it waits, and without the word nothing is done.
-fn removes() -> String {
+pub(crate) fn removes() -> String {
     let say = |line: Value| format!("echo '{line}'\n");
     let step = |step: &str, state: &str| say(json!({"type": "step", "step": step, "state": state}));
     let failed = json!({
@@ -950,7 +991,7 @@ fn asks_when_connected() {
             panic!("{kind}");
         };
         assert_eq!(json!(plan.plan), json!(kind));
-        assert!(f.service.run("p1").is_err(), "{kind}");
+        assert!(f.service.run(&f.id()).is_err(), "{kind}");
     }
 
     // One that is known only over SSH, by the ID of the daemon here.
@@ -1108,6 +1149,26 @@ fn a_removal_takes_this_mac_out_first() {
     assert!(matches!(f.run(), Now::Removed { entries, .. } if entries.is_empty()));
 }
 
+/// The helper's plan can be the same while the hosts that go aren't.
+#[test]
+fn a_click_is_for_the_hosts_that_were_shown() {
+    let f = to_remove(&[]);
+    f.hosts.entries.lock().unwrap().unsure = names(&["Studio over SSH"]);
+    f.look_for(Look::Removal);
+    let first = f.id();
+    f.look_for(Look::Removal);
+    assert_eq!(f.id(), first, "nothing changed");
+    // It has said by now who it is.
+    f.hosts.entries.lock().unwrap().unsure.clear();
+    f.entries(&["Studio over SSH"]);
+    f.look_for(Look::Removal);
+    assert_ne!(f.id(), first);
+    assert!(f.service.run(&first).is_err());
+    assert!(matches!(f.service.state().now, Now::Planned { .. }));
+    assert_eq!(f.calls(), ["setup plan --remove"; 3]);
+    assert_eq!(f.hosts.entries.lock().unwrap().names.len(), 1);
+}
+
 /// Then nothing at all is done.
 #[test]
 fn hosts_file_changed() {
@@ -1116,7 +1177,7 @@ fn hosts_file_changed() {
     refuse(Some("it is invalid"));
     let now = f.look_for(Look::Removal);
     assert_eq!(planned(&now), (Kind::Stop, false, vec!["hosts_file"]));
-    assert!(f.service.run("p1").is_err());
+    assert!(f.service.run(&f.id()).is_err());
 
     let nothing = |why: &str| {
         let Now::Failed {
@@ -1226,6 +1287,11 @@ fn the_app_that_quits() {
     };
     let hosts = Hosts {
         taken: Some(dir.join("taken")),
+        hangs: std::env::var(APP_LOOK).is_ok_and(|look| look == "hangs"),
+        entries: Mutex::new(Entries {
+            names: names(&["Studio"]),
+            unsure: Vec::new(),
+        }),
         ..Hosts::default()
     };
     let hosts = Arc::new(hosts);
@@ -1238,10 +1304,14 @@ fn the_app_that_quits() {
         connections,
     );
     service.look(look).unwrap();
+    let mut id = None;
     wait("the plan", || {
-        matches!(service.state().now, Now::Planned { .. })
+        if let Now::Planned { plan, .. } = service.state().now {
+            id = Some(plan.id);
+        }
+        id.is_some()
     });
-    service.run("p1").unwrap();
+    service.run(&id.unwrap()).unwrap();
     thread::sleep(LIMIT);
 }
 
@@ -1303,6 +1373,19 @@ fn quit_during_run() {
     wait("the run ends", || home.join("ended").exists());
     assert!(!home.join("gone").exists() && !dir.path().join("taken").exists());
     assert_eq!(unpacked(dir.path()), Vec::<PathBuf>::new());
+
+    // It is gone with this Mac out of the list and the word not said: nothing else is done, and the
+    // next look, of another start, lists the rest.
+    let dir = removal("");
+    let home = dir.path().join("home");
+    quit_once(dir.path(), Some("hangs"), &dir.path().join("taken"));
+    wait("the run ends", || home.join("ended").exists());
+    assert!(!home.join("gone").exists());
+    let f = Fixture::at(dir, |_| {});
+    let Now::Planned { plan, .. } = f.look_for(Look::Removal) else {
+        panic!("a plan");
+    };
+    assert_eq!(plan.steps, [Step::RemoveService, Step::RemovePrograms]);
 
     // It is gone once the helper read the word.
     let dir = removal("");

@@ -263,7 +263,7 @@ pub enum StoreError {
     },
     /// This Mac's entries aren't those that were shown.
     OtherEntries,
-    /// This Mac was taken out since the app started, and comes back only after another start.
+    /// The host is this Mac, which was taken out since the app started.
     TakenOut,
     /// With the change the file would be invalid, for this reason.
     WouldBeInvalid(ConfigError),
@@ -305,7 +305,8 @@ impl fmt::Display for StoreError {
                 f.write_str("this Mac's entries in hosts.json changed meanwhile; look again")
             }
             StoreError::TakenOut => f.write_str(
-                "this Mac was taken out of hosts.json; quit Combine and open it again first",
+                "it is this Mac, which was taken out of hosts.json; set up this Mac again, or quit \
+                 Combine and open it again",
             ),
             StoreError::WouldBeInvalid(error) => {
                 write!(f, "Combine did not write hosts.json: {error}")
@@ -334,6 +335,9 @@ struct Held {
 pub struct HostsStore {
     path: PathBuf,
     state: Mutex<StoreState>,
+    /// The IDs this Mac was taken out with. No other entry gets one of them, not even right after the
+    /// write, until this Mac is added again. Locked only while `state` is.
+    taken: Mutex<Vec<HostId>>,
 }
 
 impl HostsStore {
@@ -356,6 +360,7 @@ impl HostsStore {
                 let store = HostsStore {
                     path,
                     state: Mutex::new(StoreState::Loaded { bytes }),
+                    taken: Mutex::default(),
                 };
                 (store, Ok(config))
             }
@@ -363,6 +368,7 @@ impl HostsStore {
                 let store = HostsStore {
                     path,
                     state: Mutex::new(StoreState::Invalid),
+                    taken: Mutex::default(),
                 };
                 (store, Err(error))
             }
@@ -371,6 +377,10 @@ impl HostsStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn taken(&self) -> MutexGuard<'_, Vec<HostId>> {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock(&self) -> MutexGuard<'_, StoreState> {
@@ -486,6 +496,7 @@ impl HostsStore {
         }
         drop(held);
         *state = StoreState::Loaded { bytes: out };
+        self.taken().clear();
         Ok(ThisMac::Added(added))
     }
 
@@ -506,7 +517,8 @@ impl HostsStore {
         }
     }
 
-    /// Takes this Mac's entries out, if they still are `listed`.
+    /// Takes this Mac's entries out, if they still are `listed`. From then on their IDs and `host_id`
+    /// are reserved, also if there was no entry.
     pub fn take_this_mac_out(
         &self,
         socket: &str,
@@ -523,14 +535,17 @@ impl HostsStore {
         if entries_in(hosts, socket, host_id)?.names != listed {
             return Err(StoreError::OtherEntries);
         }
-        let (Some(held), Some(file), false) = (held, file.as_mut(), listed.is_empty()) else {
-            return Ok(());
-        };
-        file.hosts.retain(|entry| !listed.contains(&entry.name));
-        let (out, _) = checked_bytes(file)?;
-        self.replace(&held, &out)?;
-        drop(held);
-        *state = StoreState::Loaded { bytes: out };
+        let gone = hosts.iter().filter(|entry| listed.contains(&entry.name));
+        let recorded = gone.filter_map(|entry| entry.host_id.clone().map(HostId));
+        let ids: Vec<HostId> = recorded.chain(host_id.cloned()).collect();
+        if let (Some(held), Some(file), false) = (held, file.as_mut(), listed.is_empty()) {
+            file.hosts.retain(|entry| !listed.contains(&entry.name));
+            let (out, _) = checked_bytes(file)?;
+            self.replace(&held, &out)?;
+            drop(held);
+            *state = StoreState::Loaded { bytes: out };
+        }
+        self.taken().extend(ids);
         Ok(())
     }
 
@@ -713,8 +728,20 @@ fn parsed(held: &Held) -> Result<HostsFileV1, StoreError> {
 }
 
 pub(super) fn same_file(a: &str, b: &str) -> bool {
-    let real = |path: &str| fs::canonicalize(path).ok();
     a == b || real(a).is_some_and(|a| Some(a) == real(b))
+}
+
+/// Where `path` is once links are followed. A daemon that stopped leaves no socket: then its folder's
+/// place counts.
+fn real(path: &str) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().or_else(|| {
+        let path = Path::new(path);
+        Some(
+            fs::canonicalize(path.parent()?)
+                .ok()?
+                .join(path.file_name()?),
+        )
+    })
 }
 
 /// Reads at most one byte past [`MAX_FILE_BYTES`], enough for [`parse_hosts`] to refuse a file
@@ -736,6 +763,9 @@ impl HostIdStore for HostsStore {
         let StoreState::Loaded { bytes: loaded } = &*state else {
             return Err(StoreError::Invalid);
         };
+        if self.taken().contains(host_id) {
+            return Err(StoreError::TakenOut);
+        }
         let Some(held) = self.unchanged(loaded)? else {
             return Err(StoreError::NoSuchEntry);
         };
@@ -769,6 +799,8 @@ impl HostIdStore for HostsStore {
 mod tests {
     use super::super::testing::fresh_dir;
     use std::os::unix::fs::symlink;
+
+    use serde_json::json;
 
     use super::*;
 
@@ -1752,6 +1784,73 @@ mod tests {
             entries(&format!("{mine}, {plain}"), None),
             list(&["mine", "plain"], &[])
         );
+    }
+
+    /// A daemon that stopped has no socket, and its entry may spell the folder in another way.
+    #[test]
+    fn an_entry_through_a_link_is_found_without_the_socket() {
+        let dir = TestDir::new();
+        let real = dir.0.join("real");
+        fs::create_dir(&real).expect("folder");
+        symlink(&real, dir.0.join("link")).expect("link");
+        let at = |folder: &str, name: &str| {
+            let path = dir.0.join(folder).join(name);
+            path.to_str().expect("UTF-8").to_owned()
+        };
+        let entries = |id_of: Option<&str>| {
+            let id_of = id_of.map_or(json!(null), |id| json!(id));
+            let mine = json!({"name": "mine", "socket": at("link", "a.sock"), "host_id": id_of});
+            let other = json!({"name": "other", "socket": at("link", "b.sock")});
+            let text = json!({"version": 1, "hosts": [mine, other]}).to_string();
+            let store = store_with(&dir, &text);
+            store.this_macs_entries(&at("real", "a.sock"), Some(&id(ID_A)))
+        };
+        let mine = Entries {
+            names: vec!["mine".to_string()],
+            unsure: Vec::new(),
+        };
+        assert_eq!(entries(None), Ok(mine));
+        let conflict = StoreError::OtherId {
+            name: "mine".to_string(),
+            recorded: id(ID_B),
+        };
+        assert_eq!(entries(Some(ID_B)), Err(conflict));
+    }
+
+    /// Whatever connects right after the write: no other entry gets this Mac's ID.
+    #[test]
+    fn the_id_of_a_mac_that_was_taken_out_is_reserved() {
+        let recorded = format!(
+            r#"{{"version":1,"hosts":[{{"name":"mine","socket":"{SOCKET}","host_id":"{ID_A}"}},{{"name":"ssh","ssh":"me@studio"}}]}}"#
+        );
+        for (text, listed, host_id) in [
+            (&*recorded, &["mine"][..], Some(ID_A)),
+            // By the entry alone, or by the daemon alone.
+            (&*recorded, &["mine"], None),
+            (
+                r#"{"version":1,"hosts":[{"name":"ssh","ssh":"me@studio"}]}"#,
+                &[],
+                Some(ID_A),
+            ),
+        ] {
+            let dir = TestDir::new();
+            let store = store_with(&dir, text);
+            let listed: Vec<_> = listed.iter().map(|n| n.to_string()).collect();
+            let host_id = host_id.map(id);
+            let wrong = ["ssh".to_string()];
+            let refused = store.take_this_mac_out(SOCKET, host_id.as_ref(), &wrong);
+            assert_eq!(refused, Err(StoreError::OtherEntries));
+            (store.take_this_mac_out(SOCKET, host_id.as_ref(), &listed)).expect("taken out");
+            let bytes = fs::read(dir.file()).expect("read");
+            let contact = |of: &str| store.record_first_contact("ssh", &id(of));
+            assert_eq!(contact(ID_A), Err(StoreError::TakenOut));
+            assert_eq!(fs::read(dir.file()).expect("read"), bytes);
+
+            add(&store).expect("added");
+            let other = "Studio".to_string();
+            assert_eq!(contact(ID_A), Err(StoreError::DuplicateHostId { other }));
+            assert_eq!(contact(ID_B), Ok(()));
+        }
     }
 
     #[test]
