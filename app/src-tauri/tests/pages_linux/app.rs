@@ -206,6 +206,8 @@ impl App {
         let hears = Rc::clone(&ended);
         let hears = view.connect_web_process_terminated(move |_, _| hears.set(true));
         let answer = self.asks(view, &script, PATIENCE);
+        view.disconnect(hears);
+        let ended = ended.get();
         let text = match answer {
             Some(Ok(text)) => text,
             Some(Err(error)) => {
@@ -214,15 +216,13 @@ impl App {
                 let next = self.asks(view, "return document.readyState", PATIENCE / 9);
                 panic!(
                     "the script failed: {error}\n{body}\nthe next one: {next:?}, web process ended: \
-                     {}, loading: {}, at {:?}",
-                    ended.get(),
+                     {ended}, loading: {}, at {:?}",
                     view.is_loading(),
                     view.uri()
                 );
             }
-            None => panic!("the page didn't answer: {body}"),
+            None => panic!("the page didn't answer, web process ended: {ended}: {body}"),
         };
-        view.disconnect(hears);
         serde_json::from_str(&text).expect("JSON")
     }
 

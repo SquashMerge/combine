@@ -629,6 +629,7 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     nowhere.onclick = () => moves(search, 70);
     soon.onclick = () => moves(search, 200);
     // Both after the first 50 ms, and well before 400.
+    // On a very slow computer it comes after the 400 ms, and those refuse it instead.
     third.onclick = () => draws(3, () => search.focus(), 60);
     second.onclick = () => draws(2, () => search.focus(), 60);
     // Something else keeps the page busy, so the helper's own timer comes late.

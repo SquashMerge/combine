@@ -30,6 +30,7 @@ pub trait Views: Turns {
     fn views(&self) -> Vec<Self::View>;
     fn wait(&self, time: Duration);
     /// Runs `body` in a page, as an async function, and gives what it returns.
+    #[track_caller]
     fn js(&self, view: &Self::View, body: &str) -> Value;
 }
 
