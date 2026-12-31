@@ -31,6 +31,7 @@ PROGRAMS = (
     ("combine", "combine", ["build", "--manifest-path", "crates/combine/Cargo.toml", "--bin", "combine"]),
     ("app", "app_copy", ["test", "-p", "combine-app", "--test", "app_copy", "--no-run"]),
 )
+PARTS = ("page", *(part for part, _, _ in PROGRAMS))
 
 
 class NotThere(Exception):
@@ -111,7 +112,8 @@ def record(folder):
 @contextlib.contextmanager
 def finished(repo=REPO):
     """The paths of a finished build of exactly these files, and what it is. No build changes them
-    before the `with` ends. Raises NotThere, and waits for a build that is under way."""
+    before the `with` ends. Raises NotThere, also at the end of the `with` when a file changed meanwhile:
+    what was made of the build then isn't of these files. Waits for a build that is under way."""
     folder = target(repo)
     with locked(folder, fcntl.LOCK_SH):
         built = record(folder)
@@ -119,8 +121,16 @@ def finished(repo=REPO):
             raise NotThere("not built", "nothing was built here yet")
         if built["sources"] != sources(repo):
             raise NotThere("stale", "files changed since the last build")
-        parts = {name: os.path.join(folder, "app-copy", name) for name in ("combined", "combine", "app", "page")}
+        parts = {name: os.path.join(folder, "app-copy", name) for name in PARTS}
+        try:
+            found = {name: digest(path) for name, path in parts.items()}
+        except OSError as error:
+            found = str(error)
+        if found != built.get("parts"):
+            raise NotThere("not built", "what was built has changed since: build again")
         yield parts, {"commit": built["commit"], "dirty": built["dirty"]}
+        if built["sources"] != sources(repo):
+            raise NotThere("stale", "files changed while the copy was made")
 
 
 def run(command, repo, folder, **more):
@@ -149,30 +159,43 @@ def program(repo, folder, name, cargo):
 
 
 def install(web, repo, folder):
-    """Installs the packages of the lockfile, unless those that are there say that they are its. `npm ci`
-    begins by deleting the folder, and what it says with it, whoever runs it."""
+    """Installs the packages of the lockfile, unless those that are there are noted as its. `npm ci`
+    begins by deleting the folder, and the note with it, whoever runs it. Any install writes npm's own
+    list of what is there, so the note has that too."""
     noted = os.path.join(web, "node_modules", LOCKFILE)
 
-    def locks():
-        with open(os.path.join(web, "package-lock.json"), "rb") as file:
-            return hashlib.sha256(file.read()).hexdigest()
+    def note():
+        return "%s %s" % (digest(os.path.join(web, "package-lock.json")), digest(os.path.join(web, "node_modules", ".package-lock.json")))
 
-    before = locks()
     with contextlib.suppress(FileNotFoundError), open(noted, encoding="utf-8") as file:
-        if file.read() == before:
+        if file.read() == note():
             return
+    before = digest(os.path.join(web, "package-lock.json"))
     run(["npm", "ci", "--prefix", web, "--ignore-scripts"], repo, folder)
-    if locks() == before:
+    if note().startswith(before):
         with open(noted, "w", encoding="utf-8") as file:
-            file.write(before)
+            file.write(note())
 
 
-def page(repo, folder):
-    """Builds the web part, always: a page that is left over may be of other files."""
+def digest(path):
+    """One name for what is in a file, or in a folder and all below it."""
+    whole = hashlib.sha256()
+    if os.path.isdir(path):
+        for name in sorted(os.listdir(path)):
+            whole.update(b"%s\0%s\0" % (os.fsencode(name), digest(os.path.join(path, name)).encode()))
+    else:
+        with open(path, "rb") as file:
+            while piece := file.read(1 << 20):
+                whole.update(piece)
+    return whole.hexdigest()
+
+
+def page(repo, folder, out):
+    """Builds the web part, always: a page that is left over may be of other files. And into a folder of
+    this build, since any other build of the page may write app/web/dist meanwhile."""
     web = os.path.join(repo, "app", "web")
     install(web, repo, folder)
-    run(["npm", "--prefix", web, "run", "build"], repo, folder)
-    return os.path.join(web, "dist")
+    run(["npm", "--prefix", web, "run", "build", "--", "--outDir", os.path.abspath(out), "--emptyOutDir"], repo, folder)
 
 
 def build(repo=REPO):
@@ -182,14 +205,13 @@ def build(repo=REPO):
         aside, new = os.path.join(folder, "app-copy"), os.path.join(folder, "app-copy.new")
         shutil.rmtree(new, ignore_errors=True)
         os.mkdir(new)
-        parts = {"page": page(repo, folder)}
+        page(repo, folder, os.path.join(new, "page"))
         for part, name, cargo in PROGRAMS:
-            parts[part] = program(repo, folder, name, cargo)
-        for part, path in parts.items():
-            subprocess.run(["/bin/cp", "-Rc", path, os.path.join(new, part)], check=True)
+            # At once, since another build may put its own there.
+            subprocess.run(["/bin/cp", "-c", program(repo, folder, name, cargo), os.path.join(new, part)], check=True)
         if sources(repo) != before:
             raise Failed("files changed while it was built: build again")
-        said = {**commit(repo), "sources": before}
+        said = {**commit(repo), "sources": before, "parts": {name: digest(os.path.join(new, name)) for name in PARTS}}
         with open(os.path.join(new, RECORD), "x", encoding="utf-8") as file:
             json.dump(said, file)
         shutil.rmtree(aside, ignore_errors=True)

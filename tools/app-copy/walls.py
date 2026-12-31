@@ -15,6 +15,10 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import tries  # noqa: E402
+
 SANDBOX = "/usr/bin/sandbox-exec"
 # Not the caller's, which may be in the owner's home, where nothing behind a wall can read.
 PYTHON = "/usr/bin/python3"
@@ -164,10 +168,21 @@ def tried(root, which, given):
         )
     except subprocess.TimeoutExpired:
         return ["the test of it took more than %d s" % PATIENCE]
+    if done.returncode:
+        return ["the test of it failed (%d): %s" % (done.returncode, done.stderr.strip()[-500:])]
+    return wrong_in(done.stdout, given)
+
+
+def wrong_in(report, given):
+    """What is wrong by the report of tries.py. One that leaves a try out proves nothing."""
     try:
-        return json.loads(done.stdout)
+        said = json.loads(report)
     except ValueError:
-        return ["the test of it gave no answer (%d): %s" % (done.returncode, done.stderr.strip()[-500:])]
+        said = None
+    refused, allowed = tries.tries(given)
+    if not isinstance(said, dict) or said.keys() != {*refused, *allowed}:
+        return ["the test of it gave no whole report: %s" % report.strip()[-500:]]
+    return [str(wrong) for wrong in said.values() if wrong is not None]
 
 
 if __name__ == "__main__":

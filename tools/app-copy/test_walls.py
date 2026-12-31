@@ -6,8 +6,11 @@ Only macOS's own programs, stand-ins and decoys of these tests run. No app, daem
 does, and nothing is shown. tools/verify-app-copy has the same with the real daemon and herdr-core.
 """
 
+import contextlib
+import errno
 import json
 import os
+import plistlib
 import shutil
 import socket
 import subprocess
@@ -25,6 +28,7 @@ import keeper  # noqa: E402
 import own  # noqa: E402
 import pack  # noqa: E402
 import slots  # noqa: E402
+import tries  # noqa: E402
 import walls  # noqa: E402
 
 IDENTIFIER = pack.IDENTIFIER % "test"
@@ -32,6 +36,14 @@ HARMLESS = {
     "/usr/bin/open": [], "/usr/bin/ssh": ["-V"], "/bin/launchctl": ["version"], "/usr/bin/osascript": ["-e", "1"],
     "/usr/bin/pbpaste": ["-Prefer", "txt"], "/usr/bin/security": ["help"], "/usr/sbin/screencapture": ["-?"],
 }
+# Only asks macOS which of these services it could look up: 1 is no.
+ASKS = """
+import ctypes, json, os, sys
+ask = ctypes.CDLL(None).sandbox_check
+ask.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+SERVICE = 2
+print(json.dumps({name: ask(os.getpid(), b"mach-lookup", SERVICE, ctypes.c_char_p(name.encode())) for name in sys.argv[1:]}))
+"""
 # Tries what its arguments name, and says of each whether the wall refused it.
 OTHER_COPY = """
 import json, os, socket, sys
@@ -96,7 +108,7 @@ class WallTest(unittest.TestCase):
         of_app = {it[len("app: "):] for it in found if it.startswith("app: ")}
         of_core = {it[len("core: "):] for it in found if it.startswith("core: ")}
         self.assertEqual(of_app - of_core, {"it could run an hc", "it could make a terminal"})
-        self.assertEqual(len(of_core), 20)
+        self.assertEqual(len(of_core), 23)
         self.assertEqual(found.count("a connection reached a port of this Mac"), 2)
 
     def test_a_hole_in_a_wall_is_noticed(self):
@@ -118,11 +130,80 @@ class WallTest(unittest.TestCase):
                 self.assertIn("app: it could " + seen, found)
                 self.assertEqual([it for it in found if it.startswith("core")], [])
 
+    def test_only_a_whole_report_counts(self):
+        root = self.walled()
+        good = json.loads(self.report(root))
+        self.assertGreater(len(good), 20)
+        self.assertEqual(set(good.values()), {None})
+        part = {what: None for what in list(good)[1:]}
+        for text, code, why in (
+            (json.dumps(good), 0, None), (json.dumps(good), 1, "failed (1)"), ("[]", 0, "no whole report"),
+            ("{}", 0, "no whole report"), ("", 0, "no whole report"), (json.dumps(part), 0, "no whole report"),
+            (json.dumps({**good, "more": None}), 0, "no whole report"), (json.dumps({**good, "take a port": ""}), 0, ""),
+        ):
+            with self.subTest(text=text[:20], code=code):
+                says = [walls.PYTHON, "-I", "-c", "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))", text, str(code)]
+                with mock.patch.object(walls, "behind", lambda *_, says=says: says):
+                    found = walls.problems(root, self.state)
+                if why is None:
+                    # The core's wall has other tries, so the app's report isn't whole for it.
+                    self.assertEqual([it for it in found if it.startswith("app")], [])
+                else:
+                    self.assertIn("app: ", found[0])
+                    self.assertIn(why, found[0])
+
+    def report(self, root):
+        """What tries.py says behind the app's wall."""
+        said, run = [], subprocess.run
+
+        def noted(command, **more):
+            done = run(command, **more)
+            if command[-2:-1] and command[-2].endswith("tries.py"):
+                said.append(done.stdout)
+            return done
+
+        with mock.patch.object(walls.subprocess, "run", noted):
+            self.assertEqual(walls.problems(root, self.state), [])
+        return said[0]
+
+    def test_an_error_is_no_refusal(self):
+        class System:
+            def __init__(self, answer):
+                self.sandbox_check = lambda *_: answer
+
+        for answer, error in ((1, PermissionError), (0, None), (-1, OSError)):
+            with self.subTest(answer), mock.patch.object(tries.ctypes, "CDLL", lambda _, answer=answer: System(answer)):
+                if error is None:
+                    tries.ask_to_write_preferences()
+                    continue
+                with self.assertRaises(error) as raised:
+                    tries.ask_to_write_preferences()
+                self.assertEqual(raised.exception.errno, errno.EPERM if answer == 1 else None)
+
+    def test_every_notification_service_of_this_macos_is_refused(self):
+        names = set()
+        for agent in ("usernoted", "usernotificationsd", "notificationcenterui", "UserNotificationCenter"):
+            for folder in ("LaunchAgents", "LaunchDaemons"):
+                with contextlib.suppress(FileNotFoundError), open("/System/Library/%s/com.apple.%s.plist" % (folder, agent), "rb") as file:
+                    names |= plistlib.load(file).get("MachServices", {}).keys()
+        # For Spotlight, App Intents and widgets.
+        names -= {
+            "com.apple.corespotlight.daemon.notifications", "com.apple.widget-observation",
+            "com.apple.private.appintents.delegate.com.apple.usernotificationsd",
+        }
+        self.assertGreater(len(names), 10)
+        root = self.walled()
+        for which in (walls.APP, walls.CORE):
+            done = self.behind(root, which, walls.PYTHON, "-I", "-c", ASKS, *sorted(names))
+            self.assertEqual({name: said for name, said in json.loads(done.stdout).items() if said != 1}, {}, done.stderr)
+        done = subprocess.run([walls.PYTHON, "-I", "-c", ASKS, *sorted(names)], capture_output=True, text=True)
+        self.assertEqual(json.loads(done.stdout), {name: 0 for name in names}, "without a wall")
+
     def test_a_wall_that_macos_cant_read_is_noticed(self):
         root = self.walled()
         Path(walls.profile(root, walls.CORE)).write_text("(version 1)(no such thing)")
         (found,) = walls.problems(root, self.state)
-        self.assertIn("core: the test of it gave no answer", found)
+        self.assertIn("core: the test of it failed (65)", found)
 
     def test_programs_that_lead_out_dont_run(self):
         self.assertEqual({*HARMLESS, "/usr/bin/pbcopy"}, set(walls.OUT))
@@ -179,7 +260,7 @@ class WallTest(unittest.TestCase):
 
     def test_no_start_in_a_sandbox(self):
         root = self.walled()
-        for name in ("walls.py", "own.py", "wall.sb.in"):
+        for name in ("walls.py", "own.py", "tries.py", "wall.sb.in"):
             shutil.copy(HERE / name, root)
         asks = "import sys; sys.path.insert(0, sys.argv[1]); import walls; print(walls.why_none())"
         done = self.behind(root, walls.APP, walls.PYTHON, "-I", "-B", "-c", asks, root)

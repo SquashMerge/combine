@@ -89,11 +89,12 @@ class RealTest(unittest.TestCase):
         ours, theirs = pty.openpty()
         listeners = [socket.create_server((at, 0), family=of) for at, of in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6))]
         try:
-            (folder / "given").write_text(json.dumps({
+            given = {
                 "folder": str(folder), "outside": walls.outside(self.state), "home": walls.home(), "temporary": walls.temporary(),
                 "process": os.getpid(), "terminal": os.ttyname(theirs), "wall": walls.CORE,
                 "ports": [listener.getsockname()[1] for listener in listeners],
-            }))
+            }
+            (folder / "given").write_text(json.dumps(given))
             said = self.in_terminal("tries", '%s -I -B %s/tries.py "$(cat %s/given)"' % (walls.PYTHON, folder, folder))
         finally:
             for listener in listeners:
@@ -101,7 +102,7 @@ class RealTest(unittest.TestCase):
             os.close(ours)
             os.close(theirs)
         # Before that Apple's python3 says that it can't write its cache.
-        self.assertEqual(said.splitlines()[-1:], ["[]"], said)
+        self.assertEqual(walls.wrong_in(said.splitlines()[-1], given), [], said)
 
         # An agent there reaches the copy's daemon, which asks this core who that is.
         (self.root / "project/talk").write_text("".join(json.dumps({"jsonrpc": "2.0", **line}) + "\n" for line in TALK))

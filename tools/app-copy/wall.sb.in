@@ -47,10 +47,15 @@
 (deny network-outbound (remote ip))
 (deny network-inbound network-bind (local ip))
 
-; The clipboard, the keychain and notifications.
+; The clipboard, the keychain and notifications. Those are all the services that usernoted,
+; usernotificationsd, NotificationCenter and UserNotificationCenter register on macOS 27, by their files in
+; /System/Library/LaunchAgents, but for one each for Spotlight, App Intents and widgets.
+; test_walls.py reads those files again, so a macOS with others is noticed.
 (deny mach-lookup
   (global-name-regex #"^com\.apple\.pasteboard")
   (global-name "com.apple.pbs.fetch_services")
   (global-name "com.apple.SecurityServer")
   (global-name-regex #"^com\.apple\.securityd\.")
-  (global-name-regex #"^com\.apple\.(usernoted|usernotifications)\."))
+  (global-name-regex #"^com\.apple\.(usernoted|usernotifications|usernotificationsvendor|bulletinboard|notificationcenterui)\.")
+  (global-name-regex #"^com\.apple\.private\.alloy\.(bulletinboard|continuity\.notifications)-")
+  (global-name "com.apple.UNCUserNotification"))
