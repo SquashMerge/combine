@@ -1,0 +1,78 @@
+/* A value that changed: a rounded purple ground, still for everyone. What it takes at the sides it gives back. */
+[data-changed] {
+  margin-inline: -2px;
+  padding-inline: 2px;
+  background: var(--changed);
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px var(--changed);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* In a cell the ground is a shape of its own, apart from the cell's edges: two marked cells are two shapes. */
+.records-cell[data-changed] {
+  position: relative;
+  isolation: isolate;
+  align-self: stretch;
+  align-content: center;
+  margin-inline: 0;
+  padding-inline: 8px;
+  background: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.records-cell[data-changed]::before {
+  position: absolute;
+  inset: 2px 3px;
+  z-index: -1;
+  border-radius: 6px;
+  background: var(--changed);
+  content: '';
+}
+
+/* A pill is its value's ground, in a cell too. */
+.records-cell[data-changed]:has(> :is(.combine-view__badge, .combine-view__chips))::before {
+  content: none;
+}
+
+[data-changed]:not(.records-cell):has(> :is(.combine-view__badge, .combine-view__chips)) {
+  margin-inline: 0;
+  padding-inline: 0;
+  background: none;
+  box-shadow: none;
+}
+
+[data-changed] :is(.combine-view__badge, .combine-view__chip) {
+  background: var(--changed);
+}
+
+/* The words' own colours, nearer to the text's, so that they are read on it. */
+[data-changed] :is(.combine-view__muted, .records-tone-muted, .records-state-detail) {
+  color: var(--text);
+}
+
+[data-changed] :is(.combine-view__info, .combine-view__link-label[role="link"]) {
+  color: color-mix(in srgb, var(--lavender) 50%, var(--text));
+}
+
+[data-changed] :is(.combine-view__success, .records-tone-success) {
+  color: color-mix(in srgb, var(--success) 50%, var(--text));
+}
+
+[data-changed] :is(.combine-view__warning, .records-tone-amber) {
+  color: color-mix(in srgb, var(--amber) 50%, var(--text));
+}
+
+[data-changed] :is(.combine-view__danger, .records-tone-danger) {
+  color: color-mix(in srgb, var(--danger) 50%, var(--text));
+}
+
+/* Where a tint is too little, or isn't drawn, the value has an edge: each pill has its own. */
+@media (prefers-contrast: more), (forced-colors: active) {
+  [data-changed]:not(.records-cell, :has(> :is(.combine-view__badge, .combine-view__chips))),
+  .records-cell[data-changed]::before,
+  [data-changed] :is(.combine-view__badge, .combine-view__chip) {
+    outline: 1px solid var(--text);
+  }
+}

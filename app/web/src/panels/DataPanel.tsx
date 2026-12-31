@@ -27,6 +27,7 @@ import { failure } from '../renderers/outcome';
 import { eventTerminalAt, linkEventNames, moveEventName, type TerminalsHere } from '../renderers/eventNames';
 import { renderRecords } from '../renderers/lazy';
 import { waitingFor } from '../model/eventTopics';
+import { ChangedMarks, type MarkScope } from '../renderers/changedMarks';
 import { adoptInPlace, disposeInPlace } from '../renderers/inPlace';
 import { fillsPanel } from '../renderers/view/diffList';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
@@ -404,6 +405,21 @@ function DataPanelInstance({
   const repairTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const onShown = useRef<() => void>(() => undefined);
   const section = useRef<HTMLElement>(null);
+  // The values that changed and ask to be marked, across the tables and Views that newer results draw.
+  const changed = useRef<ChangedMarks | null>(null);
+  if (changed.current === null) {
+    changed.current = new ChangedMarks(() => section.current, () => live.current.now(), (): MarkScope => {
+      const { drawn, listed } = current.current.plugin;
+      return {
+        id: JSON.stringify([
+          drawn?.session, drawn?.kind?.hash, drawn?.announcement.subject?.id,
+          listed?.summary.revision, listed?.summary.plugin?.manifestHash,
+        ]),
+        result: drawn?.resultId,
+      };
+    });
+  }
+  const marks = changed.current;
   const sessionProps = useRef({ session, connected, viewSelection, relatedDetail, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
   const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
@@ -454,7 +470,10 @@ function DataPanelInstance({
     const kindOf = (state: DataState) => state.plugin.drawn?.kind?.hash ?? null;
     const isDrawn = (state: DataState) => state.plugin.drawn !== null || state.view.drawn !== null;
     if ((before.connected && !after.connected) || before.session !== after.session
-      || kindOf(before) !== kindOf(after) || isDrawn(before) !== isDrawn(after)) sites.current?.reset();
+      || kindOf(before) !== kindOf(after) || isDrawn(before) !== isDrawn(after)) {
+      sites.current?.reset();
+      marks.reset();
+    }
     // Only once a newer session's draw replaces the old one, which may still write until then.
     const session = after.plugin.drawn?.session;
     if (session !== undefined) {
@@ -509,6 +528,13 @@ function DataPanelInstance({
       }
     }
 
+    /** Puts what was drawn on screen: a table takes it in place, anything else is replaced. */
+    function showDrawn(fragment: DocumentFragment): void {
+      if (tables.current?.present(fragment) !== true) replaceContent(fragment);
+      const draw = tables.current?.shown;
+      if (draw != null) marks.table(draw);
+    }
+
     /** Draws the newest records in the next frame. In a hidden window or with no connection, once there is one again. */
     function nextFrame(): void {
       const waiting = redraw.current;
@@ -534,7 +560,7 @@ function DataPanelInstance({
             if (now.closed || !same) {
               tables.current?.discard(outcome.fragment);
               disposeInPlace(outcome.fragment);
-            } else if (tables.current?.present(outcome.fragment) !== true) replaceContent(outcome.fragment);
+            } else showDrawn(outcome.fragment);
           }
           nextFrame();
         });
@@ -760,8 +786,7 @@ function DataPanelInstance({
           // The newest records are drawn after this, if they are newer than it.
           logPause.current?.arrive(effect.fragment);
           if (effect.linesDropped !== undefined) logPause.current?.setLinesDropped(Number(effect.linesDropped));
-          if (tables.current?.present(effect.fragment) === true) return;
-          replaceContent(effect.fragment);
+          showDrawn(effect.fragment);
         }
       }
     }
@@ -970,6 +995,7 @@ function DataPanelInstance({
       // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
       tables.current?.clear();
       disposeInPlace(content.current);
+      marks.reset();
       flushSave.current(true);
     },
     [dispatch],
@@ -1587,6 +1613,7 @@ function DataPanelInstance({
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
           sites={sitesOf(draw)}
+          marks={draw === shown && view.content ? marks : undefined}
         />
       ))}
       {placedTexts !== undefined && textsDrawing !== null

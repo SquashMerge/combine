@@ -1,4 +1,5 @@
 import { useContext, useLayoutEffect, useRef } from 'react';
+import { PLACE_ATTRIBUTE } from '../valuePlace';
 import type { BoundNode, Tone } from './binder';
 import {
   claimViewEvent, dispatchViewEvent, isTrustedViewInput, listenToViewEvents, plainViewKey,
@@ -187,7 +188,8 @@ export function drawPiece(
   return { element, retire };
 }
 
-export function Piece({ piece }: { piece: PieceNode }) {
+/** `place` names where the piece is, on one whose changes are marked. */
+export function Piece({ piece, place }: { piece: PieceNode; place: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   const interaction = useContext(ViewInteractionContext);
   const current = interaction === undefined ? undefined : { piece, interaction };
@@ -219,5 +221,5 @@ export function Piece({ piece }: { piece: PieceNode }) {
     element.current = null;
   }, []);
   const omitted = piece.node === 'link' && piece.url === undefined && piece.related_ref === undefined;
-  return <span ref={ref} hidden={omitted} />;
+  return <span ref={ref} hidden={omitted} {...{ [PLACE_ATTRIBUTE]: piece.mark === undefined ? undefined : place }} />;
 }

@@ -11,7 +11,7 @@ import {
   type ThemeColors,
   type ThemeFile,
 } from './theme';
-import { BUNDLED_FONT, FONT_FAMILY } from './tokens';
+import { BUNDLED_FONT, CHANGED_PURPLE, FONT_FAMILY } from './tokens';
 
 /** What the daemon is told about the terminal: foreground, background and cursor, all opaque. */
 export interface DisplayColours {
@@ -105,6 +105,7 @@ export const LOOK_VARIABLE_NAMES = [
   '--diff-changed',
   '--diff-mark',
   '--diff-muted',
+  '--changed',
   '--series-0',
   '--series-1',
   '--series-2',
@@ -122,6 +123,7 @@ const CHROME_DANGER_STEPS = 20;
 const DIFF_TINT = { dark: 0.2, light: 0.12 } as const;
 const DIFF_MARK_TINT = { dark: 0.4, light: 0.3 } as const;
 const DIFF_MUTED_STEPS = 20;
+const CHANGED_TINT = 0.5;
 const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 255 };
 const WHITE: Rgba = { r: 255, g: 255, b: 255, a: 255 };
 const LETTER_SPACING_PER_CELL = 0.6;
@@ -370,6 +372,12 @@ function diffColours(colors: ThemeColors, page: Rgba, light: boolean): Record<st
   };
 }
 
+/** The ground of a value that changed: the painted `--surface` mixed toward purple, opaque so that it looks the same in a chosen row. */
+function changedGround(colors: ThemeColors, page: Rgba): string {
+  const surface = opaqueOver(parseColourOrThrow(colors.surface), page);
+  return formatColour(mix(surface, parseColourOrThrow(CHANGED_PURPLE), CHANGED_TINT));
+}
+
 /** The look as root CSS variable values, in LOOK_VARIABLE_NAMES order. */
 export function lookVariables(look: Look): Record<string, string> {
   const { colors, light } = look.theme;
@@ -393,6 +401,7 @@ export function lookVariables(look: Look): Record<string, string> {
     '--selection': colors.selection,
     '--scrim': formatColour(withAlpha(page, SCRIM_ALPHA)),
     ...diffColours(colors, page, light),
+    '--changed': changedGround(colors, page),
   };
   SERIES_COLOURS.forEach((name, index) => {
     variables[`--series-${index}`] = colors[name];

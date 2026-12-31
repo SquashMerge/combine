@@ -2,6 +2,8 @@ import { Fragment, useContext, useLayoutEffect, useMemo, useState } from 'react'
 import type { ReactElement, ReactNode } from 'react';
 import { loadRecordsTable } from '../lazy';
 import type { RecordsTableFactory } from '../lazy';
+import type { ChangedMarks } from '../changedMarks';
+import { viewPlace } from '../valuePlace';
 import { bindView, errorText } from './binder';
 import type { BoundAbout, BoundNode, ViewError, Zone } from './binder';
 import { Markdown, useMarkdown } from './markdown';
@@ -40,6 +42,8 @@ export interface ViewProps {
   paging?: ViewPaging;
   /** What the panel keeps for the View's tables and lists across its draws. */
   sites?: ViewSites;
+  /** Told what is drawn, to mark the values that changed. */
+  marks?: Pick<ChangedMarks, 'view'> | undefined;
 }
 
 function inputsOf(tree: BoundNode | null) {
@@ -155,7 +159,7 @@ function DrawNode({ node, path, drawing }: {
             <Fragment key={i}>
               <dt>{label}</dt>
               <dd>
-                {isPiece(value) ? <Piece piece={value} />
+                {isPiece(value) ? <Piece piece={value} place={viewPlace(`${path}/fields/${i}/value`)} />
                   : value.node === 'empty' && <Empty text={value.text} tooltip={value.tooltip} />}
               </dd>
             </Fragment>
@@ -179,7 +183,7 @@ function DrawNode({ node, path, drawing }: {
     case 'chips':
     case 'time':
     case 'link':
-      return <Piece piece={node} />;
+      return <Piece piece={node} place={viewPlace(path)} />;
   }
 }
 
@@ -213,7 +217,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, join, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites,
+  view, join, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites, marks,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -288,6 +292,10 @@ export function View({
     return { sites, root: root?.path ?? null };
   }, [sites, errors, view]);
   useLayoutEffect(() => { visibility?.recheck(); });
+  // After its tables and lists have drawn: their effects run first.
+  useLayoutEffect(() => {
+    if (drawsTree) marks?.view(tree, records, sites?.keyAt);
+  }, [marks, drawsTree, tree, records, sites]);
 
   if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;

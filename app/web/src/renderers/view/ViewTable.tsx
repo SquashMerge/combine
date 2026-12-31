@@ -6,6 +6,7 @@ import type { SiteAccess } from '../../model/panelView';
 import type { Column, TableRow } from '../../model/records';
 import type { TableDraw, TableToolbarSlot } from '../../model/tableSession';
 import type { RecordsTableFactory } from '../lazy';
+import { cellPlace } from '../valuePlace';
 import { resolvePointer } from './binder';
 import type { BoundNode, BoundOn } from './binder';
 import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
@@ -99,7 +100,8 @@ function project(node: TableNode, records: readonly unknown[]): Projection {
     );
     const pieces = cells.map((piece) => {
       if (!isPiece(piece)) throw new Error('Expected a bound table piece');
-      return { key: pieceKey(piece), piece };
+      // A cell that starts to ask for a mark is drawn again, with its place.
+      return { key: piece.mark === undefined ? pieceKey(piece) : `mark:${pieceKey(piece)}`, piece };
     });
     const native: TableRow = {
       url: null,
@@ -315,7 +317,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
           sweep();
           return element;
         };
-        if (!hooked) return { key, draw: (owner) => draw(owner) };
+        const place = piece.mark === undefined ? {} : { place: cellPlace(path, columnIndex) };
+        if (!hooked) return { key, ...place, draw: (owner) => draw(owner) };
         const current = () => {
           const interaction = committed?.interaction;
           const piece = latest();
@@ -323,6 +326,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         };
         return {
           key,
+          ...place,
           draw: (owner, defer) => draw(owner, { current, defer }),
           sync: (element) => syncPieceInteraction(element, current()),
         };

@@ -172,14 +172,16 @@ describe('comments on a Markdown document', () => {
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
-      // Two kinds of query are allowed. In shell.css, once: a tab's × hides only where a pointer can hover
+      // Three kinds of query are allowed. In changedMarks.css, once: an edge where a tint is too little. In shell.css, once: a tab's × hides only where a pointer can hover
       // to bring it back. In tracker.css and webPage.css, by size
       // alone: the popup, and the line over a web page, are laid out anew where they are low or narrow.
       const hoverRule = /@media \(hover: hover\) \{\s*\.tab-wrap:not\(:hover\)[^{}]*> \.tab-close \{[^{}]*\}\s*\}/;
       const stripped = stripComments(css);
       // Only on its own, not inside another: each block is taken out whole, and what is in it is looked at too.
       const sizeQuery = /^@(?:container|media) \((?:min|max)-(?:width|height): \d+px\) \{\n((?: .*\n|\n)*)\}$/gm;
+      const contrastRule = /@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*[^{}]*\{\s*outline: 1px solid var\(--text\);\s*\}\s*\}/;
       const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '')
+        : file === 'src/renderers/changedMarks.css' ? stripped.replace(contrastRule, '')
         : ['src/shell/tracker.css', 'src/shell/webPage.css'].includes(file) ? stripped.replace(sizeQuery, '$1') : stripped;
       expect(flat, file).not.toMatch(/@(?:media|supports|layer|container)/);
     }
@@ -746,5 +748,26 @@ describe('plugins screen', () => {
     expect(declarations('.plugins__scroll')).toMatchObject({ flex: '1 1 0', overflow: 'auto', 'min-height': '0' });
     expect(declarations('.plugins__body').flex).toBe('1 1 0');
     expect(declarations('.plugins__scroll > .plugins__body').flex).toBe('1 0 120px');
+  });
+});
+
+describe('a value that changed', () => {
+  it('has the changed ground, rounded, with no room, movement or bar', () => {
+    for (const { file, declarations: found } of rules.filter((r) => r.selector.includes('[data-changed]'))) {
+      expect(file).toBe('src/renderers/changedMarks.css');
+      for (const property of Object.keys(found)) expect(property).not.toMatch(/^(border(-.*)?-width|animation|transition|transform|font.*)$/);
+    }
+    expect(declarations('[data-changed]').background).toBe('var(--changed)');
+    // The sides give back what they take, and a cell keeps its own room.
+    const { 'margin-inline': margin, 'padding-inline': padding } = declarations('[data-changed]');
+    expect(margin).toBe(`-${padding}`);
+    expect(`0 ${declarations('.records-cell[data-changed]')['padding-inline']}`).toBe(declarations('.records-cell').padding);
+    expect(declarations('.records-cell[data-changed]::before')).toMatchObject({ background: 'var(--changed)', 'border-radius': '6px' });
+  });
+
+  it('keeps half of the colour of its words, as themeContrast.test.ts measures', () => {
+    const css = read(join(srcRoot, 'renderers/changedMarks.css'));
+    expect([...css.matchAll(/color-mix\(in srgb, var\((--[\w-]+)\) (\d+)%, var\(--text\)\)/g)].map((m) => [m[1], m[2]]))
+      .toEqual(['--lavender', '--success', '--amber', '--danger'].map((tone) => [tone, '50']));
   });
 });

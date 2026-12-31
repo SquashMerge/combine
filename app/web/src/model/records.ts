@@ -12,6 +12,8 @@ export interface Column {
   id: string;
   label: string;
   kind: ColumnKind;
+  /** Its cells are marked for a moment when they change; left out when not asked for. */
+  highlight?: true;
 }
 
 /** What a panel type's manifest says about drawing its records. */
@@ -142,7 +144,7 @@ export function parseDescriptor(value: unknown): RecordsDescriptor | null {
     for (const raw of value.columns) {
       if (!isObject(raw) || typeof raw.id !== 'string') continue;
       const kind = COLUMN_KINDS.find((candidate) => candidate === raw.type) ?? 'text';
-      columns.push({ id: raw.id, label: text(raw.label) || raw.id, kind });
+      columns.push({ id: raw.id, label: text(raw.label) || raw.id, kind, ...(raw.highlight === true ? { highlight: true } : {}) });
     }
   }
   const xAxis = value.x_axis === 'time' || value.x_axis === 'category' ? value.x_axis : null;

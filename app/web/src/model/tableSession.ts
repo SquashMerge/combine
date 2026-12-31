@@ -61,6 +61,7 @@ interface Drawn {
 export class TableSession<T> {
   private state: TableViewState = emptyTableView();
   private live: TableHandle | null = null;
+  private onScreen: TableDraw | null = null;
   private pending: Drawn | null = null;
   private bound = new WeakMap<object, Drawn>();
   private seeded: string | undefined;
@@ -71,6 +72,11 @@ export class TableSession<T> {
 
   get view(): TableViewState {
     return this.state;
+  }
+
+  /** What the live table shows; null when there is none. */
+  get shown(): TableDraw | null {
+    return this.onScreen;
   }
 
   /**
@@ -127,6 +133,7 @@ export class TableSession<T> {
       try {
         this.live.update(drawn.draw);
         drawn.handle.dispose();
+        this.onScreen = drawn.draw;
         return true;
       } catch {
         // The live table could not take it; show the new one instead.
@@ -134,6 +141,7 @@ export class TableSession<T> {
     }
     this.live?.dispose();
     this.live = drawn.handle;
+    this.onScreen = drawn.draw;
     return false;
   }
 
@@ -152,5 +160,6 @@ export class TableSession<T> {
   clear(): void {
     this.live?.dispose();
     this.live = null;
+    this.onScreen = null;
   }
 }

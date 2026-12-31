@@ -16,7 +16,11 @@ export const COLOR = {
   diffRemoved: '#35363f',
   diffChanged: '#32324a',
   diffMark: '#504f77',
+  changed: '#46437d',
 } as const;
+
+/** What the ground of a value that changed is mixed from: the brand's purple in every theme, whose accent can be the blue of its chosen rows. */
+export const CHANGED_PURPLE = COLOR.purple;
 
 export const BUNDLED_FONT = {
   display: 'Manrope',
