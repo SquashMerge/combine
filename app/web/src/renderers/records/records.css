@@ -60,7 +60,10 @@
   text-overflow: ellipsis;
 }
 
-/* A status that must be seen stands before the count, whole: the filter box gives way to it. */
+/*
+ * A status that must be seen stands whole, before "Clear filters" and the count. The filter box gives way
+ * to it as far as what was typed can still be read, the count next and the button last.
+ */
 .records-lead {
   flex: none;
   white-space: nowrap;
@@ -70,8 +73,28 @@
   display: none;
 }
 
+.records-toolbar:has(> .records-lead:not(:empty)) {
+  column-gap: 8px;
+}
+
 .records-toolbar:has(> .records-lead:not(:empty)) > .records-filter {
+  flex-shrink: 100;
+  min-width: min(60px, 20%);
+}
+
+.records-toolbar:has(> .records-lead:not(:empty)) > .records-tally {
+  flex-shrink: 100;
+}
+
+.records-toolbar:has(> .records-lead:not(:empty)) > .records-clear:not([hidden]) {
+  flex-shrink: 1;
   min-width: 0;
+  display: block;
+  padding-inline: 6px;
+  text-align: start;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 /* Empty, it takes no room. */

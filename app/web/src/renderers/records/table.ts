@@ -231,7 +231,8 @@ export function drawTable(
   if (status !== undefined) {
     const slot = el('span', 'records-status');
     const lead = el('span', 'records-lead');
-    tally.before(lead);
+    clear.before(lead);
+    clear.title = 'Clear filters';
     tally.append(slot);
     // What the line says where it is cut. Only when pointed at, since an update can change it every second.
     tally.addEventListener('pointerenter', () => { tally.title = visibleText(tally).replace(/\s+/gu, ' ').trim(); });

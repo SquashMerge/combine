@@ -299,7 +299,7 @@ describe('a table that a stream replaces', () => {
     act(() => mounted.port.emit(told(false)));
     expect(text()).toEqual(['Not live', '2 rows · updated just now · 4 lines from the source couldn\'t be used.']);
     expect(lead.querySelector('[data-glyph="dashed-ring"]')).not.toBeNull();
-    expect(lead.nextElementSibling).toBe(tally);
+    expect(lead.nextElementSibling).toBe(toolbar.querySelector('.records-clear'));
     // A result's stream doesn't come back; a newer result brings its own.
     mounted.rerender(pluginEntry('6'));
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
