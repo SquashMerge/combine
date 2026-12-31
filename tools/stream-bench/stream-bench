@@ -1,0 +1,90 @@
+#!/bin/sh
+# Measures what charts and tables that a stream updates (#613) cost: the daemon's CPU time, the bytes
+# to a client, and how much later a terminal's echo comes while 16 panels send as much as they may.
+# How long the app takes to draw is measured apart, see README.md. It takes the large tier of the
+# shared heavy-run lease (AGENTS.md), and ./tools/verify never runs it.
+#
+#   sh tools/stream-bench/stream-bench [seconds] [samples]
+#
+# The core is an isolated one of its own, by the rules of the herdr-core lane (tools/herdr-core-lane.sh):
+# the keeper starts it, pins its id and stops it. The daemon is a release build of this checkout with
+# its own data and socket under the same root. All data is made up.
+set -eu
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh}
+: "${CARGO_TARGET_DIR:=$HOME/projects/squashmerge/combine-targets/$(basename "$root")}"
+export CARGO_TARGET_DIR
+combined=$CARGO_TARGET_DIR/release/combined
+combine=$CARGO_TARGET_DIR/release/combine
+if [ ! -x "$combined" ] || [ ! -x "$combine" ]; then
+  echo "stream-bench: build them first, as a medium job: cargo build --locked --release -p combined -p combine@<version>" >&2
+  exit 2
+fi
+if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
+  exec "$heavy" sh "$root/tools/stream-bench/stream-bench" "$@"
+fi
+
+. "$root/tools/herdr-core-lane.sh"
+
+fail() {
+  echo "stream-bench: $*" >&2
+  exit 1
+}
+
+LANE_HC=${COMBINE_HC_BIN:-$(command -v hc || true)}
+python=$(command -v python3 || true)
+[ -n "$LANE_HC" ] && [ -x "$LANE_HC" ] && [ -n "$python" ] || fail "needs hc (COMBINE_HC_BIN) and python3"
+default_extra=${COMBINE_DEFAULT_CORE_IDS:-}
+case $default_extra in
+  *[!A-Za-z0-9_\ -]*) fail "COMBINE_DEFAULT_CORE_IDS contains an invalid id" ;;
+esac
+
+LANE_ROOT=
+lane_keeper_pid=
+teardown() {
+  rc=$?
+  trap '' INT TERM
+  trap - EXIT
+  if [ -n "$LANE_ROOT" ]; then
+    if [ -z "$lane_keeper_pid" ]; then
+      if lane_check_root "$LANE_ROOT" && lane_check_kind "$LANE_ROOT" dir; then rm -rf -- "$LANE_ROOT"; fi
+    elif ! lane_keeper_stop; then
+      echo "stream-bench: $LANE_ROOT (session $LANE_SESSION) was not cleaned up" >&2
+      if [ "$rc" -eq 0 ]; then rc=1; fi
+    fi
+  fi
+  exit "$rc"
+}
+trap teardown EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+LANE_ROOT=$(mktemp -d /tmp/chc.XXXXXX)
+lane_check_root "$LANE_ROOT" || fail "unexpected root $LANE_ROOT"
+LANE_SESSION=c$(lane_root_suffix "$LANE_ROOT")
+LANE_SOCKET=$(lane_expected_socket "$LANE_ROOT" "$LANE_SESSION")
+HOME="$LANE_ROOT/home"
+TMPDIR="$LANE_ROOT/tmp"
+export HOME TMPDIR
+lane_check_socket_path "$LANE_SOCKET" "$LANE_ROOT" "$LANE_SESSION" "$HOME" || fail "unexpected socket $LANE_SOCKET"
+mkdir -m 700 "$HOME" "$TMPDIR" "$LANE_ROOT/state" "$LANE_ROOT/config" "$LANE_ROOT/run" "$LANE_ROOT/zdot" \
+  "$LANE_ROOT/daemon" "$LANE_ROOT/config/herdr-core"
+printf 'headless = "200x120"\nnotes = false\n' >"$LANE_ROOT/config/herdr-core/config.toml"
+
+lane_keeper_start "$root" "$python" "$default_extra"
+pinned=$lane_pin
+[ -n "$pinned" ] || fail "the private core did not start or answer its status"
+lane_check_not_default "$pinned" "$default_extra" || fail "refusing to use a default core"
+
+for space in idle usual full; do
+  mkdir -p "$LANE_ROOT/$space/.git"
+  lane_hc_socket run --bg --no-parent --name "$space" --label "role=$space" --cwd "$LANE_ROOT/$space" \
+    /usr/bin/python3 -I "$root/tools/latency/echo.py" >/dev/null
+done
+
+# The driver ends its own daemon and bridges before it exits.
+"$python" -I -B "$root/tools/stream-bench/stream_bench.py" --root "$LANE_ROOT" --core-socket "$LANE_SOCKET" \
+  --combined "$combined" --combine "$combine" --seconds "${1:-60}" --samples "${2:-400}" 9>&-
