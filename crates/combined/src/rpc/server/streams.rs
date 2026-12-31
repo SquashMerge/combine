@@ -753,7 +753,7 @@ impl Server {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::*;
     use crate::core::{Change, Descriptor, DescriptorSpec};
