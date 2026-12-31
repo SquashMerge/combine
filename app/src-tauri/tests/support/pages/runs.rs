@@ -611,10 +611,9 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     const [old, taken, search] = document.querySelectorAll("input"), buttons = [...document.querySelectorAll("button")];
     for (const one of buttons) one.addEventListener("mousedown", (event) => event.preventDefault());
     const [leads, nowhere, soon, third, second, busy] = buttons;
-    // What came when after the last click, in ms.
+    // What came when after the last click, in ms, to within a few.
     let clicked = 0, times = [];
     const notes = (what) => times.push([what, Math.round(performance.now() - clicked)]);
-    // The page's own handler has had the click by then, so it's no earlier than the helper's clock.
     addEventListener("click", () => { clicked = performance.now(); });
     addEventListener("focusin", (event) => notes(event.target.ariaLabel), true);
     // Has `then` run in that frame after the click. Each takes this long.
@@ -681,24 +680,11 @@ pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies
     }
     // The second frame counts, however late. A page that isn't drawn isn't waited for so long.
     if app.js(&copy, "return document.visibilityState") == "visible" {
-        for run in 8..=10 {
-            let (report, values) = acts(run, "Second");
-            let times = app.js(&copy, "return times");
-            let cursor = times.as_array().unwrap().iter();
-            let cursor = cursor.rev().find(|time| time[0] == "Search");
-            let is_slow = cursor.is_some_and(|time| time[1].as_u64() > Some(400));
-            let is_refused = report.problem.as_deref();
-            let is_refused = is_refused.is_some_and(|said| said.contains("led to no field"));
-            let is_unchanged = values == json!(["old", "taken", "search"]);
-            // Only a computer that was too slow for the test gets another try, and only after the
-            // refusal that is right then. A text in any field ends the test.
-            if is_slow && is_refused && is_unchanged && run < 10 {
-                continue;
-            }
-            let said = format!("try {}, ms after the click: {times} {report:?}", run - 7);
-            assert_eq!(values, json!(["old", "taken", "x"]), "{said}");
-            break;
-        }
+        let (report, values) = acts(8, "Second");
+        // Over 400 ms for `Search` means that the computer was too slow for this.
+        let times = app.js(&copy, "return times");
+        let said = format!("ms after the click: {times} {report:?}");
+        assert_eq!(values, json!(["old", "taken", "x"]), "{said}");
     }
 }
 
