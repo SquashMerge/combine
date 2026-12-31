@@ -606,11 +606,11 @@ pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copi
 /// frames, or as it draws one of them.
 const SLOW: &str = r#"<!doctype html><title>slow</title>
   <input aria-label="Old" value="old"> <input aria-label="Taken" value="taken"> <input aria-label="Search" value="search">
-  <button>Leads</button> <button>Nowhere</button> <button>Soon</button> <button>Third</button> <button>Second</button>
+  <button>Leads</button> <button>Nowhere</button> <button>Soon</button> <button>Third</button> <button>Second</button> <button>Busy</button>
   <script>
     const [old, taken, search] = document.querySelectorAll("input"), buttons = [...document.querySelectorAll("button")];
     for (const one of buttons) one.addEventListener("mousedown", (event) => event.preventDefault());
-    const [leads, nowhere, soon, third, second] = buttons;
+    const [leads, nowhere, soon, third, second, busy] = buttons;
     // Has `then` run in that frame after the click. Each takes this long.
     const draws = (frames, then) => requestAnimationFrame(() => {
       for (const until = Date.now() + 150; Date.now() < until;);
@@ -624,6 +624,8 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     soon.onclick = () => moves(search, 200);
     third.onclick = () => draws(3, () => search.focus());
     second.onclick = () => draws(2, () => search.focus());
+    // Something else keeps the page busy, so the helper's own timer comes late.
+    busy.onclick = () => setTimeout(() => { for (const until = Date.now() + 90; Date.now() < until;); search.focus(); }, 10);
     onload = () => { window.ready = true; };
     window.values = () => [old, taken, search].map((one) => one.value);
   </script>"#;
@@ -663,7 +665,7 @@ pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies
         assert_eq!(values == right, is_done, "{on}: {values} {report:?}");
         assert!(is_done || values[0] == "old", "{on}: {values} {report:?}");
     }
-    for (run, on) in [(4, "Nowhere"), (5, "Soon"), (6, "Third")] {
+    for (run, on) in [(4, "Nowhere"), (5, "Soon"), (6, "Third"), (7, "Busy")] {
         let (report, values) = acts(run, on);
         assert_eq!(values, json!(["old", "taken", "search"]), "{on}");
         let problem = report.problem.expect("a reason");
@@ -671,7 +673,7 @@ pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies
     }
     // The second frame counts, however late. A page that isn't drawn isn't waited for so long.
     if app.js(&copy, "return document.visibilityState") == "visible" {
-        let (report, values) = acts(7, "Second");
+        let (report, values) = acts(8, "Second");
         assert_eq!(values, json!(["old", "taken", "x"]), "{report:?}");
     }
 }
