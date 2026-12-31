@@ -355,6 +355,8 @@ fn create_panel_states_the_records_form(era: Era) {
     );
     assert_eq!(properties["records"]["type"], "object");
     assert_eq!(properties["columns"]["type"], "array");
+    // Its records never change, so there is no change to mark.
+    assert!(properties["columns"]["items"]["properties"]["highlight"].is_null());
     assert_eq!(properties["x_axis"]["enum"], json!(["time", "category"]));
     assert_eq!(properties["y_axis"]["required"], json!(["min", "max"]));
 }

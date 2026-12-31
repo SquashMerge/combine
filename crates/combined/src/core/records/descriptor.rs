@@ -62,6 +62,7 @@ pub struct Column {
     pub id: String,
     pub label: String,
     pub column_type: ColumnType,
+    pub highlight: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,7 @@ pub struct ColumnSpec<'a> {
     pub id: &'a str,
     pub label: &'a str,
     pub column_type: &'a str,
+    pub highlight: bool,
 }
 
 /// A declaration as written, before it is checked.
@@ -292,15 +294,21 @@ fn json_text(text: &str) -> String {
 /// are `null` unless the record type is `combine/row@1`, the x axis unless it is
 /// `combine/series@1`; the paging and the plugin are not part of it. A declared range of the
 /// value axis follows as `"y_axis":{"max":…,"min":…}`; without one there is no such key, so a
-/// descriptor that declares none keeps the hash it had before there were any.
+/// descriptor that declares none keeps the hash it had before there were any. A column whose
+/// changes are marked starts with `"highlight":true`; any other has no such key.
 pub fn descriptor_canonical(descriptor: &Descriptor) -> String {
     let columns = if descriptor.record_type == RecordType::Row {
         let entries: Vec<String> = descriptor
             .columns
             .iter()
             .map(|column| {
+                let highlight = if column.highlight {
+                    "\"highlight\":true,"
+                } else {
+                    ""
+                };
                 format!(
-                    "{{\"id\":{},\"label\":{},\"type\":{}}}",
+                    "{{{highlight}\"id\":{},\"label\":{},\"type\":{}}}",
                     json_text(&column.id),
                     json_text(&column.label),
                     json_text(column.column_type.as_str())
@@ -375,6 +383,7 @@ fn check_columns(
             id: spec.id.to_owned(),
             label: spec.label.to_owned(),
             column_type,
+            highlight: spec.highlight,
         });
     }
     Ok(columns)

@@ -336,7 +336,7 @@ fn check_plugin_refuses_a_bad_descriptor() {
             "panels.issue-list: paging must be an object with a string mode and key".into()),
         (Box::new(|p| p["x_axis"] = json!(1)), "panels.issue-list: x_axis must be a string".into()),
         (Box::new(|p| { p["produces"] = json!("combine/row@1"); p["columns"] = json!([1]); }),
-            "panels.issue-list: columns must be a list of objects with a string id, label and type".into()),
+            "panels.issue-list: columns must be a list of objects with a string id, label and type, and a boolean highlight if any".into()),
         (Box::new(|p| p["produces"] = json!("combine/nope@1")),
             "panels.issue-list.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1, combine/object@1".into()),
         (Box::new(|p| p["min_minor"] = json!(1)),

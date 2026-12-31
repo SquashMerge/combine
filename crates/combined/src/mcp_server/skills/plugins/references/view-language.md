@@ -10,20 +10,20 @@ Each node is an object with a required `node` string naming a row below. Only th
 
 | Node | Required | Optional | Member in item context |
 | --- | --- | --- | --- |
-| `badge` | `value`: `binding` | `empty`: `empty`; `on`: `on`; `tone`: `tone` (default `"neutral"`); `tones`: `tones`; `tooltip`: `binding` | — |
-| `chips` | `value`: `pointer` | `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
+| `badge` | `value`: `binding` | `animate`: `animate`; `empty`: `empty`; `on`: `on`; `tone`: `tone` (default `"neutral"`); `tones`: `tones`; `tooltip`: `binding` | — |
+| `chips` | `value`: `pointer` | `animate`: `animate`; `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
 | `diff` (V6 #233) | `patch`: `pointer` | `additions`: `pointer`; `binary`: `pointer`; `deletions`: `pointer`; `empty`: `empty`; `old_path`: `pointer`; `on`: `on`; `path`: `pointer`; `status`: `pointer`; `threads`: `pointer`; `tooltip`: `binding`; `truncated`: `pointer`; `url`: `pointer` | — |
 | `empty` | `text`: `text` | `tooltip`: `binding` | — |
 | `fields` | `fields`: `fields` | `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
-| `link` | `label`: `binding` | `empty`: `empty`; `optional`: `true`; `related_ref`: `true`; `tooltip`: `binding`; `url`: `pointer` (required unless `related_ref` is present) | — |
+| `link` | `label`: `binding` | `animate`: `animate`; `empty`: `empty`; `optional`: `true`; `related_ref`: `true`; `tooltip`: `binding`; `url`: `pointer` (required unless `related_ref` is present) | — |
 | `list` | `item`: `node` | `empty`: `empty`; `items`: `pointer` (required only inside an item template); `on`: `on`; `paging`: `paging` (default `"button"`); `tooltip`: `binding` | `item` |
 | `markdown` | `value`: `binding` | `about`: `about`; `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
 | `row` | `children`: `nodes` | `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
 | `section` | `children`: `nodes`; `title`: `binding` | `collapsible`: `boolean` (default `true`); `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
 | `stack` | `children`: `nodes` | `empty`: `empty`; `on`: `on`; `tooltip`: `binding` | — |
 | `table` | `columns`: `columns` | `empty`: `empty`; `items`: `pointer` (required only inside an item template); `on`: `on`; `paging`: `paging` (default `"button"`); `tooltip`: `binding` | `columns` |
-| `text` | `value`: `binding` | `empty`: `empty`; `on`: `on`; `tone`: `tone` (default `"neutral"`); `tooltip`: `binding` | — |
-| `time` | `value`: `pointer` | `empty`: `empty`; `format`: `time_format` (default `"relative"`); `on`: `on`; `tooltip`: `binding` | — |
+| `text` | `value`: `binding` | `animate`: `animate`; `empty`: `empty`; `on`: `on`; `tone`: `tone` (default `"neutral"`); `tooltip`: `binding` | — |
+| `time` | `value`: `pointer` | `animate`: `animate`; `empty`: `empty`; `format`: `time_format` (default `"relative"`); `on`: `on`; `tooltip`: `binding` | — |
 
 - `node` means one child node, `nodes` a list of child nodes. `text` is a literal string, `boolean` a JSON boolean, and `true` the literal JSON value `true`. See Bindings for `binding` and `pointer`.
 - A `piece` is one of `badge`, `chips`, `link`, `text`, `time`.
@@ -38,6 +38,7 @@ Each node is an object with a required `node` string naming a row below. Only th
 - `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`. `path` (with `old_path`, `status`, `additions`, `deletions` and `binary`) draws the file header. `threads` binds the file’s review threads, the object of `combine/diff@1`’s `threads`, and draws each under its line, or at the top of the file when the diff doesn’t have that line. `url` (https) is where the file’s changes are on the web: a truncated file with an empty patch says that none came, with that link.
 - `markdown`’s `about` says which text of an issue or a pull request it draws, so that the user can comment on a passage of it. Its `part` is one of `comment`, `description`, `review`. `id` points at the source’s own ID of a comment or a review, a string that stays the same between loads; without one, or with one that another text has too, that text takes no comments. A description has no `id`. `author` and `url` (https) go to the agent with the comment. The kind must follow a selection: a record that no selection was loaded for takes no comments.
 - `tooltip` (V7 #246) is literal bound text, not Markdown; empty text shows no tooltip.
+- `animate` (#613) is exactly `{ "change": "highlight" }`, and only pieces take it. A value is marked for 2 s when it changes after it stood for 30 s in the app, so one that changes all the time never is. Give it to the few values whose change matters, such as a state. The value compared is the record's, not its text. In a `table` or a `list` of the result's records a row is known by its record's `key`, `ref` or the key of the kind's `paging`: without one, or in a `list` inside an item, nothing is marked. Combine 0.3 and earlier refuse a View with it.
 
 ## Collections and fields
 

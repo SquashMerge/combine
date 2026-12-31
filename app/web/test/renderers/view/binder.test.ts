@@ -588,6 +588,64 @@ describe('bound values are text', () => {
   });
 });
 
+describe('the value a change goes by', () => {
+  const animate = { change: 'highlight' };
+  const markOf = (node: object, record: object): string | undefined => {
+    const result = bindView({ ...node, animate }, [record], { now_ms: NOW, zone: 0 });
+    if (!result.ok || result.tree === null) throw new Error(JSON.stringify(result));
+    return result.tree.mark;
+  };
+  const same = (node: object, a: object, b: object): boolean => markOf(node, a) === markOf(node, b);
+
+  it('is there only on a piece with animate, and changes nothing else', () => {
+    for (const node of [
+      { node: 'text', value: '/a' }, { node: 'badge', value: '/a' }, { node: 'chips', value: '/l' },
+      { node: 'time', value: '/t' }, { node: 'link', label: '/a', url: '/u' },
+    ]) {
+      const record = { a: 'x', l: ['x'], t: 0, u: 'https://example.com' };
+      const plain = bindView(node, [record], { now_ms: NOW, zone: 0 });
+      const marked = bindView({ ...node, animate }, [record], { now_ms: NOW, zone: 0 });
+      if (!plain.ok || !marked.ok) throw new Error('bound');
+      expect(plain.tree).not.toHaveProperty('mark');
+      expect(marked.tree).toStrictEqual({ ...plain.tree, mark: expect.any(String) });
+    }
+  });
+
+  it('is the record\'s value and not its text', () => {
+    const text = { node: 'text', value: '{/n:number(0)} of {/of}' };
+    expect(same(text, { n: 1.1, of: 2 }, { n: 1.2, of: 2 })).toBe(false);
+    expect(same(text, { n: 1.1, of: 2 }, { n: 1.1, of: 3 })).toBe(false);
+    expect(same(text, { n: 1.1, of: 2 }, { n: 1.1, of: 2, other: 1 })).toBe(true);
+    expect(same({ node: 'badge', value: '/a' }, { a: null }, {})).toBe(true);
+    expect(same({ node: 'badge', value: '/a' }, { a: '' }, {})).toBe(false);
+    expect(same({ node: 'chips', value: '/a' }, { a: ['x', 'y'] }, { a: ['y', 'x'] })).toBe(false);
+    expect(same({ node: 'chips', value: '/a' }, { a: ['x,y'] }, { a: ['x', 'y'] })).toBe(false);
+  });
+
+  it('is the instant of a time, however it is written or shown', () => {
+    const a = { t: '2026-12-31T10:00:00Z' };
+    const b = { t: '2026-12-31T05:00:00-05:00' };
+    const c = { t: '2026-12-31T10:00:01Z' };
+    for (const node of [
+      { node: 'time', value: '/t' }, { node: 'time', value: '/t', format: 'date' },
+      { node: 'text', value: '{/t:relative}' }, { node: 'text', value: 'at {/t:time}' },
+    ]) {
+      expect(same(node, a, b)).toBe(true);
+      expect(same(node, a, c)).toBe(false);
+    }
+    const later = bindView({ node: 'time', value: '/t', animate }, [a], { now_ms: NOW + 3_600_000, zone: 60 });
+    expect(later.ok && later.tree?.mark).toBe(markOf({ node: 'time', value: '/t' }, a));
+  });
+
+  it('is the label of a link, not its address', () => {
+    const link = { node: 'link', label: '/l', url: '/u' };
+    expect(same(link, { l: 'a', u: 'https://a.example' }, { l: 'a', u: 'https://b.example' })).toBe(true);
+    expect(same(link, { l: 'a', u: 'https://a.example' }, { l: 'b', u: 'https://a.example' })).toBe(false);
+    const optional = { node: 'link', label: 'open', url: '/u', optional: true };
+    expect(same(optional, {}, { u: 'https://a.example' })).toBe(false);
+  });
+});
+
 describe('defaults', () => {
   it('pins every default', () => {
     expect(DEFAULT_THRESHOLD).toBe(0.5);

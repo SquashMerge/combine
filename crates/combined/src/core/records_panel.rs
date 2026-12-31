@@ -96,6 +96,7 @@ pub fn result_descriptor(descriptor: &Descriptor) -> ResultDescriptor {
                     id: column.id.clone(),
                     label: column.label.clone(),
                     kind: column_kind(column.column_type),
+                    highlight: column.highlight,
                 })
                 .collect()
         }),
@@ -199,6 +200,8 @@ pub fn check_records_file<'a>(
                 id: &column.id,
                 label: &column.label,
                 column_type: &column.column_type,
+                // Records that never change have no change to mark.
+                highlight: false,
             })
             .collect()
     });
@@ -220,7 +223,10 @@ pub fn check_records_file<'a>(
 /// The descriptor and result of a records file already checked, for the `panel` reply. It is
 /// `None` for text that doesn't hold both.
 pub fn records_parts(text: &str) -> Option<(ResultDescriptor, ResultJson)> {
-    let parts: RecordsParts = serde_json::from_str(text).ok()?;
+    let mut parts: RecordsParts = serde_json::from_str(text).ok()?;
+    for column in parts.descriptor.columns.iter_mut().flatten() {
+        column.highlight = false;
+    }
     let descriptor = ResultDescriptor {
         record_type: parts.descriptor.record_type,
         columns: parts.descriptor.columns,

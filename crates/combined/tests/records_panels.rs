@@ -698,6 +698,52 @@ fn a_series_descriptor_carries_its_declared_range() {
     );
 }
 
+/// Only a column whose changes are marked has the field, on the wire and in the canonical text.
+#[test]
+fn a_row_descriptor_carries_the_columns_to_mark() {
+    let checked = |highlight| {
+        Descriptor::check(&DescriptorSpec {
+            record_type: "combine/row@1",
+            paging: None,
+            columns: Some(vec![combined::core::ColumnSpec {
+                id: "a",
+                label: "A",
+                column_type: "state",
+                highlight,
+            }]),
+            x_axis: None,
+            y_axis: None,
+            plugin: None,
+        })
+        .unwrap()
+    };
+    let wire = |highlight| serde_json::to_string(&result_descriptor(&checked(highlight))).unwrap();
+    assert_eq!(
+        wire(false),
+        r#"{"record_type":"combine/row@1","columns":[{"id":"a","label":"A","type":"state"}],"x_axis":null}"#
+    );
+    assert_eq!(
+        wire(true),
+        r#"{"record_type":"combine/row@1","columns":[{"id":"a","label":"A","type":"state","highlight":true}],"x_axis":null}"#
+    );
+    assert_eq!(
+        descriptor_canonical(&checked(false)),
+        r#"{"columns":[{"id":"a","label":"A","type":"state"}],"record_type":"combine/row@1","x_axis":null}"#
+    );
+    assert_eq!(
+        descriptor_canonical(&checked(true)),
+        r#"{"columns":[{"highlight":true,"id":"a","label":"A","type":"state"}],"record_type":"combine/row@1","x_axis":null}"#
+    );
+    // Records in a file never change, so what a file says of it counts for nothing.
+    let text = format!(
+        r#"{{"descriptor":{},"result":{{"type":"combine/row@1","records":[]}}}}"#,
+        wire(true)
+    );
+    let read = check_records_file(registry(), &text).unwrap().0;
+    assert_eq!(read, result_descriptor(&checked(false)));
+    assert_eq!(records_parts(&text).unwrap().0, read);
+}
+
 #[test]
 fn an_unknown_descriptor_key_is_refused_by_name() {
     let text = r#"{"descriptor":{"record_type":"combine/log@1","other":1},"result":[]}"#;

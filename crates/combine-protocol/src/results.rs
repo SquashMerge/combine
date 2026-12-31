@@ -33,6 +33,9 @@ pub struct ResultColumn {
     pub label: String,
     #[serde(rename = "type")]
     pub kind: ColumnKind,
+    /// Whether the app marks a value of this column that changed (version 35). Left out when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub highlight: bool,
 }
 
 /// What the x axis of a `combine/series@1` result holds.

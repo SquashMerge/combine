@@ -250,7 +250,7 @@ fn run_loader_is_described_with_its_limits(era: Era) {
 both_eras!(run_loader_is_described_with_its_limits);
 
 fn argument_refusals_use_fixed_texts(era: Era) {
-    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, y_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, y_axis {min, max} of numbers, time_limit_secs an integer, lines an array of strings, and no other field";
+    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, y_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type, highlight}] with highlight an optional boolean, x_axis and plugin strings, y_axis {min, max} of numbers, time_limit_secs an integer, lines an array of strings, and no other field";
     let many_lines = json!({"source": "x", "type": "combine/log@1", "lines": vec!["l"; 101]});
     let long_source = "x".repeat(204_801);
     let long_params = format!(r#"{{"a":"{}"}}"#, "x".repeat(16_400));
@@ -387,6 +387,12 @@ fn argument_refusals_use_fixed_texts(era: Era) {
                 .to_owned(),
             "invalid_arguments",
             "lines can't go with paging: a paged table doesn't stream".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/row@1","columns":[{"id":"a","label":"A","type":"text","highlight":1}]}"#
+                .to_owned(),
+            "invalid_arguments",
+            arguments_text.to_owned(),
         ),
         (
             json!({"source": "x", "type": "combine/series@1", "x_axis": "time",

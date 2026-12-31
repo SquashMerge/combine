@@ -587,7 +587,8 @@ fn the_guides_example_works_as_printed(era: Era) {
     let manifest: Value = serde_json::from_str(&files[0]).unwrap();
     // Nothing that a host has to approve first.
     assert_eq!(manifest.get("capabilities"), None);
-    let columns = manifest["panels"]["table"]["columns"].clone();
+    let mut columns = manifest["panels"]["table"]["columns"].clone();
+    columns[0]["highlight"] = json!(true);
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
     let page = wire.tool(
         "run_loader",

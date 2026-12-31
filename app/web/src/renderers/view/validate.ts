@@ -40,6 +40,9 @@ type Position = 'node' | 'piece' | 'empty';
 
 const MESSAGE_TONE = 'must be a tone: neutral, info, success, warning, danger or muted';
 
+const MESSAGE_ANIMATE =
+  'must be { "change": "highlight" }: the others are reserved for animations (V9, issue 248)';
+
 function isPlain(value: unknown): value is Obj {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -96,7 +99,7 @@ function checkMembers(
       continue;
     }
     const value = obj[name];
-    const reservedFor = options.reserved ? RESERVED_MEMBERS.get(name) : undefined;
+    const reservedFor = options.reserved && !specs.has(name) ? RESERVED_MEMBERS.get(name) : undefined;
     if (reservedFor !== undefined) {
       fail(out, here, `is reserved for ${reservedFor}`);
       scanSlot(out, value, here, name);
@@ -173,6 +176,11 @@ function checkValue(
       return;
     case 'tone':
       if (typeof value !== 'string' || !TONES.has(value)) fail(out, path, MESSAGE_TONE);
+      return;
+    case 'animate':
+      if (!isPlain(value) || Object.keys(value).length !== 1 || value.change !== 'highlight') {
+        fail(out, path, MESSAGE_ANIMATE);
+      }
       return;
     case 'tones':
       checkTones(out, value, path);
