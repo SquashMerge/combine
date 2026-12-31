@@ -72,5 +72,11 @@ name = "starts_mac"
 path = "tests/starts_mac/main.rs"
 harness = false
 
+# The whole app as a private copy that nobody sees, and the test of that (#563). Its own main, as above.
+[[test]]
+name = "app_copy"
+path = "tests/app_copy/main.rs"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }

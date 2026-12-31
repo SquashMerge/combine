@@ -14,6 +14,10 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "../support/at_screen.rs"]
+mod at_screen;
+
+#[cfg(target_os = "macos")]
 fn main() {
     mac::main();
 }
@@ -21,8 +25,6 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::fs;
-    use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::process::{Command, ExitStatus};
     use std::thread;
@@ -33,6 +35,8 @@ mod mac {
     use objc2_app_kit::NSApplication;
     use objc2_foundation::NSBundle;
     use tauri::{ActivationPolicy, AppHandle, Manager, RunEvent};
+
+    use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
 
     const TEST: &str = "the_app_starts";
     /// Set for the program in the bundle. It names the file that says how far the app came.
@@ -52,8 +56,8 @@ mod mac {
         } else if !is_asked || args.iter().any(|arg| arg == "--ignored") {
             print_result("ok", [0, 0, 0, 1]);
         } else if !has_window_session() {
-            println!("test {TEST} ... ignored, this account isn't logged in at the screen");
-            say_not_run();
+            println!("test {TEST} ... ignored, {WHY_NOT}");
+            say_not_run("the app's start (starts_mac)");
             print_result("ok", [0, 0, 1, 0]);
         } else if let Err(why) = the_app_starts() {
             println!("test {TEST} ... FAILED\n{why}");
@@ -168,24 +172,6 @@ mod mac {
             return Err("it came to the front".to_owned());
         }
         Ok(())
-    }
-
-    /// Whether this account is the one logged in at the Mac's screen, also from a background job.
-    fn has_window_session() -> bool {
-        let owner = |path: &Path| fs::metadata(path).map(|found| found.uid()).ok();
-        let program = std::env::current_exe().ok();
-        owner(Path::new("/dev/console")) == program.and_then(|program| owner(&program))
-    }
-
-    /// tools/verify ends with the lines of this file.
-    fn say_not_run() {
-        let Some(path) = std::env::var_os("COMBINE_VERIFY_NOT_RUN") else {
-            return;
-        };
-        let file = fs::OpenOptions::new().append(true).create(true).open(path);
-        let mut file = file.expect("the list of tests that didn't run");
-        let why = "this account isn't logged in at the screen";
-        writeln!(file, "the app's start (starts_mac): {why}").expect("a line in the list");
     }
 
     fn print_result(word: &str, [passed, failed, ignored, filtered]: [usize; 4]) {
