@@ -348,18 +348,19 @@ fn its_page_is_as_the_apps() {
 fn a_point_goes_to_what_is_on_top() {
     let mut copy = start(&USUAL);
     copy.is_ready();
-    copy.ask(&json!({ "op": "cover", "title": "Lower", "place": [300, 200, 300, 200] }));
-    copy.ask(&json!({ "op": "cover", "title": "Upper", "place": [350, 220, 300, 200] }));
     let of = |page: Option<&str>, steps: &[Value]| {
         copy.ask(&json!({ "op": "act", "page": page, "steps": steps }))
     };
-    for page in ["Lower", "Upper"] {
+    let lay = |page: &str, place: [u32; 4]| {
+        copy.ask(&json!({ "op": "cover", "title": page, "place": place }));
         let end = Instant::now() + PATIENCE;
         while of(Some(page), &[waits_for(page)])["steps_done"] != 1 {
             assert!(Instant::now() < end, "{page} isn't there");
             thread::sleep(Duration::from_millis(50));
         }
-    }
+    };
+    lay("Lower", [300, 200, 300, 200]);
+    lay("Upper", [350, 220, 300, 200]);
     let point = |x: u64, y: u64| json!({ "type": "click", "at": { "x": x, "y": y } });
     // The two pages say themselves where they were pressed.
     let pressed = |page: &str| {
@@ -392,6 +393,21 @@ fn a_point_goes_to_what_is_on_top() {
     );
     assert_eq!(covered["steps_done"], json!(0));
     assert_eq!((pressed("Lower").len(), pressed("Upper").len()), (2, 1));
+
+    // Another page of the same name comes in its place while a call waits. It gets no click.
+    copy.ask(&json!({
+        "op": "cover", "title": "Lower", "place": [300, 200, 300, 200], "after_ms": 500,
+    }));
+    let wait = json!({ "type": "wait", "ms": 3000 });
+    let replaced = of(Some("Lower"), &[point(12, 14), wait, point(12, 14)]);
+    assert_eq!(replaced["problem"], json!("the page is gone"), "{replaced}");
+    assert_eq!(replaced["steps_done"], json!(2));
+    assert_eq!(pressed("Lower"), Vec::<String>::new());
+    let other = json!({ "op": "cover", "title": "<b>", "place": [0, 0, 9, 9] });
+    assert!(copy.ask(&other)["problem"].is_string());
+    // That one lies on top now, so the upper one is laid again.
+    lay("Upper", [350, 220, 300, 200]);
+    assert_eq!(pressed("Upper"), Vec::<String>::new());
 
     // Text goes where the call clicked last, and nowhere else.
     let write = json!({ "type": "type", "text": "typed", "clear": false });
@@ -536,11 +552,17 @@ fn link(from: &Path, to: &Path) {
     symlink(to, from).expect("a link");
 }
 
+/// Leaves a link where a folder may come.
+fn link_new(from: &Path, to: &Path) {
+    fs::create_dir_all(from.parent().expect("its folder")).expect("a folder");
+    symlink(to, from).expect("a link");
+}
+
 /// A path that leads elsewhere, by its name or by a link, and what isn't the test's own. The other
 /// folder stands for the user's. It is as it was, and at none of the sockets somebody was asked.
 fn a_way_out_of_its_folder_ends_it_first() {
     type But = fn(&mut Command, &Path, &Path);
-    let wrong: [(&str, &str, But); 15] = [
+    let wrong: [(&str, &str, But); 20] = [
         (
             "another home",
             "HOME isn't the copy's own",
@@ -570,31 +592,57 @@ fn a_way_out_of_its_folder_ends_it_first() {
             },
         ),
         (
-            "a linked folder of its data",
-            "is behind a link",
-            |_, root, other| {
-                for (at, folder) in data_folders(root).iter().enumerate() {
-                    link(folder, &other.join(format!("data-{at}")));
-                }
-            },
+            "a linked folder for its data",
+            "Application Support/com.squashmerge.combine-copy-test is a link",
+            |_, root, other| link(&data_folders(root)[0], &other.join("data")),
+        ),
+        (
+            "a linked folder for the probe's data",
+            "/probe is behind a link",
+            |_, root, other| link(&data_folders(root)[1], &other.join("data")),
         ),
         (
             "a linked folder for its cache",
-            "is behind a link",
-            |_, root, other| {
-                let caches = root.join("home/Library/Caches");
-                fs::create_dir_all(&caches).expect("a folder");
-                link(&caches, &other.join("caches"));
-            },
+            "Library/Caches is a link",
+            |_, root, other| link_new(&root.join("home/Library/Caches"), other),
+        ),
+        (
+            "a linked folder for the probe's cache",
+            "/probe/cache is a link",
+            |_, root, other| link_new(&root.join("probe/cache"), other),
         ),
         (
             "linked hosts",
-            "hosts.json is behind a link",
+            "combine-copy-test/hosts.json is a link",
             |_, root, other| {
-                for (at, folder) in data_folders(root).iter().enumerate() {
-                    let hosts = folder.join("hosts.json");
-                    link(&hosts, &other.join(format!("hosts-{at}.json")));
-                }
+                link(
+                    &data_folders(root)[0].join("hosts.json"),
+                    &other.join("hosts"),
+                )
+            },
+        ),
+        (
+            "the probe's hosts linked",
+            "/probe/hosts.json is a link",
+            |_, root, other| {
+                link(
+                    &data_folders(root)[1].join("hosts.json"),
+                    &other.join("hosts"),
+                )
+            },
+        ),
+        (
+            "a linked folder for herdr's look",
+            ".config/herdr-app is a link",
+            |_, root, other| link_new(&root.join("home/.config/herdr-app"), other),
+        ),
+        (
+            "a linked file of herdr's look",
+            "herdr-app/settings.json is a link",
+            |_, root, other| {
+                let look = root.join("home/.config/herdr-app");
+                fs::create_dir_all(&look).expect("a folder");
+                symlink(other.join("canary"), look.join("settings.json")).expect("a link");
             },
         ),
         (
