@@ -23,7 +23,10 @@ use crate::core::scheduler::{
     ValidatedScheduledCompletion,
 };
 use crate::model::{event_title, json_len, RefreshedEvent, RefreshedTopic};
-use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode, Trace, LINES_RECORDS_MAX, NOT_APPROVED};
+use crate::ports::{
+    LoaderOutput, LoaderRun, RunErrorCode, Trace, LINES_RECORDS_MAX, NOT_APPROVED,
+    UPDATE_RECORDS_MAX, UPDATE_RECORDS_MAX_BYTES,
+};
 
 pub const RESULT_MAX_BYTES: usize = 983_040;
 pub const RESULT_MAX_DEPTH: usize = 32;
@@ -611,6 +614,87 @@ pub fn finish_lines_run(
     finish_run(registry, descriptor, run)
 }
 
+/// Reports what an `onLines` run of a chart or a table came to. `undefined` is no records, and an
+/// array is at most [`UPDATE_RECORDS_MAX`] records and [`UPDATE_RECORDS_MAX_BYTES`] of JSON text,
+/// each checked as a result's records are, with two differences: a time chart's points may repeat
+/// and change their unit, since the stream leaves those out itself, and a row's key can't be empty.
+pub fn finish_update_run(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    run: &LoaderRun,
+) -> RunReport {
+    let text = match &run.output {
+        LoaderOutput::NoValue => return finish_lines_run(registry, descriptor, run),
+        LoaderOutput::Returned(text)
+            if text.len() <= RESULT_MAX_BYTES && !nests_deeper_than(text, RESULT_MAX_DEPTH) =>
+        {
+            text
+        }
+        _ => return finish_run(registry, descriptor, run),
+    };
+    match check_update(registry, descriptor, text) {
+        Ok(records) => RunReport::Valid(ValidResult {
+            records,
+            page: None,
+            as_of: format_rfc3339_ms(run.finished_ms),
+            errors: Vec::new(),
+            retry_secs: None,
+        }),
+        Err(refused) => RunReport::Failed(RunFailure {
+            code: RunErrorCode::InvalidOutput,
+            summary: refused.summary,
+            loader_message: None,
+            index: refused.index,
+            pointer: (!refused.pointer.is_empty()).then_some(refused.pointer),
+        }),
+    }
+}
+
+fn check_update(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    text: &str,
+) -> Result<Vec<Value>, InvalidOutput> {
+    if let Some(refused) = lone_surrogate(text) {
+        return Err(refused);
+    }
+    let Ok(Value::Array(records)) = serde_json::from_str(text) else {
+        return Err(root(format!(
+            "onLines must return an array of at most {UPDATE_RECORDS_MAX} records, or undefined \
+             for no change"
+        )));
+    };
+    if records.len() > UPDATE_RECORDS_MAX {
+        return Err(root(format!(
+            "onLines returned {} records; an update holds at most {UPDATE_RECORDS_MAX}",
+            records.len()
+        )));
+    }
+    if text.len() > UPDATE_RECORDS_MAX_BYTES {
+        return Err(root(format!(
+            "onLines returned {} bytes of JSON; an update holds at most {UPDATE_RECORDS_MAX_BYTES}",
+            text.len()
+        )));
+    }
+    let mut seen = Seen {
+        free_points: descriptor.x_axis == Some(XAxis::Time),
+        ..Seen::default()
+    };
+    for (index, record) in records.iter().enumerate() {
+        check_record(registry, descriptor, index, record, &mut seen)?;
+        let keyless = descriptor.record_type == RecordType::Row
+            && record.get("key").and_then(Value::as_str) == Some("");
+        if keyless {
+            let empty = at(
+                "/key",
+                "is empty; a streamed row needs a key to be found again",
+            );
+            return Err(record_violation(index, empty));
+        }
+    }
+    Ok(records)
+}
+
 /// The length of a JSON array, counted without keeping its elements.
 struct ArrayLen(usize);
 
@@ -1185,6 +1269,8 @@ struct Seen {
     refs: HashSet<[String; 4]>,
     units: HashMap<String, Option<String>>,
     points: HashSet<(String, String)>,
+    /// Points may repeat one another and change a series' unit.
+    free_points: bool,
 }
 
 fn check_record_size(index: usize, record: &Value) -> Result<(), InvalidOutput> {
@@ -1533,6 +1619,9 @@ fn check_series(
     let x = fields.get("x").and_then(Value::as_str).unwrap_or("");
     if descriptor.x_axis == Some(XAxis::Time) && parse_rfc3339_ms(x).is_none() {
         return Err(at("/x", "must be an RFC 3339 time: x_axis is time"));
+    }
+    if seen.free_points {
+        return Ok(());
     }
     let series = fields.get("series").and_then(Value::as_str).unwrap_or("");
     let unit = fields

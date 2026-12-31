@@ -15,7 +15,7 @@ use combined::ports::{
 use serde_json::{json, Value};
 
 const NOT_AVAILABLE: &str =
-    "ctx.cli.stream is available only in load, in a plugin panel whose type produces combine/log@1";
+    "ctx.cli.stream is available only in load, in a plugin panel whose type produces combine/log@1, or combine/series@1 or combine/row@1 without paging, kind and selection";
 const ONCE: &str = "ctx.cli.stream can be called once per run";
 const BAD_ARGS: &str = "ctx.cli.stream takes a label string and an args object of the source's slots (omit args for a source with none)";
 
@@ -166,7 +166,9 @@ async fn a_stream_call_yields_the_resolved_spec_and_whether_the_module_has_on_li
         plain.stream,
         Some(StreamRequest {
             spec: spec("tail"),
-            on_lines: false
+            on_lines: false,
+            mode: StreamMode::Log,
+            window_secs: None,
         })
     );
     assert_eq!(
@@ -247,6 +249,61 @@ async fn the_two_type_errors() {
         spec("tail")
     );
     assert_eq!(sources.checked().len(), 1);
+}
+
+#[tokio::test]
+async fn a_chart_or_a_table_needs_on_lines_and_only_a_time_chart_has_a_window() {
+    const ON_LINES: &str = "export function onLines(ctx, lines) { return []; }";
+    const NO_ON_LINES: &str =
+        "ctx.cli.stream needs an exported onLines(ctx, lines) in a chart or a table";
+    const BAD_OPTIONS: &str = "ctx.cli.stream's third argument is { window_secs }, a whole number \
+         from 10 to 86400, and only for a combine/series@1 chart with x_axis time";
+    let sources = sources();
+    let refused = |message: &str| json!(["TypeError", null, message]);
+    for mode in [StreamMode::Points, StreamMode::Replace] {
+        let run = load(&sources, loader(&caught(r#""tail""#), "", mode)).await;
+        assert_eq!(value(run.output), refused(NO_ON_LINES));
+        assert_eq!(run.stream, None);
+
+        let run = load(
+            &sources,
+            loader(r#"ctx.cli.stream("tail"); return [];"#, ON_LINES, mode),
+        )
+        .await;
+        let stream = run.stream.expect("a stream");
+        assert_eq!(
+            (stream.on_lines, stream.mode, stream.window_secs),
+            (true, mode, None)
+        );
+    }
+    for (options, window) in [
+        ("{ window_secs: 10 }", Some(10)),
+        ("{ window_secs: 86400 }", Some(86_400)),
+        ("{}", None),
+        ("undefined", None),
+    ] {
+        let body = format!(r#"ctx.cli.stream("tail", {{}}, {options}); return [];"#);
+        let run = load(&sources, loader(&body, ON_LINES, StreamMode::Points)).await;
+        assert_eq!(run.stream.expect(options).window_secs, window, "{options}");
+    }
+    for options in [
+        "{ window_secs: 9 }",
+        "{ window_secs: 86401 }",
+        "{ window_secs: 10.5 }",
+        "{ window_secs: \"60\" }",
+        "{ window: 60 }",
+        "null",
+        "60",
+        "[60]",
+    ] {
+        let call = caught(&format!(r#""tail", {{}}, {options}"#));
+        let run = load(&sources, loader(&call, ON_LINES, StreamMode::Points)).await;
+        assert_eq!(value(run.output), refused(BAD_OPTIONS), "{options}");
+        assert_eq!(run.stream, None, "{options}");
+    }
+    let call = caught(r#""tail", {}, { window_secs: 60 }"#);
+    let run = load(&sources, loader(&call, ON_LINES, StreamMode::Replace)).await;
+    assert_eq!(value(run.output), refused(BAD_OPTIONS));
 }
 
 #[tokio::test]

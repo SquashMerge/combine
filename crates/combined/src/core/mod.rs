@@ -49,6 +49,7 @@ mod spaces;
 mod spawn;
 mod status_push;
 mod stream_data;
+mod stream_updates;
 mod streams;
 mod terminal_actions;
 mod terminal_list;
@@ -214,16 +215,16 @@ pub use questions::{
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,
     empty_with_errors_summary, finish_lines_run, finish_run, finish_scheduled_run,
-    format_rfc3339_ms, paging_of, parse_rfc3339_ms, result_problem, valid_url, Column, ColumnSpec,
-    ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
-    PreparedScheduledResult, RecordType, RecordTypeRegistry, ResultOutcome, ResultPage,
-    ResultShape, RunDescriptor, RunFailure, RunReport, ScheduledPreparation, Schema, SchemaError,
-    SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,
-    CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, ISSUE_STATES, LIMITED_SCHEMA_DEPTH_MAX,
-    LIMITED_SCHEMA_ENUM_MAX, LIMITED_SCHEMA_PATTERN_MAX_BYTES, LIMITED_SCHEMA_PROPERTIES_MAX,
-    LIMITED_SCHEMA_TEXT_MAX_BYTES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
-    RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
-    TAG_MAX_BYTES,
+    finish_update_run, format_rfc3339_ms, paging_of, parse_rfc3339_ms, result_problem, valid_url,
+    Column, ColumnSpec, ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput,
+    Paging, PagingMode, PreparedScheduledResult, RecordType, RecordTypeRegistry, ResultOutcome,
+    ResultPage, ResultShape, RunDescriptor, RunFailure, RunReport, ScheduledPreparation, Schema,
+    SchemaError, SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis, CELLS_MAX,
+    CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, ISSUE_STATES,
+    LIMITED_SCHEMA_DEPTH_MAX, LIMITED_SCHEMA_ENUM_MAX, LIMITED_SCHEMA_PATTERN_MAX_BYTES,
+    LIMITED_SCHEMA_PROPERTIES_MAX, LIMITED_SCHEMA_TEXT_MAX_BYTES, POINTER_MAX_BYTES,
+    PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS,
+    TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
 };
 pub use records_panel::{
     check_records_file, records_file, records_parts, result_descriptor,
@@ -273,10 +274,13 @@ pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};
 pub use status_push::{status_push, StatusPush, STATUS_PUSH_INTERVAL};
 pub use stream_data::{Admitted, Committed, PointLimits, Points, Replaced};
+pub use stream_updates::{
+    stream_mode_of, Change, PendingUpdates, StreamReport, Update, UPDATE_FRAME_MAX_BYTES,
+};
 pub use streams::{
-    line_text, sample_lines_json, Append, AppendMessage, Line, PendingAppends, RunInputs,
-    StreamEffect, StreamInbox, StreamKey, StreamLimits, StreamResult, StreamState, StreamStatus,
-    StreamWorld, Streams,
+    line_text, sample_data_lines_json, sample_lines_json, Append, AppendMessage, Line,
+    PendingAppends, RunInputs, StreamEffect, StreamInbox, StreamKey, StreamLimits, StreamResult,
+    StreamState, StreamStatus, StreamWorld, Streams,
 };
 pub use terminal_actions::{
     ActionEffect, ActionFacts, ActionTicket, TerminalAction, TerminalActions,

@@ -20,7 +20,7 @@ use combined::core::{
     StreamWorld, Streams,
 };
 use combined::model::{Millis, PanelId, SpaceId};
-use combined::ports::{LoaderOutput, LoaderRun, StreamRequest, StreamSpec, Trace};
+use combined::ports::{LoaderOutput, LoaderRun, StreamMode, StreamRequest, StreamSpec, Trace};
 use serde_json::{json, Value};
 
 const LINES: usize = 1_000;
@@ -88,6 +88,7 @@ fn the_app_counts_numeric_log_records_as_the_ring_keeps_them() {
         key.clone(),
         BASE_ID,
         Arc::from("[]"),
+        0,
         Some(StreamRequest {
             spec: StreamSpec {
                 label: "tail".to_owned(),
@@ -97,6 +98,8 @@ fn the_app_counts_numeric_log_records_as_the_ring_keeps_them() {
                 env: BTreeMap::new(),
             },
             on_lines: true,
+            mode: StreamMode::Log,
+            window_secs: None,
         }),
         inputs(),
         Millis(0),

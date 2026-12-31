@@ -2131,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fifth_lines_run_waits_for_a_worker_and_a_ninth_is_busy() {
+    fn a_fifth_lines_run_waits_for_a_worker_and_a_seventeenth_is_busy() {
         let gate = Gate::new();
         let engine = lane(Some(gate.hook()));
         let request = mapper("return [lines[0].text];");

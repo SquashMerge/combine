@@ -30,8 +30,8 @@ use combined::adapters::fs::data_dir::DataDir;
 use combined::core::{LayoutTiming, StreamLimits};
 use combined::model::{Scope, SpaceId};
 use combined::ports::{
-    FileStore, LoaderOutput, LoaderRun, SettingsWatch, StreamLine, StreamRequest, StreamSpec,
-    TerminalBackend, Trace,
+    FileStore, LoaderOutput, LoaderRun, SettingsWatch, StreamLine, StreamMode, StreamRequest,
+    StreamSpec, TerminalBackend, Trace,
 };
 use combined::rpc::socket::bind;
 use combined::rpc::{self, ServeOptions, StreamParts};
@@ -301,6 +301,8 @@ fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
                     env: BTreeMap::new(),
                 },
                 on_lines: false,
+                mode: StreamMode::Log,
+                window_secs: None,
             }),
         }),
     );

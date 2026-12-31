@@ -163,7 +163,7 @@ pub struct Committed {
 }
 
 /// A time chart's points, oldest first.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Points {
     envelope: Envelope,
     limits: PointLimits,
@@ -291,7 +291,7 @@ impl Points {
 
 /// The result of a table or a category chart: the base until the first update, then the newest
 /// update alone.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Replaced {
     envelope: Envelope,
     records: Vec<Arc<str>>,

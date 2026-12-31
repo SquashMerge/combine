@@ -19,11 +19,12 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, AgentItem, AskedPage, CallSource, CallerMatch, ClientRender, ConnectionId,
-    EmitRefusal, EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    EventType, Kind, ListedKind, PageDriveEnd, PanelApiError, PanelCreate, PanelList, PanelUpdate,
-    PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
-    Responded, SubscribeRefusal, Subscribed, TokenBucket, TopicList, TrackerCall, TrackerRefusal,
+    sample_data_lines_json, sample_lines_json, AgentItem, AskedPage, CallSource, CallerMatch,
+    ClientRender, ConnectionId, EmitRefusal, EventLimits, EventPoll, EventStreamOpened,
+    EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind, PageDriveEnd, PanelApiError,
+    PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus,
+    RefreshRefusal, Refreshed, ResolvedCaller, Responded, SubscribeRefusal, Subscribed,
+    TokenBucket, TopicList, TrackerCall, TrackerRefusal,
 };
 use crate::mcp_server::{
     CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi, RespondArgs, RespondError,
@@ -31,7 +32,7 @@ use crate::mcp_server::{
 use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId, SpaceLayout};
 use crate::ports::{
     BlockCheck, BlockReply, DiagramCheck, LoaderEngine, LoaderEngineError, LoaderRequest,
-    LoaderRun, SourceCatalog, WallClock,
+    LoaderRun, SourceCatalog, StreamMode, WallClock,
 };
 
 /// The server loop's end of a channel. Dropping it closes the channel.
@@ -655,8 +656,13 @@ impl PanelApi for SpacePanels {
         &self,
         request: LoaderRequest,
         texts: &[String],
+        mode: StreamMode,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        let lines = sample_lines_json(texts, self.wall.now_unix_ms());
+        let now = self.wall.now_unix_ms();
+        let lines = match mode {
+            StreamMode::Log | StreamMode::Off => sample_lines_json(texts, now),
+            StreamMode::Points | StreamMode::Replace => sample_data_lines_json(texts, now),
+        };
         futures::executor::block_on(self.loader.run_loader_lines(request, lines))
     }
 

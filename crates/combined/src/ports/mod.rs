@@ -65,6 +65,7 @@ pub use loader_engine::{
     TraceKind, TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES, LINES_RECORDS_MAX,
     LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES,
     LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
+    UPDATE_RECORDS_MAX, UPDATE_RECORDS_MAX_BYTES, WINDOW_SECS_MAX, WINDOW_SECS_MIN,
 };
 #[cfg(feature = "test-support")]
 pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};
@@ -99,8 +100,8 @@ pub use source_runner::{
     CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES,
 };
 pub use stream_runner::{
-    reaches_read_max, read_cut, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
-    STREAM_LINE_READ_MAX_BYTES, STREAM_READ_CHUNK_BYTES,
+    read_cut, LineReading, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
+    STREAM_DATA_LINE_MAX_BYTES, STREAM_LINE_READ_MAX_BYTES, STREAM_READ_CHUNK_BYTES,
 };
 pub use thread_store::{NoThreadStore, ThreadStore};
 pub use tracker_store::{NoTrackerStore, TrackerStore};

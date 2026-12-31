@@ -15,8 +15,8 @@ use combined::adapters::sources::StreamCliRunner;
 use combined::core::{line_text, sample_lines_json};
 use combined::model::{Checkout, SpaceId};
 use combined::ports::{
-    DirRefusal, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner,
-    StreamSink, STREAM_LINE_READ_MAX_BYTES,
+    DirRefusal, LineReading, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine,
+    StreamRunner, StreamSink, STREAM_LINE_READ_MAX_BYTES,
 };
 use combined::testing::{wait_until, write_executable, ShortTempDir};
 use serde_json::Value;
@@ -80,6 +80,7 @@ impl Rig {
             args: args.iter().map(|arg| arg.to_string()).collect(),
             env: BTreeMap::new(),
             cwd: self.cwd.to_str().unwrap().to_string(),
+            reading: LineReading::Log,
         }
     }
 
@@ -204,6 +205,37 @@ fn a_long_line_keeps_its_first_4096_bytes_cut_and_drops_the_rest() {
             Heard::Line(vec![b'x'; STREAM_LINE_READ_MAX_BYTES], true),
             line("after"),
             Heard::End(StreamEnd::Exited(0)),
+        ]
+    );
+}
+
+#[test]
+fn a_data_line_is_whole_up_to_65536_bytes_and_a_longer_one_is_given_once() {
+    let rig = Rig::new();
+    let program = rig.script(
+        "data.sh",
+        "head -c 65536 /dev/zero | tr '\\0' x; printf '\\r'; /bin/sleep 0.1; printf '\\n'
+         head -c 200000 /dev/zero | tr '\\0' y; printf '\\nafter\\n'
+         head -c 65537 /dev/zero | tr '\\0' z",
+    );
+    let heard = rig.run(StreamCommand {
+        reading: LineReading::Data,
+        ..rig.command(&program, &[])
+    });
+    let heard: Vec<(usize, u8, bool)> = heard
+        .iter()
+        .filter_map(|heard| match heard {
+            Heard::Line(bytes, cut) => Some((bytes.len(), bytes[0], *cut)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            (65_536, b'x', false),
+            (65_537, b'y', true),
+            (5, b'a', false),
+            (65_537, b'z', true),
         ]
     );
 }
@@ -796,6 +828,7 @@ fn kill_now_then_exit() {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: cwd.to_str().unwrap().to_string(),
+            reading: LineReading::Log,
         },
         Arc::new(Channel(std::sync::Mutex::new(tx))),
     );

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
-    GetPanelResult, PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
+    GetPanelResult, PanelResult, PanelResultAppend, PanelResultReplace, PanelStreamState,
+    RequestId, UnwatchLayout,
 };
 use combined::adapters::loader::{EngineShape, QuickJsLoaderEngine};
 use combined::adapters::sources::McpBroker;
@@ -29,7 +30,7 @@ use combined::model::{parse_host_settings, Scope, SpaceId};
 use combined::ports::{
     ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
     McpAccess, McpExecution, McpFailure, McpResult, McpRunner, SettingsWatch, StreamEnd,
-    StreamLine, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind, WallClock,
+    StreamLine, StreamMode, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind, WallClock,
 };
 use combined::testing::{
     approve_all, wait_until, FakeStreamRunner, FixedHostTrust, FixedSettings, HeldLoaderEngine,
@@ -222,16 +223,22 @@ impl Rig {
 
     /// Finishes the panel's first run with a result whose `load` asked to stream the entry.
     fn finish_with_stream(&self, run: usize, on_lines: bool) {
+        self.finish_in(run, on_lines, StreamMode::Log, log_result(0));
+    }
+
+    fn finish_in(&self, run: usize, on_lines: bool, mode: StreamMode, base: String) {
         assert!(self.engine.wait_for_runs(run + 1));
         self.engine.finish(
             run,
             Ok(LoaderRun {
-                output: LoaderOutput::Returned(log_result(0)),
+                output: LoaderOutput::Returned(base),
                 trace: Trace::new(),
                 finished_ms: plugin_support::finished_ms(),
                 stream: Some(StreamRequest {
                     spec: self.spec(),
                     on_lines,
+                    mode,
+                    window_secs: None,
                 }),
             }),
         );
@@ -241,6 +248,11 @@ impl Rig {
     fn land(&mut self, on_lines: bool) {
         self.place_and_approve();
         self.finish_with_stream(0, on_lines);
+        self.offered();
+    }
+
+    /// Waits until the client was offered the panel's result.
+    fn offered(&self) {
         self.pick(ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels)
                 if panels.panels.iter().any(|panel| {
@@ -363,6 +375,149 @@ impl Rig {
         let request = self.request();
         panel_support::rewatch_panels(&mut self.client, &self.space, request.0);
     }
+}
+
+const TABLE_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+ "capabilities":{"cli":["tail"]},
+ "panels":{"log":{"title":"Rows","produces":"combine/row@1","loader":"l.js",
+  "columns":[{"id":"a","label":"A","type":"text"}]}}}"#;
+const CHART_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+ "capabilities":{"cli":["tail"]},
+ "panels":{"log":{"title":"Load","produces":"combine/series@1","x_axis":"time",
+  "loader":"l.js"}}}"#;
+
+/// A started chart or table: a line fed is what its `onLines` returns.
+impl Rig {
+    fn data(plugin: &str, mode: StreamMode) -> Rig {
+        let mut rig = Rig::start_with_plugin(
+            &approve_all(ENTRY),
+            short_grace(),
+            &[("plugin.json", plugin), ("l.js", LOADER)],
+        );
+        rig.lane.echo();
+        rig.place_and_approve();
+        assert!(rig.engine.wait_for_runs(1));
+        assert_eq!(rig.engine.run(0).request.stream_mode, mode);
+        rig.finish_in(0, true, mode, "[]".to_owned());
+        rig.offered();
+        assert!(rig.runner.wait_for_starts(1));
+        rig
+    }
+
+    fn table() -> Rig {
+        Rig::data(TABLE_PLUGIN, StreamMode::Replace)
+    }
+
+    fn next_replace(&self) -> PanelResultReplace {
+        self.pick(ANSWER_WAIT, |message| match message {
+            DaemonMessage::PanelResultReplace(replace) => Some(replace.clone()),
+            _ => None,
+        })
+        .expect("a table's update")
+    }
+
+    fn next_state(&self) -> PanelStreamState {
+        self.pick(ANSWER_WAIT, |message| match message {
+            DaemonMessage::PanelStreamState(state) => Some(state.clone()),
+            _ => None,
+        })
+        .expect("a stream's state")
+    }
+}
+
+fn rows(text: &str) -> String {
+    json!([{"key": "k", "cells": {"a": text}}]).to_string()
+}
+
+#[test]
+fn a_tables_update_reaches_every_client_and_the_pulled_result() {
+    let mut rig = Rig::table();
+    let mut second = rig.rig.client();
+    watch_panels(&mut second, &rig.space, 1);
+    rig.feed(&rows("one"));
+    let update = rig.next_replace();
+    assert_eq!((update.result_id, update.seq), (1, 1));
+    assert_eq!(update.records.as_str(), rows("one"));
+    let deadline = Instant::now() + ANSWER_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match second
+            .recv_within(left)
+            .expect("the second client's update")
+        {
+            DaemonMessage::PanelResultReplace(replace) => {
+                assert_eq!(replace, update);
+                break;
+            }
+            _ => continue,
+        }
+    }
+
+    let pulled = rig.result(1).unwrap();
+    let result: Value = serde_json::from_str(pulled.result.as_str()).unwrap();
+    assert_eq!(result["records"].to_string(), rows("one"));
+    assert_eq!((pulled.appended, pulled.lines_dropped), (1, 0));
+    let stream = pulled.stream.expect("where the stream stands");
+    assert!(stream.live);
+    assert_eq!(stream.updated_ms, Some(update.updated_ms));
+
+    rig.feed("[]");
+    let emptied = rig.next_replace();
+    assert_eq!((emptied.seq, emptied.records.as_str()), (2, "[]"));
+}
+
+#[test]
+fn a_charts_points_reach_the_client_with_how_many_are_kept() {
+    let rig = Rig::data(CHART_PLUGIN, StreamMode::Points);
+    let point = |second: u32| {
+        json!([{"series": "cpu", "x": format!("2026-12-30T10:00:{second:02}Z"), "y": 1}])
+            .to_string()
+    };
+    rig.feed(&point(1));
+    let first = rig.next_append(ANSWER_WAIT).expect("the first point");
+    assert_eq!((first.from_seq, first.kept), (0, Some(1)));
+    assert!(first.updated_ms.is_some());
+    rig.feed(&point(2));
+    let second = rig.next_append(ANSWER_WAIT).expect("the second point");
+    assert_eq!((second.from_seq, second.kept), (1, Some(2)));
+}
+
+#[test]
+fn a_refused_answer_is_told_as_a_dropped_line() {
+    let mut rig = Rig::table();
+    rig.feed(r#"[{"key":"","cells":{"a":"x"}}]"#);
+    let state = rig.next_state();
+    assert_eq!(
+        (state.result_id, state.live, state.lines_dropped),
+        (1, true, 1)
+    );
+    let pulled = rig.result(1).unwrap();
+    assert_eq!((pulled.appended, pulled.lines_dropped), (0, 1));
+}
+
+#[test]
+fn a_revoked_table_is_told_as_not_live_and_sends_nothing_after() {
+    let mut rig = Rig::table();
+    rig.feed(&rows("one"));
+    rig.next_replace();
+    rig.lane.hold();
+    rig.feed(&rows("two"));
+    assert!(wait_until(ANSWER_WAIT, || rig.lane.batches().len() == 2));
+    rig.settings.set_text(ENTRY).unwrap();
+    let state = rig.next_state();
+    assert_eq!((state.result_id, state.live), (1, false));
+    rig.lane.release();
+    let after = rig.pick(QUIET, |message| {
+        matches!(
+            message,
+            DaemonMessage::PanelResultReplace(_) | DaemonMessage::PanelStreamState(_)
+        )
+        .then_some(())
+    });
+    assert!(after.is_none(), "an update after the stop");
+    let pulled = rig.result(1).unwrap();
+    assert!(!pulled.stream.expect("where the stream stands").live);
+    assert_eq!(pulled.appended, 0, "the base again");
 }
 
 #[derive(Default)]

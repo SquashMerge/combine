@@ -376,11 +376,31 @@ fn argument_refusals_use_fixed_texts(era: Era) {
             arguments_text.to_owned(),
         ),
         (
-            r#"{"source":"x","type":"combine/series@1","x_axis":"time","lines":["a"]}"#
+            r#"{"source":"x","type":"combine/issue@1","lines":["a"]}"#.to_owned(),
+            "invalid_arguments",
+            "lines goes only with type combine/log@1, combine/series@1 or combine/row@1: it tests \
+             a streaming loader's onLines"
+                .to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/row@1","columns":[{"id":"a","label":"A","type":"text"}],"paging":{"mode":"append","key":"/key"},"lines":["a"]}"#
                 .to_owned(),
             "invalid_arguments",
-            "lines goes only with type combine/log@1: it tests a streaming log loader's onLines"
-                .to_owned(),
+            "lines can't go with paging: a paged table doesn't stream".to_owned(),
+        ),
+        (
+            json!({"source": "x", "type": "combine/series@1", "x_axis": "time",
+                "lines": vec!["a"; 41]})
+            .to_string(),
+            "invalid_arguments",
+            "lines holds 41 lines; onLines maps 1 to 40 at a time".to_owned(),
+        ),
+        (
+            json!({"source": "x", "type": "combine/series@1", "x_axis": "time",
+                "lines": ["x".repeat(65_537)]})
+            .to_string(),
+            "invalid_arguments",
+            "lines[0] is 65537 bytes; a stream drops a line over 65536".to_owned(),
         ),
         (
             r#"{"source":"x","type":"combine/log@1","lines":[]}"#.to_owned(),

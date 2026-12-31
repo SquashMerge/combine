@@ -37,7 +37,7 @@ use crate::ports::{
     McpFailure, McpSources, McpTool, RunErrorCode, RunFence, ScheduledLoaderRequest,
     ScheduledViewOutcome, StreamMode, StreamRefusal, StreamRequest, StreamSpec, Trace, TraceEntry,
     TraceKind, TraceOutcome, ViewCheck, ViewCheckError, ViewDiagnostic, WallClock,
-    MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS,
+    MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS, WINDOW_SECS_MAX, WINDOW_SECS_MIN,
 };
 
 const BINDER_SOURCE: &str = include_str!("vendor/binder.js");
@@ -371,7 +371,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
   const BAD_STREAM = "ctx.cli.stream takes a label string and an args object of the source's slots (omit args for a source with none)";
   function cliOf(cliHost, streamHost) {
     return freeze({
-      stream: function stream(label, args) {
+      stream: function stream(label, args, options) {
         let shapeOk = typeof label === "string";
         let argsText = "";
         if (shapeOk && args !== undefined) {
@@ -387,7 +387,16 @@ const RUNNER_SOURCE: &str = r#"(function () {
             if (typeof argsText !== "string") shapeOk = false;
           }
         }
-        const answer = parse(streamHost(shapeOk ? label : "", shapeOk ? argsText : "", shapeOk));
+        let optionsText = "";
+        if (options !== undefined) {
+          try {
+            optionsText = stringify(options);
+          } catch (error) {
+            if (error instanceof Internal && error.message === "out of memory") throw error;
+          }
+          if (typeof optionsText !== "string" || optionsText === "") optionsText = "null";
+        }
+        const answer = parse(streamHost(shapeOk ? label : "", shapeOk ? argsText : "", shapeOk, optionsText));
         if (answer.ok) return undefined;
         if (answer.type) throw new Type(answer.message);
         throw sourceError(answer.code, answer.message);
@@ -932,6 +941,8 @@ struct HostRecord {
     stream_called: bool,
     /// The stream entry `ctx.cli.stream` resolved.
     stream: Option<StreamSpec>,
+    /// The `window_secs` it was given.
+    window_secs: Option<u32>,
     /// Whether the module exports an `onLines` function.
     on_lines: bool,
 }
@@ -954,15 +965,39 @@ struct SourceHost {
 }
 
 const STREAM_UNAVAILABLE: &str =
-    "ctx.cli.stream is available only in load, in a plugin panel whose type produces combine/log@1";
+    "ctx.cli.stream is available only in load, in a plugin panel whose type produces combine/log@1, or combine/series@1 or combine/row@1 without paging, kind and selection";
 const STREAM_ONCE: &str = "ctx.cli.stream can be called once per run";
+const STREAM_NO_ON_LINES: &str =
+    "ctx.cli.stream needs an exported onLines(ctx, lines) in a chart or a table";
+const STREAM_BAD_OPTIONS: &str =
+    "ctx.cli.stream's third argument is { window_secs }, a whole number from 10 to 86400, and only for a combine/series@1 chart with x_axis time";
 const STREAM_BAD_ARGS: &str = "ctx.cli.stream takes a label string and an args object of the source's slots (omit args for a source with none)";
+
+/// The third argument of `ctx.cli.stream`, as JSON text; empty when it was left out.
+fn stream_window(options: &str, mode: StreamMode) -> Result<Option<u32>, ()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Options {
+        window_secs: Option<u32>,
+    }
+    if options.is_empty() || mode == StreamMode::Log {
+        return Ok(None);
+    }
+    if mode != StreamMode::Points || !options.starts_with('{') {
+        return Err(());
+    }
+    let Options { window_secs } = serde_json::from_str(options).map_err(|_| ())?;
+    if window_secs.is_some_and(|secs| !(WINDOW_SECS_MIN..=WINDOW_SECS_MAX).contains(&secs)) {
+        return Err(());
+    }
+    Ok(window_secs)
+}
 
 impl SourceHost {
     /// Answers `ctx.cli.stream(label, …)` as JSON text: `{"ok":true}`, `{"ok":false,
     /// "type":true,"message":..}` for a `TypeError`, or `{"ok":false,"code":..,"message":..}`
     /// for a `SourceError`. The call checks only and starts nothing.
-    fn stream(&self, label: &str, args: &str, shape_ok: bool) -> String {
+    fn stream(&self, label: &str, args: &str, shape_ok: bool, options: &str) -> String {
         fn type_error(message: &str) -> String {
             format!(
                 r#"{{"ok":false,"type":true,"message":{}}}"#,
@@ -983,6 +1018,12 @@ impl SourceHost {
         if std::mem::replace(&mut record.stream_called, true) {
             return type_error(STREAM_ONCE);
         }
+        if self.stream_mode != StreamMode::Log && !record.on_lines {
+            return type_error(STREAM_NO_ON_LINES);
+        }
+        let Ok(window_secs) = stream_window(options, self.stream_mode) else {
+            return type_error(STREAM_BAD_OPTIONS);
+        };
         if !shape_ok {
             return source_error(CliErrorCode::BadArgs, STREAM_BAD_ARGS);
         }
@@ -999,6 +1040,7 @@ impl SourceHost {
                         .trace
                         .record(TraceEntry::cli(label, TraceOutcome::Ok));
                     record.stream = Some(spec);
+                    record.window_secs = window_secs;
                     return r#"{"ok":true}"#.to_owned();
                 }
                 Err(refusal) => Some(refusal),
@@ -1309,8 +1351,8 @@ fn run_in<'js>(
     };
     let stream = match Function::new(ctx.clone(), {
         let host = Rc::clone(&host);
-        move |label: String, args: String, shape_ok: bool| -> String {
-            host.stream(&label, &args, shape_ok)
+        move |label: String, args: String, shape_ok: bool, options: String| -> String {
+            host.stream(&label, &args, shape_ok, &options)
         }
     }) {
         Ok(stream) => stream,
@@ -1658,6 +1700,8 @@ impl IsolateState {
             (_, Some(spec)) => Some(StreamRequest {
                 spec,
                 on_lines: record.on_lines,
+                mode: request.stream_mode,
+                window_secs: record.window_secs,
             }),
         };
         let checked = view.filter(|_| matches!(output, LoaderOutput::Returned(_)));

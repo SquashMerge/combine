@@ -2,7 +2,7 @@
 
 A Combine plugin is a folder containing `plugin.json`, JavaScript loaders, and optional kind JSON files and web pages. Installing a plugin adds new panel types and kinds to a host without rebuilding the app or the daemon.
 
-If you are an agent using Combine over MCP, the same rules are also served built-in as `skill://combine/plugins/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/plugins/references/view-language.md` and `skill://combine/plugins/references/pages.md`.
+If you are an agent using Combine over MCP, the same rules are also served built-in as `skill://combine/plugins/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/loaders/references/streaming.md`, `skill://combine/plugins/references/view-language.md` and `skill://combine/plugins/references/pages.md`.
 
 ## Folder layout and limits
 
@@ -217,7 +217,7 @@ export default async function load(ctx) {
 
 - **`ctx.params`**: deep-frozen object of resolved scalar parameters.
 - **`ctx.cli.run(label, args?)`**: runs an approved `run`-mode CLI allowlist entry declared in `capabilities.cli`, in the space's folder. Returns `{ text }` for `text` sources or the parsed value for `json` sources (2 MB stdout cap; stopped after the entry's `timeout_ms`, 8 s by default and at most 30 s, or shortly before the run's own time limit). Throws `SourceError` with `code`: `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`.
-- **`ctx.cli.stream(label, args?)`**: for `combine/log@1` panels only; requests a `stream`-mode CLI entry once per `load`. Export `onLines(ctx, lines)`, `async` or not (100 ms cap, up to 100 `{ at, text }` lines per batch) to map incoming lines to `combine/log@1` records, or omit `onLines` to keep raw `{ at, text }` records.
+- **`ctx.cli.stream(label, args?, options?)`**: for `combine/log@1` panels, and for charts (`combine/series@1`) and tables (`combine/row@1`) that have no `paging`, `kind` or `selection`; requests a `stream`-mode CLI entry once per `load`. Export `onLines(ctx, lines)`, `async` or not (100 ms cap, up to 100 `{ at, text }` lines per batch) to map incoming lines to `combine/log@1` records, or omit `onLines` to keep raw `{ at, text }` records. In a chart or a table `onLines` is required and gets up to 40 lines at most twice a second. For a chart with `x_axis` `time` it returns the new points, and `{ window_secs }` (10 to 86400) says how far back the chart goes. For any other chart or a table it returns all bars or rows, each time. `undefined` changes nothing.
 - **`ctx.mcp.call(server, tool, args)`**: scheduled `load` only. Calls an approved MCP server and tool declared in `capabilities.mcp`. `args` must be an explicit JSON object (even `{}`). Returns `{ content, structuredContent }`. Throws `SourceError` (`not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout`, `rate_limited`).
 - **`ctx.check(result)`**: what the daemon would refuse in the text or the records of `result`, as one line, or `null`. Nothing is returned or kept. Use it when a second source only adds to the records: one bad value fails the whole result, so if the check finds something, return the records without the addition. `null` also when `run_loader` is called without a record type.
 - **`ctx.state` and `ctx.selection.last`**: present on panels that follow selection keys. `ctx.state` maps each followed key to its held value; `ctx.selection.last` names the most recently selected followed key (or `null` after a restore).

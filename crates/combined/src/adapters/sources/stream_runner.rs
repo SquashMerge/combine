@@ -20,8 +20,8 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::model::SpaceId;
 use crate::ports::{
-    reaches_read_max, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine,
-    StreamRunner, StreamSink, STREAM_READ_CHUNK_BYTES,
+    LineReading, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner,
+    StreamSink, STREAM_READ_CHUNK_BYTES,
 };
 
 use super::cli_runner::{command_setup, kill_and_reap, kill_group};
@@ -305,7 +305,15 @@ fn supervise(
         .stdout
         .take()
         .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
-        .and_then(|stdout| Reader::start(stdout, Arc::clone(gate), last, events_tx.clone()));
+        .and_then(|stdout| {
+            Reader::start(
+                stdout,
+                command.reading,
+                Arc::clone(gate),
+                last,
+                events_tx.clone(),
+            )
+        });
     let waiter = thread::Builder::new()
         .name("combined-stream-wait".to_string())
         .spawn(move || {
@@ -345,6 +353,7 @@ struct Reader {
 impl Reader {
     fn start(
         stdout: ChildStdout,
+        reading: LineReading,
         gate: Arc<Gate>,
         last: Arc<AtomicU8>,
         events: mpsc::Sender<Event>,
@@ -363,7 +372,8 @@ impl Reader {
                 .name("combined-stream-out".to_string())
                 .spawn(move || {
                     let read_ok =
-                        read_lines(poll, stdout, &stop, &last, |line| gate.line(line)).is_ok();
+                        read_lines(poll, stdout, reading, &stop, &last, |line| gate.line(line))
+                            .is_ok();
                     let _ = events.send(Event::Eof { read_ok });
                 })?
         };
@@ -524,11 +534,17 @@ impl Keeper {
 fn read_lines(
     mut poll: Poll,
     mut stdout: Receiver,
+    reading: LineReading,
     stop: &AtomicBool,
     last: &AtomicU8,
     mut emit: impl FnMut(StreamLine),
 ) -> io::Result<()> {
-    let mut splitter = LineSplitter::default();
+    let mut splitter = LineSplitter {
+        reading,
+        line: Vec::new(),
+        discarding: false,
+        after_cr: false,
+    };
     let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
     let mut events = Events::with_capacity(4);
     loop {
@@ -561,10 +577,9 @@ fn read_lines(
     }
 }
 
-/// Splits bytes into lines at CR, LF and CRLF, keeping at most
-/// [`crate::ports::STREAM_LINE_READ_MAX_BYTES`] of each ([`reaches_read_max`]).
-#[derive(Default)]
+/// Splits bytes into lines at CR, LF and CRLF, keeping as much of each as [`LineReading`] says.
 struct LineSplitter {
+    reading: LineReading,
     line: Vec<u8>,
     /// The line reached the limit and was emitted cut; its rest is dropped up to the line end.
     discarding: bool,
@@ -591,7 +606,7 @@ impl LineSplitter {
                 _ if self.discarding => {}
                 _ => {
                     self.line.push(byte);
-                    if reaches_read_max(self.line.len()) {
+                    if self.reading.reaches_max(self.line.len()) {
                         self.discarding = true;
                         emit(StreamLine {
                             bytes: std::mem::take(&mut self.line),

@@ -45,13 +45,22 @@ pub fn is_long_run(time_limit_secs: u32) -> bool {
 pub const LINES_WORKERS: usize = 4;
 
 /// How many `run_lines` mappings a stream lane admits, running and waiting.
-pub const LINES_PLACES: usize = 8;
+pub const LINES_PLACES: usize = 16;
 
 /// The time limit of one `run_lines` mapping, in milliseconds.
 pub const LINES_TIME_LIMIT_MS: u64 = 100;
 
-/// The most records one `run_lines` mapping may return.
+/// The most records one `run_lines` mapping of a log may return.
 pub const LINES_RECORDS_MAX: usize = 100;
+
+/// The most records one `run_lines` mapping of a chart or a table may return, and the most bytes
+/// of their JSON text.
+pub const UPDATE_RECORDS_MAX: usize = 1_000;
+pub const UPDATE_RECORDS_MAX_BYTES: usize = 64_512;
+
+/// The `window_secs` a time chart's stream may ask for.
+pub const WINDOW_SECS_MIN: u32 = 10;
+pub const WINDOW_SECS_MAX: u32 = 86_400;
 
 /// Withdraws a scheduled run the engine hasn't started. The scheduler's caller cancels it when
 /// the run is no longer wanted as ordered. The worker claims the fence as it starts the run;
@@ -194,6 +203,10 @@ pub struct LoaderRequest {
 pub struct StreamRequest {
     pub spec: StreamSpec,
     pub on_lines: bool,
+    /// The run's own mode: never [`StreamMode::Off`].
+    pub mode: StreamMode,
+    /// How far back a time chart keeps its points; `None` keeps by count and size alone.
+    pub window_secs: Option<u32>,
 }
 
 /// Why a run failed. [`RunErrorCode::as_str`] is its stable spelling on the wire.

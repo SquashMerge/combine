@@ -12,7 +12,8 @@ use combined::core::{
 };
 use combined::model::{json_len, Millis, PanelId, SpaceId};
 use combined::ports::{
-    LoaderEngineError, LoaderOutput, LoaderRun, StreamEnd, StreamRequest, StreamSpec, Trace,
+    LoaderEngineError, LoaderOutput, LoaderRun, StreamEnd, StreamMode, StreamRequest, StreamSpec,
+    Trace,
 };
 use serde_json::{json, Value};
 
@@ -147,7 +148,13 @@ fn land(
         key.clone(),
         id,
         Arc::from(base),
-        Some(StreamRequest { spec, on_lines }),
+        0,
+        Some(StreamRequest {
+            spec,
+            on_lines,
+            mode: StreamMode::Log,
+            window_secs: None,
+        }),
         inputs(),
         now,
         world,
@@ -871,10 +878,10 @@ fn a_restart_during_the_watch_grace_keeps_its_deadline() {
 }
 
 #[test]
-fn eight_streams_run_per_host_and_the_rest_wait_oldest_first() {
+fn sixteen_streams_run_per_host_and_the_rest_wait_oldest_first() {
     let world = World::new();
     let mut streams = Streams::new(StreamLimits::production());
-    let keys: Vec<StreamKey> = (0..10).map(key).collect();
+    let keys: Vec<StreamKey> = (0..18).map(key).collect();
     for (n, key) in keys.iter().enumerate() {
         world.watch(key, true);
         world.base(key, Some(n as u64 + 1));
@@ -897,7 +904,7 @@ fn eight_streams_run_per_host_and_the_rest_wait_oldest_first() {
             _ => None,
         })
         .collect();
-    assert_eq!(started, keys[..8].iter().collect::<Vec<_>>());
+    assert_eq!(started, keys[..16].iter().collect::<Vec<_>>());
     streams.sync(Millis(1), &world);
     assert!(streams.take_effects().is_empty());
 
@@ -918,7 +925,7 @@ fn eight_streams_run_per_host_and_the_rest_wait_oldest_first() {
         })
         .collect();
     assert_eq!(stopped, 2);
-    assert_eq!(reloads, [&keys[8], &keys[9]]);
+    assert_eq!(reloads, [&keys[16], &keys[17]]);
     streams.sync(Millis(10_200), &world);
     assert!(streams.take_effects().is_empty());
 }
@@ -1050,6 +1057,7 @@ fn a_rebase_with_the_same_spec_keeps_the_process_and_another_spec_restarts_it() 
         key.clone(),
         10,
         Arc::from("[]"),
+        0,
         None,
         inputs(),
         Millis(600),

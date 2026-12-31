@@ -304,11 +304,13 @@ impl LoaderEngine for HeldLoaderEngine {
 struct LinesState {
     held: bool,
     failing: bool,
+    echoing: bool,
     batches: Vec<String>,
 }
 
 /// The stream lane of a test server: `run_lines` maps each `{at,text}` line to
-/// `{at,text,level:"info"}`, and can be held or made to fail. Every other run is unavailable.
+/// `{at,text,level:"info"}`, and can be held or made to fail. One that echoes returns the text of
+/// the newest line as it is instead, for a chart's or a table's records. Every other run is unavailable.
 #[derive(Clone, Default)]
 pub struct ScriptedLinesEngine {
     state: Arc<Mutex<LinesState>>,
@@ -336,6 +338,11 @@ impl ScriptedLinesEngine {
     /// Makes every lines run fail with a loader error, or stops doing so.
     pub fn fail(&self, failing: bool) {
         self.lock().failing = failing;
+    }
+
+    /// Makes every lines run return its newest line's text as the loader's own JSON.
+    pub fn echo(&self) {
+        self.lock().echoing = true;
     }
 
     /// The `lines` text of every lines run that arrived, in order.
@@ -380,6 +387,13 @@ impl LoaderEngine for ScriptedLinesEngine {
             return Err(LoaderEngineError::Unavailable("scripted failure".into()));
         }
         let lines: Vec<Value> = serde_json::from_str(&lines).unwrap_or_default();
+        if self.lock().echoing {
+            let text = lines.last().and_then(|line| line["text"].as_str());
+            return Ok(HeldLoaderEngine::returned(
+                text.unwrap_or_default(),
+                1_700_000_000_000,
+            ));
+        }
         let records: Vec<Value> = lines
             .iter()
             .map(|line| json!({"at": line["at"], "text": line["text"], "level": "info"}))
