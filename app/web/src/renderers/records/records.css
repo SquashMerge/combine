@@ -62,7 +62,9 @@
 
 /*
  * A status that must be seen stands whole, before "Clear filters" and the count. The filter box gives way
- * to it as far as what was typed can still be read, the count next and the button last.
+ * to it as far as what was typed can still be read, the count next and the button last. They grow
+ * from their least width, the count first: shares of a shrinking would leave the count a hair short of its
+ * text, and cut it, where there is room.
  */
 .records-lead {
   flex: none;
@@ -78,12 +80,14 @@
 }
 
 .records-toolbar:has(> .records-lead:not(:empty)) > .records-filter {
-  flex-shrink: 100;
-  min-width: min(60px, 20%);
+  flex: 1 0 min(60px, 20%);
+  min-width: 0;
+  max-width: 240px;
 }
 
 .records-toolbar:has(> .records-lead:not(:empty)) > .records-tally {
-  flex-shrink: 100;
+  flex: 10000 0 0;
+  max-width: max-content;
 }
 
 .records-toolbar:has(> .records-lead:not(:empty)) > .records-clear:not([hidden]) {
