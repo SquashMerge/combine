@@ -214,6 +214,9 @@ const NO_RECORDS = "The host sent no records for this panel.";
 export const RETRY_SETTLE_MS = 15_000;
 
 /** A Retry pressed on a failed panel: sent and awaiting admission, or admitted and settling. */
+/** After a pull for a chart's missing points, how long the next one waits. */
+const REPAIR_WAIT_MS = 5_000;
+
 interface RetryAttempt {
   controller: AbortController;
   /** The panel as it read when Retry was pressed; any change ends the attempt. */
@@ -396,6 +399,10 @@ function DataPanelInstance({
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
+  // What a stream changed is drawn at most once a frame, from the newest records, and not in a hidden window.
+  const redraw = useRef({ due: false, drawing: false, frame: 0 });
+  const repairTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const onShown = useRef<() => void>(() => undefined);
   const section = useRef<HTMLElement>(null);
   const sessionProps = useRef({ session, connected, viewSelection, relatedDetail, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
@@ -502,8 +509,51 @@ function DataPanelInstance({
       }
     }
 
+    /** Draws the newest records in the next frame. In a hidden window, once it shows again. */
+    function nextFrame(): void {
+      const waiting = redraw.current;
+      if (!waiting.due || waiting.drawing || waiting.frame !== 0 || document.hidden) return;
+      waiting.frame = requestAnimationFrame(() => {
+        waiting.frame = 0;
+        if (document.hidden) return;
+        waiting.due = false;
+        const { drawn, rendering } = current.current.plugin;
+        if (rendering !== null || drawn?.live === undefined || drawn.descriptor === undefined) return;
+        const { live: { records }, descriptor } = drawn;
+        waiting.drawing = true;
+        void live.current.draw(descriptor, { records: [...records], errors: [], asOf: null }, drawOptions(null)).then((outcome) => {
+          waiting.drawing = false;
+          const now = current.current;
+          const same = now.plugin.drawn?.resultId === drawn.resultId && now.plugin.drawn.session === drawn.session;
+          if (outcome.ok) {
+            if (now.closed || !same) {
+              tables.current?.discard(outcome.fragment);
+              disposeInPlace(outcome.fragment);
+            } else if (tables.current?.present(outcome.fragment) !== true) replaceContent(outcome.fragment);
+          }
+          nextFrame();
+        });
+      });
+    }
+    onShown.current = nextFrame;
+
+    /** What draws records that are now, or will be, on screen. A native table keeps how it was left by `kind`. */
+    function drawOptions(kind: string | null): Parameters<typeof live.current.draw>[2] {
+      const { openUrlPort, now } = live.current;
+      const memory = sites.current?.site(kind, NATIVE_SITE);
+      return {
+        onOpen: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
+        nowMs: now(),
+        ...(logPause.current === null ? {} : { logPause: logPause.current }),
+        ...(tables.current === null ? {} : { table: tables.current }),
+        ...(memory === undefined ? {} : { memory }),
+        ...(statusHost.current === null ? {} : { status: statusHost.current }),
+        ...(isEvents(entryRef.current) ? { events: true } : {}),
+      };
+    }
+
     function run(effect: Effect): void {
-      const { hostId, space, panelId, port, draw, openUrlPort, now } = live.current;
+      const { hostId, space, panelId, port, draw } = live.current;
       const signal: [] | [AbortSignal] = privateDraw.current === undefined ? [] : [privateDraw.current.signal];
       const failed = (token: number) => (cause: unknown) =>
         dispatch({
@@ -631,19 +681,10 @@ function DataPanelInstance({
           // A native table keeps how it was left under the kind it is drawn with; a static one has none.
           const { rendering } = decision.state.plugin;
           const kind = rendering?.token === effect.token ? rendering.drawn.kind?.hash ?? null : null;
-          const memory = sites.current?.site(kind, NATIVE_SITE);
           const drawn =
             descriptor === null || result === null
               ? Promise.resolve(failure(NO_RECORDS))
-              : draw(descriptor, result, {
-                  onOpen: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
-                  nowMs: now(),
-                  ...(logPause.current === null ? {} : { logPause: logPause.current }),
-                  ...(tables.current === null ? {} : { table: tables.current }),
-                  ...(memory === undefined ? {} : { memory }),
-                  ...(statusHost.current === null ? {} : { status: statusHost.current }),
-                  ...(isEvents(entryRef.current) ? { events: true } : {}),
-                });
+              : draw(descriptor, result, drawOptions(kind));
           void drawn.then((outcome) => {
             if (current.current.plugin.rendering?.token !== effect.token &&
                 current.current.view.rendering?.token !== effect.token) {
@@ -675,6 +716,14 @@ function DataPanelInstance({
           logPause.current?.append(Number(effect.resultId), effect.records);
           if (effect.linesDropped !== undefined) logPause.current?.setLinesDropped(Number(effect.linesDropped));
           return;
+        case 'redraw':
+          redraw.current.due = true;
+          nextFrame();
+          return;
+        case 'repairIn':
+          clearTimeout(repairTimer.current);
+          repairTimer.current = setTimeout(() => dispatch({ kind: 'repairDue', token: effect.token }), REPAIR_WAIT_MS);
+          return;
         case 'report':
           port
             .reportRender?.(hostId, {
@@ -703,6 +752,7 @@ function DataPanelInstance({
             content.current?.replaceChildren();
             return;
           }
+          // The newest records are drawn after this, if they are newer than it.
           logPause.current?.arrive(effect.fragment);
           if (effect.linesDropped !== undefined) logPause.current?.setLinesDropped(Number(effect.linesDropped));
           if (tables.current?.present(effect.fragment) === true) return;
@@ -731,14 +781,27 @@ function DataPanelInstance({
         if (closed || current.current.session !== session || event.hostId !== hostId) return;
         if ('nativeSession' in event && nativeSession !== undefined && event.nativeSession !== nativeSession) return;
         if (event.kind === 'disconnected') dispatch({ kind: 'disconnected' });
-        if (event.kind !== 'append' || event.space !== space || event.panel !== panelId) return;
+        if (event.kind !== 'append' && event.kind !== 'replace' && event.kind !== 'stream_state') return;
+        if (event.space !== space || event.panel !== panelId) return;
+        if (event.kind === 'stream_state') {
+          const { resultId, live: stillLive, linesDropped, pointsSkipped } = event;
+          dispatch({ kind: 'stream_state', resultId, live: stillLive, linesDropped, pointsSkipped });
+          return;
+        }
         appendedResults.current.add(event.resultId);
+        if (event.kind === 'replace') {
+          const { resultId, seq, records, updatedMs } = event;
+          dispatch({ kind: 'replace', resultId, seq, records, updatedMs });
+          return;
+        }
         dispatch({
           kind: 'append',
           resultId: event.resultId,
           fromSeq: event.fromSeq,
           records: event.records,
           linesDropped: event.linesDropped,
+          ...(event.kept === undefined ? {} : { kept: event.kept }),
+          ...(event.updatedMs === undefined ? {} : { updatedMs: event.updatedMs }),
         });
       })
       .then(
@@ -885,9 +948,18 @@ function DataPanelInstance({
     );
   }, [hostId, space, panelId, privateView, endRetry]);
 
+  useEffect(() => {
+    const shown = (): void => onShown.current();
+    document.addEventListener('visibilitychange', shown);
+    return () => document.removeEventListener('visibilitychange', shown);
+  }, []);
+
   useLayoutEffect(
     () => () => {
       dispatch({ kind: 'unmount' });
+      clearTimeout(repairTimer.current);
+      cancelAnimationFrame(redraw.current.frame);
+      redraw.current = { due: false, drawing: false, frame: 0 };
       privateDraw.current?.abort();
       // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
       tables.current?.clear();
@@ -1471,6 +1543,7 @@ function DataPanelInstance({
           {notice}
         </p>
       ))}
+      {view.streamNotice !== null && <p className="data-panel-status" data-testid="stream-notice">{view.streamNotice}</p>}
       {noEvents && (
         <p className="data-panel-status">{waitingFor(entry.kind === 'listed' ? entry.summary.plugin?.topics : undefined)}</p>
       )}

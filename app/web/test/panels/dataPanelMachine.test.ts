@@ -658,9 +658,9 @@ describe('appends to a log panel', () => {
   it('keeps at most 5,000 buffered records, the oldest batches out', () => {
     const inputs = Array.from({ length: 52 }, (_, i) => append('5', i * 100, lines(i * 100, 100)));
     const { state } = run(initialState(), sync(pluginEntry('5')), ...inputs);
-    const total = state.plugin.appends.reduce((sum, batch) => sum + batch.records.length, 0);
+    const total = state.plugin.appends.reduce((sum, batch) => sum + ('records' in batch ? batch.records.length : 0), 0);
     expect(total).toBe(5000);
-    expect(state.plugin.appends[0]?.fromSeq).toBe('200');
+    expect(state.plugin.appends[0]).toMatchObject({ fromSeq: '200' });
   });
 
   it('pulls the result again on a resync, only when one is drawn and nothing is fetching', () => {
@@ -668,6 +668,149 @@ describe('appends to a log panel', () => {
     expect(resynced.effects).toEqual([{ kind: 'fetchResult', token: 3, resultId: '5', urgent: false }]);
     expect(run(resynced.state, { kind: 'resync' }).effects).toEqual([]);
     expect(run(initialState(), { kind: 'resync' }).effects).toEqual([]);
+  });
+});
+
+describe('a chart that a stream adds to', () => {
+  const SERIES = 'combine/series@1';
+  const ROW = 'combine/row@1';
+  const n = (value: number) => String(value) as DecimalU64;
+  const points = (from: number, count: number): JsonObject[] =>
+    Array.from({ length: count }, (_, i) => ({ series: 'cpu', x: `t${from + i}`, y: from + i }));
+  const entry = (resultId = '5', recordType = SERIES) => pluginEntry(resultId, { announce: { recordType } });
+  const content = (count: number, appended: number, recordType = SERIES): PanelResultContent => ({
+    ...resultContent('5', 0, [], recordType),
+    result: { records: points(appended - count, count), errors: [], asOf: null },
+    appended: n(appended),
+    stream: { live: true, pointsSkipped: n(0), updatedMs: null },
+  });
+  const drawn = (count = 3, recordType = SERIES) => run(
+    initialState(),
+    sync(entry('5', recordType)),
+    { kind: 'fetched', token: 1, content: content(count, count, recordType) },
+    { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
+  ).state;
+  const add = (from: number, count: number, kept: number, resultId = '5'): Input => ({
+    kind: 'append', resultId: resultId as DecimalU64, fromSeq: n(from), records: points(from, count),
+    linesDropped: n(0), kept: n(kept), updatedMs: NOW,
+  });
+  const ys = (state: DataState) => state.plugin.drawn?.live?.records.map(({ y }) => y);
+  const waitOf = (effects: Effect[]): number => {
+    const wait = effects.find((effect) => effect.kind === 'repairIn');
+    if (wait?.kind !== 'repairIn') throw new Error('no wait');
+    return wait.token;
+  };
+  const pullOf = (effects: Effect[]): number => {
+    const pull = effects.find((effect) => effect.kind === 'fetchResult');
+    if (pull?.kind !== 'fetchResult') throw new Error('no pull');
+    return pull.token;
+  };
+
+  it('draws again for points that change it, and only for those', () => {
+    const more = run(drawn(), add(3, 1, 3));
+    expect(kinds(more.effects)).toEqual(['redraw']);
+    expect(ys(more.state)).toEqual([1, 2, 3]);
+    expect(more.state.plugin.drawn).toMatchObject({ appended: '4', meta: { records: 3 } });
+    expect(run(more.state, add(3, 1, 3)).effects).toEqual([]);
+    expect(run(more.state, add(4, 1, 3, '4')).effects).toEqual([]);
+    expect(run(more.state, { kind: 'stream_state', resultId: n(5), live: true, linesDropped: n(2), pointsSkipped: n(0) }).effects)
+      .toEqual([]);
+  });
+
+  it('keeps what comes while the result is pulled or drawn, and draws once for all of it', () => {
+    const { state, effects } = run(
+      initialState(),
+      sync(entry()),
+      add(3, 1, 4),
+      { kind: 'fetched', token: 1, content: content(3, 3) },
+      add(4, 1, 5),
+      { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
+    );
+    expect(kinds(effects)).toEqual(['fetchResult', 'render', 'show', 'redraw']);
+    expect(ys(state)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('pulls at once for missing points, then every 5 s until they are there', () => {
+    const gap = run(drawn(), add(7, 1, 8));
+    expect(kinds(gap.effects)).toEqual(['fetchResult', 'repairIn']);
+    expect(gap.state.plugin.drawn?.repair?.tried).toBe(false);
+    // A pull that answers with too little, and nothing after it: the wait alone brings the next.
+    const little = run(gap.state, { kind: 'fetched', token: pullOf(gap.effects), content: content(5, 5) });
+    expect(kinds(little.effects)).toEqual(['redraw']);
+    expect(little.state.plugin.drawn?.repair?.tried).toBe(true);
+    const due = run(little.state, { kind: 'repairDue', token: waitOf(gap.effects) });
+    expect(kinds(due.effects)).toEqual(['fetchResult', 'repairIn']);
+    const failed = run(due.state, { kind: 'fetchFailed', token: pullOf(due.effects), message: 'busy', code: 'busy' });
+    expect(failed.effects).toEqual([]);
+    expect(failed.state.plugin.failed).toBeNull();
+    const again = run(failed.state, { kind: 'repairDue', token: waitOf(due.effects) });
+    const whole = run(again.state, { kind: 'fetched', token: pullOf(again.effects), content: content(8, 8) });
+    expect(ys(whole.state)).toHaveLength(8);
+    expect(whole.state.plugin.drawn?.repair?.tried).toBe(false);
+    const after = run(whole.state, { kind: 'repairDue', token: waitOf(again.effects) });
+    expect(after.effects).toEqual([]);
+    expect(after.state.plugin.drawn?.repair).toBeUndefined();
+  });
+
+  it('waits its 5 s for a second gap that follows a closed one', () => {
+    const gap = run(drawn(), add(4, 1, 5));
+    const closed = run(gap.state, { kind: 'fetched', token: pullOf(gap.effects), content: content(5, 5) });
+    const second = run(closed.state, add(7, 1, 8));
+    expect(second.effects).toEqual([]);
+    const due = run(second.state, { kind: 'repairDue', token: waitOf(gap.effects) });
+    expect(kinds(due.effects)).toEqual(['fetchResult', 'repairIn']);
+  });
+
+  it('asks for nothing when what came during the pull closes the gap', () => {
+    const gap = run(drawn(), add(4, 1, 5));
+    const { state, effects } = run(
+      gap.state, add(5, 1, 6), { kind: 'fetched', token: pullOf(gap.effects), content: content(5, 5) },
+    );
+    expect(kinds(effects)).toEqual(['redraw']);
+    expect(ys(state)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it.each([
+    ['the daemon has dropped the result', (token: number): Input =>
+      ({ kind: 'fetchFailed', token, message: 'gone', code: 'result_gone' })],
+    ['the stream has ended', (): Input =>
+      ({ kind: 'stream_state', resultId: n(5), live: false, linesDropped: n(0), pointsSkipped: n(0) })],
+  ])('stops asking when %s', (_name, end) => {
+    const gap = run(drawn(), add(7, 1, 8));
+    const token = pullOf(gap.effects);
+    const ended = run(gap.state, end(token), { kind: 'fetchFailed', token, message: 'x', code: 'result_gone' });
+    expect(run(ended.state, { kind: 'repairDue', token: waitOf(gap.effects) }).effects).toEqual([]);
+    expect(ys(ended.state)).toEqual([0, 1, 2]);
+  });
+
+  it('forgets the wait with a new result or a new connection', () => {
+    const gap = run(drawn(), add(7, 1, 8));
+    for (const input of [sync(entry('6')), sync(entry('5'), 2)]) {
+      const next = run(gap.state, input);
+      const waited = run(next.state, { kind: 'repairDue', token: waitOf(gap.effects) });
+      expect(waited.effects.filter(({ kind }) => kind === 'fetchResult')).toEqual([]);
+    }
+  });
+
+  it('shows the newest records of a table alone, whatever came before', () => {
+    const replace = (seq: number, count: number): Input =>
+      ({ kind: 'replace', resultId: n(5), seq: n(seq), records: points(seq, count), updatedMs: NOW });
+    const pulling = run(initialState(), sync(entry('5', ROW)), replace(7, 2), replace(8, 1));
+    expect(pulling.state.plugin.appends).toHaveLength(1);
+    const shown = run(drawn(3, ROW), replace(9, 2));
+    expect(kinds(shown.effects)).toEqual(['redraw']);
+    expect(ys(shown.state)).toEqual([9, 10]);
+    expect(run(shown.state, replace(9, 1)).effects).toEqual([]);
+  });
+
+  it('takes from a replaced table the errors of the result it began with', () => {
+    const state = drawn(3, ROW);
+    const { plugin } = state;
+    if (plugin.drawn === null) throw new Error('not drawn');
+    const errors = [{ source: 'a', code: 'x', message: 'failed' }];
+    const old = { ...state, plugin: { ...plugin, drawn: { ...plugin.drawn, meta: { ...plugin.drawn.meta, errors, more: true } } } };
+    const next = run(old, { kind: 'replace', resultId: n(5), seq: n(9), records: [], updatedMs: NOW });
+    expect(next.state.plugin.drawn?.meta).toMatchObject({ records: 0, errors: [], more: false });
   });
 });
 

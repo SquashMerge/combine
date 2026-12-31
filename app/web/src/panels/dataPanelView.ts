@@ -1,4 +1,6 @@
+import { timeLabels } from '../model/chartAxis';
 import type { GlyphShape } from '../model/glyphs';
+import { localZone } from '../model/localZone';
 import type { MarkedText } from '../model/markedText';
 import type { PluginTarget } from '../model/pluginManagement';
 import type { PanelEntry, PanelSummary, PluginPanel, ResultAnnouncement } from '../model/panels';
@@ -50,6 +52,8 @@ export interface DataView {
   content: boolean;
   /** The partial-result and "showing first" lines, as status lines. */
   notices: string[];
+  /** What a stream behind a chart or a table left out or lost. No live region: it can change every second. */
+  streamNotice: string | null;
   /**
    * The routine paging notes among `notices` ("Showing the first N records." and, for a table, the
    * loaded-rows note) and the count they name. A table that shows the panel's status on its toolbar
@@ -120,6 +124,7 @@ function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView
     greyed: false,
     content: false,
     notices: [],
+    streamNotice: null,
     showing: null,
     pending: false,
     retryable: false,
@@ -227,9 +232,37 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
  * draw. For legacy draws, use the list metadata as before when it describes the same result.
  */
 function describing(drawn: DrawnResult, announcement: ResultAnnouncement | null, session: number): ResultAnnouncement {
-  return announcement !== null && announcement.resultId === drawn.resultId && drawn.session === session
+  const described = announcement !== null && announcement.resultId === drawn.resultId && drawn.session === session
     ? (drawn.kind === null ? announcement : { ...drawn.announcement, mark: announcement.mark })
     : drawn.announcement;
+  const { live } = drawn;
+  if (live === undefined || live.updatedMs === null) return described;
+  // What a stream brought is newer than the run that started it.
+  return {
+    ...described, asOfMs: live.updatedMs, finishedMs: Math.max(described.finishedMs, live.updatedMs),
+    ...(live.replaced ? { recordsCapped: false } : {}),
+  };
+}
+
+/** The one line about a chart's or a table's stream: the first of these that applies. */
+function streamNotice({ live, repair, descriptor }: DrawnResult, nowMs: number): string | null {
+  const standing = live?.standing ?? null;
+  if (standing?.live === false) return 'Not live. Showing the last data.';
+  if (repair?.tried === true) return 'Some points are missing. Trying again.';
+  if (standing === null) return null;
+  const { pointsSkipped, linesDropped } = standing;
+  if (pointsSkipped > 0n) {
+    // The points a stream adds are in time order, so the last one is the newest.
+    const x = String(live?.records.at(-1)?.x ?? '');
+    const t = Date.parse(x);
+    const newest = descriptor?.xAxis !== 'time' || Number.isNaN(t) ? undefined : timeLabels([{ x, t }], nowMs, localZone)[0];
+    return `${pointsSkipped} ${pointsSkipped === 1n ? 'point' : 'points'} left out: older than the newest point, ${
+      newest === undefined ? '' : `${newest.text}, `}or in another unit.`;
+  }
+  if (linesDropped > 0n) {
+    return `${linesDropped} ${linesDropped === 1n ? 'line' : 'lines'} from the source couldn't be used.`;
+  }
+  return null;
 }
 
 /**
@@ -401,6 +434,7 @@ function pluginView(
     : [{ text: `Couldn't load more: ${message ?? 'the last run failed'}`, alert: true }];
   const common = {
     content: true,
+    streamNotice: streamNotice(drawn, nowMs),
     greyed: described.mark === 'failed' || (kindRefresh && !missedPages && newer.lines.length > 0),
     ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
     ...newer,

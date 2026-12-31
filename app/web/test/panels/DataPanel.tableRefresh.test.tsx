@@ -11,6 +11,7 @@ import {
   PanelRequestError,
   type PanelResultContent,
   type PanelSummary,
+  type PanelsEvent,
   type ResultAnnouncement,
 } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
@@ -246,6 +247,49 @@ beforeEach(() => vi.useRealTimers());
 afterEach(() => {
   vi.useRealTimers();
   document.body.replaceChildren();
+});
+
+describe('a table that a stream replaces', () => {
+  const n = (value: number) => String(value) as DecimalU64;
+  const where = { hostId: HOST, nativeSession: n(1), space: '/work', panel: 'p', resultId: n(5) };
+  const stream = { live: true, pointsSkipped: n(0), updatedMs: null };
+  const replace = (seq: number, records: JsonObject[]): PanelsEvent =>
+    ({ ...where, kind: 'replace', seq: n(seq), records, updatedMs: NOW });
+  const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.textContent ?? null;
+
+  it('changes the cells that differ where they stand, and keeps the filter, the focus and the row', async () => {
+    const mounted = await shownPlugin({ ...resultContent('5', many(4)), stream });
+    const before = table(mounted.section());
+    const filter = before.querySelector('.records-filter') as HTMLInputElement;
+    fireEvent.input(filter, { target: { value: 'item' } });
+    const row = before.querySelector('[data-position="1"]') as HTMLElement;
+    fireEvent.click(row);
+    const cells = [...row.children];
+    const seen = watch(mounted.section());
+    act(() => {
+      mounted.port.emit(replace(1, many(4)));
+      mounted.port.emit(replace(2, [rec(1, 'Done'), rec(0), rec(2)]));
+    });
+    expect(pendingNote(mounted.section())?.textContent).toBe('');
+    await waitFor(() => expect(names(before)).toEqual(['item 1', 'item 0', 'item 2']));
+    expect(table(mounted.section())).toBe(before);
+    expect(before.querySelector('[data-position="0"]')).toBe(row);
+    expect([...row.children]).toEqual(cells);
+    expect(row.textContent).toBe('item 1Done');
+    expect(document.activeElement).toBe(row);
+    expect(filter.value).toBe('item');
+    expect(toolbarStatus(mounted.section())?.textContent).toContain('updated just now');
+    expectKept(seen, mounted.section());
+  });
+
+  it('says what it lost though no valid replacement ever came', async () => {
+    const mounted = await shownPlugin({ ...resultContent('5', many(2)), stream });
+    act(() => mounted.port.emit({
+      ...where, kind: 'stream_state', live: true, linesDropped: n(4), pointsSkipped: n(0),
+    }));
+    expect(notice(mounted.section())).toBe('4 lines from the source couldn\'t be used.');
+    expect(names(table(mounted.section()))).toHaveLength(2);
+  });
 });
 
 describe('a table panel refreshing in place', () => {

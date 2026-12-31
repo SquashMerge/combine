@@ -145,13 +145,14 @@ let canvas: HTMLCanvasElement | null = null;
 
 /**
  * A function that gives a string's width in px in `root`'s font, from a canvas's `measureText`;
- * without a 2D context it counts 8 px a character.
+ * without a 2D context it counts 8 px a character. `sizePx` is for text that isn't in the root's size.
  */
-export function textMeasurer(root: HTMLElement): (text: string) => number {
+export function textMeasurer(root: HTMLElement, sizePx?: number): (text: string) => number {
   canvas ??= document.createElement('canvas');
   const context = canvas.getContext('2d');
-  if (context === null) return (text) => Array.from(text).length * 8;
-  context.font = getComputedStyle(root).font;
+  if (context === null) return (text) => Array.from(text).length * (sizePx === undefined ? 8 : sizePx * 0.55);
+  const style = getComputedStyle(root);
+  context.font = sizePx === undefined ? style.font : `${sizePx}px ${style.fontFamily}`;
   return (text) => context.measureText(text).width;
 }
 

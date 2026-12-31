@@ -55,10 +55,16 @@ export function shareOf(value: number, { low, high }: Pick<ValueAxis, 'low' | 'h
   return (value / 2 - low / 2) / (high / 2 - low / 2);
 }
 
-/** The value axis of `values`: it holds zero and every value, and its lines are at round numbers. */
-export function valueAxis(values: readonly number[]): ValueAxis {
-  let low = 0;
-  let high = 0;
+/**
+ * The value axis of `values`. Its lines are at round numbers, and it holds every value and either
+ * zero or the `declared` range, which is the least it shows. With `bars` it holds zero too, as bars
+ * start there. An end that no value passes is where it was declared; any other is a round number.
+ */
+export function valueAxis(values: readonly number[], declared?: { min: number; max: number }, bars = false): ValueAxis {
+  const least = declared === undefined ? 0 : bars ? Math.min(0, declared.min) : declared.min;
+  const most = declared === undefined ? 0 : bars ? Math.max(0, declared.max) : declared.max;
+  let low = least;
+  let high = most;
   for (const value of values) {
     low = Math.min(low, value);
     high = Math.max(high, value);
@@ -69,15 +75,17 @@ export function valueAxis(values: readonly number[]): ValueAxis {
   }
   const step = stepOf(high / STEPS - low / STEPS);
   const size = times(step, 1);
-  const from = Math.floor(low / size + SLACK);
-  const to = Math.ceil(high / size - SLACK);
+  const lowStands = declared !== undefined && low === least;
+  const highStands = declared !== undefined && high === most;
+  const from = lowStands ? Math.ceil(low / size - SLACK) : Math.floor(low / size + SLACK);
+  const to = highStands ? Math.floor(high / size + SLACK) : Math.ceil(high / size - SLACK);
   const largest = Math.max(Math.abs(times(step, from)), Math.abs(times(step, to)));
   const ticks: Tick[] = [];
   for (let count = from; count <= to; count += 1) {
     const value = times(step, count);
     ticks.push({ value, label: tickLabel(value, step, largest) });
   }
-  return { low: times(step, from), high: times(step, to), ticks };
+  return { low: lowStands ? low : times(step, from), high: highStands ? high : times(step, to), ticks };
 }
 
 const MINUTE_MS = 60_000;

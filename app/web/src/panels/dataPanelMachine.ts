@@ -9,6 +9,10 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../model/panels';
+import {
+  hasGap, heardOf, liveRecords, pulledAgain, taken, withoutGap,
+  type LiveRecords, type Replace, type StreamState,
+} from '../model/liveRecords';
 import { viewKind, type JsonObject, type RecordsDescriptor, type RecordsResult, type ResultError } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import { recordCollection } from '../renderers/view/LoadMore';
@@ -48,6 +52,19 @@ export interface DrawnResult {
   kind: MatchedKind | null;
   view: KindDraw | null;
   hasTable: boolean;
+  /** The records of a chart or a table as they are now: a stream can change them under one result ID. */
+  live?: LiveRecords;
+  /** What draws those records. */
+  descriptor?: RecordsDescriptor;
+  /** Pulling points that a chart lacks. Left out while none are missing and no pull was made just now. */
+  repair?: Repair;
+}
+
+interface Repair {
+  /** Names the wait before the next pull; null when a pull may go. */
+  waiting: number | null;
+  /** Points are missing though a pull has settled. */
+  tried: boolean;
 }
 
 interface MatchedKind {
@@ -78,7 +95,13 @@ export interface BufferedAppend {
   fromSeq: DecimalU64;
   records: JsonObject[];
   linesDropped: DecimalU64;
+  /** Of a chart's append alone. */
+  kept?: DecimalU64;
+  updatedMs?: number;
+  kind?: 'append';
 }
+
+type BufferedUpdate = (Replace | StreamState) & { resultId: DecimalU64 };
 
 interface ResultOffer {
   resultId: DecimalU64;
@@ -133,8 +156,8 @@ export interface PluginState {
   failed: (ResultOffer & {
     message: string; stage: 'load' | 'draw' | 'pages'; kindResult?: true; page?: DecimalU64;
   }) | null;
-  /** Appends that arrived for the result being fetched or rendered, oldest first. */
-  appends: BufferedAppend[];
+  /** What a stream sent for the result being fetched or rendered, oldest first. */
+  appends: (BufferedAppend | BufferedUpdate)[];
   /** The later pages of a paged View draw; absent until there is one. */
   pages?: LaterPages;
 }
@@ -221,7 +244,13 @@ export type Input =
   /** The draw named by `token` finished and is held: `rendered` of the same token presents it. */
   | { kind: 'held'; token: number }
   /** A stream appended `records` to result `resultId`, which held `fromSeq` appended records before them. */
-  | { kind: 'append'; resultId: DecimalU64; fromSeq: DecimalU64; records: JsonObject[]; linesDropped: DecimalU64 }
+  | {
+      kind: 'append'; resultId: DecimalU64; fromSeq: DecimalU64; records: JsonObject[]; linesDropped: DecimalU64;
+      kept?: DecimalU64; updatedMs?: number;
+    }
+  | BufferedUpdate
+  /** The wait after a pull for missing points is over. */
+  | { kind: 'repairDue'; token: number }
   /** The log on screen could not take appends: pull the newest drawn result again. */
   | { kind: 'resync' }
   | { kind: 'reportDone'; sent: boolean }
@@ -252,6 +281,10 @@ export type Effect =
     }
   /** Append or buffer log records. Only a batch for the shown result updates its drop notice. */
   | { kind: 'append'; resultId: DecimalU64; records: JsonObject[]; linesDropped?: DecimalU64 }
+  /** A chart's or a table's records changed: draw the newest, once a frame. */
+  | { kind: 'redraw' }
+  /** Say `repairDue` in 5 s, also when nothing else comes. */
+  | { kind: 'repairIn'; token: number }
   | { kind: 'report'; shown: Shown }
   | { kind: 'clear' }
   | { kind: 'show'; fragment: DocumentFragment | null; linesDropped?: DecimalU64 }
@@ -446,6 +479,12 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
       return flushAppends({ ...state, plugin: { ...state.plugin, fetching: null, emitReoffer } });
     }
   }
+  if (previous?.live !== undefined && previous.resultId === content.resultId) {
+    // The same result again, for points that were missing: what is drawn takes it, with no new draw.
+    const live = pulledAgain(previous.live, pulledOf(content));
+    const settled = { ...state, plugin: { ...state.plugin, fetching: null, failed: null } };
+    return flushAppends(...withLive(settled, previous, live, true));
+  }
   if (content.kindHash === null) return startDraw(state, fetching, content, null);
   if (previous?.kind?.hash === content.kindHash) return startDraw(state, fetching, content, previous.kind);
   return {
@@ -473,6 +512,52 @@ function renderRecords(token: number, content: PanelResultContent): Effect {
   };
 }
 
+/** The record types whose results a stream changes in place. */
+const LIVE_RECORD_TYPES = ['combine/series@1', 'combine/row@1'];
+
+function pulledOf({ result, appended, linesDropped, stream }: PanelResultContent) {
+  return { records: result.records, appended, linesDropped, stream };
+}
+
+/** `drawn` with the records `live`, and what has to be drawn for it. `pulled` says that a pull has just settled. */
+function withLive(state: DataState, drawn: DrawnResult, live: LiveRecords, pulled = false): [DataState, Effect[]] {
+  const { repair: held, ...rest } = drawn;
+  const waiting = held?.waiting ?? null;
+  const gap = hasGap(live);
+  const repair = gap || waiting !== null ? { waiting, tried: gap && (pulled || held?.tried === true) } : undefined;
+  const next: DrawnResult = {
+    ...rest, live,
+    appended: live.count.toString() as DecimalU64,
+    meta: {
+      ...drawn.meta, records: live.records.length,
+      ...(live.replaced ? { errors: [], more: false } : {}),
+    },
+    ...(repair === undefined ? {} : { repair }),
+  };
+  return [withNewestDrawn(state, next), live.records === drawn.live?.records ? [] : [{ kind: 'redraw' }]];
+}
+
+/** Pulls the result again while points are missing: at once, and then every 5 s until they are there. */
+function repairGap(decision: Decision): Decision {
+  const { state } = decision;
+  const drawn = newestDrawn(state);
+  const { fetching, rendering, gone } = state.plugin;
+  if (drawn?.live === undefined || !hasGap(drawn.live) || drawn.repair?.waiting != null || !state.connected || drawn.session !== state.session
+    || fetching !== null || rendering !== null || gone?.resultId === drawn.resultId) return decision;
+  const waiting = state.nextToken;
+  const repair = { waiting, tried: drawn.repair?.tried === true };
+  const pull = pullAgain(withNewestDrawn(state, { ...drawn, repair }), drawn);
+  return { state: pull.state, effects: [...decision.effects, ...pull.effects, { kind: 'repairIn', token: waiting }] };
+}
+
+function repairDue(state: DataState, token: number): Decision {
+  const drawn = newestDrawn(state);
+  if (drawn?.live === undefined || drawn.repair?.waiting !== token) return { state, effects: [] };
+  const free = { ...drawn, repair: { ...drawn.repair, waiting: null } };
+  const [next, effects] = withLive(state, free, drawn.live);
+  return repairGap({ state: next, effects });
+}
+
 function startDraw(
   state: DataState,
   fetching: NonNullable<PluginState['fetching']>,
@@ -490,6 +575,8 @@ function startDraw(
     kind,
     view: null,
     hasTable: kind === null && viewKind(content.descriptor.recordType) === 'table',
+    ...(kind === null && LIVE_RECORD_TYPES.includes(content.descriptor.recordType)
+      ? { live: liveRecords(pulledOf(content)), descriptor: content.descriptor } : {}),
   };
   const preparing = kind === null ? undefined : { token, kind, content };
   return {
@@ -578,6 +665,12 @@ function pluginFetchFailed(state: DataState, token: number, message: string, cod
   if (fetching?.token !== token) return { state, effects: [] };
   const replacement = reconcilePull(state, fetching);
   if (replacement !== null) return replacement;
+  const held = newestDrawn(state);
+  if (held?.live !== undefined && held.resultId === fetching.resultId && held.session === fetching.session) {
+    // What is drawn stands, and the points it lacks are asked for again, unless the daemon has them no more.
+    const live = code === RESULT_GONE ? withoutGap(held.live) : held.live;
+    return flushAppends(...withLive({ ...state, plugin: { ...state.plugin, fetching: null } }, held, live, true));
+  }
   const offer: ResultOffer = {
     resultId: fetching.resultId, session: fetching.session, announcement: fetching.announcement,
   };
@@ -664,8 +757,8 @@ function withNewestDrawn(state: DataState, drawn: DrawnResult): DataState {
   return { ...state, plugin: { ...state.plugin, drawn } };
 }
 
-/** Applies one append to the newest drawn result: the tail it adds, or a pull of the whole result on a gap. */
-function alignAppend(state: DataState, batch: BufferedAppend): Decision {
+/** Applies one message to the newest drawn result: the tail it adds, or a pull of the whole result on a gap. */
+function alignAppend(state: DataState, batch: BufferedAppend | BufferedUpdate): Decision {
   const drawn = newestDrawn(state);
   const { plugin } = state;
   if (
@@ -676,6 +769,14 @@ function alignAppend(state: DataState, batch: BufferedAppend): Decision {
   ) {
     return { state, effects: [] };
   }
+  if (drawn.live !== undefined) {
+    // A table is only ever replaced.
+    const live = drawn.hasTable && 'fromSeq' in batch ? drawn.live : taken(drawn.live, batch);
+    if (live === drawn.live) return { state, effects: [] };
+    const [next, effects] = withLive(state, drawn, live);
+    return { state: next, effects };
+  }
+  if (batch.kind === 'replace' || batch.kind === 'stream_state') return { state, effects: [] };
   const have = BigInt(drawn.appended);
   const from = BigInt(batch.fromSeq);
   if (drawn.view !== null) {
@@ -730,35 +831,51 @@ function pullAgain(state: DataState, drawn: DrawnResult): Decision {
 }
 
 /** Applies what was buffered while the newest drawn result was being pulled or drawn. */
-function flushAppends(state: DataState): Decision {
+function flushAppends(state: DataState, before: readonly Effect[] = []): Decision {
   const batches = state.plugin.appends;
   let current: DataState = { ...state, plugin: { ...state.plugin, appends: [] } };
-  const effects: Effect[] = [];
+  const effects: Effect[] = [...before];
   for (const batch of batches) {
     const decision = alignAppend(current, batch);
     current = decision.state;
     effects.push(...decision.effects);
   }
-  return { state: current, effects };
+  // Only now: what was buffered may itself have brought the missing points.
+  return repairGap({ state: current, effects: oneRedraw(effects) });
 }
 
-function bufferAppend(state: DataState, batch: BufferedAppend): DataState {
-  const appends = [...state.plugin.appends, batch];
-  let total = appends.reduce((sum, b) => sum + b.records.length, 0);
+function oneRedraw(effects: Effect[]): Effect[] {
+  const others = effects.filter(({ kind }) => kind !== 'redraw');
+  return others.length === effects.length ? effects : [...others, { kind: 'redraw' }];
+}
+
+const recordsIn = (batch: BufferedAppend | BufferedUpdate): number => (batch.kind === 'stream_state' ? 0 : batch.records.length);
+
+function bufferAppend(state: DataState, batch: BufferedAppend | BufferedUpdate): DataState {
+  // Of a table and of a stream's state only the newest counts.
+  const only = batch.kind === 'replace' || batch.kind === 'stream_state';
+  const held = only ? state.plugin.appends.filter(({ kind }) => kind !== batch.kind) : state.plugin.appends;
+  const appends = [...held, batch];
+  let total = appends.reduce((sum, b) => sum + recordsIn(b), 0);
   while (total > APPEND_BUFFER_RECORDS && appends.length > 1) {
-    total -= appends.shift()?.records.length ?? 0;
+    const oldest = appends.shift();
+    total -= oldest === undefined ? 0 : recordsIn(oldest);
   }
-  return { ...state, plugin: { ...state.plugin, appends } };
+  const next = { ...state, plugin: { ...state.plugin, appends } };
+  const drawn = newestDrawn(next);
+  // Kept in mind, should the buffer be dropped before it is replayed.
+  return drawn?.live === undefined || drawn.resultId !== batch.resultId || drawn.session !== state.session ? next
+    : withLive(next, drawn, heardOf(drawn.live, batch))[0];
 }
 
-function pluginAppend(state: DataState, batch: BufferedAppend): Decision {
+function pluginAppend(state: DataState, batch: BufferedAppend | BufferedUpdate): Decision {
   if (!state.connected) return { state, effects: [] };
   const { fetching, rendering } = state.plugin;
   const inFlight =
     (fetching?.resultId === batch.resultId && fetching.session === state.session) ||
     rendering?.resultId === batch.resultId;
   if (inFlight) return { state: bufferAppend(state, batch), effects: [] };
-  return alignAppend(state, batch);
+  return repairGap(alignAppend(state, batch));
 }
 
 function pluginResync(state: DataState): Decision {
@@ -1130,7 +1247,14 @@ function decideInput(state: DataState, input: Input): Decision {
         fromSeq: input.fromSeq,
         records: input.records,
         linesDropped: input.linesDropped,
+        ...(input.kept === undefined ? {} : { kept: input.kept }),
+        ...(input.updatedMs === undefined ? {} : { updatedMs: input.updatedMs }),
       });
+    case 'replace':
+    case 'stream_state':
+      return pluginAppend(state, input);
+    case 'repairDue':
+      return repairDue(state, input.token);
     case 'resync':
       return pluginResync(state);
     case 'rendered': {
