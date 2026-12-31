@@ -417,7 +417,8 @@ function expect(number, { el: hit }, named) {
     click.isOver = true;
     page.removeEventListener('focusin', hears, true);
     const at = focused();
-    // The page may have given it to the one that had it before.
+    // The page may have given it to the one that had it before. When the click gives the view itself
+    // the focus, that one gets no `focusin`.
     if (at === before && at !== given) return;
     led = at;
     if (isOn) known.leads.set(el, at);
@@ -435,10 +436,12 @@ function expect(number, { el: hit }, named) {
     } else if (isDown) {
       click.landed = true;
       click.end();
-      // The rest of the click comes with this. Some pages give the cursor as they draw next; a hidden
-      // one may not draw. The time starts once the page is done with the click.
-      page.requestAnimationFrame(() => page.requestAnimationFrame(ends));
-      setTimeout(() => setTimeout(ends, 50));
+      // The rest of the click comes with this. Some pages give the cursor as they draw next, or once
+      // more after that, and what they ask for then comes after ours. A hidden one may not draw, and a
+      // busy machine draws late. That time starts once the page is done with the click.
+      page.requestAnimationFrame(() => page.requestAnimationFrame(() => setTimeout(ends)));
+      const long = document.visibilityState === 'hidden' ? 50 : 400;
+      setTimeout(() => setTimeout(ends, long));
     }
   };
   for (const type of ['pointerdown', 'pointerup', 'focusin']) page.addEventListener(type, hears, true);

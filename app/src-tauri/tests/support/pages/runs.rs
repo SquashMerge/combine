@@ -308,10 +308,15 @@ pub fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
 const FIELDS: &str = r#"<!doctype html><title>fields</title>
   <input aria-label="Full" maxlength="2" value="ab"> <input aria-label="Nearly" maxlength="3" value="ab">
   <img name="execCommand"> <img name="queryCommandEnabled"> <input aria-label="Same" value="ab"> <input aria-label="Vetoed" value="ab"> <input aria-label="Own" value="ab">
+  <input aria-label="Turned" value="ab">
   <div id="host"></div> <iframe style="height: 60px"></iframe>
   <script>
     const field = (name) => document.querySelector(`[aria-label=${name}]`);
     field("Vetoed").addEventListener("beforeinput", (event) => event.preventDefault());
+    field("Turned").addEventListener("beforeinput", (event) => {
+      event.preventDefault();
+      event.target.setSelectionRange(0, 0);
+    });
     field("Own").addEventListener("beforeinput", (event) => {
       event.preventDefault();
       event.target.value += event.data.toUpperCase();
@@ -341,7 +346,7 @@ const FIELDS: &str = r#"<!doctype html><title>fields</title>
       one.srcdoc = `<div contenteditable role=textbox aria-label=${name}>ab</div>`;
     }
     window.texts = () => Object.fromEntries(gone.map(([name, text]) => [name, text.textContent]));
-    window.values = () => [...["Full", "Nearly", "Same", "Vetoed", "Own"].map(field),
+    window.values = () => [...["Full", "Nearly", "Same", "Vetoed", "Own", "Turned"].map(field),
       root.querySelector("iframe").contentDocument.querySelector("input"),
       frame.contentDocument.getElementById("host").shadowRoot.querySelector("input")].map((one) => one.value);
   </script>"#;
@@ -489,10 +494,10 @@ const LED: &str = r#"<!doctype html><title>led</title>
   <iframe style="padding: 9px; border: 3px solid; transform: scale(.6)"
     srcdoc="<body style='margin: 60px 0 0 90px'><input aria-label=Small style='width: 40px; height: 12px'>"></iframe>
   <div role="textbox" tabindex="0" aria-label="Editor" style="height: 40px">text</div> <textarea style="opacity: 0"></textarea>
-  <button>Find</button> <button>Stays</button> <button>Add</button> <button>Toggle</button> <button>Again</button> <button>Draws</button>
+  <button>Find</button> <button>Stays</button> <button>Add</button> <button>Toggle</button> <button>Again</button> <button>Draws</button> <button>Later</button>
   <script>
     const [old, search] = document.querySelectorAll("input"), text = document.querySelector("textarea");
-    const [opens, find, stays, add, toggle, again, draws] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
+    const [opens, find, stays, add, toggle, again, draws, later] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
     // Then the mouse's own events don't come.
     for (const one of [opens, wrapper]) one.addEventListener("pointerdown", (event) => event.preventDefault());
     wrapper.addEventListener("pointerdown", () => search.focus());
@@ -507,6 +512,7 @@ const LED: &str = r#"<!doctype html><title>led</title>
       for (const until = Date.now() + 150; Date.now() < until;);
       setTimeout(() => search.focus());
     };
+    later.onclick = () => requestAnimationFrame(() => requestAnimationFrame(() => search.focus()));
     // A field of its own, which comes by itself.
     const asks = (name) => setTimeout(() => {
       const dialog = document.body.appendChild(document.createElement("dialog"));
@@ -539,6 +545,11 @@ pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copi
         clear: true,
     };
     let values = "return values()";
+    // The first click in a page that has put the cursor in a field already. It didn't lead there.
+    app.js(&copy, "document.querySelector('input').focus()");
+    let report = runs.acted(16, TEST, vec![typed("Stays", "no")]);
+    let problem = report.problem.expect("a reason");
+    assert!(problem.contains("led to no field"), "{problem}");
     let began = Instant::now();
     let opens = || click("Opens");
     runs.done(
@@ -561,6 +572,8 @@ pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copi
     let given = vec![click("Old"), typed("Again", "had"), typed("Draws", "drawn")];
     runs.done(8, TEST, given);
     assert_eq!(app.js(&copy, values), json!(["had", "drawn", "x", "b"]));
+    runs.done(15, TEST, vec![click("Old"), typed("Later", "later")]);
+    assert_eq!(app.js(&copy, values), json!(["had", "later", "x", "b"]));
     runs.done(14, TEST, vec![typed("Old", "old")]);
     // Nothing but clearing it.
     runs.done(9, TEST, vec![typed("Find", "")]);
@@ -857,7 +870,7 @@ pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copi
         ],
     );
     let values = "return values()";
-    let now = json!(["ab", "abc", "ab", "ab", "abC", "abc", "abc"]);
+    let now = json!(["ab", "abc", "ab", "ab", "abC", "ab", "abc", "abc"]);
     assert_eq!(app.js(&copy, values), now);
 
     let full = typed("Full", "c", false);
@@ -868,6 +881,11 @@ pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copi
     let problem = report.problem.expect("a reason");
     assert!(problem.starts_with("step 1: the page didn't take the text"));
     let report = runs.acted(4, TEST, vec![vetoed.clone(), wait(1)]);
+    assert_eq!(report.steps_done, Some(2), "{report:?}");
+    let problem = report.problem.expect("a note");
+    assert!(problem.starts_with(itself), "{problem}");
+    let turned = typed("Turned", "c", false);
+    let report = runs.acted(8, TEST, vec![turned, wait(1)]);
     assert_eq!(report.steps_done, Some(2), "{report:?}");
     let problem = report.problem.expect("a note");
     assert!(problem.starts_with(itself), "{problem}");

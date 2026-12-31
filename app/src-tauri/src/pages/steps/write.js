@@ -24,14 +24,20 @@ const now = () => {
   return [held, anchorOffset, focusOffset, isCollapsed];
 };
 const before = now();
-let asked = null, came = false;
-const hears = (event) => { if (event.type === 'input') came ||= Boolean(event.data); else asked = event; };
+let asked = null, isIn = false, came = false;
+const hears = (event) => {
+  if (event.type !== 'input') { asked = event; return; }
+  isIn = true;
+  came ||= Boolean(event.data);
+};
 const page = to.defaultView;
 for (const type of ['beforeinput', 'input']) page.addEventListener(type, hears, true);
 window.webkit?.messageHandlers?.combineWrites?.postMessage('');
 ask('execCommand', does, false, text);
 for (const type of ['beforeinput', 'input']) page.removeEventListener(type, hears, true);
 const after = now();
-if (after.some((one, n) => one !== before[n])) return 'took';
+if (after[0] !== before[0]) return 'took';
+// The same text again moves the cursor alone. So may a page that refuses a text.
+if (isIn && !asked?.defaultPrevented && after.some((one, n) => one !== before[n])) return 'took';
 // It was refused by the page, put back by it, or kept from us.
 return asked === null || asked.defaultPrevented || came ? 'itself' : 'none';
