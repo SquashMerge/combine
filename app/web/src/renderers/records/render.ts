@@ -1,3 +1,4 @@
+import { localZone } from '../../model/localZone';
 import type { SiteAccess } from '../../model/panelView';
 import type { LogPause } from '../../model/logPause';
 import type { TableSession, TableToolbarSlot } from '../../model/tableSession';
@@ -25,6 +26,8 @@ interface RecordsOptions {
   /** Called with a URL that passed `openableUrl`, on a click or Enter only. */
   onOpen: (url: string) => void;
   nowMs: number;
+  /** The zone a chart's times are shown in, in minutes east of UTC at an instant; the reader's when left out. */
+  zone?: (ms: number) => number;
   /** Where a log's pause lives, so it outlasts this drawing. */
   logPause?: LogPause<DocumentFragment>;
   /** Where a table's view state and live table live, so they outlast this drawing. */
@@ -83,7 +86,7 @@ export async function renderRecords(
           options.events === true ? eventRow : lineRow);
         break;
       case 'chart':
-        content = drawChart(descriptor.xAxis, result.records);
+        content = drawChart(descriptor.xAxis, result.records, { nowMs: options.nowMs, zone: options.zone ?? localZone });
         break;
       case 'object':
         content = drawObjects(result.records, options.nowMs);
