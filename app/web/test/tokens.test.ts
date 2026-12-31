@@ -27,6 +27,7 @@ describe('tokens', () => {
       diffRemoved: '#35363f',
       diffChanged: '#32324a',
       diffMark: '#504f77',
+      changed: '#46437d',
     });
     for (const value of Object.values(COLOR)) expect(value).toBe(value.toLowerCase());
   });

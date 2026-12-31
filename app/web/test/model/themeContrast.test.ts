@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contrastRatio, opaqueOver, parseColour, type Rgba } from '../../src/model/colour';
+import { contrastRatio, mix, opaqueOver, parseColour, type Rgba } from '../../src/model/colour';
 import { DEFAULT_LOOK, type Look, lookVariables, resolveLook } from '../../src/model/look';
 import { PRESETS, PRESET_NAMES, type PresetName, type ThemeColors } from '../../src/model/theme';
 
@@ -14,6 +14,8 @@ interface Pair {
 const OFFLINE = '--text-muted at 0.85';
 /** How much of the link's colour its underline has while the pointer isn't on it. */
 const LINK_LINE = 0.7;
+/** How much of its own colour a word keeps on the ground of a value that changed. */
+const CHANGED_TONE = 0.5;
 const PAPER_OFFLINE_RATIO = '3.99';
 
 const IN_USE: readonly Pair[] = [
@@ -55,6 +57,7 @@ const IN_USE: readonly Pair[] = [
   { kind: 'text', fg: '--text', bg: '--diff-removed' },
   { kind: 'text', fg: '--text', bg: '--diff-changed' },
   { kind: 'text', fg: '--text', bg: '--diff-mark' },
+  { kind: 'text', fg: '--text', bg: '--changed' },
   { kind: 'text', fg: '--diff-muted', bg: '--diff-added' },
   { kind: 'text', fg: '--diff-muted', bg: '--diff-removed' },
   { kind: 'text', fg: '--diff-muted', bg: '--diff-changed' },
@@ -171,6 +174,20 @@ describe.each(PRESET_NAMES)('%s', (name) => {
     for (const surface of ['--surface', '--raised']) {
       const row = opaqueOver(rgb(variables['--selection']), rgb(variables[surface]));
       expect(contrastRatio(rgb(variables['--lavender']), row), `--selection on ${surface}`).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it('draws a value that changed so that it is read, and seen beside every ground of a row', () => {
+    const ground = rgb(variables['--changed']);
+    for (const tone of ['--lavender', '--success', '--amber', '--danger']) {
+      // The share is pinned to the stylesheet's in styles.test.ts.
+      const words = mix(rgb(variables['--text']), rgb(variables[tone]), CHANGED_TONE);
+      expect(contrastRatio(words, ground), tone).toBeGreaterThanOrEqual(4.5);
+    }
+    const surface = rgb(variables['--surface']);
+    const chosen = opaqueOver(rgb(variables['--selection']), surface);
+    for (const [other, colour] of Object.entries({ surface, chosen, hovered: rgb(variables['--raised']) })) {
+      expect(Math.hypot(ground.r - colour.r, ground.g - colour.g, ground.b - colour.b), other).toBeGreaterThan(30);
     }
   });
 

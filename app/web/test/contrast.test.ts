@@ -53,6 +53,7 @@ const IN_USE: readonly Pair[] = [
   { kind: 'text', fg: '--text', bg: '--diff-removed' },
   { kind: 'text', fg: '--text', bg: '--diff-changed' },
   { kind: 'text', fg: '--text', bg: '--diff-mark' },
+  { kind: 'text', fg: '--text', bg: '--changed' },
   { kind: 'text', fg: '--diff-muted', bg: '--diff-added' },
   { kind: 'text', fg: '--diff-muted', bg: '--diff-removed' },
   { kind: 'text', fg: '--diff-muted', bg: '--diff-changed' },

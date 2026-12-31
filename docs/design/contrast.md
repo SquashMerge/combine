@@ -44,6 +44,7 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` (the brand default
 | text | `--text` | `--diff-removed` | 11.22 | 4.5 |
 | text | `--text` | `--diff-changed` | 11.62 | 4.5 |
 | text | `--text` | `--diff-mark` | 7.21 | 4.5 |
+| text | `--text` | `--changed` | 8.33 | 4.5 |
 | text | `--diff-muted` | `--diff-added` | 6.15 | 4.5 |
 | text | `--diff-muted` | `--diff-removed` | 6.22 | 4.5 |
 | text | `--diff-muted` | `--diff-changed` | 6.44 | 4.5 |
@@ -87,6 +88,7 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` (the brand default
 - `--lavender`, `--success` and `--text-muted` text at 4.5:1 on `--ink`;
 - the state-glyph colours (`--amber`, `--lavender`, `--text-muted`, `--control-border`, `--danger`, `--success`) at 3:1 on `--surface`, `--raised`, `--ink` and `--chrome`;
 - a link's resting underline, 70% of `--lavender`, at 3:1 on `--surface`, `--raised` and `--ink`, and all of `--lavender` in a row tinted with `--selection`;
+- the ground of a value that changed, `--changed`: words in 50% of `--lavender`, `--success`, `--amber` or `--danger` and 50% of `--text` at 4.5:1 on it, and the ground itself apart from a row's, a hovered row's and a chosen row's;
 - the six chart series as distinct, and each at 3:1 on `--surface`.
 
 The presets are herdr's colours and aren't tuned. Danger text on the rail is `--chrome-danger`, not `--danger`, and the look measures it as painted: `--chrome` composited over `--ink`, and the text composited over that. `--ink` is the page background the rail sits on, and the look always emits it opaque: a translucent `canvas` is composited over black on a dark theme and white on a light one, so what is measured is what is painted. It is `--danger` when that reaches 4.5:1; else the composited `--danger` mixed toward the composited `--text` in 0.05 steps until one does; else black or white, whichever contrasts more with the rail (always at least 4.58:1). On paper, `--danger` on `--chrome` is 4.45:1, and `--chrome-danger` is 4.78:1; on the dark presets it is `--danger`. The diff's tints are the painted `--surface` mixed toward `--success` (`--diff-added`), `--text-muted` (`--diff-removed`) and `--lavender` (`--diff-changed`) by 20% on a dark theme and 12% on a light one, and toward `--lavender` by 40% or 30% (`--diff-mark`). All are opaque. `--diff-muted` is the painted `--text-muted`, mixed toward `--text` in 0.05 steps until it reaches 4.5:1 on the three line tints.

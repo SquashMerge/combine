@@ -23,7 +23,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments, texts, join,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, comments, texts, join, marks,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -42,6 +42,8 @@ export function KindResultView({
   /** Given as `comments` is: what holds the texts of its record that can be commented on. */
   texts?: ViewTexts | undefined;
   join?: ViewProps['join'];
+  /** Given to the draw on screen alone, as `comments` is. */
+  marks?: ViewProps['marks'];
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -138,6 +140,7 @@ export function KindResultView({
           interaction={interaction}
           paging={paging}
           sites={sites}
+          marks={marks}
         />
       </ViewTextsContext.Provider>
       </DiffCommentsContext.Provider>

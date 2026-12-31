@@ -44,6 +44,7 @@ import {
 } from './columns';
 import { el, stateNode } from './dom';
 import { registerPlainRecords } from '../plainRecords';
+import { PLACE_ATTRIBUTE } from '../valuePlace';
 import { openColumnsPopover, openFilterPopover } from './popover';
 import type { ColumnChoice, ColumnsPopover, FilterData, FilterPopover } from './popover';
 
@@ -70,6 +71,8 @@ export interface TablePresentation {
     columnIndex: number;
   }): {
     key: string;
+    /** Where the value is, on a cell whose changes are marked. */
+    place?: string;
     draw(owner: Document, defer?: (event: ViewEvent) => boolean): Node | null;
     sync?(content: HTMLElement): void;
   } | undefined;
@@ -845,6 +848,8 @@ export function drawTable(
       const node2 = el('div', '');
       node2.setAttribute('role', 'gridcell');
       const custom = descriptors?.[i];
+      const place = custom?.place ?? (presentation === undefined && shown[i]?.highlight === true ? shown[i].id : undefined);
+      if (place !== undefined) node2.setAttribute(PLACE_ATTRIBUTE, place);
       fillCell(node2, cell, custom === undefined ? texts[index]?.[c] ?? '' : '');
       if (custom !== undefined) {
         node2.replaceChildren();
