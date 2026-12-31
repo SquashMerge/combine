@@ -6,14 +6,14 @@ use std::sync::mpsc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{msg_send, sel, MainThreadMarker, Message};
+use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSApplicationDidChangeScreenParametersNotification, NSScreen, NSView, NSWindow,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
@@ -33,8 +33,8 @@ struct Shown {
 
 thread_local! {
     static SHOWN: OnceCell<Shown> = const { OnceCell::new() };
-    /// The screens a test makes up.
-    static SCREENS: RefCell<Option<Vec<NSRect>>> = const { RefCell::new(None) };
+    /// The screens a test makes up, beside the real ones.
+    static SCREENS: RefCell<Vec<NSRect>> = const { RefCell::new(Vec::new()) };
     /// The views that were told to go on while they are covered. Compared, never read through.
     static WORKING: RefCell<Vec<*const WKWebView>> = const { RefCell::new(Vec::new()) };
 }
@@ -73,7 +73,7 @@ pub fn put(app: &AppHandle, mtm: MainThreadMarker) {
     watch_screens();
     check(mtm);
     guards::placed();
-    keep();
+    keep(mtm);
 }
 
 /// Looks again whenever a screen comes, goes or moves.
@@ -104,8 +104,9 @@ fn touch(one: NSRect, other: NSRect) -> bool {
 }
 
 fn screens(mtm: MainThreadMarker) -> Vec<NSRect> {
-    let real = || NSScreen::screens(mtm).iter().map(|it| it.frame()).collect();
-    SCREENS.with_borrow(|made_up| made_up.clone().unwrap_or_else(real))
+    let mut all: Vec<_> = NSScreen::screens(mtm).iter().map(|it| it.frame()).collect();
+    SCREENS.with_borrow(|made_up| all.extend(made_up));
+    all
 }
 
 /// The windows that can be seen where they are, and Combine's in any case.
@@ -131,8 +132,10 @@ pub fn check(mtm: MainThreadMarker) {
 }
 
 /// Keeps the window shown at its place, and every page in it at work. Tauri takes a window that
-/// starts hidden out once more after it is ready, and pages open later, so this runs on each turn.
-pub fn keep() {
+/// starts hidden out once more after it is ready, and pages and windows open later, so this runs on
+/// each turn.
+pub fn keep(mtm: MainThreadMarker) {
+    check(mtm);
     let is_out = shown(|shown| (!shown.window.isVisible()).then(|| shown.window.clone()));
     let Some(is_out) = is_out else { return };
     if let Some(window) = is_out {
@@ -169,11 +172,11 @@ fn views() -> Vec<Retained<WKWebView>> {
     found
 }
 
-/// The view a call is for, and whether it is Combine's own: that one, or the page with this title.
-pub fn view_of(page: Option<&str>) -> Result<(Retained<WKWebView>, bool), String> {
+/// The view a call is for: Combine's own, or the page with this title.
+pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
     let main = shown(|shown| shown.main.retain()).ok_or("the window isn't there yet")?;
     let Some(page) = page else {
-        return Ok((main, true));
+        return Ok(main);
     };
     let mut pages = views();
     pages.retain(|web| *web != main && !web.isHiddenOrHasHiddenAncestor());
@@ -185,7 +188,63 @@ pub fn view_of(page: Option<&str>) -> Result<(Retained<WKWebView>, bool), String
         .map(Option::unwrap_or_default)
         .collect();
     let at = the_one(&titles, page)?;
-    Ok((pages.swap_remove(at), false))
+    Ok(pages.swap_remove(at))
+}
+
+/// Which view gets a click at a point of `from`, and where that is in it: the topmost one there.
+/// None where no view is.
+pub fn at_point(from: &WKWebView, (x, y): (u32, u32)) -> Option<(Retained<WKWebView>, (u32, u32))> {
+    // As the page driver has it: a page begins below what of the window covers its view's top.
+    let turned = |web: &WKWebView, y: f64| {
+        if web.isFlipped() {
+            y
+        } else {
+            web.bounds().size.height - y
+        }
+    };
+    let y = turned(from, f64::from(y) + from.safeAreaInsets().top);
+    let in_window = from.convertPoint_toView(NSPoint::new(f64::from(x), y), None);
+    let mut views = views();
+    while let Some(web) = views.pop() {
+        let at = web.convertPoint_fromView(in_window, None);
+        let y = turned(&web, at.y) - web.safeAreaInsets().top;
+        let point = NSRect::new(at, NSSize::new(0.5, 0.5));
+        let is_there = touch(point, web.visibleRect()) && at.x >= 0.0 && y >= 0.0;
+        if is_there && !web.isHiddenOrHasHiddenAncestor() {
+            return Some((web, (at.x.round() as u32, y.round() as u32)));
+        }
+    }
+    None
+}
+
+/// Whether this is the view of Combine's own page.
+pub fn is_own(web: &WKWebView) -> bool {
+    shown(|shown| std::ptr::eq(&*shown.main, web)).unwrap_or(false)
+}
+
+/// Lays a page over what is there, for the test: one with a button and a field, called `title`. Its
+/// place is in points of the window's content. The button says at which of its points it was pressed.
+pub fn cover(title: &str, [x, y, width, height]: [f64; 4], mtm: MainThreadMarker) {
+    let content = shown(|shown| shown.window.contentView()).flatten();
+    let content = content.expect("the window's content");
+    let y = if content.isFlipped() {
+        y
+    } else {
+        content.bounds().size.height - y - height
+    };
+    let place = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+    let text = format!(
+        "<title>{title}</title><style>body {{ margin: 0 }} button {{ width: 100px; height: 40px; \
+         display: block }}</style><button onclick=\"said.textContent += ` pressed at ${{event.clientX}},${{event.clientY}}`\">Press</button>\
+         <input aria-label=Field><p id=said>{title}</p>"
+    );
+    // SAFETY: a plain view of WebKit's, made and used on the main thread. The window keeps it.
+    unsafe {
+        let how = WKWebViewConfiguration::new(mtm);
+        let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), place, &how);
+        content.addSubview(&web);
+        web.loadHTMLString_baseURL(&NSString::from_str(&text), None);
+    }
 }
 
 /// Which of `titles` is `wanted`.
@@ -228,12 +287,12 @@ pub fn facts(mtm: MainThreadMarker) -> Value {
     facts
 }
 
-/// Has the copy believe in these screens, and tells it as AppKit does.
+/// Has the copy believe in these screens too, and tells it as AppKit does.
 pub fn make_up_screens(rects: Vec<[f64; 4]>) {
     let rect = |[x, y, width, height]: [f64; 4]| {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     };
-    SCREENS.set(Some(rects.into_iter().map(rect).collect()));
+    SCREENS.set(rects.into_iter().map(rect).collect());
     // SAFETY: a constant of AppKit, sent on the main thread as AppKit sends it.
     unsafe {
         NSNotificationCenter::defaultCenter()

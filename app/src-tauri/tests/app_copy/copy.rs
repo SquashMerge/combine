@@ -6,7 +6,8 @@
 //! - `COPY_ALIVE`, the number of an open file that it holds until it has ended, for whoever waits
 //!   for that.
 //!
-//! It ends by itself, and says why, sooner than it would run with anything but this.
+//! It ends by itself, and says why, sooner than it would run with anything but this. Every path it
+//! relies on is in its folder, with no link on the way.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -41,6 +42,9 @@ pub const ON_SCREEN: i32 = 3;
 /// It was to end, and didn't within [`ENDS_WITHIN`].
 pub const HUNG: i32 = 4;
 const ENDS_WITHIN: Duration = Duration::from_secs(5);
+/// Whether something keeps a copy from the network and from the user's own services. Until then only
+/// the test's small page may run in one, and no bundle that could set up this Mac.
+const WALLED: bool = false;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// Closed by the system when the program has ended, however that comes.
@@ -49,6 +53,16 @@ static HELD: OnceLock<OwnedFd> = OnceLock::new();
 pub fn end(code: i32, why: &str) -> ! {
     eprintln!("the copy ends: {why}");
     std::process::exit(code)
+}
+
+/// The same without the exit handlers, which a main thread that hangs may be in.
+fn end_by_force(why: &str) -> ! {
+    extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    eprintln!("the copy ends: {why}");
+    // SAFETY: it takes any code and ends the program.
+    unsafe { _exit(HUNG) }
 }
 
 /// What the copy was given, checked.
@@ -74,6 +88,12 @@ pub fn main() -> ! {
     // The page is read here and not packed in by the compiler, which has the development server's
     // address and so packs none.
     let page = PageFiles::read(&root.join("page")).unwrap_or_else(|why| end(REFUSED, &why));
+    if !WALLED && (!page.is_the_tests() || has_resources()) {
+        end(
+            REFUSED,
+            "only the test's page and bundle run without a wall",
+        );
+    }
     let mut context = tauri::generate_context!("tauri.conf.json", test = true);
     context.set_assets(Box::new(page));
     let config = context.config_mut();
@@ -114,7 +134,7 @@ pub fn main() -> ! {
                 event: WindowEvent::Moved(_) | WindowEvent::Resized(_),
                 ..
             } => place::check(mtm),
-            RunEvent::MainEventsCleared => place::keep(),
+            RunEvent::MainEventsCleared => place::keep(mtm),
             _ => {}
         }
         combine_app::on_event(app, event);
@@ -125,8 +145,15 @@ pub fn main() -> ! {
 impl Given {
     /// Ends the copy unless it knows one host, that of [`DAEMON`]. The file's other parts are the
     /// app's: it writes the host's ID into it.
+    ///
+    /// The app reads the file again by itself. Nobody else writes in the copy's folder, which only
+    /// this account can open, and what could is for the wall to keep out.
     pub fn check(&self) {
-        if let Err(why) = one_host(&self.data.join("hosts.json"), &self.daemon) {
+        let file = self.data.join("hosts.json");
+        let checked = is_own(&file, &self.root)
+            .and_then(|()| is_own(&self.daemon, &self.root))
+            .and_then(|()| one_host(&file, &self.daemon));
+        if let Err(why) = checked {
             end(REFUSED, &why);
         }
     }
@@ -143,7 +170,7 @@ fn one_host(file: &Path, daemon: &Path) -> Result<(), String> {
     }
 }
 
-/// The copy's folder and its daemon's socket. The home folder has to be in it.
+/// The copy's folder and its daemon's socket. The home folder and the page have to be in it.
 fn folder() -> Result<(PathBuf, PathBuf), String> {
     let path = |name: &str| {
         let path = std::env::var_os(name).map(PathBuf::from);
@@ -158,16 +185,44 @@ fn folder() -> Result<(PathBuf, PathBuf), String> {
             return Err(format!("{name} isn't the copy's own"));
         }
     }
+    // The app would take the look of its window from there, home folder or not.
+    if std::env::var_os("HERDR_APP_HOME").is_some() {
+        return Err("HERDR_APP_HOME is set".to_owned());
+    }
+    // A build with csp-probe reads and writes there.
+    for name in ["COMBINE_CSP_PROBE_DATA", "COMBINE_CSP_PROBE_OUT"] {
+        if let Ok(path) = path(name) {
+            is_own(&path, &root)?;
+        }
+    }
     let daemon = path(DAEMON)?;
-    if !is_in(&daemon, &root) {
-        return Err(format!("{} isn't in the copy's folder", daemon.display()));
+    for path in [&root.join("home"), &root.join("page"), &daemon] {
+        is_own(path, &root)?;
     }
     Ok((root, daemon))
 }
 
-fn is_in(path: &Path, root: &Path) -> bool {
+/// Whether `path` is in the copy's folder, also once every link is followed. Of one that isn't there
+/// yet this holds for the folder it would be in.
+fn is_own(path: &Path, root: &Path) -> Result<(), String> {
     use std::path::Component::ParentDir;
-    path.starts_with(root) && !path.components().any(|part| part == ParentDir)
+    let not = |why: &str| Err(format!("{} {why}", path.display()));
+    if !path.starts_with(root) || path.components().any(|part| part == ParentDir) {
+        return not("isn't in the copy's folder");
+    }
+    // A link to nothing is there too.
+    let there = path.ancestors().find(|at| at.symlink_metadata().is_ok());
+    match there.map(|at| (at, at.canonicalize())) {
+        Some((at, Ok(real))) if at.starts_with(root) && real == at => Ok(()),
+        _ => not("is behind a link"),
+    }
+}
+
+/// Whether the bundle has anything but the program, such as the daemon it could install.
+fn has_resources() -> bool {
+    let program = std::env::current_exe().ok();
+    let contents = program.as_deref().and_then(|it| it.parent()?.parent());
+    contents.is_none_or(|contents| contents.join("Resources").exists())
 }
 
 /// Where the app keeps its data, once it is sure that this and its cache are in the copy's folder.
@@ -185,9 +240,7 @@ fn folders(app: &AppHandle, root: &Path, for_test: bool) -> Result<PathBuf, Stri
     };
     let cache = paths.app_cache_dir().map_err(|error| error.to_string())?;
     for folder in [&data, &cache] {
-        if !is_in(folder, root) {
-            return Err(format!("it would keep files in {}", folder.display()));
-        }
+        is_own(folder, root)?;
     }
     Ok(data)
 }
@@ -219,14 +272,23 @@ fn hold_alive() {
 fn end_with_the_caller() {
     thread::spawn(|| {
         let mut input = io::stdin().lock();
-        while !matches!(input.read(&mut [0; 64]), Ok(0) | Err(_)) {}
+        loop {
+            match input.read(&mut [0; 64]) {
+                Ok(0) => break,
+                Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                    // Then nobody could end it any more.
+                    end(REFUSED, &format!("its standard input: {error}"));
+                }
+                _ => {}
+            }
+        }
         let Some(app) = APP.get() else {
             end(REFUSED, "its caller went before it was there");
         };
         eprintln!("the copy ends: its caller is done");
         app.exit(0);
         thread::sleep(ENDS_WITHIN);
-        end(HUNG, "it didn't within its time");
+        end_by_force("it didn't within its time");
     });
 }
 

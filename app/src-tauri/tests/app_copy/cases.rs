@@ -3,6 +3,7 @@
 use std::cell::OnceCell;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -14,15 +15,15 @@ use combined::testing::ShortTempDir;
 use serde_json::{json, Value};
 
 use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
-use super::copy::{ALIVE, DAEMON, EARLY, FOR_TEST, ON_SCREEN, REFUSED, ROOT};
-use super::page_files::is_as_tauri_packs_it;
+use super::copy::{ALIVE, DAEMON, EARLY, FOR_TEST, HUNG, ON_SCREEN, REFUSED, ROOT};
+use super::page_files::{is_as_tauri_packs_it, SMALL};
 use super::place::picks_one_page_and_knows_a_screen;
 use super::program::{asked, print_result, run};
 
 const IDENTIFIER: &str = "com.squashmerge.combine-copy-test";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const CASES: [(&str, fn()); 9] = [
+const CASES: [(&str, fn()); 12] = [
     ("a_page_is_as_tauri_packs_it", is_as_tauri_packs_it),
     (
         "one_page_is_picked_and_a_screen_known",
@@ -31,13 +32,22 @@ const CASES: [(&str, fn()); 9] = [
     ("a_copy_is_never_seen", a_copy_is_never_seen),
     ("its_page_is_as_the_apps", its_page_is_as_the_apps),
     (
+        "a_point_goes_to_what_is_on_top",
+        a_point_goes_to_what_is_on_top,
+    ),
+    (
         "the_quit_question_shows_nothing",
         the_quit_question_shows_nothing,
     ),
     ("a_screen_under_it_ends_it", a_screen_under_it_ends_it),
     ("another_host_ends_it_first", another_host_ends_it_first),
+    (
+        "a_way_out_of_its_folder_ends_it_first",
+        a_way_out_of_its_folder_ends_it_first,
+    ),
     ("a_host_added_later_ends_it", a_host_added_later_ends_it),
     ("it_ends_with_its_caller", it_ends_with_its_caller),
+    ("it_ends_though_it_hangs", it_ends_though_it_hangs),
 ];
 
 pub fn main() {
@@ -75,11 +85,17 @@ struct Start<'a> {
     /// The hosts, by the copy's folder and its daemon's socket.
     hosts: &'a dyn Fn(&Path, &Path) -> Option<Value>,
     asks_early: bool,
+    /// A shell stands between this test and the copy, and alone holds the copy's input.
+    by_a_shell: bool,
+    /// What is different from a copy that may run, as its last word before the start.
+    but: &'a dyn Fn(&mut Command, &Path),
 }
 
 const USUAL: Start<'static> = Start {
     hosts: &|_, daemon| Some(hosts(&[json!({ "name": "copy", "socket": daemon })])),
     asks_early: false,
+    by_a_shell: false,
+    but: &|_, _| (),
 };
 
 fn hosts(hosts: &[Value]) -> Value {
@@ -119,11 +135,7 @@ fn start(how: &Start) -> Started {
     fs::write(contents.join("Info.plist"), include_bytes!("Info.plist")).expect("its facts");
     fs::copy(std::env::current_exe().expect("this program"), &program).expect("a copy");
     fs::create_dir_all(root.join("page")).expect("a folder");
-    for (name, text) in [
-        ("index.html", include_str!("page/index.html")),
-        ("page.css", include_str!("page/page.css")),
-        ("page.js", include_str!("page/page.js")),
-    ] {
+    for (name, text) in SMALL {
         fs::write(root.join("page").join(name), text).expect("the page");
     }
     // Nobody listens there.
@@ -134,8 +146,13 @@ fn start(how: &Start) -> Started {
     }
 
     // The shell gives its output, a pipe, on as file 3, and becomes the program.
+    let start = if how.by_a_shell {
+        r#"mkfifo "$1.in" && exec 4<>"$1.in" && { "$0" 3>&1 1>"$1" 2>&1 <"$1.in" 4>&- & } && wait"#
+    } else {
+        r#"exec "$0" 3>&1 1>"$1" 2>&1"#
+    };
     let mut app = Command::new("/bin/sh");
-    app.args(["-c", r#"exec "$0" 3>&1 1>"$1" 2>&1"#])
+    app.args(["-c", start])
         .args([&program, &root.join("log")])
         .env_clear()
         .env("HOME", root.join("home"))
@@ -154,12 +171,14 @@ fn start(how: &Start) -> Started {
     if how.asks_early {
         app.env(EARLY, "1");
     }
+    (how.but)(&mut app, &root);
     let mut app = app.spawn().expect("the app");
     let mut alive = app.stdout.take().expect("the pipe");
     let (tell, gone) = mpsc::channel();
     thread::spawn(move || {
-        let _ = alive.read_to_end(&mut Vec::new());
-        let _ = tell.send(());
+        if alive.read_to_end(&mut Vec::new()).is_ok() {
+            let _ = tell.send(());
+        }
     });
     Started {
         life: app.stdin.take(),
@@ -325,6 +344,78 @@ fn its_page_is_as_the_apps() {
     );
 }
 
+/// Two pages over Combine's own, one partly over the other.
+fn a_point_goes_to_what_is_on_top() {
+    let mut copy = start(&USUAL);
+    copy.is_ready();
+    copy.ask(&json!({ "op": "cover", "title": "Lower", "place": [300, 200, 300, 200] }));
+    copy.ask(&json!({ "op": "cover", "title": "Upper", "place": [350, 220, 300, 200] }));
+    let of = |page: Option<&str>, steps: &[Value]| {
+        copy.ask(&json!({ "op": "act", "page": page, "steps": steps }))
+    };
+    for page in ["Lower", "Upper"] {
+        let end = Instant::now() + PATIENCE;
+        while of(Some(page), &[waits_for(page)])["steps_done"] != 1 {
+            assert!(Instant::now() < end, "{page} isn't there");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let point = |x: u64, y: u64| json!({ "type": "click", "at": { "x": x, "y": y } });
+    // The two pages say themselves where they were pressed.
+    let pressed = |page: &str| {
+        let read = copy.ask(&json!({ "op": "read", "page": page }));
+        let text = read["view"]["text"].as_str().expect("its text").to_owned();
+        let at = text.split("pressed at ").skip(1);
+        at.map(|at| at.split_whitespace().next().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Combine's page begins below the title bar, by as much as it says it is lower than the window.
+    let window = copy.facts()["place"][3].as_f64().expect("its height");
+    let page = copy.ask(&json!({ "op": "read" }))["view"]["height"].as_f64();
+    let bar = (window - page.expect("the page's height")) as u64;
+    assert!(bar > 0, "nothing covers the page's top, so this shows less");
+    // The upper one's button, the lower one's beside it, and then the lower one's by its own points.
+    copy.act(&[point(360, 235 - bar)]);
+    assert_eq!(
+        (pressed("Lower"), pressed("Upper")),
+        (vec![], vec!["10,15".to_owned()])
+    );
+    copy.act(&[point(310, 205 - bar)]);
+    assert_eq!(pressed("Lower"), ["10,5"]);
+    assert_eq!(of(Some("Lower"), &[point(12, 14)])["steps_done"], json!(1));
+    assert_eq!(pressed("Lower"), ["10,5", "12,14"]);
+    // There the upper one lies over it.
+    let covered = of(Some("Lower"), &[point(60, 30)]);
+    assert!(
+        covered["problem"].to_string().contains("lies over"),
+        "{covered}"
+    );
+    assert_eq!(covered["steps_done"], json!(0));
+    assert_eq!((pressed("Lower").len(), pressed("Upper").len()), (2, 1));
+
+    // Text goes where the call clicked last, and nowhere else.
+    let write = json!({ "type": "type", "text": "typed", "clear": false });
+    copy.act(&[
+        click("Name"),
+        point(400, 270 - bar),
+        write.clone(),
+        click("Name"),
+        write,
+    ]);
+    let fields = |page: Option<&str>| {
+        let read = copy.ask(&json!({ "op": "read", "page": page }));
+        read["view"]["controls"]
+            .to_string()
+            .matches("typed")
+            .count()
+    };
+    assert_eq!(
+        (fields(None), fields(Some("Lower")), fields(Some("Upper"))),
+        (1, 0, 1)
+    );
+    copy.is_out_of_sight();
+}
+
 /// The app's own question before unsent comments are lost brings its window to the front, and here
 /// it stays where it is.
 fn the_quit_question_shows_nothing() {
@@ -364,6 +455,24 @@ fn a_screen_under_it_ends_it() {
 /// Gives the hosts by the copy's folder and its daemon's socket.
 type Hosts = fn(&Path, &Path) -> Option<Value>;
 
+/// Somebody who listens at a socket, and whom nobody may have asked.
+struct Decoy(UnixListener);
+
+impl Decoy {
+    fn at(path: &Path) -> Decoy {
+        let listener = UnixListener::bind(path).expect("a decoy");
+        listener.set_nonblocking(true).expect("it doesn't wait");
+        Decoy(listener)
+    }
+
+    #[track_caller]
+    fn heard_nothing(&self, what: &str) {
+        let asked = self.0.accept().map(|_| ());
+        let nobody = asked.expect_err("somebody asked it");
+        assert_eq!(nobody.kind(), ErrorKind::WouldBlock, "{what}");
+    }
+}
+
 /// No host is contacted by then, not even the right one beside it.
 fn another_host_ends_it_first() {
     let wrong: [(&str, Hosts); 5] = [
@@ -386,22 +495,190 @@ fn another_host_ends_it_first() {
     ];
     for (what, hosts) in wrong {
         // It is there before the copy.
-        let decoy = OnceCell::new();
+        let decoys = OnceCell::new();
         let mut copy = start(&Start {
             hosts: &|root, daemon| {
-                let other = UnixListener::bind(root.join("decoy.sock")).expect("a decoy");
-                other.set_nonblocking(true).expect("it doesn't wait");
-                decoy.set(other).expect("one decoy");
+                let both = [Decoy::at(&root.join("decoy.sock")), Decoy::at(daemon)];
+                assert!(decoys.set(both).is_ok());
                 hosts(root, daemon)
             },
             ..USUAL
         });
         assert_eq!(copy.ended(), Some(REFUSED), "{what}: {}", copy.log());
         assert!(!copy.root.join("drive.sock").exists(), "{what}");
-        let decoy = decoy.get().expect("the decoy");
-        let asked = decoy.accept().map(|_| ());
-        let nobody = asked.expect_err("somebody asked the other host");
-        assert_eq!(nobody.kind(), ErrorKind::WouldBlock, "{what}");
+        for decoy in decoys.get().expect("the decoys") {
+            decoy.heard_nothing(what);
+        }
+    }
+}
+
+/// Everything in a folder, with what the files hold.
+fn all_in(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut left = vec![folder.to_owned()];
+    while let Some(folder) = left.pop() {
+        for entry in fs::read_dir(&folder).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            if path.symlink_metadata().expect("its facts").is_dir() {
+                left.push(path.clone());
+            }
+            let bytes = fs::read(&path).unwrap_or_default();
+            found.push((path, bytes));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Moves something of the copy's out of its folder, and leaves a link in its place.
+fn link(from: &Path, to: &Path) {
+    fs::rename(from, to).expect("it moves");
+    symlink(to, from).expect("a link");
+}
+
+/// A path that leads elsewhere, by its name or by a link, and what isn't the test's own. The other
+/// folder stands for the user's. It is as it was, and at none of the sockets somebody was asked.
+fn a_way_out_of_its_folder_ends_it_first() {
+    type But = fn(&mut Command, &Path, &Path);
+    let wrong: [(&str, &str, But); 15] = [
+        (
+            "another home",
+            "HOME isn't the copy's own",
+            |app, _, other| {
+                app.env("HOME", other);
+            },
+        ),
+        (
+            "another home for AppKit",
+            "CFFIXED_USER_HOME isn't the copy's own",
+            |app, _, other| {
+                app.env("CFFIXED_USER_HOME", other);
+            },
+        ),
+        (
+            "a linked home",
+            "/home is behind a link",
+            |_, root, other| {
+                link(&root.join("home"), &other.join("home"));
+            },
+        ),
+        (
+            "a linked page",
+            "/page is behind a link",
+            |_, root, other| {
+                link(&root.join("page"), &other.join("page"));
+            },
+        ),
+        (
+            "a linked folder of its data",
+            "is behind a link",
+            |_, root, other| {
+                for (at, folder) in data_folders(root).iter().enumerate() {
+                    link(folder, &other.join(format!("data-{at}")));
+                }
+            },
+        ),
+        (
+            "a linked folder for its cache",
+            "is behind a link",
+            |_, root, other| {
+                let caches = root.join("home/Library/Caches");
+                fs::create_dir_all(&caches).expect("a folder");
+                link(&caches, &other.join("caches"));
+            },
+        ),
+        (
+            "linked hosts",
+            "hosts.json is behind a link",
+            |_, root, other| {
+                for (at, folder) in data_folders(root).iter().enumerate() {
+                    let hosts = folder.join("hosts.json");
+                    link(&hosts, &other.join(format!("hosts-{at}.json")));
+                }
+            },
+        ),
+        (
+            "another daemon",
+            "daemon.sock isn't in the copy's folder",
+            |app, root, other| {
+                let daemon = other.join("daemon.sock");
+                app.env(DAEMON, &daemon);
+                write_hosts(root, &hosts(&[json!({ "name": "copy", "socket": daemon })]));
+            },
+        ),
+        (
+            "a daemon behind a link",
+            "daemon.sock is behind a link",
+            |app, root, other| {
+                symlink(other, root.join("run")).expect("a link");
+                let daemon = root.join("run/daemon.sock");
+                app.env(DAEMON, &daemon);
+                write_hosts(root, &hosts(&[json!({ "name": "copy", "socket": daemon })]));
+            },
+        ),
+        (
+            "the user's look",
+            "HERDR_APP_HOME is set",
+            |app, _, other| {
+                app.env("HERDR_APP_HOME", other);
+            },
+        ),
+        (
+            "a probe's data elsewhere",
+            "isn't in the copy's folder",
+            |app, _, other| {
+                app.env("COMBINE_CSP_PROBE_DATA", other);
+            },
+        ),
+        (
+            "a probe's result elsewhere",
+            "probe.json isn't in the copy's folder",
+            |app, _, other| {
+                app.env("COMBINE_CSP_PROBE_OUT", other.join("probe.json"));
+            },
+        ),
+        ("another identifier", "it runs as", |_, root, _| {
+            let facts = root.join("Copy.app/Contents/Info.plist");
+            let text = fs::read_to_string(&facts).expect("its facts");
+            let text = text.replace(IDENTIFIER, "com.squashmerge.other-test");
+            fs::write(facts, text).expect("its facts");
+        }),
+        (
+            "another page than the test's",
+            "without a wall",
+            |_, root, _| {
+                fs::write(root.join("page/more.js"), "").expect("a file");
+            },
+        ),
+        (
+            "a bundle with a daemon in it",
+            "without a wall",
+            |_, root, _| {
+                fs::create_dir(root.join("Copy.app/Contents/Resources")).expect("a folder");
+            },
+        ),
+    ];
+    for (what, says, but) in wrong {
+        let other = ShortTempDir::new();
+        let other = other.path().canonicalize().expect("the other folder");
+        fs::write(other.join("canary"), "the user's").expect("a canary");
+        let (decoys, before) = (OnceCell::new(), OnceCell::new());
+        let mut copy = start(&Start {
+            but: &|app, root| {
+                let both = [&other, root].map(|at| Decoy::at(&at.join("daemon.sock")));
+                assert!(decoys.set(both).is_ok());
+                but(app, root, &other);
+                assert!(before.set(all_in(&other)).is_ok());
+            },
+            ..USUAL
+        });
+        assert_eq!(copy.ended(), Some(REFUSED), "{what}: {}", copy.log());
+        assert!(copy.log().contains(says), "{what}: {}", copy.log());
+        assert!(!copy.root.join("drive.sock").exists(), "{what}");
+        for decoy in decoys.get().expect("the decoys") {
+            decoy.heard_nothing(what);
+        }
+        assert_eq!(Some(&all_in(&other)), before.get(), "{what}");
     }
 }
 
@@ -447,4 +724,26 @@ fn it_ends_with_its_caller() {
     copy.is_ready();
     copy.app.kill().expect("it is killed");
     assert_eq!(copy.ended(), None);
+
+    // The caller is killed, and has no time to let go.
+    let mut copy = start(&Start {
+        by_a_shell: true,
+        ..USUAL
+    });
+    copy.is_ready();
+    assert_eq!(copy.gone.try_recv(), Err(TryRecvError::Empty));
+    copy.app.kill().expect("the shell is killed");
+    assert_eq!(copy.ended(), None);
+    assert!(copy.log().contains("its caller is done"), "{}", copy.log());
+}
+
+/// The main thread is stuck, so the app can't end as it does otherwise.
+fn it_ends_though_it_hangs() {
+    let mut copy = start(&USUAL);
+    copy.is_ready();
+    copy.ask(&json!({ "op": "hang" }));
+    let since = Instant::now();
+    drop(copy.life.take());
+    assert_eq!(copy.ended(), Some(HUNG), "{}", copy.log());
+    assert!(since.elapsed() > Duration::from_secs(4));
 }

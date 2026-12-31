@@ -7,7 +7,9 @@
 //!   own page the errors and the console.
 //! - `{"op":"close"}`: what the window's red button does, which may ask first.
 //!
-//! `act` and `read` are for Combine's own page, or with `"page":"<title>"` for one in sight in it.
+//! `act` and `read` are for Combine's own page, or with `"page":"<title>"` for one in sight in it. A
+//! point is one of that page, and what is at it goes to the topmost page there. A key, or a text
+//! without a place, goes where the call clicked last.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,8 +21,10 @@ use std::time::{Duration, Instant};
 use combine_app::pages::hold::Hold;
 use combine_app::pages::mac::own_view::use_this_view;
 use combine_app::pages::steps::{CommandKeys, Held, Trouble};
-use combine_protocol::PageStep;
+use combine_protocol::{PageAt, PageStep};
+use objc2::rc::Retained;
 use objc2::MainThreadMarker;
+use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
@@ -89,7 +93,7 @@ impl Copy {
             "act" => {
                 let steps = serde_json::from_value(asked["steps"].clone());
                 let steps: Vec<PageStep> = steps.map_err(|error| error.to_string())?;
-                Ok(act(&self.hold(page)?, &steps))
+                self.act(page, steps)
             }
             "read" => {
                 let is_own = page.is_none();
@@ -113,6 +117,20 @@ impl Copy {
             "close" => {
                 let window = self.app.get_webview_window("main").ok_or("no window")?;
                 window.close().map_err(|error| error.to_string())?;
+                Ok(json!({}))
+            }
+            "cover" if self.given.for_test => {
+                let title = asked["title"].as_str().unwrap_or_default().to_owned();
+                let place = serde_json::from_value(asked["place"].clone());
+                let place = place.map_err(|error| error.to_string())?;
+                self.on_main(move |_, mtm| place::cover(&title, place, mtm))?;
+                Ok(json!({}))
+            }
+            // The main thread does nothing for longer than the copy waits for it.
+            "hang" if self.given.for_test => {
+                let hangs = || thread::sleep(Duration::from_secs(60));
+                let asked = self.app.run_on_main_thread(hangs);
+                asked.map_err(|error| error.to_string())?;
                 Ok(json!({}))
             }
             "screens" if self.given.for_test => {
@@ -144,29 +162,137 @@ impl Copy {
 
     /// The view a call is for, looked for once. The steps end if it goes.
     fn hold(&self, page: Option<String>) -> Result<Held, String> {
+        let until = Instant::now() + STEPS;
         self.on_main(move |app, mtm| {
-            let (web, is_own) = place::view_of(page.as_deref())?;
-            let commands = if is_own {
-                CommandKeys::OfCombine
-            } else {
-                CommandKeys::Refused
+            let web = place::view_of(page.as_deref())?;
+            Ok(held(app, &web, until, mtm))
+        })?
+    }
+
+    fn act(&self, page: Option<String>, steps: Vec<PageStep>) -> Result<Value, String> {
+        let until = Instant::now() + STEPS;
+        // The views this call has used, first the one it is for. A view has one run at a time.
+        let (first, of_page) = (self.view_at(&page, None, until, Vec::new())?, page);
+        let mut used = vec![(first.view, first.held.expect("a view that is new"))];
+        let (mut cursor, mut waited) = (0, Duration::ZERO);
+        let (mut done, mut by_page) = (0, Vec::new());
+        let mut said = json!({});
+        for mut step in steps {
+            let writes = matches!(step, PageStep::Key { .. } | PageStep::Type { .. });
+            let at = match place_of(&mut step) {
+                Some(PageAt::Point { x, y }) => {
+                    let known = used.iter().map(|(view, _)| *view).collect();
+                    match self.view_at(&of_page, Some((*x, *y)), until, known) {
+                        Ok(found) => {
+                            (*x, *y) = found.point;
+                            used.extend(found.held.map(|held| (found.view, held)));
+                            let is = |(view, _): &(usize, Held)| *view == found.view;
+                            used.iter().position(is).expect("a view that is known")
+                        }
+                        Err(why) => {
+                            said = problem(why);
+                            break;
+                        }
+                    }
+                }
+                Some(_) => 0,
+                None if writes => cursor,
+                None => 0,
             };
-            let way = app.clone();
-            let on_main = Box::new(move |call: Box<dyn FnOnce() + Send>| {
-                let _ = way.run_on_main_thread(call);
-            });
-            let until = Instant::now() + STEPS;
-            let hold = Arc::new(Hold::default());
-            Ok(use_this_view(&web, on_main, commands, hold, until, mtm))
+            if matches!(step, PageStep::Click { .. } | PageStep::Type { .. }) {
+                cursor = at;
+            }
+            match used[at].1.act(&step, &mut waited) {
+                Ok(is_by_page) => {
+                    done += 1;
+                    if is_by_page {
+                        by_page.push(done);
+                    }
+                }
+                Err(trouble) => {
+                    said = told(trouble);
+                    break;
+                }
+            }
+        }
+        for (_, held) in used {
+            held.release();
+        }
+        said["steps_done"] = json!(done);
+        // The page dealt with these texts itself, so what came of them has to be looked at.
+        said["by_page"] = json!(by_page);
+        Ok(said)
+    }
+
+    /// The view a call is for, or the topmost one at a point of that. With a page named, another one
+    /// over it there is refused.
+    fn view_at(
+        &self,
+        page: &Option<String>,
+        point: Option<(u32, u32)>,
+        until: Instant,
+        known: Vec<usize>,
+    ) -> Result<Found, String> {
+        let page = page.clone();
+        self.on_main(move |app, mtm| {
+            let web = place::view_of(page.as_deref())?;
+            let (web, point) = match point {
+                None => (web, (0, 0)),
+                Some(point) => match place::at_point(&web, point) {
+                    Some((top, _)) if page.is_some() && top != web => {
+                        return Err("another page lies over that point".to_owned());
+                    }
+                    Some(found) => found,
+                    // Outside of it, which the step says itself.
+                    None => (web, point),
+                },
+            };
+            let view = Retained::as_ptr(&web) as usize;
+            let is_new = !known.contains(&view);
+            Ok(Found {
+                view,
+                point,
+                held: is_new.then(|| held(app, &web, until, mtm)),
+            })
         })?
     }
 
     fn console(&self) -> Result<Value, String> {
         let (tell, told) = mpsc::channel();
-        self.on_main(move |_, mtm| {
-            place::view_of(None).map(|(web, _)| console::ask(&web, tell, mtm))
-        })??;
+        self.on_main(move |_, mtm| place::view_of(None).map(|web| console::ask(&web, tell, mtm)))??;
         waited(&told, "the page doesn't say what it logged")
+    }
+}
+
+struct Found {
+    /// Which view it is. Compared, never read through.
+    view: usize,
+    /// The point in it.
+    point: (u32, u32),
+    /// Its steps, if the call had none in it yet.
+    held: Option<Held>,
+}
+
+fn held(app: &AppHandle, web: &Retained<WKWebView>, until: Instant, mtm: MainThreadMarker) -> Held {
+    let commands = if place::is_own(web) {
+        CommandKeys::OfCombine
+    } else {
+        CommandKeys::Refused
+    };
+    let way = app.clone();
+    let on_main = Box::new(move |call: Box<dyn FnOnce() + Send>| {
+        let _ = way.run_on_main_thread(call);
+    });
+    let hold = Arc::new(Hold::default());
+    use_this_view(web, on_main, commands, hold, until, mtm)
+}
+
+/// Where a step says that it is done.
+fn place_of(step: &mut PageStep) -> Option<&mut PageAt> {
+    match step {
+        PageStep::Click { at } | PageStep::Choose { at, .. } => Some(at),
+        PageStep::Type { at, .. } | PageStep::Scroll { at, .. } => at.as_mut(),
+        PageStep::Key { .. } | PageStep::Go { .. } | PageStep::Wait { .. } => None,
     }
 }
 
@@ -184,28 +310,4 @@ fn told(trouble: Trouble) -> Value {
         Trouble::Step(why) => problem(why),
         Trouble::Ended(why) => json!({ "ended": format!("{why:?}") }),
     }
-}
-
-fn act(held: &Held, steps: &[PageStep]) -> Value {
-    let (mut waited, mut done, mut by_page) = (Duration::ZERO, 0, Vec::new());
-    let mut said = json!({});
-    for step in steps {
-        match held.act(step, &mut waited) {
-            Ok(is_by_page) => {
-                done += 1;
-                if is_by_page {
-                    by_page.push(done);
-                }
-            }
-            Err(trouble) => {
-                said = told(trouble);
-                break;
-            }
-        }
-    }
-    held.release();
-    said["steps_done"] = json!(done);
-    // The page dealt with these texts itself, so what came of them has to be looked at.
-    said["by_page"] = json!(by_page);
-    said
 }

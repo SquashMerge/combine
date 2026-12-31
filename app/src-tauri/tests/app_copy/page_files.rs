@@ -11,6 +11,13 @@ use sha2::{Digest, Sha256};
 use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
 use tauri::{Assets, Wry};
 
+/// The page the test shows: enough of Combine's for the app's own quit question.
+pub const SMALL: [(&str, &str); 3] = [
+    ("index.html", include_str!("page/index.html")),
+    ("page.css", include_str!("page/page.css")),
+    ("page.js", include_str!("page/page.js")),
+];
+
 pub struct PageFiles {
     /// By their paths from the folder on, such as `/index.html`.
     files: BTreeMap<String, Vec<u8>>,
@@ -29,6 +36,15 @@ impl PageFiles {
             return Err(format!("{} has no index.html", folder.display()));
         }
         Ok(page)
+    }
+
+    /// Whether this is the small page of the test, and nothing else.
+    pub fn is_the_tests(&self) -> bool {
+        let is = |(name, text): &(&str, &str)| {
+            let file = self.files.get(&format!("/{name}"));
+            file.is_some_and(|file| file == text.as_bytes())
+        };
+        self.files.len() == SMALL.len() && SMALL.iter().all(is)
     }
 
     fn add(&mut self, folder: &Path, at: &str) -> Result<(), String> {
