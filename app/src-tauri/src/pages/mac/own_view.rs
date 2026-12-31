@@ -10,7 +10,9 @@ use std::time::Instant;
 use combine_protocol::HostId;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{
+    define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
 use objc2_app_kit::NSWindow;
 use objc2_foundation::NSObject;
 use objc2_web_kit::{WKNavigationDelegate, WKWebView};
@@ -24,17 +26,19 @@ use super::super::steps::{CommandKeys, Held};
 use super::fence::Fence;
 use super::{caught, keyboard, picture, MainOnly, OnMain};
 
-/// `web` for steps until `until` or the end of `hold`. The steps are for this view alone: once it
-/// has left its window, `hold` ends. As in a page, each is for the document it began in. Keys with
-/// Command are made as `commands` says, but in a page never.
+/// `web` for steps until `until` or the end of `hold`. The steps are for this view alone: if it
+/// isn't in its window at the next step, `hold` ends. As in a page, each is for the document it began
+/// in. Keys with Command are made as `commands` says in the view that [`keyboard::watch`] was told is
+/// Combine's own, and in any other never.
 ///
 /// The view is guarded as a page is, so whoever is done with it calls [`Held::release`]. Nothing is
-/// done after that.
+/// done after that. One run at a time for a view: the next begins once that is through.
 ///
 /// # Panics
 ///
-/// Where [`keyboard::watch`] wasn't called. What it sets up drops a made key that the view did
-/// nothing with. Without it WebKit hands one with Command on to the app's menu.
+/// While another run has the view, and where [`keyboard::watch`] wasn't called. What that sets up
+/// drops a made key that the view did nothing with. Without it WebKit hands one with Command on to
+/// the app's menu.
 #[doc(hidden)]
 pub fn use_this_view(
     web: &Retained<WKWebView>,
@@ -45,10 +49,10 @@ pub fn use_this_view(
     mtm: MainThreadMarker,
 ) -> Held {
     assert!(keyboard::is_watched(), "nothing would drop an unused key");
-    let commands = if keyboard::is_page(web) {
-        CommandKeys::Refused
-    } else {
+    let commands = if keyboard::is_combines(web) {
         commands
+    } else {
+        CommandKeys::Refused
     };
     let target = RefCell::new(Some(Target::of(web.clone(), Arc::clone(&hold), mtm)));
     let (on_main, target) = (Mutex::new(on_main), Arc::new(MainOnly::new(target, mtm)));
@@ -130,6 +134,10 @@ impl Target {
         let gestures = Gestures::of(ViewId(0));
         // SAFETY: a getter of a live view on the main thread.
         let was = unsafe { web.navigationDelegate() };
+        let has_run = was
+            .as_ref()
+            .is_some_and(|was| was.isKindOfClass(Commits::class()));
+        assert!(!has_run, "another run has the view");
         let commits = Commits::new(was, gestures.clone(), mtm);
         // SAFETY: a call on a live view on the main thread, with a delegate this keeps.
         unsafe { web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*commits))) };
@@ -142,7 +150,8 @@ impl Target {
         }
     }
 
-    /// Whether the view is where it was. The hold ends if not.
+    /// Whether the view is in the window it was in. The hold ends if not. Asked before each thing
+    /// that is done in it, so nobody notices one that was taken out and put back in between.
     fn is_there(&self) -> bool {
         let is_there = self.window.is_some() && self.web.window() == self.window;
         if !is_there {

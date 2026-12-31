@@ -219,6 +219,33 @@ pub fn combines_own_view_takes_its_shortcuts(app: &App, dir: &Path) {
     assert!(!app.is_in_front());
 }
 
+/// Nor does a view beside Combine's own in its window, which is no page either, also when it is let
+/// into as Combine's own.
+pub fn no_other_view_gets_a_command_key(app: &App, dir: &Path) {
+    let _rig = Rig::new(app, dir);
+    let main = app.main_view();
+    app.as_key(|| {
+        app.js(&main, NOTES);
+        let other = another_view(app, "other");
+        let steps = OURS.into_iter().map(hit).collect();
+        for refused in does(app, &other, CommandKeys::OfCombine, steps) {
+            assert!(
+                matches!(&refused, Err(Trouble::Step(why)) if why.contains("Command")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(app.js(&other, "return keys"), json!([]));
+        // Its keys do come, so the above says something.
+        let done = does(app, &other, CommandKeys::OfCombine, vec![hit("k")]);
+        assert_eq!(done, [Ok(false)]);
+        let k = json!([["KeyK", false, false, true]]);
+        assert_eq!(app.js(&other, "return keys"), k);
+        assert_eq!(app.js(&main, "return keys"), json!([]));
+        other.removeFromSuperview();
+    });
+    assert!(!app.is_in_front());
+}
+
 /// Another document in Combine's own view, or another view in its place, gets nothing of a step that
 /// was for the one before.
 pub fn a_step_stays_in_its_view_and_document(app: &App, dir: &Path) {
@@ -257,8 +284,8 @@ pub fn a_step_stays_in_its_view_and_document(app: &App, dir: &Path) {
                 // Its place is another's now.
                 own.removeFromSuperview();
             };
-            let steps = vec![hit("Meta+k"), hit("Meta+k")];
-            let done = does_with(app, &own, CommandKeys::OfCombine, steps, (at, &gone));
+            let steps = vec![hit("k"), hit("k")];
+            let done = does_with(app, &own, CommandKeys::default(), steps, (at, &gone));
             let ended = Err(Trouble::Ended(HoldEnd::PageGone));
             assert_eq!(done, [ended.clone(), ended], "{at}");
             assert_eq!(app.js(&other, "return keys"), json!([]), "{at}");

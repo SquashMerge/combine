@@ -501,13 +501,11 @@ pub fn is_watched() -> bool {
     WATCHED.get()
 }
 
-/// Whether `view` is a page's.
-pub fn is_page(view: &NSView) -> bool {
+/// Whether `view` is the one of Combine's own page, as [`watch`] was told.
+pub fn is_combines(view: &NSView) -> bool {
     KEYBOARD.with_borrow(|keyboard| {
-        keyboard
-            .pages
-            .iter()
-            .any(|page| std::ptr::eq(&*page.view, view))
+        let app = keyboard.app.as_ref();
+        app.is_some_and(|app| std::ptr::eq(&**app, view))
     })
 }
 
