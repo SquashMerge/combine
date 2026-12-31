@@ -164,6 +164,18 @@ except = ["app/src-tauri/src/pages/mac/own_view.rs", "app/src-tauri/src/pages/st
 forbid = ["use_this_view", "OfCombine"]
 reason = "No agent gets into Combine's own window, or its shortcuts, through the app."
 
+# The same for a key that is made without the steps' reader: only the shortcuts' own code sets it.
+[[rust_ident]]
+id = "command-keys-only-by-the-shortcuts-list"
+in = ["**"]
+except = [
+  "app/src-tauri/src/pages/engine.rs",
+  "app/src-tauri/src/pages/mac/input.rs",
+  "app/src-tauri/src/pages/mac/keyboard.rs",
+]
+forbid = ["with_command"]
+reason = "A key with Command is one of Combine's own shortcuts, read by mac/keyboard.rs."
+
 # Listeners and PTYs. A conservative list of prohibited spellings, not proof that none
 # exists: other ways to open a socket or a PTY need review (SPEC.md, architecture table).
 # Identifier rules reserve names, so a local type called TcpListener is flagged too.

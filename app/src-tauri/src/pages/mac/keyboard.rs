@@ -85,7 +85,7 @@ pub fn shortcut(name: &str) -> Option<Key> {
     if key.control || key.option || !SHORTCUTS.iter().any(is) {
         return None;
     }
-    key.command = true;
+    key.with_command = true;
     Some(key)
 }
 
@@ -494,6 +494,21 @@ fn take_back() {
 /// Gives the keyboard to a page, as the user asked.
 pub fn give_page(view: &NSView) {
     give(view);
+}
+
+/// Whether [`watch`] was called.
+pub fn is_watched() -> bool {
+    WATCHED.get()
+}
+
+/// Whether `view` is a page's.
+pub fn is_page(view: &NSView) -> bool {
+    KEYBOARD.with_borrow(|keyboard| {
+        keyboard
+            .pages
+            .iter()
+            .any(|page| std::ptr::eq(&*page.view, view))
+    })
 }
 
 /// A page's view is in the window.

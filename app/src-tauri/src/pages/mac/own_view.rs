@@ -2,40 +2,62 @@
 //! (#563). Only for a test program that shows a whole Combine of its own, away from the user's:
 //! nothing in the app may call it, and arch-guard sees to that (`steps-in-any-view-only-in-tests`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use combine_protocol::HostId;
 use objc2::rc::Retained;
-use objc2::MainThreadMarker;
-use objc2_web_kit::WKWebView;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::NSWindow;
+use objc2_foundation::NSObject;
+use objc2_web_kit::{WKNavigationDelegate, WKWebView};
 
 use super::super::address::PageRef;
 use super::super::engine::{NotMade, ViewId};
-use super::super::hold::Hold;
+use super::super::gesture::Gestures;
+use super::super::hold::{Hold, HoldEnd};
 use super::super::needs::{Need, PagesHandle};
 use super::super::steps::{CommandKeys, Held};
-use super::{caught, input, picture, scripts, OnMain};
+use super::fence::Fence;
+use super::{caught, keyboard, picture, MainOnly, OnMain};
 
-/// The view that `find` gives, for steps until `until` or the end of `hold`. `find` is asked on the
-/// main thread before each thing that is done there. The view is guarded as a page is, so whoever is
-/// done with it calls [`Held::release`].
+/// `web` for steps until `until` or the end of `hold`. The steps are for this view alone: once it
+/// has left its window, `hold` ends. As in a page, each is for the document it began in. Keys with
+/// Command are made as `commands` says, but in a page never.
+///
+/// The view is guarded as a page is, so whoever is done with it calls [`Held::release`]. Nothing is
+/// done after that.
+///
+/// # Panics
+///
+/// Where [`keyboard::watch`] wasn't called. What it sets up drops a made key that the view did
+/// nothing with. Without it WebKit hands one with Command on to the app's menu.
 #[doc(hidden)]
 pub fn use_this_view(
+    web: &Retained<WKWebView>,
     on_main: OnMain,
-    find: impl Fn(MainThreadMarker) -> Option<Retained<WKWebView>> + Send + Sync + 'static,
     commands: CommandKeys,
     hold: Arc<Hold>,
     until: Instant,
+    mtm: MainThreadMarker,
 ) -> Held {
-    let (on_main, find) = (Mutex::new(on_main), Arc::new(find));
+    assert!(keyboard::is_watched(), "nothing would drop an unused key");
+    let commands = if keyboard::is_page(web) {
+        CommandKeys::Refused
+    } else {
+        commands
+    };
+    let target = RefCell::new(Some(Target::of(web.clone(), Arc::clone(&hold), mtm)));
+    let (on_main, target) = (Mutex::new(on_main), Arc::new(MainOnly::new(target, mtm)));
     let pages = PagesHandle::new(move |need| {
-        let find = Arc::clone(&find);
+        let target = Arc::clone(&target);
         let call = move || {
             caught(|| {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    does(need, || find(mtm), mtm);
+                    does(need, target.get(mtm), mtm);
                 }
             });
         };
@@ -59,21 +81,31 @@ pub fn use_this_view(
     }
 }
 
-fn does(need: Need, find: impl Fn() -> Option<Retained<WKWebView>>, mtm: MainThreadMarker) {
+fn does(need: Need, target: &RefCell<Option<Target>>, mtm: MainThreadMarker) {
+    // Nothing stays borrowed, since WebKit may call back.
+    let there = || {
+        let target = target.borrow();
+        let target = target.as_ref().filter(|target| target.is_there())?;
+        Some((target.web.clone(), target.fence.clone()))
+    };
     match need {
-        Need::Script(_, script, hold, answer) => {
-            let may = hold.is_none_or(|hold| hold.ended().is_none());
-            match find().filter(|_| may) {
-                Some(web) => scripts::run(&web, &script, answer, mtm),
+        // The agent is done, wherever the view is by now.
+        Need::Script(_, script, None, answer) => match target.take() {
+            Some(target) => target.fence.script(&target.web, &script, answer, mtm),
+            None => answer(None),
+        },
+        Need::Script(_, script, Some(hold), answer) => {
+            match there().filter(|_| hold.ended().is_none()) {
+                Some((web, fence)) => fence.script(&web, &script, answer, mtm),
                 None => answer(None),
             }
         }
-        Need::Input(_, event, hold, made) => match find().filter(|_| hold.ended().is_none()) {
-            Some(web) => input::make(&web, &event, None, made),
+        Need::Input(_, event, hold, made) => match there().filter(|_| hold.ended().is_none()) {
+            Some((web, fence)) => fence.input(&web, &event, None, made),
             None => made(Err(NotMade::No)),
         },
-        Need::Picture(_, taken) => match find() {
-            Some(web) => picture::take(&web, taken, mtm),
+        Need::Picture(_, taken) => match there() {
+            Some((web, _)) => picture::take(&web, taken, mtm),
             None => taken(None),
         },
         Need::Go(_, _, _, answer) => {
@@ -81,5 +113,118 @@ fn does(need: Need, find: impl Fn() -> Option<Retained<WKWebView>>, mtm: MainThr
         }
         // The service's own, and there is none: whoever asks hears that.
         Need::Use(_) | Need::Lend(..) | Need::Unuse(..) | Need::Lines(..) => {}
+    }
+}
+
+/// The view the steps are for.
+struct Target {
+    web: Retained<WKWebView>,
+    window: Option<Retained<NSWindow>>,
+    hold: Arc<Hold>,
+    fence: Fence,
+    commits: Retained<Commits>,
+}
+
+impl Target {
+    fn of(web: Retained<WKWebView>, hold: Arc<Hold>, mtm: MainThreadMarker) -> Target {
+        let gestures = Gestures::of(ViewId(0));
+        // SAFETY: a getter of a live view on the main thread.
+        let was = unsafe { web.navigationDelegate() };
+        let commits = Commits::new(was, gestures.clone(), mtm);
+        // SAFETY: a call on a live view on the main thread, with a delegate this keeps.
+        unsafe { web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*commits))) };
+        Target {
+            window: web.window(),
+            fence: Fence::of(gestures),
+            web,
+            hold,
+            commits,
+        }
+    }
+
+    /// Whether the view is where it was. The hold ends if not.
+    fn is_there(&self) -> bool {
+        let is_there = self.window.is_some() && self.web.window() == self.window;
+        if !is_there {
+            self.hold.end(HoldEnd::PageGone);
+        }
+        is_there
+    }
+}
+
+impl Drop for Target {
+    /// Gives the view its own delegate back, unless it has another by now.
+    fn drop(&mut self) {
+        // SAFETY: calls on a live view on the main thread, where `MainOnly` drops this. Whoever made
+        // the delegate keeps it.
+        unsafe {
+            let now = self.web.navigationDelegate();
+            if now.is_some_and(|now| ptr::addr_eq(&raw const *now, &raw const *self.commits)) {
+                let was = self.commits.ivars().was.as_deref();
+                self.web.setNavigationDelegate(was);
+            }
+        }
+    }
+}
+
+struct CommitsIvars {
+    was: Option<Retained<ProtocolObject<dyn WKNavigationDelegate>>>,
+    gestures: Gestures,
+}
+
+define_class!(
+    /// Counts the documents that come into a view, and leaves all else to the delegate it had.
+    // SAFETY: NSObject has no rules for its subclasses, and this one has no `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CombineOwnViewCommits"]
+    #[ivars = CommitsIvars]
+    struct Commits;
+
+    unsafe impl NSObjectProtocol for Commits {
+        #[unsafe(method(respondsToSelector:))]
+        fn responds(&self, name: Sel) -> bool {
+            // SAFETY: NSObject has the method.
+            let own: bool = unsafe { msg_send![super(self), respondsToSelector: name] };
+            own || self.is_for_was(name)
+        }
+    }
+
+    unsafe impl WKNavigationDelegate for Commits {
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn committed(&self, web: Option<&WKWebView>, load: *const AnyObject) {
+            caught(|| self.ivars().gestures.another());
+            if let Some(was) = &self.ivars().was {
+                if self.is_for_was(sel!(webView:didCommitNavigation:)) {
+                    // SAFETY: it has the method, and gets what WebKit passed.
+                    unsafe { msg_send![&**was, webView: web, didCommitNavigation: load] }
+                }
+            }
+        }
+    }
+
+    impl Commits {
+        #[unsafe(method(forwardingTargetForSelector:))]
+        fn target(&self, _: Sel) -> *mut AnyObject {
+            let was = self.ivars().was.as_ref();
+            was.map_or(ptr::null_mut(), |was| Retained::as_ptr(was).cast_mut().cast())
+        }
+    }
+);
+
+impl Commits {
+    fn new(
+        was: Option<Retained<ProtocolObject<dyn WKNavigationDelegate>>>,
+        gestures: Gestures,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(CommitsIvars { was, gestures });
+        // SAFETY: `init` of NSObject.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn is_for_was(&self, name: Sel) -> bool {
+        let was = self.ivars().was.as_ref();
+        was.is_some_and(|was| was.respondsToSelector(name))
     }
 }

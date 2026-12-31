@@ -776,7 +776,7 @@ mod tests {
                 let (control, alt) = (with(1, "Control+"), with(2, "Alt+"));
                 let name = format!("{control}{alt}{}Meta+{key}", with(4, "Shift+"));
                 if let Ok(read) = key_for(&name, CommandKeys::OfCombine) {
-                    assert!(read.command, "{name}");
+                    assert!(read.with_command, "{name}");
                     taken.push(name);
                 }
             }
@@ -801,7 +801,7 @@ mod tests {
             characters: "k".to_owned(),
             plain: "k".to_owned(),
             code: 40,
-            command: true,
+            with_command: true,
             ..Key::default()
         };
         assert_eq!(made, [Input::KeyDown(key.clone()), Input::KeyUp(key)]);
