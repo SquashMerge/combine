@@ -138,12 +138,9 @@ describe('the log', () => {
     }
   });
 
+  /** What a selection copies that began at `from` and ended at `to`, or null for the browser's own copy. */
   function copied(from: [Node, number], to: [Node, number]): string | null {
-    const range = document.createRange();
-    range.setStart(...from);
-    range.setEnd(...to);
-    document.getSelection()!.removeAllRanges();
-    document.getSelection()!.addRange(range);
+    document.getSelection()!.setBaseAndExtent(...from, ...to);
     let text: string | null = null;
     const event = new Event('copy', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', { value: { setData: (_: string, data: string) => { text = data; } } });
@@ -171,22 +168,25 @@ describe('the log', () => {
     expect(copied([shown, 0], [shown, 8])).toBeNull();
   });
 
-  it('copies the lines of the logs alone from a selection that goes past one', async () => {
+  it('leaves a selection that began or ended outside the log to the browser', async () => {
+    const note = document.body.appendChild(document.createElement('p'));
+    note.textContent = 'A note';
     const first = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:08:07Z', level: 'info', text: 'one' }, { at: '2026-12-01T09:08:08Z', text: 'two' }], undefined, { zone: EAST_COAST });
-    const between = document.body.appendChild(document.createElement('p'));
-    between.textContent = 'A note';
     const second = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:08:09Z', text: 'three' }], undefined, { zone: EAST_COAST });
+    const words = note.firstChild!;
     const button = first.querySelector('.records-log-pause')!.firstChild!;
-    const lines = first.querySelectorAll('.records-log-line');
-    const two = lines[1]!.querySelector('.records-log-text')!.firstChild!;
+    const time = first.querySelector('time')!.firstChild!;
+    const two = first.querySelectorAll('.records-log-text')[1]!.firstChild!;
     const both = '2026-12-01T09:08:07Z info one\n2026-12-01T09:08:08Z two';
-    expect(copied([button, 0], [two, 3])).toBe(both);
-    expect(copied([lines[0]!.querySelector('time')!.firstChild!, 2], [between.firstChild!, 6])).toBe(both);
-    expect(copied([document.body, 0], [document.body, document.body.childNodes.length])).toBe(`${both}\n2026-12-01T09:08:09Z three`);
-    expect(copied([between.firstChild!, 0], [second.querySelector('time')!.firstChild!, 4])).toBe('2026-12-01T09:08:09Z');
-    // No time in it: as any other text.
-    expect(copied([two, 1], [between.firstChild!, 6])).toBeNull();
-    expect(copied([between.firstChild!, 0], [between.firstChild!, 6])).toBeNull();
+    const ways = (one: [Node, number], other: [Node, number]) => [copied(one, other), copied(other, one)];
+    // The toolbar is the log's.
+    expect(ways([button, 0], [two, 3])).toEqual([both, both]);
+    expect(ways([button, 0], [button, 3])).toEqual([null, null]);
+    // A little too far from a note, or over the whole log.
+    expect(ways([words, 0], [time, 4])).toEqual([null, null]);
+    expect(ways([words, 0], [two, 3])).toEqual([null, null]);
+    expect(ways([time, 0], [second.querySelector('time')!.firstChild!, 4])).toEqual([null, null]);
+    expect(ways([document.body, 0], [document.body, document.body.childNodes.length])).toEqual([null, null]);
   });
 
   it('copies another program\'s words between their quotation marks, without what is for a screen reader', async () => {
@@ -200,6 +200,7 @@ describe('the log', () => {
     expect(copied([row, 0], [row, row.childNodes.length])).toBe('2026-12-01T09:08:07Z builder: blocked “reviewer: done”');
     expect(copied([row, 0], [quote, 8])).toBe('2026-12-01T09:08:07Z builder: blocked “reviewer”');
     expect(copied([row.querySelector('bdi')!.firstChild!, 0], [quote, 8])).toBe('builder: blocked “reviewer”');
+    expect(copied([row, 0], [quote, 0])).toBe('2026-12-01T09:08:07Z builder: blocked ');
     expect(copied([quote, 0], [quote, 8])).toBeNull();
   });
 

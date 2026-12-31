@@ -31,20 +31,14 @@ function timeNode(row: HTMLElement, line: Pick<LogLine, 'at' | 'day' | 'time' | 
   return time;
 }
 
-/** The part of a selection that is in a log, or null. */
-function partIn(scroller: Element, selected: Range): DocumentFragment | null {
-  if (!selected.intersectsNode(scroller) || ('checkVisibility' in scroller && !scroller.checkVisibility())) return null;
-  const range = selected.cloneRange();
-  if (!scroller.contains(range.startContainer)) range.setStart(scroller, 0);
-  if (!scroller.contains(range.endContainer)) range.setEnd(scroller, scroller.childNodes.length);
-  return range.cloneContents();
-}
+/** The log a node is in, with its toolbar. */
+const logOf = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)?.closest('.records-log') ?? null;
 
 /** A selected line, or what is selected of it, as text. */
 function lineText(row: ParentNode & Node): string {
   for (const said of row.querySelectorAll('.records-event-said')) said.remove();
   // The marks are drawn, so they are no text of the page.
-  for (const quote of row.querySelectorAll('.records-event-quote')) quote.replaceWith(`“${quote.textContent}”`);
+  for (const quote of row.querySelectorAll('.records-event-quote')) quote.replaceWith(quote.textContent === '' ? '' : `“${quote.textContent}”`);
   const time = row.querySelector<HTMLTimeElement>('.records-log-time');
   const text = row.querySelector('.records-log-text');
   if (time === null && text === null) return row.textContent ?? '';
@@ -56,26 +50,26 @@ function lineText(row: ParentNode & Node): string {
 }
 
 /**
- * Copies lines with their times as given, which mean the same to every reader, one line for each. A
- * selection that holds a line's time and goes past the log copies the lines of logs alone, so that no
- * time of the reader's own gets out without its zone. What lies within the time or the words of one
- * line is copied as it is shown.
+ * Copies lines with their times as given, which mean the same to every reader, one line for each. Only
+ * a selection that began and ended in one log is taken: any other holds text that isn't the log's, and
+ * is the browser's to copy, as it is shown. So is what lies within the time or the words of one line.
  */
 function copyLines(event: ClipboardEvent): void {
   if (event.defaultPrevented || event.clipboardData === null) return;
   if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return;
   const selection = document.getSelection();
   if (selection === null || selection.rangeCount === 0) return;
-  const range = selection.getRangeAt(0);
-  const parts = [...document.querySelectorAll('.records-log-scroller')].flatMap((scroller) => partIn(scroller, range) ?? []);
-  const timed = parts.some((part) => [...part.querySelectorAll('.records-log-time')].some((time) => time.textContent !== ''));
-  // Without a time, only the quotation marks of a log's own selection are worth a hand.
-  const within = range.commonAncestorContainer.parentElement?.closest('.records-log') != null;
-  if (!timed && !(within && parts.some((part) => part.querySelector('.records-event-quote') !== null))) return;
-  const lines = parts.flatMap((part) => {
-    const rows = part.querySelectorAll('.records-log-line');
-    return [...(rows.length === 0 ? [part] : rows)].map(lineText);
-  });
+  const scroller = logOf(selection.anchorNode)?.querySelector('.records-log-scroller');
+  const range = selection.getRangeAt(0).cloneRange();
+  if (!scroller || logOf(selection.focusNode) !== logOf(selection.anchorNode) || !range.intersectsNode(scroller)) return;
+  if (!scroller.contains(range.startContainer)) range.setStart(scroller, 0);
+  if (!scroller.contains(range.endContainer)) range.setEnd(scroller, scroller.childNodes.length);
+  const part = range.cloneContents();
+  const timed = [...part.querySelectorAll('.records-log-time')].some((time) => time.textContent !== '');
+  // Without a time, only the quotation marks are worth a hand.
+  if (!timed && part.querySelector('.records-event-quote') === null) return;
+  const rows = part.querySelectorAll('.records-log-line');
+  const lines = [...(rows.length === 0 ? [part] : rows)].map(lineText);
   event.clipboardData.setData('text/plain', lines.filter((line) => line !== '').join('\n'));
   event.preventDefault();
 }
@@ -207,7 +201,7 @@ export function drawLog(
     }
   };
   for (const record of records) scroller.append(datedRow(record));
-  // The document's, since a selection can go past the log. The same listener is added only once.
+  // The document's, since a selection can begin or end in the toolbar. The same listener is added only once.
   document.addEventListener('copy', copyLines);
 
   // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail

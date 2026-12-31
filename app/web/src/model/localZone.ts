@@ -47,7 +47,8 @@ export function localTime(at: string, zone: ZoneAt): LocalTime {
   const start = Date.parse(`${date}T${minute}00${offset!.toUpperCase()}`);
   // `Date.parse` takes February 30 for March 2.
   if (Number.isNaN(start) || !new Date(`${date}T00:00:00Z`).toISOString().startsWith(date)) return asGiven;
-  if (second === '60' && new Date(start).getUTCHours() * 60 + new Date(start).getUTCMinutes() !== 23 * 60 + 59) return asGiven;
+  // A leap second ends a month in UTC.
+  if (second === '60' && !new Date(start + 60_000).toISOString().includes('-01T00:00:')) return asGiven;
   const ms = start + Math.min(Number(second), 59) * 1_000;
   const [day = '', clock = ''] = wall(ms, zone).split(' ');
   // Only at the very ends of the four-digit years.
