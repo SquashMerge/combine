@@ -74,12 +74,12 @@ pub use daemon::{
     ImagePasted, Kind, KindDefinition, Layout, Lost, McpOpened, Ownership, PageRefusalCode,
     PageRequested, PageRequestedOutcome, Panel, PanelApproved, PanelClosed, PanelCreated,
     PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult,
-    PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced,
-    SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
-    SelectionSetOutcome, SettingSaved, Snippet, SnippetFrom, SnippetResult, Spawned, Started,
-    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, TerminalRenamed, Terminals,
-    Welcome, Worktree, WorktreeChosen, WorktreeChosenResult, WorktreeCount, WorktreeCountResult,
-    WorktreeReviews, Worktrees, WorktreesResult,
+    PanelResultAppend, PanelResultReplace, PanelStreamState, Panels, PromptOutcome, PromptSent,
+    Resized, Resumed, Resynced, SelectionClearReason, SelectionCleared, SelectionRefusalCode,
+    SelectionSet, SelectionSetOutcome, SettingSaved, Snippet, SnippetFrom, SnippetResult, Spawned,
+    Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, TerminalRenamed,
+    Terminals, Welcome, Worktree, WorktreeChosen, WorktreeChosenResult, WorktreeCount,
+    WorktreeCountResult, WorktreeReviews, Worktrees, WorktreesResult,
 };
 pub use daemon::{
     ChangesReviews, DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome,
@@ -145,7 +145,8 @@ pub use plugins::{
 };
 pub use results::{
     ColumnKind, GitOperation, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement,
-    ResultChanges, ResultColumn, ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
+    ResultChanges, ResultColumn, ResultDescriptor, ResultJson, ResultMark, ResultStream, XAxis,
+    YAxis, LATER_PAGES_MAX,
 };
 pub use space_management::{
     ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, DependentTerminal,

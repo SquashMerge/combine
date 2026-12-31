@@ -35,9 +35,9 @@ use crate::ports::{
     LoaderEmitError, LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest,
     LoaderRun, LoaderView, LoaderViewReceipt, LoaderViewVerdict, McpAccess, McpArguments, McpCall,
     McpFailure, McpSources, McpTool, RunErrorCode, RunFence, ScheduledLoaderRequest,
-    ScheduledViewOutcome, StreamRefusal, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind,
-    TraceOutcome, ViewCheck, ViewCheckError, ViewDiagnostic, WallClock, MCP_VALUE_MAX_BYTES,
-    MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS,
+    ScheduledViewOutcome, StreamMode, StreamRefusal, StreamRequest, StreamSpec, Trace, TraceEntry,
+    TraceKind, TraceOutcome, ViewCheck, ViewCheckError, ViewDiagnostic, WallClock,
+    MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS,
 };
 
 const BINDER_SOURCE: &str = include_str!("vendor/binder.js");
@@ -948,8 +948,8 @@ struct SourceHost {
     /// The run's deadline, in nanoseconds after `origin`.
     due: u64,
     origin: Instant,
-    /// Whether the run may call `ctx.cli.stream`.
-    may_stream: bool,
+    /// What the run may call `ctx.cli.stream` for.
+    stream_mode: StreamMode,
     record: Rc<RefCell<HostRecord>>,
 }
 
@@ -976,7 +976,7 @@ impl SourceHost {
                 json_string(message)
             )
         }
-        if !self.may_stream {
+        if self.stream_mode == StreamMode::Off {
             return type_error(STREAM_UNAVAILABLE);
         }
         let mut record = self.record.borrow_mut();
@@ -1591,7 +1591,10 @@ impl IsolateState {
             mcp_access: request.mcp_access.clone(),
             due,
             origin: runtime.origin,
-            may_stream: request.may_stream && lines.is_none(),
+            stream_mode: match lines {
+                None => request.stream_mode,
+                Some(_) => StreamMode::Off,
+            },
             record: Rc::clone(&record),
         };
         let events = EventsHost {
@@ -1795,7 +1798,7 @@ mod tests {
             allowed_cli: None,
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
-            may_stream: false,
+            stream_mode: crate::ports::StreamMode::Off,
             time_limit_secs: crate::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: None,
         }

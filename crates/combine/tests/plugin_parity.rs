@@ -496,6 +496,7 @@ fn page_rows() -> Vec<Row> {
         ("paging", json!({ "mode": "append", "key": "/key" })),
         ("columns", columns(1)),
         ("x_axis", json!("time")),
+        ("y_axis", json!({ "min": 0, "max": 1 })),
         ("reads", json!(["combine@1/issue-list"])),
     ] {
         rows.push(no(
@@ -654,6 +655,15 @@ fn rows() -> Vec<Row> {
         ),
         ok("a row with columns", descriptor("combine/row@1", json!({ "columns": columns(32), "paging": { "mode": "append", "key": "/key" } }))),
         ok("a series with an x axis", descriptor("combine/series@1", json!({ "x_axis": "category" }))),
+        ok("a series with a value range", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": { "min": -0.5, "max": 100 } }))),
+        no("a null y_axis", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": null })), "panel", format!("{issue}: y_axis must be an object with a number min and max")),
+        no("a y_axis with one end", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": { "min": 0 } })), "panel", format!("{issue}: y_axis must be an object with a number min and max")),
+        no("a y_axis with another field", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": { "min": 0, "max": 1, "step": 1 } })), "panel", format!("{issue}: y_axis must be an object with a number min and max")),
+        no("a y_axis end that isn't a number", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": { "min": "0", "max": 1 } })), "panel", format!("{issue}: y_axis must be an object with a number min and max")),
+        no("a y_axis upside down", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": { "min": 1, "max": 0 } })), "panel", format!("{issue}: y_axis is {{min, max}}: two numbers from -1e15 to 1e15, min below max and not almost the same")),
+        no("a y_axis too large", descriptor("combine/series@1", json!({ "x_axis": "time", "y_axis": { "min": 0, "max": 2e15 } })), "panel", format!("{issue}: y_axis is {{min, max}}: two numbers from -1e15 to 1e15, min below max and not almost the same")),
+        no("a y_axis on a row", descriptor("combine/row@1", json!({ "columns": columns(1), "y_axis": { "min": 0, "max": 1 } })), "panel", format!("{issue}: y_axis is only for combine/series@1")),
+        no("x_axis before y_axis", descriptor("combine/series@1", json!({ "x_axis": "depth", "y_axis": { "min": 1, "max": 0 } })), "panel", format!("{issue}: x_axis is time or category")),
         ok("an issue detail", descriptor("combine/issue_detail@1", json!({}))),
         ok("a pull request detail", descriptor("combine/pull_request_detail@1", json!({}))),
         ok("a diff", descriptor("combine/diff@1", json!({}))),

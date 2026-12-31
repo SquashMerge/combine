@@ -450,6 +450,7 @@ fn checked(text: &str) {
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: Some("combine"),
     })
     .expect("a valid descriptor");

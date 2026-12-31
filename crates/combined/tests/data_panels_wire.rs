@@ -268,7 +268,7 @@ fn own_scheduled_load_uses_the_resolved_schema_before_post_run_faults() {
         serde_json::from_str::<serde_json::Value>(&schema).unwrap(),
         serde_json::from_str::<serde_json::Value>(DOTS).unwrap()["record"]
     );
-    assert!(!request.may_stream);
+    assert_eq!(request.stream_mode, combined::ports::StreamMode::Off);
     world.finish(
         0,
         r#"{"type":"shapes/dot@1","records":[{"x":1},{"x":"bad"},{}],"unexpected":true}"#,
@@ -6404,6 +6404,7 @@ fn the_largest_result_reply_fits_one_frame() {
         paging: None,
         columns: Some(specs),
         x_axis: None,
+        y_axis: None,
         plugin: None,
     })
     .unwrap();
@@ -6703,6 +6704,7 @@ fn a_scratch_records_panel_is_never_placed() {
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: None,
     })
     .unwrap();

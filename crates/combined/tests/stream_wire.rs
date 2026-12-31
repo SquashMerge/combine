@@ -775,7 +775,10 @@ fn a_kind_log_ring_extends_its_exact_base_but_does_not_own_the_definition() {
     );
     rig.land(false);
     assert!(rig.runner.wait_for_starts(1));
-    assert!(rig.engine.run(0).request.may_stream);
+    assert_eq!(
+        rig.engine.run(0).request.stream_mode,
+        combined::ports::StreamMode::Log
+    );
     let base = rig.result(1).unwrap();
     let hash = base.kind_hash.unwrap();
     assert_eq!(base.descriptor.record_type, "combine/log@1");

@@ -66,7 +66,7 @@ pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
 const COLUMNS_SHAPE: &str = "columns must be a list of objects with a string id, label and type";
 
 /// The checked descriptor of a panel type, built as `run_loader` builds it from its `type`,
-/// `paging`, `columns`, `x_axis` and `plugin` arguments.
+/// `paging`, `columns`, `x_axis`, `y_axis` and `plugin` arguments.
 pub fn panel_descriptor(
     plugin_name: &str,
     panel_type: &str,
@@ -120,11 +120,23 @@ pub fn panel_descriptor(
                 .ok_or_else(|| shape("x_axis must be a string"))?,
         ),
     };
+    let y_axis = match &panel.y_axis {
+        None => None,
+        Some(value) => {
+            let number = |name: &str| value.get(name).and_then(Value::as_f64);
+            let exact = value.as_object().is_some_and(|object| object.len() == 2);
+            match (exact, number("min"), number("max")) {
+                (true, Some(min), Some(max)) => Some((min, max)),
+                _ => return Err(shape("y_axis must be an object with a number min and max")),
+            }
+        }
+    };
     Descriptor::check(&DescriptorSpec {
         record_type: produces,
         paging,
         columns,
         x_axis,
+        y_axis,
         plugin: Some(plugin_name),
     })
     .map_err(|refusal| shape(&refusal.message()))
@@ -794,6 +806,7 @@ pub fn events_descriptor() -> Result<Descriptor, ManifestError> {
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: Some("combine"),
     })
     .map_err(|refusal| refuse(refusal.message()))

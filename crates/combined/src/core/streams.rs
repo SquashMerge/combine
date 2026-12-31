@@ -1078,7 +1078,7 @@ impl Streams {
                         allowed_cli: Some(Vec::new()),
                         mcp_access: McpAccess::Denied,
                         events: LoaderEvents::default(),
-                        may_stream: false,
+                        stream_mode: crate::ports::StreamMode::Off,
                         time_limit_secs: TIME_LIMIT_DEFAULT_SECS,
                         record_schema: None,
                     },

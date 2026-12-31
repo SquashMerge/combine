@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
 use combined::ports::{
     CliAnswer, CliCall, CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
-    LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, SourceCatalog, StreamRefusal,
+    LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, SourceCatalog, StreamMode, StreamRefusal,
     StreamRequest, StreamSpec, TraceKind, TraceOutcome, WallClock,
 };
 use serde_json::{json, Value};
@@ -104,7 +104,7 @@ fn lane(sources: &Arc<Scripted>) -> QuickJsLoaderEngine {
 }
 
 /// A loader whose `load` is `<body>`, followed by `extra` module code.
-fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
+fn loader(body: &str, extra: &str, stream_mode: StreamMode) -> LoaderRequest {
     LoaderRequest {
         checkout: None,
         page: None,
@@ -114,7 +114,7 @@ fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
         allowed_cli: None,
         mcp_access: combined::ports::McpAccess::Denied,
         events: LoaderEvents::default(),
-        may_stream,
+        stream_mode,
         time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
         record_schema: None,
     }
@@ -157,7 +157,7 @@ async fn a_stream_call_yields_the_resolved_spec_and_whether_the_module_has_on_li
         loader(
             r#"ctx.cli.stream("tail", { file: "app.log" }); return [];"#,
             "",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -179,7 +179,7 @@ async fn a_stream_call_yields_the_resolved_spec_and_whether_the_module_has_on_li
         loader(
             r#"const r = ctx.cli.stream("tail"); return [r === undefined];"#,
             "export async function onLines(ctx, lines) { return []; }",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -192,7 +192,7 @@ async fn a_stream_call_yields_the_resolved_spec_and_whether_the_module_has_on_li
         loader(
             r#"ctx.cli.stream("tail"); return [];"#,
             "export const onLines = 3;",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -203,7 +203,9 @@ async fn a_stream_call_yields_the_resolved_spec_and_whether_the_module_has_on_li
 async fn a_run_that_asks_for_nothing_or_fails_streams_nothing() {
     let sources = sources();
     assert_eq!(
-        load(&sources, loader("return [];", "", true)).await.stream,
+        load(&sources, loader("return [];", "", StreamMode::Log))
+            .await
+            .stream,
         None
     );
     let failed = load(
@@ -211,7 +213,7 @@ async fn a_run_that_asks_for_nothing_or_fails_streams_nothing() {
         loader(
             r#"ctx.cli.stream("tail"); throw new Error("no");"#,
             "",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -222,7 +224,7 @@ async fn a_run_that_asks_for_nothing_or_fails_streams_nothing() {
 #[tokio::test]
 async fn the_two_type_errors() {
     let sources = sources();
-    let unavailable = load(&sources, loader(&caught(r#""tail""#), "", false)).await;
+    let unavailable = load(&sources, loader(&caught(r#""tail""#), "", StreamMode::Off)).await;
     assert_eq!(
         value(unavailable.output),
         json!(["TypeError", null, NOT_AVAILABLE])
@@ -235,7 +237,7 @@ async fn the_two_type_errors() {
         loader(
             &format!(r#"ctx.cli.stream("tail"); {}"#, caught(r#""tail""#)),
             "",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -257,7 +259,7 @@ async fn a_bad_label_or_args_shape_is_bad_args() {
         r#""tail", [1]"#,
         r#""tail", null"#,
     ] {
-        let run = load(&sources, loader(&caught(call), "", true)).await;
+        let run = load(&sources, loader(&caught(call), "", StreamMode::Log)).await;
         assert_eq!(
             value(run.output),
             json!(["SourceError", "bad_args", BAD_ARGS]),
@@ -277,26 +279,38 @@ async fn an_undeclared_unapproved_or_run_entry_label_is_not_approved() {
         CliAnswer::denied().result.expect_err("denied").message
     ]);
 
-    let mut undeclared = loader(&caught(r#""tail""#), "", true);
+    let mut undeclared = loader(&caught(r#""tail""#), "", StreamMode::Log);
     undeclared.allowed_cli = Some(Vec::new());
     let run = load(&sources, undeclared).await;
     assert_eq!(value(run.output), not_approved);
     assert!(sources.checked().is_empty());
 
     for label in ["unknown", "run-entry"] {
-        let run = load(&sources, loader(&caught(&format!("{label:?}")), "", true)).await;
+        let run = load(
+            &sources,
+            loader(&caught(&format!("{label:?}")), "", StreamMode::Log),
+        )
+        .await;
         assert_eq!(value(run.output), not_approved, "{label}");
         assert_eq!(run.stream, None);
     }
 
     let uncaught = load(
         &sources,
-        loader(r#"ctx.cli.stream("unknown"); return [];"#, "", true),
+        loader(
+            r#"ctx.cli.stream("unknown"); return [];"#,
+            "",
+            StreamMode::Log,
+        ),
     )
     .await;
     assert_eq!(failure(uncaught.output).code, RunErrorCode::NotApproved);
 
-    let slots = load(&sources, loader(&caught(r#""slots", { a: 1 }"#), "", true)).await;
+    let slots = load(
+        &sources,
+        loader(&caught(r#""slots", { a: 1 }"#), "", StreamMode::Log),
+    )
+    .await;
     assert_eq!(
         value(slots.output),
         json!(["SourceError", "bad_args", BAD_ARGS])
@@ -308,7 +322,7 @@ async fn the_trace_names_an_approved_label_and_hides_a_refused_one() {
     let sources = sources();
     let ok = load(
         &sources,
-        loader(r#"ctx.cli.stream("tail"); return [];"#, "", true),
+        loader(r#"ctx.cli.stream("tail"); return [];"#, "", StreamMode::Log),
     )
     .await;
     let entries = ok.trace.entries();
@@ -317,9 +331,12 @@ async fn the_trace_names_an_approved_label_and_hides_a_refused_one() {
     assert_eq!(entries[0].label, "tail");
     assert_eq!(entries[0].outcome, TraceOutcome::Ok);
 
-    let mut undeclared = loader(&caught(r#""tail""#), "", true);
+    let mut undeclared = loader(&caught(r#""tail""#), "", StreamMode::Log);
     undeclared.allowed_cli = Some(Vec::new());
-    for request in [loader(&caught(r#""unknown""#), "", true), undeclared] {
+    for request in [
+        loader(&caught(r#""unknown""#), "", StreamMode::Log),
+        undeclared,
+    ] {
         let denied = load(&sources, request).await;
         let entries = denied.trace.entries();
         assert_eq!(entries.len(), 1);
@@ -337,7 +354,7 @@ async fn ctx_cli_run_of_a_stream_entry_is_not_approved() {
         loader(
             r#"try { await ctx.cli.run("tail"); return "ran"; } catch (e) { return [e.code]; }"#,
             "",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -352,7 +369,7 @@ async fn an_unavailable_ctx_member_names_the_supported_members() {
         loader(
             r#"try { ctx.files; } catch (e) { return [e.message]; }"#,
             "",
-            true,
+            StreamMode::Log,
         ),
     )
     .await;
@@ -372,7 +389,7 @@ fn lines_text() -> String {
 
 async fn map(sources: &Arc<Scripted>, extra: &str) -> Result<LoaderRun, LoaderEngineError> {
     lane(sources)
-        .run_lines(loader("return [];", extra, false), lines_text())
+        .run_lines(loader("return [];", extra, StreamMode::Off), lines_text())
         .await
 }
 
@@ -413,7 +430,7 @@ async fn both_lines_entry_points_discard_selection_context() {
   try { await ctx.mcp.call("tracker", "Read", {}); } catch (e) { mcp = [e.name, e.code, e.message]; }
   return { keys: Object.keys(ctx), state, selection: ctx.selection === undefined, lines, mcp };
 }"#,
-            false,
+            StreamMode::Off,
         );
         request.selection = Some(combined::model::SelectionContext {
             state: [("selected_issue".to_owned(), json!({"id": "held"}))].into(),
@@ -486,7 +503,7 @@ async fn a_loader_without_on_lines_is_a_loader_error() {
 async fn the_loader_pool_has_no_lines_places() {
     let sources = sources();
     let answer = engine(&sources)
-        .run_lines(loader("return [];", "", false), lines_text())
+        .run_lines(loader("return [];", "", StreamMode::Off), lines_text())
         .await;
     assert!(matches!(answer, Err(LoaderEngineError::Busy { .. })));
 }

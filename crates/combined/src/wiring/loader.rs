@@ -96,7 +96,7 @@ mod tests {
             allowed_cli: None,
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
-            may_stream: false,
+            stream_mode: crate::ports::StreamMode::Off,
             time_limit_secs: crate::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: None,
         }

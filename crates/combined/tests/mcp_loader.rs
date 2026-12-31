@@ -250,7 +250,7 @@ fn run_loader_is_described_with_its_limits(era: Era) {
 both_eras!(run_loader_is_described_with_its_limits);
 
 fn argument_refusals_use_fixed_texts(era: Era) {
-    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, time_limit_secs an integer, lines an array of strings, and no other field";
+    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, y_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, y_axis {min, max} of numbers, time_limit_secs an integer, lines an array of strings, and no other field";
     let many_lines = json!({"source": "x", "type": "combine/log@1", "lines": vec!["l"; 101]});
     let long_source = "x".repeat(204_801);
     let long_params = format!(r#"{{"a":"{}"}}"#, "x".repeat(16_400));
@@ -315,6 +315,12 @@ fn argument_refusals_use_fixed_texts(era: Era) {
             r#"{"source":"x","type":"combine/series@1"}"#.to_owned(),
             "invalid_arguments",
             "combine/series@1 needs x_axis: time or category".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/series@1","x_axis":"time","y_axis":{"min":1,"max":1}}"#
+                .to_owned(),
+            "invalid_arguments",
+            "y_axis is {min, max}: two numbers from -1e15 to 1e15, min below max and not almost the same".to_owned(),
         ),
         (
             r#"{"source":"x","type":"combine/log@1","paging":{"mode":"append","key":"/ref"}}"#
@@ -474,7 +480,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
             allowed_cli: None,
             mcp_access: combined::ports::McpAccess::Denied,
             events: combined::ports::LoaderEvents::default(),
-            may_stream: false,
+            stream_mode: combined::ports::StreamMode::Off,
             time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
             record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
         }]

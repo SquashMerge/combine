@@ -101,7 +101,7 @@ fn request(body: &str) -> LoaderRequest {
         allowed_cli: None,
         mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
-        may_stream: false,
+        stream_mode: combined::ports::StreamMode::Off,
         time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
         record_schema: None,
     }
@@ -475,6 +475,7 @@ try {{
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: None,
     })
     .expect("a valid descriptor");
@@ -496,7 +497,7 @@ fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
         allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
         mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
-        may_stream: false,
+        stream_mode: combined::ports::StreamMode::Off,
         record_schema: None,
         ..request(body)
     }

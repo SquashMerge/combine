@@ -282,6 +282,8 @@ fn v5_message_types_keep_their_direction() {
         "panels",
         "panel",
         "panel_result_append",
+        "panel_result_replace",
+        "panel_stream_state",
         "panel_closed",
         "panel_pinned",
         "panel_reopened",

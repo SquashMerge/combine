@@ -661,6 +661,8 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
     ]
 }
 
+const POINTS: &str = r#"[{"x":"2026-12-30T10:00:00Z","series":"user","y":1.5}]"#;
+
 pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
     let facts = format!(
         r#"{{"type":"facts","cursor":{{"attachment":7,"epoch":4,"seq":13}},"display":{DISPLAY_JSON}}}"#
@@ -1011,13 +1013,43 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     record_type: s("combine/issue@1"),
                     columns: None,
                     x_axis: None,
+                    y_axis: None,
                 },
                 result: ResultJson::new(s(ISSUES_RESULT)).unwrap(),
                 appended: 0,
                 lines_dropped: 0,
+                stream: None,
             }),
             control_frame(&format!(
                 r#"{{"type":"panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7,"descriptor_hash":"{HASH}","kind_hash":"{HASH}","descriptor":{{"record_type":"combine/issue@1","columns":null,"x_axis":null}},"result":{ISSUES_RESULT},"appended":0,"lines_dropped":0}}"#
+            )),
+        ),
+        (
+            "panel_result_stream",
+            DaemonMessage::PanelResult(PanelResult {
+                request: RequestId(22),
+                space: s(SPACE),
+                panel: s("cpu"),
+                result_id: 8,
+                descriptor_hash: s(HASH),
+                kind_hash: None,
+                descriptor: ResultDescriptor {
+                    record_type: s("combine/series@1"),
+                    columns: None,
+                    x_axis: Some(XAxis::Time),
+                    y_axis: YAxis::new(0.0, 100.0).map(Box::new),
+                },
+                result: ResultJson::new(s(POINTS)).unwrap(),
+                appended: 42,
+                lines_dropped: 2,
+                stream: Some(Box::new(ResultStream {
+                    live: true,
+                    points_skipped: 12,
+                    updated_ms: Some(1_798_621_200_123),
+                })),
+            }),
+            control_frame(&format!(
+                r#"{{"type":"panel_result","request":22,"space":"/Users/me/src/trellis","panel":"cpu","result_id":8,"descriptor_hash":"{HASH}","kind_hash":null,"descriptor":{{"record_type":"combine/series@1","columns":null,"x_axis":"time","y_axis":{{"min":0,"max":100}}}},"result":{POINTS},"appended":42,"lines_dropped":2,"stream":{{"live":true,"points_skipped":12,"updated_ms":1798621200123}}}}"#
             )),
         ),
         (
@@ -1029,6 +1061,8 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 from_seq: 12,
                 records: RecordsJson::new(s(r#"[{"text":"one"},{"text":"two"}]"#)).unwrap(),
                 lines_dropped: 3,
+                kept: None,
+                updated_ms: None,
             }),
             control_frame(
                 r#"{"type":"panel_result_append","space":"/Users/me/src/trellis","panel":"log","result_id":7,"from_seq":12,"records":[{"text":"one"},{"text":"two"}],"lines_dropped":3}"#,
@@ -1043,9 +1077,55 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 from_seq: 14,
                 records: RecordsJson::new(s("[]")).unwrap(),
                 lines_dropped: 4,
+                kept: None,
+                updated_ms: None,
             }),
             control_frame(
                 r#"{"type":"panel_result_append","space":"/Users/me/src/trellis","panel":"log","result_id":7,"from_seq":14,"records":[],"lines_dropped":4}"#,
+            ),
+        ),
+        (
+            "panel_result_append_points",
+            DaemonMessage::PanelResultAppend(PanelResultAppend {
+                space: s(SPACE),
+                panel: s("cpu"),
+                result_id: 8,
+                from_seq: 40,
+                records: RecordsJson::new(s(POINTS)).unwrap(),
+                lines_dropped: 0,
+                kept: Some(600),
+                updated_ms: Some(1_798_621_200_123),
+            }),
+            control_frame(&format!(
+                r#"{{"type":"panel_result_append","space":"/Users/me/src/trellis","panel":"cpu","result_id":8,"from_seq":40,"records":{POINTS},"lines_dropped":0,"kept":600,"updated_ms":1798621200123}}"#
+            )),
+        ),
+        (
+            "panel_result_replace",
+            DaemonMessage::PanelResultReplace(PanelResultReplace {
+                space: s(SPACE),
+                panel: s("procs"),
+                result_id: 9,
+                seq: 3,
+                records: RecordsJson::new(s(r#"[{"key":"a","cells":{"cpu":1.5}}]"#)).unwrap(),
+                updated_ms: 1_798_621_200_123,
+            }),
+            control_frame(
+                r#"{"type":"panel_result_replace","space":"/Users/me/src/trellis","panel":"procs","result_id":9,"seq":3,"records":[{"key":"a","cells":{"cpu":1.5}}],"updated_ms":1798621200123}"#,
+            ),
+        ),
+        (
+            "panel_stream_state",
+            DaemonMessage::PanelStreamState(PanelStreamState {
+                space: s(SPACE),
+                panel: s("cpu"),
+                result_id: 8,
+                live: true,
+                lines_dropped: 2,
+                points_skipped: 12,
+            }),
+            control_frame(
+                r#"{"type":"panel_stream_state","space":"/Users/me/src/trellis","panel":"cpu","result_id":8,"live":true,"lines_dropped":2,"points_skipped":12}"#,
             ),
         ),
         (

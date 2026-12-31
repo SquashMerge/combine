@@ -1180,10 +1180,12 @@ mod tests {
                     record_type: "combine/row@1".into(),
                     columns: None,
                     x_axis: None,
+                    y_axis: None,
                 },
                 result: ResultJson::new("[]".into()).unwrap(),
                 appended: 0,
                 lines_dropped: 0,
+                stream: None,
             }),
             DaemonMessage::PanelResultAppend(PanelResultAppend {
                 space: "/background".into(),
@@ -1192,6 +1194,8 @@ mod tests {
                 from_seq: 0,
                 records: RecordsJson::new("[]".into()).unwrap(),
                 lines_dropped: 0,
+                kept: None,
+                updated_ms: None,
             }),
             DaemonMessage::SelectionCleared(combine_protocol::SelectionCleared {
                 space: "/background".into(),
@@ -2172,10 +2176,12 @@ mod tests {
                             record_type: "combine/row@1".into(),
                             columns: None,
                             x_axis: None,
+                            y_axis: None,
                         },
                         result: ResultJson::new("[]".into()).unwrap(),
                         appended: 0,
                         lines_dropped: 0,
+                        stream: None,
                     };
                     mismatches.push(DaemonMessage::PanelResult(PanelResult {
                         result_id: 18,
@@ -3624,10 +3630,12 @@ mod tests {
                 record_type: "combine/page@1".to_string(),
                 columns: None,
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new("{}".to_string()).unwrap(),
             appended: 0,
             lines_dropped: 0,
+            stream: None,
         };
         write_daemon(&mut rig, DaemonMessage::PanelResult(result.clone()));
         write_daemon(&mut rig, error_for(gone, ErrorCode::ResultGone, "gone"));
@@ -3960,6 +3968,8 @@ mod tests {
             from_seq: 10,
             records: RecordsJson::new(r#"[{"text":"a"}]"#.to_string()).expect("records"),
             lines_dropped: 1,
+            kept: None,
+            updated_ms: None,
         };
         write_message(
             &mut rig.daemon,
@@ -3988,10 +3998,12 @@ mod tests {
                 record_type: "combine/row@1".to_string(),
                 columns: None,
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new("[]".to_string()).expect("result"),
             appended: 0,
             lines_dropped: 0,
+            stream: None,
         };
         write_message(&mut rig.daemon, &DaemonMessage::PanelResult(result.clone())).expect("write");
         assert_eq!(

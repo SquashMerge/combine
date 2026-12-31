@@ -685,6 +685,7 @@ fn spec(record_type: &str) -> DescriptorSpec<'_> {
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: None,
     }
 }
@@ -1116,6 +1117,7 @@ fn descriptor_checks_follow_the_manifest_rules() {
     assert_eq!(
         refused(&DescriptorSpec {
             x_axis: Some("time"),
+            y_axis: None,
             ..spec("combine/log@1")
         }),
         DescriptorRefusal::XAxisNotSeries
@@ -1127,6 +1129,7 @@ fn descriptor_checks_follow_the_manifest_rules() {
     assert_eq!(
         refused(&DescriptorSpec {
             x_axis: Some("linear"),
+            y_axis: None,
             ..spec("combine/series@1")
         }),
         DescriptorRefusal::XAxisValue
@@ -1137,15 +1140,43 @@ fn descriptor_checks_follow_the_manifest_rules() {
     );
     let series = Descriptor::check(&DescriptorSpec {
         x_axis: Some("category"),
+        y_axis: None,
         ..spec("combine/series@1")
     })
     .expect("a category axis");
     assert_eq!(series.x_axis, Some(XAxis::Category));
 
+    let ranged = |record_type, y_axis| {
+        Descriptor::check(&DescriptorSpec {
+            x_axis: (record_type == "combine/series@1").then_some("time"),
+            y_axis: Some(y_axis),
+            ..spec(record_type)
+        })
+    };
+    assert_eq!(
+        ranged("combine/log@1", (0.0, 1.0)),
+        Err(DescriptorRefusal::YAxisNotSeries)
+    );
+    assert_eq!(
+        DescriptorRefusal::YAxisNotSeries.message(),
+        "y_axis is only for combine/series@1"
+    );
+    for bad in [(1.0, 1.0), (1.0, 0.0), (0.0, 2e15), (0.0, f64::NAN)] {
+        assert_eq!(
+            ranged("combine/series@1", bad),
+            Err(DescriptorRefusal::YAxisValue)
+        );
+    }
+    assert_eq!(
+        DescriptorRefusal::YAxisValue.message(),
+        "y_axis is {min, max}: two numbers from -1e15 to 1e15, min below max and not almost the same"
+    );
+
     for name in ["combine/log@1", "combine/series@1"] {
         let paged = DescriptorSpec {
             paging: Some(("append", "/ref")),
             x_axis: (name == "combine/series@1").then_some("time"),
+            y_axis: None,
             ..spec(name)
         };
         assert_eq!(refused(&paged), DescriptorRefusal::PagingNotAllowed);
@@ -1165,6 +1196,7 @@ fn descriptor_checks_follow_the_manifest_rules() {
             paging: Some(("wrong-mode", "/wrong-key")),
             plugin: Some("!"),
             x_axis: Some("time"),
+            y_axis: None,
             columns: Some(vec![]),
             ..spec(ty.name())
         };

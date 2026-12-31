@@ -122,7 +122,7 @@ The data is written into the loaders here, so it runs on any host. Yours read it
 ## The manifest
 
 - A panel type has exactly one of `kind`, `produces` and `page`. `page` is a folder of the plugin with an `index.html` in it. Two types may share a folder. No loader and no kind file may lie in it.
-- With `page` you can't set `min_minor`, `paging`, `columns`, `x_axis` or `reads`. `params`, `refresh` and `time_limit_secs` work as in any panel type.
+- With `page` you can't set `min_minor`, `paging`, `columns`, `x_axis`, `y_axis` or `reads`. `params`, `refresh` and `time_limit_secs` work as in any panel type.
 - `selects` are the selection keys the page may set, `follows` those it is told of: at most 4 each, `[a-z][a-z0-9_]{0,63}`.
 - `loads_for` are those of `follows` for which the loader runs again, with the values in `ctx.state`. It can't go with `refresh.on_event`. The loader also runs with nothing selected: `ctx.state` is then `{}` and `ctx.selection.last` is `null`. Return something to choose from.
 - `without_pages` names another panel type of the plugin, one without `page`. Combine offers it where it can't show pages, such as on an older Mac. Give one if you can.

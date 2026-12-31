@@ -314,6 +314,7 @@ pub struct PanelType {
     pub paging: Option<Value>,
     pub columns: Option<Value>,
     pub x_axis: Option<Value>,
+    pub y_axis: Option<Value>,
     pub params: ParamSchema,
     /// The kind this panel type fills.
     pub kind: Option<KindRef>,
@@ -1049,7 +1050,7 @@ fn parse_mcp_capabilities(
     Ok(names)
 }
 
-const PANEL_FIELDS: [&str; 17] = [
+const PANEL_FIELDS: [&str; 18] = [
     "title",
     "produces",
     "min_minor",
@@ -1059,6 +1060,7 @@ const PANEL_FIELDS: [&str; 17] = [
     "paging",
     "columns",
     "x_axis",
+    "y_axis",
     "params",
     "kind",
     "reads",
@@ -1070,16 +1072,24 @@ const PANEL_FIELDS: [&str; 17] = [
 ];
 
 /// The fields a panel type that fills a kind can't have: it takes them from the kind.
-const KIND_EXCLUDED: [&str; 5] = ["produces", "min_minor", "paging", "columns", "x_axis"];
+const KIND_EXCLUDED: [&str; 6] = [
+    "produces",
+    "min_minor",
+    "paging",
+    "columns",
+    "x_axis",
+    "y_axis",
+];
 
 /// The fields a panel type that draws its own page can't have.
-const PAGE_EXCLUDED: [&str; 7] = [
+const PAGE_EXCLUDED: [&str; 8] = [
     "kind",
     "produces",
     "min_minor",
     "paging",
     "columns",
     "x_axis",
+    "y_axis",
     "reads",
 ];
 
@@ -1281,6 +1291,7 @@ fn parse_panel_type(
         paging: plain("paging"),
         columns: plain("columns"),
         x_axis: plain("x_axis"),
+        y_axis: plain("y_axis"),
         params,
         kind,
         reads,

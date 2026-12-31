@@ -1173,6 +1173,8 @@ mod tests {
                 from_seq: 4,
                 records: RecordsJson::new(r#"[{"text":"tail"}]"#.to_string()).expect("records"),
                 lines_dropped: 2,
+                kept: None,
+                updated_ms: None,
             };
             TauriLayoutSink {
                 app: app.handle().clone(),

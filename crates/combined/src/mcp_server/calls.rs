@@ -52,7 +52,8 @@ const LATER_MILESTONES_SUFFIX: &str =
     "create_panel makes Mermaid, Markdown and records panels, web pages and plugin panels";
 const CREATE_ARGUMENTS: &str =
     "create_panel takes renderer and content, or plugin with optional params";
-const RECORDS_FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
+const RECORDS_FIELDS_RULE: &str =
+    "records, columns, x_axis and y_axis go only with renderer records";
 const HOSTS_RULE: &str = "hosts goes only with renderer web";
 const RECORDS_PLACEMENT_RULE: &str = "a records panel opens over the window, not in a tile";
 const RECORDS_LIFETIME_RULE: &str =
@@ -70,7 +71,7 @@ const NOT_A_PLUGIN_PANEL: &str =
 const SPACE_LOADING: &str =
     "the space's settings and plugin lockfile are still being read; try again";
 const UNTRUSTED: &str = "the execution manifest isn't approved on this host";
-const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, time_limit_secs an integer, lines an array of strings, and no other field";
+const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, y_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, y_axis {min, max} of numbers, time_limit_secs an integer, lines an array of strings, and no other field";
 /// How many sample lines `run_loader` maps through `onLines`: one stream batch.
 const RUN_LOADER_LINES_MAX: usize = 100;
 /// The most bytes of the `run_loader` tool result in the request's era, MCP text wrapper included.
@@ -233,6 +234,7 @@ struct CreateArgs<'a> {
     records: Option<&'a RawValue>,
     columns: Option<Vec<ColumnArgs>>,
     x_axis: Option<String>,
+    y_axis: Option<YAxisArgs>,
     #[serde(borrow, default, deserialize_with = "present")]
     kind: Option<&'a RawValue>,
     #[serde(borrow, default, deserialize_with = "present")]
@@ -417,6 +419,7 @@ struct RunLoaderArgs<'a> {
     paging: Option<PagingArgs>,
     columns: Option<Vec<ColumnArgs>>,
     x_axis: Option<String>,
+    y_axis: Option<YAxisArgs>,
     plugin: Option<String>,
     /// `Some(None)` for an explicit `null`, as for `lines`.
     #[serde(default, deserialize_with = "present")]
@@ -424,6 +427,13 @@ struct RunLoaderArgs<'a> {
     /// `None` when omitted, `Some(None)` for an explicit `null`, which is refused.
     #[serde(default, deserialize_with = "present")]
     lines: Option<Option<Vec<String>>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YAxisArgs {
+    min: f64,
+    max: f64,
 }
 
 #[derive(Deserialize)]
@@ -1554,7 +1564,7 @@ fn refresh_error(refusal: RefreshRefusal, panel: &str, api: &dyn PanelApi) -> To
 }
 
 /// The text of the records file a records panel's arguments make: the descriptor from the
-/// envelope's type, `columns` and `x_axis`, and the envelope checked as a loader's result is.
+/// envelope's type, `columns`, `x_axis` and `y_axis`, and the envelope checked as a loader's result is.
 fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
     let envelope = || ToolError::invalid_field("records", RECORDS_ENVELOPE_RULE);
     let records = args.records.ok_or_else(envelope)?.get();
@@ -1585,6 +1595,7 @@ fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
         paging: None,
         columns,
         x_axis: args.x_axis.as_deref(),
+        y_axis: args.y_axis.map(|range| (range.min, range.max)),
         plugin: None,
     })
     .map_err(|refusal| {
@@ -1593,6 +1604,7 @@ fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
             DescriptorRefusal::XAxisMissing
             | DescriptorRefusal::XAxisNotSeries
             | DescriptorRefusal::XAxisValue => "x_axis",
+            DescriptorRefusal::YAxisNotSeries | DescriptorRefusal::YAxisValue => "y_axis",
             _ => "columns",
         };
         ToolError::invalid_field(field, refusal.records_message())
@@ -1847,7 +1859,11 @@ impl McpServer {
         if args.params.is_some() {
             return refused(ToolError::invalid("params goes only with plugin"), named);
         }
-        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+        if args.records.is_some()
+            || args.columns.is_some()
+            || args.x_axis.is_some()
+            || args.y_axis.is_some()
+        {
             return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
         }
         let lifetime = match args.lifetime.as_deref() {
@@ -1944,7 +1960,11 @@ impl McpServer {
         if args.params.is_some() {
             return refused(ToolError::invalid("params goes only with plugin"), named);
         }
-        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+        if args.records.is_some()
+            || args.columns.is_some()
+            || args.x_axis.is_some()
+            || args.y_axis.is_some()
+        {
             return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
         }
         match args.lifetime.as_deref() {
@@ -1988,7 +2008,11 @@ impl McpServer {
         if args.hosts.is_some() {
             return refused(ToolError::invalid(HOSTS_RULE), named);
         }
-        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+        if args.records.is_some()
+            || args.columns.is_some()
+            || args.x_axis.is_some()
+            || args.y_axis.is_some()
+        {
             return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
         }
         match args.lifetime.as_deref() {
@@ -2994,6 +3018,7 @@ impl McpServer {
                 .map(|paging| (paging.mode.as_str(), paging.key.as_str())),
             columns,
             x_axis: args.x_axis.as_deref(),
+            y_axis: args.y_axis.map(|range| (range.min, range.max)),
             plugin: args.plugin.as_deref(),
         })
         .map_err(|refusal| ToolError::invalid(refusal.message()))?;
@@ -3013,7 +3038,7 @@ impl McpServer {
             allowed_cli: None,
             mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
-            may_stream: false,
+            stream_mode: crate::ports::StreamMode::Off,
             time_limit_secs,
             record_schema: Some(descriptor.record_type.record_schema()),
         };

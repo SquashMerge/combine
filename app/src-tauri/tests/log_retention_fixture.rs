@@ -62,6 +62,7 @@ fn inputs() -> RunInputs {
             paging: None,
             columns: None,
             x_axis: None,
+            y_axis: None,
             plugin: Some("logs"),
         })
         .expect("descriptor"),

@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use serde_json::Number;
 
 use crate::codec::{bad_json, deserialize_present, is_false};
 use crate::error::DecodeError;
@@ -42,8 +43,72 @@ pub enum XAxis {
     Category,
 }
 
+/// The largest size of a declared bound of the value axis.
+const Y_AXIS_BOUND_MAX: f64 = 1e15;
+/// The least span of a declared value axis, as a share of its larger end.
+const Y_AXIS_SPAN_MIN: f64 = 1e-9;
+
+/// The range the value axis of a `combine/series@1` chart shows at least (version 34). It holds
+/// only a range a chart can draw ([`YAxis::new`]), read from the wire too, and one range has one
+/// spelling: a whole number is written without a fraction, however it was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "YAxisBounds")]
+pub struct YAxis {
+    min: Number,
+    max: Number,
+}
+
+#[derive(Deserialize)]
+struct YAxisBounds {
+    min: f64,
+    max: f64,
+}
+
+impl YAxis {
+    /// `None` unless both ends are numbers from -10^15 to 10^15, `min` is below `max`, and they
+    /// aren't so close that no tick fits between them.
+    pub fn new(min: f64, max: f64) -> Option<YAxis> {
+        let fits = |end: f64| end.is_finite() && end.abs() <= Y_AXIS_BOUND_MAX;
+        let larger = min.abs().max(max.abs());
+        if !fits(min) || !fits(max) || min >= max || max - min < larger * Y_AXIS_SPAN_MIN {
+            return None;
+        }
+        Some(YAxis {
+            min: bound(min)?,
+            max: bound(max)?,
+        })
+    }
+
+    pub fn min(&self) -> &Number {
+        &self.min
+    }
+
+    pub fn max(&self) -> &Number {
+        &self.max
+    }
+}
+
+/// `value` as JSON: an integer when it is whole, which `-0.0` is too.
+fn bound(value: f64) -> Option<Number> {
+    if value.fract() == 0.0 {
+        // Exact: a bound is at most 10^15.
+        Some(Number::from(value as i64))
+    } else {
+        Number::from_f64(value)
+    }
+}
+
+impl TryFrom<YAxisBounds> for YAxis {
+    type Error = &'static str;
+
+    fn try_from(bounds: YAxisBounds) -> Result<YAxis, &'static str> {
+        YAxis::new(bounds.min, bounds.max).ok_or("y_axis isn't a range a chart can show")
+    }
+}
+
 /// The view inputs of a result: its record type, and the columns of a row result or the x axis
-/// of a series result, `null` otherwise. Every field is always present.
+/// of a series result, `null` otherwise. `y_axis` is there only when the panel declares a range
+/// for the value axis of a series result; every other field is always present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultDescriptor {
     pub record_type: String,
@@ -51,6 +116,30 @@ pub struct ResultDescriptor {
     pub columns: Option<Vec<ResultColumn>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub x_axis: Option<XAxis>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub y_axis: Option<Box<YAxis>>,
+}
+
+/// What a `panel_result` says of the stream behind a chart or a table (version 34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultStream {
+    /// False once the stream has stopped, or while it waits for a place: no update follows
+    /// under this result ID.
+    pub live: bool,
+    /// How many points the chart left out, in all: older than its newest, or in another unit.
+    pub points_skipped: u64,
+    /// When the newest line of the last accepted update was read, in milliseconds since the
+    /// epoch; absent before the first.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub updated_ms: Option<u64>,
 }
 
 /// Whether a retained result is current, behind a failed run, or stale. A background refresh
@@ -217,7 +306,7 @@ impl<'de> Deserialize<'de> for ResultJson {
     }
 }
 
-/// The records of a `panel_result_append`: one JSON array, kept as the exact JSON text it arrived
+/// The records of a `panel_result_append` or `panel_result_replace`: one JSON array, kept as the exact JSON text it arrived
 /// as, like [`ResultJson`]. It is never decoded into a tree.
 ///
 /// It decodes only straight from serde_json, as the codec decodes every message.

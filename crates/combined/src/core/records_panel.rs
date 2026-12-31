@@ -16,7 +16,7 @@ use super::records::{
 /// has no run, so nothing bounds its `as_of` but the calendar.
 pub const RECORDS_PANEL_AS_OF_BOUND_MS: u64 = 253_402_300_799_999;
 
-/// The `descriptor` of a records file as written: `columns` and `x_axis` may be left out or
+/// The `descriptor` of a records file as written: `columns`, `x_axis` and `y_axis` may be left out or
 /// `null` where they don't apply, and there are no other keys.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +24,14 @@ struct DescriptorIn {
     record_type: String,
     columns: Option<Vec<ColumnIn>>,
     x_axis: Option<String>,
+    y_axis: Option<YAxisIn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YAxisIn {
+    min: f64,
+    max: f64,
 }
 
 #[derive(Deserialize)]
@@ -60,10 +68,11 @@ struct PartsDescriptor {
     record_type: String,
     columns: Option<Vec<ResultColumn>>,
     x_axis: Option<combine_protocol::XAxis>,
+    y_axis: Option<Box<combine_protocol::YAxis>>,
 }
 
 /// The wire form of a checked descriptor: the columns of a row result, the x axis of a series
-/// result, `null` otherwise.
+/// result, `null` otherwise, and the declared range of its value axis if there is one.
 pub(super) fn run_result_descriptor(descriptor: &RunDescriptor) -> ResultDescriptor {
     match descriptor {
         RunDescriptor::Registry(descriptor) => result_descriptor(descriptor),
@@ -71,6 +80,7 @@ pub(super) fn run_result_descriptor(descriptor: &RunDescriptor) -> ResultDescrip
             record_type: descriptor.name().to_owned(),
             columns: None,
             x_axis: None,
+            y_axis: None,
         },
     }
 }
@@ -93,6 +103,7 @@ pub fn result_descriptor(descriptor: &Descriptor) -> ResultDescriptor {
             XAxis::Time => combine_protocol::XAxis::Time,
             XAxis::Category => combine_protocol::XAxis::Category,
         }),
+        y_axis: descriptor.y_axis.clone().map(Box::new),
     }
 }
 
@@ -196,6 +207,7 @@ pub fn check_records_file<'a>(
         paging: None,
         columns,
         x_axis: file.descriptor.x_axis.as_deref(),
+        y_axis: file.descriptor.y_axis.map(|range| (range.min, range.max)),
         plugin: None,
     })
     .map_err(|refusal| refused(format!("descriptor: {}", refusal.records_message())))?;
@@ -213,6 +225,7 @@ pub fn records_parts(text: &str) -> Option<(ResultDescriptor, ResultJson)> {
         record_type: parts.descriptor.record_type,
         columns: parts.descriptor.columns,
         x_axis: parts.descriptor.x_axis,
+        y_axis: parts.descriptor.y_axis,
     };
     Some((descriptor, parts.result))
 }

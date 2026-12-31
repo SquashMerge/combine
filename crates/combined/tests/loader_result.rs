@@ -31,6 +31,7 @@ fn spec(record_type: &str) -> DescriptorSpec<'_> {
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: None,
     }
 }
@@ -82,6 +83,7 @@ fn row_descriptor() -> Descriptor {
 fn series_descriptor(x_axis: &str) -> Descriptor {
     descriptor(&DescriptorSpec {
         x_axis: Some(x_axis),
+        y_axis: None,
         ..spec("combine/series@1")
     })
 }

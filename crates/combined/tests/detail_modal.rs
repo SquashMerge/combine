@@ -4822,6 +4822,7 @@ impl D2Space {
                         record_type: panel.record_type.to_owned(),
                         columns: None,
                         x_axis: None,
+                        y_axis: None,
                     }
                 );
                 assert_eq!((reply.appended, reply.lines_dropped), (0, 0));

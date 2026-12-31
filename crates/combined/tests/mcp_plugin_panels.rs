@@ -2612,7 +2612,7 @@ fn hold_workers(
                         allowed_cli: None,
                         mcp_access: combined::ports::McpAccess::Denied,
                         events: combined::ports::LoaderEvents::default(),
-                        may_stream: false,
+                        stream_mode: combined::ports::StreamMode::Off,
                         time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
                         record_schema: None,
                     },
