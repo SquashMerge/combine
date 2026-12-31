@@ -1,0 +1,596 @@
+"""Tests for how a private copy of the app begins and ends, with stand-ins for all it runs.
+
+    python3 -I -B tools/app-copy/test_lifetime.py [CASE...]
+
+No app, daemon, `hc` or herdr-core runs, nothing is shown, and the reservations are in a folder of the
+test. Every signal goes to a process that these tests started.
+"""
+
+import concurrent.futures
+import contextlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import app_copy  # noqa: E402
+import slots  # noqa: E402
+
+STANDIN_HC = HERE.parent / "herdr-core-keeper/standin_hc.py"
+# Starts a copy as `start` does, from a program that can be killed.
+CALLER = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import app_copy
+plan = json.loads(sys.argv[3])
+print(json.dumps(app_copy.start(lambda root: json.loads(json.dumps(plan).replace("ROOT", root)), sys.argv[2])), flush=True)
+sys.stdin.read()
+"""
+
+
+def command(pid):
+    """What a process runs, or "" once it is gone."""
+    seen = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return "" if seen.startswith("Z") else seen
+
+
+@unittest.skipUnless(sys.platform == "darwin", "private copies are for macOS only")
+class CopyTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="app-copy-test."))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.state = str(self.dir / "state")
+        hc = self.dir / "hc"
+        hc.write_text(STANDIN_HC.read_text().replace("@PYTHON@", sys.executable))
+        hc.chmod(0o755)
+        self.limits = {"ready": 20}
+        self.roots = set()
+        self.addCleanup(self.stop_leftovers)
+
+    def stop_leftovers(self):
+        """What a test left on purpose, or since it failed. Only what is still this test's."""
+        for entry in slots.read(self.state).values():
+            self.roots.add(entry.get("root"))
+        pids = [int(pid) for word in ("app", "daemon", "core") for pid in self.log(word)]
+        listed = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        for line in listed.splitlines():
+            pid, what = line.split(None, 1)
+            # Supervisors, keepers and leashes name the root or this test's folder.
+            if str(self.dir) in what or any(root and root in what for root in self.roots):
+                pids.append(int(pid))
+        for pid in set(pids) - {os.getpid()}:
+            what = command(pid)
+            if str(self.dir) in what or any(root and root in what for root in self.roots):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        for root in self.roots:
+            if root:
+                shutil.rmtree(root, True)
+
+    # What a test looks at.
+
+    def log(self, word):
+        """The second words of the log's lines that begin with `word`."""
+        return [line.split()[1] for line in self.lines() if line.split()[0] == word and " " in line]
+
+    def lines(self):
+        with contextlib.suppress(FileNotFoundError):
+            return (self.dir / "calls.log").read_text().splitlines()
+        return []
+
+    def order(self):
+        """The ends that were noted, in their order."""
+        names = [line.split()[0] for line in self.lines()]
+        return [name for name in names if name in ("call-ends", "app-ends", "daemon-ends", "stop")]
+
+    def put(self, name, text=""):
+        (self.dir / name).write_text(text)
+
+    def until(self, what, seconds=30):
+        end = time.monotonic() + seconds
+        while not what():
+            self.assertLess(time.monotonic(), end, "gave up waiting\n" + "\n".join(self.lines()))
+            time.sleep(0.02)
+
+    def plan(self, root="ROOT"):
+        program = [sys.executable, "-I", "-B", str(HERE / "standin.py")]
+        env = {"PATH": "/usr/bin:/bin"}
+        return {
+            "hc": str(self.dir / "hc"),
+            "limits": self.limits,
+            "daemon": {"run": [*program, "daemon", str(self.dir), root + "/daemon.sock"], "env": env, "ready": "daemon.sock"},
+            "app": {"run": [*program, "app", str(self.dir), root + "/drive.sock"], "env": env},
+        }
+
+    def start(self):
+        said = app_copy.start(self.plan, self.state)
+        if "root" in said:
+            self.roots.add(said["root"])
+        return said
+
+    def ready(self):
+        said = self.start()
+        self.assertEqual(said["state"], "ready", said)
+        return said["copy"]
+
+    def starting(self, until="start"):
+        """A copy that is being started, once the log has `until`: its name and where its answer comes."""
+        said = {}
+        thread = threading.Thread(target=lambda: said.update(self.start()))
+        thread.start()
+        self.addCleanup(thread.join, 60)
+        self.until(lambda: self.log(until))
+        ((_, entry),) = slots.read(self.state).items()
+        self.roots.add(entry["root"])
+        return entry["copy"], lambda: (thread.join(60), said)[1]
+
+    def in_step(self, seconds=60):
+        """A ready copy with a call under way: its name and where its answer comes."""
+        copy, said = self.ready(), {}
+        call = {"op": "slow", "seconds": seconds}
+        thread = threading.Thread(target=lambda: said.update(app_copy.ask(copy, "call", call=call) or {"state": "no answer"}))
+        thread.start()
+        self.addCleanup(thread.join, 60)
+        self.until(lambda: "call-begins" in self.lines())
+        return copy, lambda: (thread.join(60), said)[1]
+
+    def pids(self, copy):
+        return app_copy.ask(copy, "about")["processes"]
+
+    def stop(self, copy):
+        return app_copy.stop(copy, self.state)
+
+    def gone(self, copy, stops=1):
+        """Nothing of the copy is left, and its core was stopped, after its clients."""
+        self.until(lambda: slots.find(self.state, copy) is None)
+        self.assertFalse(os.path.lexists(slots.root_of(copy)))
+        self.assertEqual(len(self.log("stop")), stops)
+        for word in ("app", "daemon", "core"):
+            for pid in self.log(word):
+                self.until(lambda pid=pid: str(self.dir) not in command(pid), 5)
+        if stops:
+            self.assertEqual(self.order()[-1], "stop")
+
+    def left(self, copy, why):
+        """The copy's folder and slot stay, and `list` says why."""
+        entry = slots.find(self.state, copy)[1]
+        self.until(lambda: not app_copy.is_its_root(entry) or not app_copy.is_looked_after(entry["root"]))
+        (said,) = app_copy.listed(self.state)["slots"]
+        self.assertEqual((said["copy"], said["state"]), (copy, "left behind"), said)
+        self.assertIn(why, said["why"])
+        self.assertIn("recover " + copy, said["by_hand"])
+
+    def why(self, copy):
+        return (Path(self.state) / copy / "why").read_text()
+
+    # A stop.
+
+    def test_stop_ends_all_in_order(self):
+        copy = self.ready()
+        self.assertEqual(app_copy.ask(copy, "call", call={"op": "echo"})["answer"], {"echo": {"op": "echo"}})
+        self.assertEqual(self.stop(copy)["state"], "ended")
+        self.gone(copy)
+        self.assertEqual(self.order(), ["call-ends", "app-ends", "daemon-ends", "stop"])
+        # Somebody wanted it, so there is nothing to look into.
+        self.assertFalse((Path(self.state) / copy).exists())
+        self.assertEqual(self.stop(copy)["state"], "ended")
+
+    def test_stop_while_its_core_starts(self):
+        self.put("start-delay", "2")
+        copy, said = self.starting()
+        self.assertEqual(self.stop(copy)["state"], "ended")
+        self.assertEqual(said()["state"], "ended")
+        self.gone(copy)
+        self.assertEqual(self.log("app") + self.log("daemon"), [])
+
+    def test_stop_while_its_app_starts(self):
+        self.put("app-late")
+        copy, said = self.starting("app")
+        self.assertEqual(self.stop(copy)["state"], "ended")
+        self.assertIn("asked to stop", said()["why"])
+        self.gone(copy)
+
+    def test_stop_lets_a_call_finish(self):
+        copy, answer = self.in_step(seconds=1.5)
+        self.assertEqual(self.stop(copy)["state"], "ended")
+        self.assertIn("answer", answer())
+        self.gone(copy)
+        self.assertEqual(self.order(), ["call-ends", "app-ends", "daemon-ends", "stop"])
+
+    def test_a_call_that_takes_too_long_holds_no_stop(self):
+        self.limits["step"] = 2
+        copy, answer = self.in_step()
+        self.assertEqual(self.stop(copy)["state"], "ended")
+        self.assertIn("no answer in 2 s", answer()["problem"])
+        self.gone(copy)
+
+    def test_no_call_begins_at_the_end(self):
+        copy, answer = self.in_step(seconds=2)
+        stop = threading.Thread(target=self.stop, args=(copy,))
+        stop.start()
+        self.until(lambda: app_copy.ask(copy, "about")["state"] == "ending")
+        self.assertEqual(app_copy.ask(copy, "call", call={"op": "echo"})["state"], "ending")
+        stop.join()
+        self.assertIn("answer", answer())
+        self.gone(copy)
+        self.assertEqual(self.lines().count("call-begins"), 1)
+
+    def test_an_old_name_reaches_no_other_copy(self):
+        old = self.ready()
+        self.stop(old)
+        copy = self.ready()
+        self.assertEqual(slots.find(self.state, copy)[0], 1)
+        self.assertEqual(self.stop(old)["state"], "ended")
+        self.assertEqual(app_copy.recover(old, self.state)["state"], "ended")
+        # Not even when it asks in the right place.
+        answers = self.ask_as(old, copy)
+        self.assertEqual(answers["state"], "ended")
+        self.assertEqual(app_copy.ask(copy, "about")["state"], "ready")
+        self.stop(copy)
+        self.gone(copy, stops=2)
+
+    def ask_as(self, name, copy):
+        with socket.socket(socket.AF_UNIX) as line:
+            line.connect(slots.root_of(copy) + "/control.sock")
+            line.sendall(json.dumps({"copy": name, "op": "stop"}).encode() + b"\n")
+            return json.loads(line.makefile().readline())
+
+    # Its caller goes.
+
+    def test_it_outlives_its_caller(self):
+        self.limits["idle"] = 3
+        caller = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", CALLER, str(HERE), self.state, json.dumps(self.plan())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
+        )
+        self.addCleanup(caller.stdin.close)
+        self.addCleanup(caller.stdout.close)
+        said = json.loads(caller.stdout.readline())
+        self.roots.add(said["root"])
+        os.killpg(caller.pid, signal.SIGKILL)
+        caller.wait()
+        time.sleep(1)
+        self.assertEqual(app_copy.ask(said["copy"], "about")["state"], "ready")
+        self.gone(said["copy"])
+        self.assertIn("nobody used it", self.why(said["copy"]))
+
+    def test_it_goes_on_when_its_caller_goes_while_it_starts(self):
+        self.put("start-delay", "2")
+        self.limits["idle"] = 3
+        caller = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", CALLER, str(HERE), self.state, json.dumps(self.plan())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
+        )
+        self.addCleanup(caller.stdin.close)
+        self.addCleanup(caller.stdout.close)
+        self.until(lambda: self.log("start"))
+        ((_, entry),) = slots.read(self.state).items()
+        self.roots.add(entry["root"])
+        os.killpg(caller.pid, signal.SIGKILL)
+        caller.wait()
+        self.assertEqual(app_copy.ask(entry["copy"], "ready")["state"], "ready")
+        self.gone(entry["copy"])
+
+    # One of its programs goes.
+
+    def test_the_app_crashes(self):
+        for name in ("idle", "step", "starting"):
+            with self.subTest(name):
+                self.lose("app", name)
+
+    def test_the_daemon_crashes(self):
+        for name in ("idle", "step", "starting"):
+            with self.subTest(name):
+                self.lose("daemon", name)
+
+    def lose(self, role, when):
+        self.put("calls.log")
+        answer = None
+        if when == "starting":
+            self.put(role + "-dies")
+            said = self.start()
+            (self.dir / (role + "-dies")).unlink()
+            self.assertEqual(said["state"], "ended", said)
+            copy = said["copy"]
+        else:
+            copy, answer = self.in_step(2) if when == "step" else (self.ready(), None)
+            os.kill(int(self.log(role)[0]), signal.SIGKILL)
+        self.gone(copy)
+        self.assertIn({"app": "the app", "daemon": "its daemon"}[role] + " ended by itself", self.why(copy))
+        self.assertIn("ready" if when != "starting" else "", (Path(self.state) / copy / "daemon.log").read_text())
+        if answer is not None:
+            # The daemon's end lets the call finish, the app's can't.
+            self.assertIn("answer" if role == "daemon" else "state", answer())
+
+    def test_a_call_that_crashes_the_app(self):
+        copy = self.ready()
+        said = app_copy.ask(copy, "call", call={"op": "crash"})
+        self.assertEqual(said["state"], "ending", said)
+        self.assertIn("the app ended by itself (9)", said["why"])
+        self.gone(copy)
+
+    def test_the_core_goes(self):
+        """Its stop can't be proved then, so the folder stays, and no second core is started."""
+        self.limits["back"] = 1
+        for name in ("idle", "step", "starting"):
+            with self.subTest(name):
+                self.put("calls.log")
+                if name == "starting":
+                    self.put("app-late")
+                    copy, _ = self.starting("app")
+                else:
+                    copy, _ = self.in_step(1) if name == "step" else (self.ready(), None)
+                os.kill(int(self.log("core")[0]), signal.SIGKILL)
+                self.until(lambda copy=copy: (Path(self.state) / copy / "why").exists())
+                self.left(copy, "it does not answer")
+                self.assertEqual(self.order()[-2:], ["app-ends", "daemon-ends"])
+                self.assertEqual((len(self.log("start")), self.log("stop")), (1, []))
+                self.assertIn("herdr-core is gone", self.why(copy))
+                self.assertIn("it does not answer", self.by_owner_after_a_crash(copy))
+
+    def by_owner_after_a_crash(self, copy):
+        said = app_copy.recover(copy, self.state)
+        self.assertEqual(said["state"], "kept")
+        # The owner removed the folder by hand. Only then, with nothing that uses it, the slot is free.
+        shutil.rmtree(slots.root_of(copy))
+        self.assertEqual(app_copy.recover(copy, self.state)["state"], "ended")
+        self.assertEqual(slots.read(self.state), {})
+        return said["why"]
+
+    def test_the_core_never_answers(self):
+        self.put("mute")
+        self.limits["ready"] = 2
+        self.limits["back"] = 1
+        said = self.start()
+        self.assertEqual(said["state"], "kept", said)
+        self.assertEqual(slots.find(self.state, said["copy"])[1]["core"], "starting")
+        self.assertIn("nobody knows its ID", app_copy.recover(said["copy"], self.state)["why"])
+
+    # The supervisor goes, or the keeper, or both.
+
+    def test_the_supervisor_is_killed(self):
+        for name in ("idle", "step", "starting"):
+            with self.subTest(name):
+                self.put("calls.log")
+                answer = None
+                if name == "starting":
+                    self.put("app-late")
+                    copy, answer = self.starting("app")
+                    (self.dir / "app-late").unlink()
+                elif name == "step":
+                    copy, answer = self.in_step()
+                else:
+                    copy = self.ready()
+                os.kill(self.pids(copy)["supervisor"], signal.SIGKILL)
+                self.gone(copy)
+                # These two race then, and the core still comes last.
+                self.assertEqual(sorted(self.order()), ["app-ends", "daemon-ends", "stop"])
+                if answer is not None:
+                    self.assertIn(answer()["state"], ("ended", "no answer"))
+
+    def test_the_supervisor_is_killed_while_the_core_starts(self):
+        self.put("start-delay", "2")
+        copy, said = self.starting()
+        os.kill(self.pids(copy)["supervisor"], signal.SIGKILL)
+        self.assertEqual(said()["state"], "ended")
+        self.gone(copy)
+
+    def test_the_core_outlives_a_slow_client(self):
+        """The supervisor is gone, and the daemon takes the whole 5 s its leash gives it."""
+        self.put("daemon-stays")
+        copy = self.ready()
+        os.kill(self.pids(copy)["supervisor"], signal.SIGKILL)
+        self.until(lambda: "app-ends" in self.lines())
+        time.sleep(2)
+        self.assertEqual(self.log("stop"), [])
+        self.assertNotEqual(command(self.log("daemon")[0]), "")
+        self.gone(copy)
+
+    def test_a_client_that_never_ends(self):
+        self.limits["client"] = 2
+        self.put("app-stays")
+        copy = self.ready()
+        os.kill(self.pids(copy)["supervisor"], signal.SIGKILL)
+        self.until(lambda: "daemon-ends" in self.lines())
+        self.left(copy, "may still run")
+        self.assertIn("a program of its still runs", app_copy.recover(copy, self.state)["why"])
+        self.assertNotEqual(command(self.log("core")[0]), "")
+        # Once it has ended after all, the end can be proved.
+        os.kill(int(self.log("app")[0]), signal.SIGKILL)
+        self.until(lambda: command(self.log("app")[0]) == "")
+        self.assertEqual(app_copy.recover(copy, self.state)["state"], "ended")
+        self.gone(copy)
+
+    def test_a_program_that_never_ends_is_killed(self):
+        self.limits["quit"] = 1
+        for name in ("app-stays", "daemon-stays"):
+            self.put(name)
+        copy = self.ready()
+        self.assertEqual(self.stop(copy)["state"], "ended")
+        self.gone(copy)
+
+    def test_the_keeper_is_killed(self):
+        copy = self.ready()
+        os.kill(self.pids(copy)["keeper"], signal.SIGKILL)
+        self.until(lambda: (Path(self.state) / copy / "why").exists())
+        self.assertIn("its keeper ended by itself", self.why(copy))
+        self.left(copy, "nobody saw its end")
+        self.assertEqual(self.log("stop"), [])
+        self.assertEqual(app_copy.recover(copy, self.state)["state"], "ended")
+        self.gone(copy)
+
+    def test_supervisor_and_keeper_are_killed(self):
+        for name in ("idle", "step"):
+            with self.subTest(name):
+                self.put("calls.log")
+                copy = self.in_step()[0] if name == "step" else self.ready()
+                self.kill_both(copy)
+                # The slot stays taken, and another copy takes the other one.
+                self.left(copy, "nobody saw its end")
+                other = self.ready()
+                said = self.start()
+                self.assertEqual(said["state"], "busy")
+                self.assertEqual({it["copy"]: it["state"] for it in said["slots"]}, {copy: "left behind", other: "ready"})
+                # A copy that is looked after can't be recovered.
+                self.assertIn("still looks after", app_copy.recover(other, self.state)["why"])
+                self.stop(other)
+                self.assertEqual(app_copy.recover(copy, self.state)["state"], "ended")
+                self.gone(copy, stops=2)
+
+    def test_supervisor_and_keeper_are_killed_while_the_core_starts(self):
+        self.put("start-delay", "3")
+        copy, said = self.starting()
+        self.kill_both(copy)
+        self.assertEqual(said()["state"], "kept")
+        self.left(copy, "nobody saw its end")
+        self.assertIn("nobody knows its ID", app_copy.recover(copy, self.state)["why"])
+        # Its folder is gone, and its core isn't.
+        shutil.rmtree(slots.root_of(copy))
+        self.assertIn("a process still uses it", app_copy.recover(copy, self.state)["why"])
+        self.assertEqual(len(slots.read(self.state)), 1)
+
+    def kill_both(self, copy):
+        pids = self.pids(copy)
+        os.kill(pids["supervisor"], signal.SIGSTOP)
+        os.kill(pids["keeper"], signal.SIGKILL)
+        os.kill(pids["supervisor"], signal.SIGKILL)
+        entry = slots.find(self.state, copy)[1]
+        self.until(lambda: not app_copy.is_looked_after(entry["root"]))
+        for word in ("app", "daemon"):
+            for pid in self.log(word):
+                self.until(lambda pid=pid: command(pid) == "")
+
+    def test_a_supervisor_that_never_got_to_its_keeper(self):
+        plan = self.plan
+        self.plan = lambda root: (os.mkdir(root + "/logs"), plan(root))[1]
+        said = self.start()
+        self.assertEqual(said["state"], "ended", said)
+        self.gone(said["copy"], stops=0)
+        self.assertEqual(self.log("start"), [])
+
+    # Its folder is another one.
+
+    def test_a_replaced_folder_is_left_alone(self):
+        copy = self.ready()
+        root, aside = Path(slots.root_of(copy)), self.dir / "aside"
+        core = self.log("core")[0]
+        self.kill_both(copy)
+        shutil.move(root, aside)
+        root.mkdir(0o700)
+        (root / "kept").write_text("somebody else's")
+        self.left(copy, "another folder is in its place")
+        self.assertIn("another folder", app_copy.recover(copy, self.state)["why"])
+        self.assertIn("another folder", self.stop(copy)["why"])
+        self.assertTrue((root / "kept").exists())
+        self.assertEqual((self.log("stop"), command(core) != ""), ([], True))
+
+    def test_a_folder_replaced_before_the_stop_is_left_alone(self):
+        copy = self.ready()
+        root, aside = Path(slots.root_of(copy)), self.dir / "aside"
+        supervisor = self.pids(copy)["supervisor"]
+        shutil.move(root, aside)
+        root.mkdir(0o700)
+        (root / "kept").write_text("somebody else's")
+        os.kill(supervisor, signal.SIGTERM)
+        self.until(lambda: "did not clean up" in (aside / "keeper.log").read_text())
+        self.left(copy, "another folder is in its place")
+        self.assertTrue((root / "kept").exists())
+        self.assertEqual(self.log("stop"), [])
+
+    # The limits and the slots.
+
+    def test_the_longest_time_ends_a_call_too(self):
+        self.limits["total"] = 4
+        copy, answer = self.in_step()
+        self.assertIn("the longest it may", answer()["why"])
+        self.gone(copy)
+        self.assertNotIn("call-ends", self.lines())
+
+    def test_a_call_counts_as_use(self):
+        self.limits["idle"] = 2
+        copy, answer = self.in_step(seconds=4)
+        self.assertIn("answer", answer())
+        self.assertEqual(app_copy.ask(copy, "about")["state"], "ready")
+        self.gone(copy)
+
+    def test_the_longest_time_counts_while_it_starts(self):
+        self.put("daemon-late")
+        self.limits["total"] = 3
+        said = self.start()
+        self.assertEqual(said["state"], "ended", said)
+        self.assertIn("the longest it may", said["why"])
+        self.gone(said["copy"])
+
+    def test_a_program_that_is_never_ready(self):
+        self.put("daemon-late")
+        self.limits["ready"] = 2
+        said = self.start()
+        self.assertEqual(said["state"], "ended", said)
+        self.assertIn("its daemon wasn't there in 2 s", said["why"])
+        self.gone(said["copy"])
+
+    def test_two_at_a_time(self):
+        first, second = self.ready(), self.ready()
+        self.assertEqual(self.start()["state"], "busy")
+        self.stop(first)
+        self.assertEqual(app_copy.ask(second, "about")["state"], "ready")
+        third = self.ready()
+        self.assertEqual({it["copy"] for it in app_copy.listed(self.state)["slots"]}, {second, third})
+        self.stop(second)
+        self.stop(third)
+        self.gone(third, stops=3)
+
+    def test_a_reservation_nobody_can_read_is_taken(self):
+        os.makedirs(self.state)
+        for number, text in ((1, "{"), (2, json.dumps({"version": 1, "copy": "../../"}))):
+            Path(slots.path(self.state, number)).write_text(text)
+        said = self.start()
+        self.assertEqual([it["state"] for it in said["slots"]], ["unreadable"] * 2)
+        self.assertEqual(said["state"], "busy")
+
+    def test_the_newest_five_logs_stay(self):
+        os.makedirs(self.state)
+        old = [Path(self.state) / ("older%d" % number) for number in range(5)]
+        for age, folder in enumerate(old):
+            folder.mkdir()
+            os.utime(folder, (1000 - age, 1000 - age))
+        self.put("app-dies")
+        copy = self.start()["copy"]
+        kept = {path.name for path in Path(self.state).iterdir() if path.is_dir()}
+        self.assertEqual(kept, {copy, "older0", "older1", "older2", "older3"})
+
+
+def main():
+    """Runs the cases a few at a time: each has a folder and slots of its own, and mostly waits."""
+    cases = list(unittest.defaultTestLoader.loadTestsFromTestCase(CopyTest))
+    wanted = sys.argv[1:]
+    cases = [case for case in cases if not wanted or case.id().rsplit(".", 1)[1] in wanted]
+
+    def run(case):
+        result = unittest.TestResult()
+        began = time.monotonic()
+        case.run(result)
+        bad = [text for _, text in result.failures + result.errors]
+        word = "FAILED" if bad else "skipped" if result.skipped else "ok"
+        print("%s ... %s (%.1f s)" % (case.id().rsplit(".", 1)[1], word, time.monotonic() - began), *bad, sep="\n", flush=True)
+        return not bad
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        passed = list(pool.map(run, cases))
+    print("%d of %d passed" % (sum(passed), len(cases)))
+    return 0 if passed and all(passed) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

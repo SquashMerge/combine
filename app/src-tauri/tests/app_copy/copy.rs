@@ -227,6 +227,9 @@ fn is_own(path: &Path, root: &Path) -> Result<(), String> {
 }
 
 /// Whether nothing in a folder is a link. One that isn't there has none, and neither has a file.
+///
+/// The copy's daemon shares the home folder, so what is there may go meanwhile, and nothing that a
+/// copy runs may put a link in it.
 fn has_no_links(folder: &Path) -> Result<(), String> {
     let mut left = vec![folder.to_owned()];
     while let Some(folder) = left.pop() {
@@ -234,7 +237,11 @@ fn has_no_links(folder: &Path) -> Result<(), String> {
             continue;
         }
         let failed = |error: io::Error| format!("{}: {error}", folder.display());
-        for entry in fs::read_dir(&folder).map_err(failed)? {
+        let entries = match fs::read_dir(&folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries.map_err(failed)?,
+        };
+        for entry in entries {
             let entry = entry.map_err(failed)?;
             let kind = entry.file_type().map_err(failed)?;
             if kind.is_symlink() {

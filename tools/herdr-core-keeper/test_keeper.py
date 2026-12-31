@@ -18,60 +18,10 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+HC = (REPO / "tools/herdr-core-keeper/standin_hc.py").read_text()
 VERIFY = REPO / "tools" / "verify-herdr-core"
 LAUNCHER = REPO / "crates/combined/tests/m4_plugin_kind/run-with-core.sh"
 DEFAULT = "4bcff4a58f4d97d505396e5a43a807e6"
-
-# `hc server start|status|stop` for one session. The core is a detached process holding the
-# lane's socket, as launchd's is: no signal to the lane reaches it. Files beside the script steer
-# it: start-delay (seconds before the core is up), next-id (what a status answers).
-HC = r'''#!@PYTHON@ -I
-import json, os, socket, subprocess, sys, time
-here = os.path.dirname(os.path.abspath(__file__))
-def read(name, default=""):
-    try:
-        with open(os.path.join(here, name)) as file:
-            return file.read().strip()
-    except FileNotFoundError:
-        return default
-def log(text):
-    with open(os.path.join(here, "calls.log"), "a") as file:
-        file.write(text + "\n")
-path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "herdr-core", os.environ["HC_SESSION"] + ".sock")
-if sys.argv[1] == "core":
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    listener = socket.socket(socket.AF_UNIX)
-    listener.bind(path)
-    listener.listen()
-    while True:
-        client, _ = listener.accept()
-        if client.recv(16) == b"stop":
-            os.unlink(path)
-            client.sendall(b"ok")
-            sys.exit(0)
-        client.close()
-def ask(word):
-    client = socket.socket(socket.AF_UNIX)
-    client.connect(path)
-    client.sendall(word)
-    return client.recv(16)
-word = sys.argv[2]
-log("%s %s" % (word, path))
-if word == "start":
-    core = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "core"],
-        start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    log("core %d" % core.pid)
-    time.sleep(float(read("start-delay", "0")))
-    while not os.path.exists(path):
-        time.sleep(0.02)
-    print("{}")
-elif word == "status":
-    ask(b"status")
-    print(json.dumps({"core": {"id": read("next-id", "a" * 32)}}))
-elif word == "stop":
-    ask(b"stop")
-    print(json.dumps({"stopped": True}))
-'''
 
 # `cargo` names the stand-in test binary for whichever test is built.
 CARGO = r'''#!@PYTHON@ -I
@@ -237,6 +187,34 @@ class InterruptTest(LaneTest):
         os.killpg(self.lane.pid, signal.SIGKILL)
         self.lane.wait()
         self.assert_kept()
+
+    def test_a_core_that_is_gone_is_never_started_again(self):
+        """`hc` would start one when asked for a status or a stop."""
+        self.start(self.script, *self.args)
+        self.until(self.binary_pid)
+        (core,) = self.calls("core")
+        os.kill(int(core), signal.SIGKILL)
+        os.killpg(self.lane.pid, signal.SIGKILL)
+        self.lane.wait()
+        self.until(lambda: "it does not answer" in self.keeper_log(), 45)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assertEqual(self.calls("stop") + self.calls("other"), [])
+
+    def test_another_folder_in_the_roots_place_stays(self):
+        self.start(self.script, *self.args)
+        self.until(self.binary_pid)
+        (root,) = self.roots()
+        aside = self.dir / "aside"
+        shutil.move(root, aside)
+        shutil.copytree(aside / "run", root / "run", ignore=lambda *_: ["herdr-core"])
+        (root / "kept").write_text("somebody else's")
+        os.killpg(self.lane.pid, signal.SIGKILL)
+        self.lane.wait()
+        log = aside / "keeper.log"
+        self.until(lambda: "another folder is in the root's place" in log.read_text())
+        self.until(lambda: "did not clean up" in log.read_text())
+        self.assertEqual(self.calls("stop"), [])
+        self.assertTrue((root / "kept").exists())
 
     def test_a_default_core_is_never_pinned_or_stopped(self):
         (self.dir / "next-id").write_text(DEFAULT)
