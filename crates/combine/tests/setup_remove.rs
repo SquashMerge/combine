@@ -147,14 +147,27 @@ impl Old {
         let paths = |of: &BTreeMap<PathBuf, _>| of.keys().cloned().collect::<Vec<_>>();
         let (bin, agents) = after.unwrap();
         let lock = self.mac.home(".local/bin/.combine-install.lock");
-        let before: Vec<_> = paths(&bin).into_iter().filter(|at| *at != lock).collect();
-        assert_eq!(before, paths(&tree(&self.mac.home(BIN))));
+        let but_the_lock = |of: &BTreeMap<PathBuf, _>| {
+            let paths = paths(of).into_iter();
+            paths.filter(|at| *at != lock).collect::<Vec<_>>()
+        };
+        assert_eq!(but_the_lock(&bin), but_the_lock(&tree(&self.mac.home(BIN))));
         assert_eq!(
             paths(&agents),
             paths(&tree(&self.mac.home("Library/LaunchAgents")))
         );
         assert_eq!(self.told(), told);
         last["found"].to_string()
+    }
+
+    /// The plan is `locked`; the command it gives.
+    fn stops_locked(&self) -> String {
+        let plan = self.plan();
+        assert_eq!(plan.plan, Kind::Locked);
+        json!(plan)["found"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     fn unload(&self) {
@@ -450,7 +463,7 @@ fn job_stays() {
         let said = old.run();
         let text = failed(&said, "remove_service");
         assert!(
-            text.contains("Nothing was deleted") && text.contains(why),
+            text.contains("No program was deleted") && text.contains(why),
             "{text}"
         );
         assert_eq!(said.1.last().unwrap()["still_runs"], json!(true));
@@ -460,11 +473,11 @@ fn job_stays() {
         assert_eq!(old.told().len(), 1, "{:?}", old.told());
         old.mac.tidy();
     };
-    stays("exit 36\n", "launchd still has it");
-    stays("rm job\n", "its process 100 still runs");
+    stays("exit 36\n", "launchd still has the background service");
+    stays("rm job\n", "A daemon of Combine still runs (process 100)");
     stays("echo what >job\n", "can't be read");
     // Another process of the job counts, not only the first.
-    stays("sed 's/pid = 100/pid = 101/' job >j; mv j job; echo 101 >runs\necho 'rm -f job' >last-print\n", "its process 101 still runs");
+    stays("sed 's/pid = 100/pid = 101/' job >j; mv j job; echo 101 >runs\necho 'rm -f job' >last-print\n", "A daemon of Combine still runs (process 101)");
 }
 
 /// launchd and the socket know nothing of it any more: the run before ended while it waited for it.
@@ -481,13 +494,13 @@ fn still_ending() {
     let plan = old.goes(&ALL);
     assert_eq!(plan.removal.unwrap().still_runs, Some(100));
     let text = failed(&old.run(), "remove_service");
-    assert!(text.contains("process 100 still runs"), "{text}");
+    assert!(text.contains("still runs (process 100)"), "{text}");
     assert!(old.mac.home(AGENT).exists());
     // Without its service file too.
     fs::remove_file(old.mac.home(AGENT)).unwrap();
     old.goes(&[Step::Host, Step::RemovePrograms]);
     let text = failed(&old.run(), "remove_programs");
-    assert!(text.contains("process 100 still runs"), "{text}");
+    assert!(text.contains("still runs (process 100)"), "{text}");
     assert!(old.mac.home(".local/bin/combined").exists());
     assert!(old.told().is_empty());
     old.mac.tidy();
@@ -507,6 +520,96 @@ fn still_ending() {
     old.stops("still_ending");
     old.mac.answer("runs", "100 101");
     old.stops("still_ending");
+}
+
+/// `ps` has a program as it was started.
+#[test]
+fn started_in_another_way() {
+    let old = Old::silent("0.0.0", PROTOCOL_VERSION);
+    old.unload();
+    let installed = old.mac.home(".local/bin/combined");
+    let installed = installed.display();
+    for (args, counts) in [
+        ("combined serve", true),
+        ("./combined serve --config x.json", true),
+        ("../.local/bin/combined serve", true),
+        (&*format!("{installed} serve --config x.json"), true),
+        (&*format!("{installed} connect"), false),
+        (&*format!("{installed}-old serve"), false),
+        ("combined", false),
+        ("combined connect", false),
+        ("combined servers", false),
+        ("recombined serve", false),
+        ("/opt/other/combined serve", false),
+        ("vim combined serve", false),
+        ("-zsh", false),
+    ] {
+        old.mac.answer("others", &format!("  100 {args}\n"));
+        let still_runs = old.goes(&ALL).removal.unwrap().still_runs;
+        assert_eq!(still_runs, counts.then_some(100), "{args}");
+    }
+}
+
+/// A daemon that is started after the service's step.
+#[test]
+fn started_between_the_steps() {
+    for by_hand in [true, false] {
+        let mut old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+        old.mac.places.stop_limit = Duration::from_secs(1);
+        let said = old.run_while("remove_programs", || match by_hand {
+            true => old.mac.answer("runs", "102"),
+            false => old.job(Some(102)),
+        });
+        let text = failed(&said, "remove_programs");
+        let expected = ["service changed", "still runs (process 102)"][usize::from(by_hand)];
+        assert!(text.contains(expected), "{text}");
+        assert!(!old.mac.home(AGENT).exists());
+        for name in ["combined", "combine", "combine-starters"] {
+            assert!(old.mac.home(BIN).join(name).exists(), "{name}");
+        }
+        old.mac.tidy();
+    }
+}
+
+/// The lock in another folder that took the place of ours is somebody else's.
+#[test]
+fn releases_only_its_own_lock() {
+    let lock = ".combine-install.lock";
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let found = old.refuses_after(|| replace_by_link(&old.mac, BIN));
+    let (bin, scratch) = (old.mac.home(BIN), old.mac.scratch.path());
+    assert!(bin.join(lock).exists() && scratch.join("real").join(lock).exists());
+    assert!(found.contains("was replaced meanwhile"), "{found}");
+    // With the folder back, the next look says how to remove it.
+    fs::remove_file(&bin).unwrap();
+    fs::rename(scratch.join("real"), &bin).unwrap();
+    let command = old.stops_locked();
+    assert!(command.starts_with("rmdir "), "{command}");
+    fs::remove_dir(bin.join(lock)).unwrap();
+    old.removed(&old.run());
+
+    // A folder of its own instead of a link, and one that was moved and is back.
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let (bin, real) = (old.mac.home(BIN), old.mac.scratch.path().join("real"));
+    let id = old.plan().id;
+    let mut app = After(|| {
+        fs::rename(&bin, &real).unwrap();
+        fs::create_dir_all(bin.join(lock)).unwrap();
+    });
+    let said = old.run_with(&id, &mut app);
+    assert!(said.1.last().unwrap()["found"]
+        .to_string()
+        .contains("was replaced meanwhile"));
+    assert!(bin.join(lock).exists() && real.join(lock).exists());
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let (bin, real) = (old.mac.home(BIN), old.mac.scratch.path().join("real"));
+    let id = old.plan().id;
+    let mut app = After(|| {
+        fs::rename(&bin, &real).unwrap();
+        fs::rename(&real, &bin).unwrap();
+    });
+    old.removed(&old.run_with(&id, &mut app));
+    assert!(!bin.join(lock).exists());
 }
 
 #[test]

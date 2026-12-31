@@ -35,8 +35,8 @@ pub struct Removal {
     pub service_loaded: bool,
     pub service_file: bool,
     pub notes: Vec<Note>,
-    /// The process of an installed `combined` that isn't the loaded job's: one that still ends after
-    /// launchd forgot it, or that was started by hand. The run waits for it.
+    /// The process of a `combined` that isn't the loaded job's: one that still ends after launchd
+    /// forgot it, or that was started by hand. The run waits for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_runs: Option<u32>,
 }
@@ -171,8 +171,8 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     }
     if let (1, Some(pid)) = (steps.len(), still_runs) {
         let text = format!(
-            "Combine's files are gone, but its daemon still runs or is still ending (process {pid}). \
-             Look again in a moment, or restart this Mac"
+            "Combine's files are gone, but a daemon of Combine still runs or is still ending \
+             (process {pid}). Look again in a moment, or restart this Mac"
         );
         return Plan {
             host,
@@ -252,8 +252,9 @@ pub(super) fn left(mac: &Places) -> Vec<Finding> {
 }
 
 /// The user's processes that serve from the installed `combined`, whatever launchd knows of them: a
-/// daemon may go on for a while after its job and its socket are gone. A `combined connect` of
-/// another computer has no data to write, and doesn't count.
+/// daemon may go on for a while after its job and its socket are gone. `ps` has them as they were
+/// started, so one found through the `PATH` or by a relative path counts too, wherever it is from. A
+/// `combined connect` of another computer has no data to write, and doesn't count.
 fn running(mac: &Places) -> Result<Vec<u32>, String> {
     let args = ["-x", "-ww", "-o", "pid=,args="];
     let mut env = mac.env.clone();
@@ -265,20 +266,31 @@ fn running(mac: &Places) -> Result<Vec<u32>, String> {
     if answer.code != Some(0) || answer.out.trim().is_empty() {
         return Err(unclear.to_owned());
     }
-    let serves = format!("{} serve", mac.bin().join("combined").display());
+    let installed = mac.bin().join("combined");
+    let installed = installed.display().to_string();
+    // The first of the arguments behind the program, if it is a `combined` that may be ours.
+    let command = |args: &str| -> Option<String> {
+        let rest = args.strip_prefix(&installed).or_else(|| {
+            let (program, _) = args.split_once(' ')?;
+            let is_ours =
+                !program.starts_with('/') && program.rsplit('/').next() == Some("combined");
+            is_ours.then(|| &args[program.len()..])
+        })?;
+        let word = rest.strip_prefix(' ')?.split(' ').next()?;
+        Some(word.to_owned())
+    };
     let mut found = Vec::new();
     for line in answer.out.lines() {
         let (pid, args) = line.trim_start().split_once(' ').ok_or(unclear)?;
-        let more = args.trim_start().strip_prefix(&serves);
-        if more.is_some_and(|more| more.is_empty() || more.starts_with(' ')) {
+        if command(args.trim_start()).as_deref() == Some("serve") {
             found.push(pid.parse().map_err(|_| unclear)?);
         }
     }
     Ok(found)
 }
 
-/// Has launchd stop our job and forget it if `is_planned`, and waits until no process of it is left,
-/// also one that launchd forgot before. The error also says whether it may still be stopping.
+/// Has launchd stop our job and forget it if `is_planned`, and waits until no daemon of Combine is
+/// left, also one that launchd forgot before. The error also says whether it may still be stopping.
 pub(super) fn stop_service(mac: &Places, is_planned: bool) -> Result<(), (String, bool)> {
     let not_ours = || {
         (
@@ -302,17 +314,17 @@ pub(super) fn stop_service(mac: &Places, is_planned: bool) -> Result<(), (String
         let why = match service::job(mac) {
             Ok(None) => match running(mac).as_deref() {
                 Ok([]) => return Ok(()),
-                Ok([pid, ..]) => format!("its process {pid} still runs"),
+                Ok([pid, ..]) => format!("A daemon of Combine still runs (process {pid})"),
                 Err(why) => why.clone(),
             },
             Ok(Some(job)) if !job.is_stock(mac) => return Err(not_ours()),
-            Ok(Some(_)) => "launchd still has it".to_owned(),
+            Ok(Some(_)) => "launchd still has the background service".to_owned(),
             Err(why) => why,
         };
         if told.elapsed() >= mac.stop_limit {
             let text = format!(
-                "The background service didn't stop within {} s: {why}. Nothing was deleted. Look \
-                 again, or restart this Mac first",
+                "{why}, also after {} s. No program was deleted. Look again, or restart this Mac \
+                 first",
                 mac.stop_limit.as_secs()
             );
             return Err((text, true));
