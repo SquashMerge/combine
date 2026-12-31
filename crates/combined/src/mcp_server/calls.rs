@@ -592,6 +592,7 @@ struct StreamJson<'a> {
     retry_in_ms: Option<u64>,
     appended: u64,
     lines_dropped: u64,
+    points_skipped: u64,
 }
 
 /// The last run, in the daemon's words: never the loader's own message or its records.
@@ -837,6 +838,7 @@ fn run_json(run: &RunStatus) -> RunJson<'_> {
             retry_in_ms: stream.retry_in_ms,
             appended: stream.appended,
             lines_dropped: stream.lines_dropped,
+            points_skipped: stream.points_skipped,
         }),
     }
 }

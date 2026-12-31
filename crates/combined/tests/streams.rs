@@ -419,6 +419,39 @@ fn a_line_read_while_a_map_runs_waits_for_its_window_after_the_landing() {
     ));
 }
 
+/// A log's batch waits for the panel's run under way, also one a new base overtook.
+#[test]
+fn a_logs_next_batch_waits_for_the_run_of_the_old_base() {
+    let (key, mut streams, world, gen, inbox) = started(true, "[]");
+    inbox.push(gen, line(0, "a"));
+    streams.tick(Millis(100), &world);
+    let StreamEffect::Map { batch, .. } = streams.take_effects().remove(0) else {
+        panic!("expected a map");
+    };
+    world.base(&key, Some(8));
+    land(
+        &mut streams,
+        &key,
+        8,
+        "[]",
+        spec("tail"),
+        true,
+        Millis(110),
+        &world,
+    );
+    inbox.push(gen, line(120, "b"));
+    streams.tick(Millis(5_000), &world);
+    assert!(streams.take_effects().is_empty(), "one run a panel");
+    streams.mapped(&key, batch, returned(json!([])), Millis(5_010));
+    let effects = streams.take_effects();
+    assert_eq!(effects.len(), 1, "the old answer appends nothing");
+    let StreamEffect::Map { lines_json, .. } = &effects[0] else {
+        panic!("expected the next batch");
+    };
+    assert!(lines_json.contains(r#""text":"b""#), "{lines_json}");
+    assert_eq!(streams.result(&key, 8).unwrap().lines_dropped, 0);
+}
+
 #[test]
 fn a_burst_with_on_lines_makes_four_sequential_maps() {
     let (key, mut streams, world, gen, inbox) = started(true, "[]");
@@ -1442,6 +1475,7 @@ fn status_follows_a_stream_from_running_to_stopped_and_back() {
             retry_in_ms: None,
             appended: 0,
             lines_dropped: 0,
+            points_skipped: 0,
         })
     );
     // An acknowledgement of another generation changes nothing.
@@ -1465,6 +1499,7 @@ fn status_follows_a_stream_from_running_to_stopped_and_back() {
             retry_in_ms: None,
             appended: 400,
             lines_dropped: 1,
+            points_skipped: 0,
         })
     );
     // The start is the one acknowledged: a second acknowledgement, or a later read, keeps it.

@@ -481,7 +481,7 @@ fn a_tables_update_reaches_every_client_and_the_pulled_result() {
 
 #[test]
 fn a_charts_points_reach_the_client_with_how_many_are_kept() {
-    let rig = Rig::data(CHART_PLUGIN, StreamMode::Points);
+    let mut rig = Rig::data(CHART_PLUGIN, StreamMode::Points);
     let point = |second: u32| {
         json!([{"series": "cpu", "x": format!("2026-12-30T10:00:{second:02}Z"), "y": 1}])
             .to_string()
@@ -493,6 +493,20 @@ fn a_charts_points_reach_the_client_with_how_many_are_kept() {
     rig.feed(&point(2));
     let second = rig.next_append(ANSWER_WAIT).expect("the second point");
     assert_eq!((second.from_seq, second.kept), (1, Some(2)));
+    // An older point is left out, which an agent sees too.
+    rig.feed(&point(1).replace("cpu", "gpu"));
+    let status = stream_status(&mut rig, |stream| stream["points_skipped"] == 1);
+    assert_eq!(status["lines_dropped"], 0);
+}
+
+#[test]
+fn a_byte_that_is_no_utf_8_is_given_as_the_replacement_character() {
+    let rig = Rig::table();
+    let mut bytes = rows("?").into_bytes();
+    let at = bytes.iter().position(|byte| *byte == b'?').unwrap();
+    bytes[at] = 0xff;
+    rig.runner.feed(0, StreamLine { bytes, cut: false });
+    assert_eq!(rig.next_replace().records.as_str(), rows("\u{fffd}"));
 }
 
 #[test]
@@ -1910,8 +1924,9 @@ fn panel_status_shows_where_the_stream_stands() {
         "starting (asked for; the command hasn't been spawned yet)",
         "ending (it exited",
         "reload_backoff",
-        "waiting_for_place",
+        "waiting_for_place (the host's 16 streams run)",
         "lines_dropped",
+        "points_skipped",
     ] {
         assert!(described.contains(needle), "{needle}");
     }
@@ -1946,7 +1961,8 @@ fn panel_status_shows_where_the_stream_stands() {
     assert_eq!(running["started_ms"], spawned_at);
     assert_eq!(running["retry_in_ms"], Value::Null);
     assert_eq!(running["lines_dropped"], 0);
-    assert_eq!(running.as_object().unwrap().len(), 6, "{running}");
+    assert_eq!(running["points_skipped"], 0);
+    assert_eq!(running.as_object().unwrap().len(), 7, "{running}");
     let runs = rig.engine.runs();
     let refused = rig.mcp.tool(
         "refresh_panel",
