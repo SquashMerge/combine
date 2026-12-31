@@ -31,25 +31,50 @@ function timeNode(row: HTMLElement, line: Pick<LogLine, 'at' | 'day' | 'time' | 
   return time;
 }
 
+/** The part of a selection that is in a log, or null. */
+function partIn(scroller: Element, selected: Range): DocumentFragment | null {
+  if (!selected.intersectsNode(scroller) || ('checkVisibility' in scroller && !scroller.checkVisibility())) return null;
+  const range = selected.cloneRange();
+  if (!scroller.contains(range.startContainer)) range.setStart(scroller, 0);
+  if (!scroller.contains(range.endContainer)) range.setEnd(scroller, scroller.childNodes.length);
+  return range.cloneContents();
+}
+
+/** A selected line, or what is selected of it, as text. */
+function lineText(row: ParentNode & Node): string {
+  for (const said of row.querySelectorAll('.records-event-said')) said.remove();
+  // The marks are drawn, so they are no text of the page.
+  for (const quote of row.querySelectorAll('.records-event-quote')) quote.replaceWith(`“${quote.textContent}”`);
+  const time = row.querySelector<HTMLTimeElement>('.records-log-time');
+  const text = row.querySelector('.records-log-text');
+  if (time === null && text === null) return row.textContent ?? '';
+  return [
+    time === null || time.textContent === '' ? '' : time.dateTime,
+    row.querySelector('.records-state')?.textContent ?? '',
+    text?.textContent ?? '',
+  ].filter((part) => part !== '').join(' ');
+}
+
 /**
  * Copies lines with their times as given, which mean the same to every reader, one line for each. A
- * part of one line without its time is copied as it is shown.
+ * selection that holds a line's time and goes past the log copies the lines of logs alone, so that no
+ * time of the reader's own gets out without its zone. What lies within the time or the words of one
+ * line is copied as it is shown.
  */
-function copyLines(event: ClipboardEvent, scroller: HTMLElement): void {
+function copyLines(event: ClipboardEvent): void {
+  if (event.defaultPrevented || event.clipboardData === null) return;
+  if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return;
   const selection = document.getSelection();
-  if (event.clipboardData === null || selection === null || selection.rangeCount === 0) return;
+  if (selection === null || selection.rangeCount === 0) return;
   const range = selection.getRangeAt(0);
-  if (!scroller.contains(range.commonAncestorContainer)) return;
-  const copied = range.cloneContents();
-  if (copied.querySelector('.records-log-time') === null) return;
-  const rows = copied.querySelectorAll('.records-log-line');
-  const lines = [...(rows.length === 0 ? [copied] : rows)].map((row) => {
-    const time = row.querySelector<HTMLTimeElement>('.records-log-time');
-    return [
-      time === null || time.textContent === '' ? '' : time.dateTime,
-      row.querySelector('.records-state')?.textContent ?? '',
-      row.querySelector('.records-log-text')?.textContent ?? '',
-    ].filter((part) => part !== '').join(' ');
+  const parts = [...document.querySelectorAll('.records-log-scroller')].flatMap((scroller) => partIn(scroller, range) ?? []);
+  const timed = parts.some((part) => [...part.querySelectorAll('.records-log-time')].some((time) => time.textContent !== ''));
+  // Without a time, only the quotation marks of a log's own selection are worth a hand.
+  const within = range.commonAncestorContainer.parentElement?.closest('.records-log') != null;
+  if (!timed && !(within && parts.some((part) => part.querySelector('.records-event-quote') !== null))) return;
+  const lines = parts.flatMap((part) => {
+    const rows = part.querySelectorAll('.records-log-line');
+    return [...(rows.length === 0 ? [part] : rows)].map(lineText);
   });
   event.clipboardData.setData('text/plain', lines.filter((line) => line !== '').join('\n'));
   event.preventDefault();
@@ -182,7 +207,8 @@ export function drawLog(
     }
   };
   for (const record of records) scroller.append(datedRow(record));
-  scroller.addEventListener('copy', (event) => copyLines(event, scroller));
+  // The document's, since a selection can go past the log. The same listener is added only once.
+  document.addEventListener('copy', copyLines);
 
   // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
@@ -316,7 +342,13 @@ export function drawLog(
     const checkDay = (): void => {
       dayCheck = null;
       if (!scroller.isConnected) return;
+      const [top, height] = [scroller.scrollTop, scroller.scrollHeight];
       dateFirst();
+      // A date over the first line moves those in sight. WebKit may scroll along by itself, which must
+      // not pass for the user's way back to the end.
+      const grown = scroller.scrollHeight - height;
+      if (grown !== 0 && !pause.isPaused) toEnd();
+      else if (grown !== 0 && top > 0) scrollItself(top + grown);
       dayCheck = setTimeout(checkDay, DAY_CHECK_MS);
     };
     new ResizeObserver(() => {

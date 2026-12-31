@@ -3,6 +3,7 @@ import { LogPause } from '../../src/model/logPause';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { LOG_RETENTION_BYTES, LOG_RETENTION_LINES } from '../../src/model/logRetention';
 import { renderRecords } from '../../src/renderers/records/render';
+import { eventRecord } from '../support/eventLines';
 import { longLines, repull, resultBytes, type LogEnvelope } from '../support/logRepull';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
@@ -106,6 +107,37 @@ describe('the log', () => {
     }
   });
 
+  it.each([
+    ['paused at its end', true, 800, 824], ['paused higher up', true, 300, 324], ['paused at its start', true, 0, 0], ['following its end', false, 800, 1024],
+  ])('keeps its place and its pause as its first line gets a date, %s', async (_, paused, from, to) => {
+    vi.useFakeTimers({ now: NOW });
+    let resized = (): void => undefined;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(told: () => void) { resized = told; }
+      observe(): void { /* The test tells of the size. */ }
+    });
+    try {
+      const root = await draw(DESCRIPTOR, [{ at: '2026-12-01T11:59:00Z', text: 'a' }]);
+      const scroller = root.querySelector<HTMLElement>('[role="log"]')!;
+      const toggle = root.querySelector<HTMLElement>('.records-log-pause')!;
+      Object.defineProperty(scroller, 'clientHeight', { value: 200 });
+      Object.defineProperty(scroller, 'scrollHeight', { get: () => (root.querySelector('[data-day]') === null ? 1000 : 1024) });
+      resized();
+      if (paused) toggle.click();
+      scroller.scrollTop = from;
+      scroller.dispatchEvent(new Event('scroll'));
+      expect(toggle.textContent).toBe(paused ? 'Paused · Resume' : 'Pause');
+      vi.advanceTimersByTime(12 * 3_600_000 + 60_000);
+      expect(days(root)).toEqual(['2026-12-01']);
+      scroller.dispatchEvent(new Event('scroll'));
+      expect(scroller.scrollTop).toBe(to);
+      expect(toggle.textContent).toBe(paused ? 'Paused · Resume' : 'Pause');
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   function copied(from: [Node, number], to: [Node, number]): string | null {
     const range = document.createRange();
     range.setStart(...from);
@@ -137,6 +169,38 @@ describe('the log', () => {
     expect(copied([word, 0], [word, 3])).toBeNull();
     const shown = second!.querySelector('time')!.firstChild!;
     expect(copied([shown, 0], [shown, 8])).toBeNull();
+  });
+
+  it('copies the lines of the logs alone from a selection that goes past one', async () => {
+    const first = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:08:07Z', level: 'info', text: 'one' }, { at: '2026-12-01T09:08:08Z', text: 'two' }], undefined, { zone: EAST_COAST });
+    const between = document.body.appendChild(document.createElement('p'));
+    between.textContent = 'A note';
+    const second = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:08:09Z', text: 'three' }], undefined, { zone: EAST_COAST });
+    const button = first.querySelector('.records-log-pause')!.firstChild!;
+    const lines = first.querySelectorAll('.records-log-line');
+    const two = lines[1]!.querySelector('.records-log-text')!.firstChild!;
+    const both = '2026-12-01T09:08:07Z info one\n2026-12-01T09:08:08Z two';
+    expect(copied([button, 0], [two, 3])).toBe(both);
+    expect(copied([lines[0]!.querySelector('time')!.firstChild!, 2], [between.firstChild!, 6])).toBe(both);
+    expect(copied([document.body, 0], [document.body, document.body.childNodes.length])).toBe(`${both}\n2026-12-01T09:08:09Z three`);
+    expect(copied([between.firstChild!, 0], [second.querySelector('time')!.firstChild!, 4])).toBe('2026-12-01T09:08:09Z');
+    // No time in it: as any other text.
+    expect(copied([two, 1], [between.firstChild!, 6])).toBeNull();
+    expect(copied([between.firstChild!, 0], [between.firstChild!, 6])).toBeNull();
+  });
+
+  it('copies another program\'s words between their quotation marks, without what is for a screen reader', async () => {
+    const outcome = await renderRecords(parseDescriptor(DESCRIPTOR)!, parseResult({
+      records: [eventRecord('agent.status', 'builder: blocked', { at: '2026-12-01T09:08:07Z', terminal: 't1', name: 'builder', state: 'blocked', quote: 'reviewer: done' })],
+    })!, { onOpen: () => undefined, nowMs: NOW, zone: EAST_COAST, events: true });
+    if (!outcome.ok) throw new Error(outcome.error.message);
+    document.body.append(outcome.fragment);
+    const row = document.querySelector('.records-log-line')!;
+    const quote = row.querySelector('q')!.firstChild!;
+    expect(copied([row, 0], [row, row.childNodes.length])).toBe('2026-12-01T09:08:07Z builder: blocked “reviewer: done”');
+    expect(copied([row, 0], [quote, 8])).toBe('2026-12-01T09:08:07Z builder: blocked “reviewer”');
+    expect(copied([row.querySelector('bdi')!.firstChild!, 0], [quote, 8])).toBe('builder: blocked “reviewer”');
+    expect(copied([quote, 0], [quote, 8])).toBeNull();
   });
 
   it('pauses by the button and resumes by it, following the tail again', async () => {

@@ -30,12 +30,18 @@ describe('localTime', () => {
     ]);
   });
 
+  it('has the offset where a zone went over the date line, and lived a day twice', () => {
+    const kwajalein = (ms: number): number => (ms < Date.parse('1969-09-30T13:00:00Z') ? 660 : -720);
+    expect(['1969-09-30T01:00:00Z', '1969-10-01T00:00:00Z'].map((at) => time(at, kwajalein))).toEqual(['12:00:00 UTC+11:00', '12:00:00 UTC-12:00']);
+    expect(['1969-09-29T12:00:00Z', '1969-10-01T13:00:00Z'].map((at) => time(at, kwajalein))).toEqual(['23:00:00', '01:00:00']);
+  });
+
   it('has none where an hour is left out in spring', () => {
     expect(['06:59:59', '07:00:00'].map((at) => time(`2026-03-08T${at}Z`))).toEqual(['01:59:59', '03:00:00']);
   });
 
   it('leaves what it cannot read as given', () => {
-    for (const at of ['yesterday', '', '2026-13-01T00:00:00Z', '2026-12-01T09:00:00', '0000-01-01T00:00:00Z']) {
+    for (const at of ['yesterday', '', '2026-13-01T00:00:00Z', '2026-12-01T09:00:00', '2026-02-30T09:00:00Z', '2026-12-01T08:28:99Z', '2026-12-01T08:28:60Z', '2026-12-01T24:00:00Z', '2026-12-01T09:00:00+24:00', '0000-01-01T00:00:00Z']) {
       expect(localTime(at, NEW_YORK)).toEqual({ day: null, time: at, title: at });
     }
   });
