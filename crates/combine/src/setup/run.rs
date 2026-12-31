@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,13 +20,15 @@ use super::ask::{answer, begin, run_script, Ended};
 use super::daemon::{self, Daemon};
 use super::files::{compare, is_there, last_lines, State as There};
 use super::{
-    core, look, marker, say, service, update, Finding, HerdrCore, Host, Kind, Marker, Places, Plan,
-    Step, AGENTS, APP_DATA, LOCK, LOG, LOG_LINES, MARKER,
+    core, look, marker, remove, say, service, update, Finding, HerdrCore, Host, Kind, Marker,
+    Places, Plan, Step, Task, AGENTS, APP_DATA, LOCK, LOG, LOG_LINES, MARKER,
 };
 
 /// How `install-cli` begins the line that says that Combine's own files are in place.
 const PROGRAMS_ARE_IN: &str = "Installed combine, combined and starter plugins in ";
-const PAUSE: Duration = Duration::from_millis(300);
+pub(super) const PAUSE: Duration = Duration::from_millis(300);
+/// What the app writes to a removal that waits.
+pub const GO: &[u8; 3] = b"go\n";
 
 /// How far a step is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -55,6 +57,17 @@ struct Ready {
     combine: PathBuf,
     /// What the user should know, such as a service that is switched off for the next login.
     found: Vec<Finding>,
+}
+
+/// The end of a removal that worked, with what it left on purpose.
+#[derive(Serialize)]
+struct Removed {
+    found: Vec<Finding>,
+}
+
+enum Done {
+    Ready(Ready),
+    Removed(Removed),
 }
 
 /// The end of a run that didn't. What was done stays.
@@ -569,6 +582,41 @@ impl Run<'_> {
         Ok(ready)
     }
 
+    /// The steps of a removal. The app takes this Mac out of its hosts first, but only once nothing
+    /// else can change what is here: so this waits for its word, and without it nothing was done.
+    fn removal_steps(&mut self, plan: &Plan, input: &mut dyn Read) -> Result<Removed, Failed> {
+        #[derive(Serialize)]
+        struct Nothing {}
+
+        let mac = self.mac;
+        let removal = plan.removal.as_ref().expect("a removal's plan has it");
+        self.tell("waits", Nothing {});
+        let mut word = [0; GO.len()];
+        if input.read_exact(&mut word).is_err() || word != *GO {
+            let text = "The app didn't say to go on, so nothing was removed";
+            return Err(Failed::before_the_steps(text.to_owned()));
+        }
+        let step = Step::RemoveService;
+        if plan.steps.contains(&step) {
+            self.step(step, State::Running);
+            remove::stop_service(mac).map_err(|(why, still_runs)| Failed {
+                still_runs,
+                ..Failed::new(step, why)
+            })?;
+            remove::delete_service_file(mac).map_err(|why| Failed::new(step, why))?;
+            self.step(step, State::Done);
+        }
+        let step = Step::RemovePrograms;
+        if plan.steps.contains(&step) {
+            self.step(step, State::Running);
+            remove::delete_programs(mac, removal).map_err(|why| Failed::new(step, why))?;
+            self.step(step, State::Done);
+        }
+        Ok(Removed {
+            found: remove::left(mac),
+        })
+    }
+
     /// The steps of `plan`, in order.
     fn steps(&mut self, plan: &Plan, on_path: &[PathBuf]) -> Result<Ready, Failed> {
         let mac = self.mac;
@@ -614,19 +662,33 @@ fn delete_archive(mac: &Places) {
 /// `ready` with exit code 0, or `failed` with 1. `delete` hands the unpacked archive over: it is
 /// deleted at the end of a run that began.
 pub fn run(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Write) -> u8 {
-    run_as(mac, false, id, delete, out)
+    run_as(mac, Task::SetUp, id, delete, &mut io::empty(), out)
 }
 
 /// `combine setup run --update`: the same for the plan of an update.
 pub fn run_update(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Write) -> u8 {
-    run_as(mac, true, id, delete, out)
+    run_as(mac, Task::Update, id, delete, &mut io::empty(), out)
+}
+
+/// `combine setup run --remove`: the same for the plan of a removal. When it holds the lock and the
+/// plan is still the same, it says `waits`, and goes on only when it reads [`GO`] from `input`. Its
+/// last line is `removed` instead of `ready`.
+pub fn run_remove(
+    mac: Result<Places, String>,
+    id: &str,
+    delete: bool,
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+) -> u8 {
+    run_as(mac, Task::Remove, id, delete, input, out)
 }
 
 fn run_as(
     mac: Result<Places, String>,
-    update: bool,
+    task: Task,
     id: &str,
     delete: bool,
+    input: &mut dyn Read,
     out: &mut dyn Write,
 ) -> u8 {
     let mac = match mac {
@@ -642,15 +704,19 @@ fn run_as(
         let _ = say(out, "plan", plan);
         0
     };
-    let look = |holding| {
-        if update {
-            (update::look(&mac, holding), Vec::new())
-        } else {
-            look(&mac, holding)
-        }
+    let look = |holding| match task {
+        Task::SetUp => look(&mac, holding),
+        Task::Update => (update::look(&mac, holding), Vec::new()),
+        Task::Remove => (remove::look(&mac, holding), Vec::new()),
     };
     let (plan, _) = look(false);
-    let does = [Kind::SetUp, Kind::Finish, Kind::Update, Kind::FinishUpdate];
+    let does = [
+        Kind::SetUp,
+        Kind::Finish,
+        Kind::Update,
+        Kind::FinishUpdate,
+        Kind::Remove,
+    ];
     if plan.id != id || !does.contains(&plan.plan) {
         return another(plan, out);
     }
@@ -673,10 +739,10 @@ fn run_as(
         out,
         lock,
     };
-    let ended = if update {
-        run.update_steps(&plan)
-    } else {
-        run.steps(&plan, &on_path)
+    let ended = match task {
+        Task::SetUp => run.steps(&plan, &on_path).map(Done::Ready),
+        Task::Update => run.update_steps(&plan).map(Done::Ready),
+        Task::Remove => run.removal_steps(&plan, input).map(Done::Removed),
     };
     // Not under a program that may still read it.
     if delete && !run.lock.keep {
@@ -687,7 +753,8 @@ fn run_as(
     let Run { out, lock, .. } = run;
     drop(lock);
     let _ = match ended {
-        Ok(ready) => say(out, "ready", ready),
+        Ok(Done::Ready(ready)) => say(out, "ready", ready),
+        Ok(Done::Removed(removed)) => say(out, "removed", removed),
         Err(failed) => say(out, "failed", failed),
     };
     code

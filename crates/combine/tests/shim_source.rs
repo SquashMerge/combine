@@ -154,7 +154,9 @@ fn the_shim_never_uses_setup() {
         if line == "}" {
             arm = "";
         }
-        let calls = line.replace("plugins::setup::", "").contains("setup::");
+        // Naming the tasks runs nothing. Any other import could hide a call.
+        let calls = line != "use crate::setup::Task;"
+            && line.replace("plugins::setup::", "").contains("setup::");
         assert!(
             !calls || arm.starts_with("Setup"),
             "`{arm}` calls `setup`: {line}"

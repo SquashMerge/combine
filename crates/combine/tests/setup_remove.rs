@@ -1,0 +1,576 @@
+#![cfg(feature = "test-support")]
+//! `combine setup plan --remove` and `run --remove` on scratch Macs (`setup_support`), with the
+//! daemon and launchd of `old.rs`.
+
+mod setup_support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use combine_cli::setup::run::{run_remove, GO};
+use combine_cli::setup::{remove, Kind, Plan, Step};
+use combine_protocol::PROTOCOL_VERSION;
+use combined::testing::write_executable;
+use serde_json::{json, Value};
+use setup_support::old::{failed, host_file, program, target, Dies, Old, Says, BIN, NEW, NOTE};
+use setup_support::{lines, tree, Mac, AGENT, APP_DATA, DATA, HOST, MARKER};
+
+const ALL: [Step; 3] = [Step::Host, Step::RemoveService, Step::RemovePrograms];
+const STARTERS: &str = ".local/bin/combine-starters";
+
+/// Says to go on, once it did something.
+struct After<F: FnMut()>(F);
+
+impl<F: FnMut()> Read for After<F> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        (self.0)();
+        into[..GO.len()].copy_from_slice(GO);
+        Ok(GO.len())
+    }
+}
+
+impl Old {
+    /// One whose job ends when launchd is told so.
+    fn to_remove(version: &'static str, protocol: u32) -> Old {
+        let old = Old::new(version, protocol);
+        old.ends();
+        old
+    }
+
+    fn ends(&self) {
+        self.mac.answer("runs", "100");
+        let socket = self.socket.display();
+        self.on("bootout", &format!("rm -f job runs serves '{socket}'\n"));
+    }
+
+    /// The plan. It wrote nothing and only asked.
+    fn plan(&self) -> Plan {
+        let before = tree(&self.mac.places.home);
+        let told = self.told();
+        let plan = remove::plan(&self.mac.places);
+        assert_eq!(tree(&self.mac.places.home), before, "it wrote something");
+        assert_eq!(self.told(), told);
+        plan
+    }
+
+    #[track_caller]
+    fn stops(&self, code: &str) -> Plan {
+        let plan = self.plan();
+        assert_eq!(plan.plan, Kind::Stop, "{code}: {plan:?}");
+        assert!(plan.steps.is_empty() && plan.removal.is_none(), "{plan:?}");
+        let found = plan.found.iter().any(|found| found.code == code);
+        assert!(found, "{code}: {plan:?}");
+        plan
+    }
+
+    #[track_caller]
+    fn goes(&self, steps: &[Step]) -> Plan {
+        let plan = self.plan();
+        assert_eq!(
+            (plan.plan, &plan.steps[..]),
+            (Kind::Remove, steps),
+            "{plan:?}"
+        );
+        assert!(plan.found.is_empty(), "{plan:?}");
+        plan
+    }
+
+    fn run_with(&self, id: &str, input: &mut dyn Read) -> (u8, Vec<Value>) {
+        let mut out = Vec::new();
+        let code = run_remove(Ok(self.mac.places.clone()), id, false, input, &mut out);
+        (code, lines(&out))
+    }
+
+    fn run(&self) -> (u8, Vec<Value>) {
+        self.run_with(&remove::plan(&self.mac.places).id, &mut &GO[..])
+    }
+
+    /// The paths of what is Combine's, and of the socket that ends with its daemon.
+    fn ours(&self) -> Vec<PathBuf> {
+        let names = [
+            ".local/bin/combined",
+            ".local/bin/combine",
+            STARTERS,
+            AGENT,
+            NOTE,
+            MARKER,
+        ];
+        let paths = names.iter().map(|name| self.mac.home(name));
+        paths.chain([self.socket.clone()]).collect()
+    }
+
+    /// Everything else. Of the folders that something was taken from only the mode.
+    fn rest(&self) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        let ours = self.ours();
+        let all = tree(&self.mac.places.home).into_iter();
+        all.filter(|(path, _)| !ours.iter().any(|ours| path.starts_with(ours)))
+            .map(|(path, (mode, _, _, bytes))| (path, (mode, bytes)))
+            .collect()
+    }
+
+    #[track_caller]
+    fn removed(&self, said: &(u8, Vec<Value>)) {
+        assert_eq!(said.0, 0, "{said:?}");
+        assert_eq!(said.1.last().unwrap()["type"], "removed", "{said:?}");
+        for path in self.ours() {
+            assert!(fs::symlink_metadata(&path).is_err(), "{}", path.display());
+        }
+        assert_eq!(self.plan().plan, Kind::NotInstalled);
+    }
+}
+
+/// Also of its own data, herdr-core and a project.
+#[test]
+fn takes_nothing_else() {
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION - 1);
+    old.note("0.0.0");
+    old.mac.marker();
+    let hosts = format!("{APP_DATA}/hosts.json");
+    old.mac.write(&hosts, "{}");
+    let before = old.rest();
+    let plan = old.goes(&ALL);
+    assert_eq!(plan.installed.as_deref(), Some("0.0.0"));
+    let host = plan.host.as_ref().unwrap();
+    assert_eq!((&host.socket, host.id.as_str()), (&old.socket, HOST));
+    let removal = serde_json::to_value(plan.removal.as_ref().unwrap()).unwrap();
+    assert_eq!(removal["socket"], json!(old.socket));
+    assert_eq!(removal["service_loaded"], json!(true));
+    assert_eq!(removal["service_file"], json!(true));
+    let notes = json!(["setup-unfinished.json", "update-unfinished.json"]);
+    assert_eq!(removal["notes"], notes);
+    assert_eq!(old.plan().id, plan.id);
+
+    let said = old.run_with(&plan.id, &mut &GO[..]);
+    let lines: Vec<_> = said
+        .1
+        .iter()
+        .map(|line| {
+            let word = |name: &str| line[name].as_str().unwrap_or_default();
+            [word("type"), word("step"), word("state")]
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ["waits", "", ""],
+            ["step", "remove_service", "running"],
+            ["step", "remove_service", "done"],
+            ["step", "remove_programs", "running"],
+            ["step", "remove_programs", "done"],
+            ["removed", "", ""],
+        ]
+    );
+    assert_eq!(said.1.last().unwrap()["found"], json!([]));
+    old.removed(&said);
+    assert_eq!(old.rest(), before);
+    let bootout = format!("launchctl bootout {}", target(&old.mac));
+    assert_eq!(old.told(), [bootout]);
+    assert!(!old.mac.calls().iter().any(|call| call.starts_with("core ")));
+    old.mac.tidy();
+}
+
+#[test]
+fn of_any_version() {
+    for (version, protocol) in [
+        ("0.0.0", PROTOCOL_VERSION),
+        ("0.0.1", PROTOCOL_VERSION),
+        ("0.0.2", PROTOCOL_VERSION),
+        ("0.0.2", PROTOCOL_VERSION + 1),
+    ] {
+        let old = Old::to_remove(version, protocol);
+        old.goes(&ALL);
+        old.removed(&old.run());
+    }
+    // One program is newer, and the other of this version.
+    let old = Old::to_remove("0.0.1", PROTOCOL_VERSION);
+    program(
+        &old.mac.home(".local/bin/combine"),
+        "0.0.2",
+        PROTOCOL_VERSION,
+    );
+    old.goes(&ALL);
+    // A later release's starters aren't known.
+    old.mac.write(&format!("{STARTERS}/new"), "x");
+    old.stops("newer");
+    // From source, with the archive's starters or with others.
+    let old = Old::to_remove("0.0.1", PROTOCOL_VERSION);
+    old.put("combine-starters");
+    old.goes(&ALL);
+    old.mac.write(&format!("{STARTERS}/new"), "x");
+    old.stops("not_ours");
+}
+
+/// What stops an update is nothing to a removal.
+#[test]
+fn removes_a_stopped_one() {
+    let old = Old::silent("0.0.0", PROTOCOL_VERSION);
+    old.ends();
+    old.job(None);
+    fs::remove_file(old.mac.home(".local/bin/herdr-core")).unwrap();
+    old.mac.answer("switch", "status 2\n");
+    let off = include_str!("fixtures/launchctl/macos-26-print-disabled-off.txt");
+    old.mac.answer("disabled", off);
+    old.mac.answer("refused-config", "no\n");
+    old.goes(&ALL);
+    old.removed(&old.run());
+
+    // Its job isn't loaded, so launchd is told nothing.
+    let old = Old::silent("0.0.0", PROTOCOL_VERSION);
+    fs::remove_file(old.mac.scratch.path().join("a/job")).unwrap();
+    old.goes(&ALL);
+    old.removed(&old.run());
+    assert_eq!(old.told(), Vec::<String>::new());
+}
+
+#[test]
+fn removes_half_a_setup() {
+    let mac = || {
+        let mac = Mac::new();
+        let socket = mac.home(DATA).join("combined.sock");
+        Old { mac, socket }
+    };
+    let programs = [Step::Host, Step::RemovePrograms];
+    let old = mac();
+    assert_eq!(old.plan().plan, Kind::NotInstalled);
+    let (code, said) = old.run();
+    assert_eq!((code, said.len(), &said[0]["type"]), (0, 1, &json!("plan")));
+
+    old.mac.marker();
+    old.goes(&programs);
+    old.removed(&old.run());
+    // Another version's setup, with some of its files. It never had a daemon, so there is no host.
+    old.mac.write(
+        MARKER,
+        r#"{"version":"0.0.9","target":"x86_64-apple-darwin"}"#,
+    );
+    old.put("combine-starters");
+    old.put("combined");
+    let plan = old.goes(&programs);
+    assert_eq!(plan.host, None);
+    assert_eq!(plan.removal.unwrap().socket, old.socket);
+    old.removed(&old.run());
+    old.mac.write(AGENT, &old.mac.service_text());
+    old.goes(&[Step::Host, Step::RemoveService]);
+    old.removed(&old.run());
+}
+
+#[test]
+fn finishes_a_removal() {
+    let finish = |old: &Old, at: &str| {
+        let plan = old.plan();
+        if plan.plan == Kind::Remove {
+            let said = old.run_with(&plan.id, &mut &GO[..]);
+            assert_eq!(said.0, 0, "{at}: {said:?}");
+            old.removed(&said);
+        } else {
+            assert_eq!(plan.plan, Kind::NotInstalled, "{at}: {plan:?}");
+        }
+    };
+    // Before and after each step.
+    for left in 0..6 {
+        let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+        old.note("0.0.1");
+        let before = old.rest();
+        let id = old.plan().id;
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            let mac = Ok(old.mac.places.clone());
+            run_remove(mac, &id, false, &mut &GO[..], &mut Dies(left))
+        }));
+        assert!(ended.is_err());
+        let is_whole = old.mac.home(AGENT).exists();
+        assert_eq!(is_whole, left < 2, "after {left} lines");
+        finish(&old, &format!("after {left} lines"));
+        assert_eq!(old.rest(), before);
+    }
+    // Between two of the parts, in their order.
+    let parts = [
+        AGENT,
+        ".local/bin/combined",
+        ".local/bin/combine",
+        STARTERS,
+        MARKER,
+    ];
+    for gone in 0..=parts.len() {
+        let old = Old::silent("0.0.0", PROTOCOL_VERSION);
+        fs::remove_file(old.mac.scratch.path().join("a/job")).unwrap();
+        old.mac.marker();
+        old.note("0.0.1");
+        for part in &parts[..gone] {
+            let path = old.mac.home(part);
+            if path.is_dir() {
+                // It was deleted halfway, under its other name.
+                let aside = old.mac.home(".local/bin/.combine-install.1-0");
+                fs::rename(path, aside).unwrap();
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let plan = old.plan();
+        assert_eq!(plan.plan, Kind::Remove, "{gone}: {plan:?}");
+        assert_eq!(plan.steps.contains(&Step::RemoveService), gone == 0);
+        finish(&old, &format!("without {gone}"));
+        // What is left of the starters is named and not deleted.
+        let found = old.plan().found;
+        let left = found.iter().filter(|found| found.code == "left").count();
+        assert_eq!(left, usize::from(gone > 3), "{found:?}");
+    }
+}
+
+/// Nothing at all was done until the app says to go on.
+#[test]
+fn waits_for_the_app() {
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let id = old.plan().id;
+    let whole = old.rest();
+    for input in [&b""[..], b"g", b"no\n"] {
+        let said = old.run_with(&id, &mut &*input);
+        assert_eq!(said.0, 1);
+        assert_eq!(said.1[0]["type"], "waits");
+        assert_eq!(said.1[1]["type"], "failed");
+        assert_eq!(said.1[1]["step"], Value::Null);
+        assert_eq!(said.1.len(), 2);
+        assert_eq!(old.plan().id, id);
+    }
+    // It holds the lock by then.
+    let lock = old.mac.home(".local/bin/.combine-install.lock");
+    let mut held = false;
+    let mut app = After(|| {
+        held = lock.exists() && old.mac.home(AGENT).exists() && old.told().is_empty();
+    });
+    let said = old.run_with(&id, &mut app);
+    assert!(held);
+    old.removed(&said);
+    assert_eq!(old.rest(), whole);
+
+    // Once it was told to go on, nobody has to listen.
+    struct Gone;
+    impl Write for Gone {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let (mac, id) = (Ok(old.mac.places.clone()), old.plan().id);
+    run_remove(mac, &id, false, &mut &GO[..], &mut Gone);
+    assert_eq!(old.plan().plan, Kind::NotInstalled);
+}
+
+#[test]
+fn job_stays() {
+    let stays = |script: &str, why: &str| {
+        let mut old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+        old.mac.places.stop_limit = Duration::from_secs(1);
+        old.on("bootout", script);
+        let before = tree(&old.mac.home(BIN));
+        let said = old.run();
+        let text = failed(&said, "remove_service");
+        assert!(
+            text.contains("Nothing was deleted") && text.contains(why),
+            "{text}"
+        );
+        assert_eq!(said.1.last().unwrap()["still_runs"], json!(true));
+        let now = tree(&old.mac.home(BIN));
+        assert!(before.keys().eq(now.keys()));
+        assert!(old.mac.home(AGENT).exists());
+        assert_eq!(old.told().len(), 1, "{:?}", old.told());
+        old.mac.tidy();
+    };
+    stays("exit 36\n", "launchd still has it");
+    stays("rm job\n", "its process still runs");
+    stays("echo what >job\n", "can't be read");
+    // Another process of the job counts, not only the first.
+    stays("sed 's/pid = 100/pid = 101/' job >j; mv j job; echo 101 >runs\necho 'rm -f job' >last-print\n", "its process still runs");
+}
+
+#[test]
+fn not_ours() {
+    let with = |change: &dyn Fn(&Mac), code: &str| {
+        let old = Old::to_remove("0.0.0", PROTOCOL_VERSION - 1);
+        change(&old.mac);
+        let plan = old.stops(code);
+        let (code, said) = old.run_with(&plan.id, &mut &GO[..]);
+        assert_eq!((code, said.len(), &said[0]["type"]), (0, 1, &json!("plan")));
+    };
+    let mine = format!("{STARTERS}/github/mine.txt");
+    with(&|mac| mac.write(&mine, "x"), "not_ours");
+    for name in ["combined", "combine"] {
+        let at = format!("{BIN}/{name}");
+        with(
+            &|mac| write_executable(&mac.home(&at), "#!/bin/sh\necho other 1.0.0\n"),
+            "not_ours",
+        );
+        with(
+            &|mac| {
+                let real = mac.scratch.path().join("real");
+                fs::rename(mac.home(&at), &real).unwrap();
+                std::os::unix::fs::symlink(real, mac.home(&at)).unwrap();
+            },
+            "not_ours",
+        );
+        for dir in ["opt", "path"] {
+            with(
+                &|mac| program(&mac.scratch.path().join(dir).join(name), "0.0.0", 1),
+                "not_ours",
+            );
+        }
+    }
+    for at in [NOTE, MARKER] {
+        with(&|mac| mac.write(at, "mine"), "note");
+        with(&|mac| fs::create_dir_all(mac.home(at)).unwrap(), "note");
+    }
+    with(&|mac| mac.answer("shell", "exit 1\n"), "unclear");
+    with(
+        &|mac| {
+            let agents = mac.home("Library/LaunchAgents");
+            let real = mac.scratch.path().join("real");
+            fs::rename(&agents, &real).unwrap();
+            std::os::unix::fs::symlink(real, agents).unwrap();
+        },
+        "folder",
+    );
+}
+
+#[test]
+fn edited_service() {
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION - 1);
+    let stock = old.mac.service_text();
+    old.mac.write(AGENT, &format!("{stock}<!-- mine -->\n"));
+    old.stops("service_file");
+    old.mac.write(AGENT, &stock);
+    let job = old.job_text(Some(100));
+    let other = job.replace("\t\tserve\n", "\t\tserve\n\t\t--config\n\t\t/other.json\n");
+    old.mac.answer("job", &other);
+    old.stops("service_loaded");
+    old.mac.answer("job", "something else\n");
+    old.stops("unclear");
+}
+
+#[test]
+fn another_daemon() {
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION - 1);
+    old.mac.answer("serves", "101");
+    old.stops("another_daemon");
+    // It answers, and no job is loaded.
+    old.mac.answer("serves", "100");
+    fs::remove_file(old.mac.scratch.path().join("a/job")).unwrap();
+    old.stops("another_daemon");
+    old.job(Some(100));
+    fs::remove_file(old.mac.scratch.path().join("a/serves")).unwrap();
+    old.stops("unclear");
+
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let host = format!("{DATA}/host.json");
+    old.mac
+        .write(&host, &host_file("3f2b8c1e-7a54-4d0b-9c3f-000000000000"));
+    old.stops("another_daemon");
+    fs::remove_file(old.mac.home(&host)).unwrap();
+    old.stops("another_daemon");
+}
+
+#[test]
+fn own_socket() {
+    let mut old = Old::silent("0.0.0", PROTOCOL_VERSION - 1);
+    let data = old.mac.scratch.path().join("d");
+    fs::create_dir(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(data.join("host.json"), host_file("of d")).unwrap();
+    let config = json!({"version": 1, "data_dir": data});
+    old.mac
+        .write(".config/combine/daemon.json", &config.to_string());
+    old.socket = data.join("combined.sock");
+    old.ends();
+    let says = Says {
+        protocol: PROTOCOL_VERSION - 1,
+        ..NEW
+    };
+    old.listen(says, NEW);
+    old.mac.write(".local/share/doc/combined/LICENSE", "x");
+    let plan = old.goes(&ALL);
+    let host = plan.host.unwrap();
+    assert_eq!((&host.socket, host.id.as_str()), (&old.socket, "of d"));
+    let said = old.run_with(&plan.id, &mut &GO[..]);
+    // What stays, and that a setup from the app won't do with it.
+    let found = said.1.last().unwrap()["found"].as_array().unwrap();
+    let codes: Vec<_> = found.iter().map(|found| &found["code"]).collect();
+    assert_eq!(codes, ["left", "daemon_config"]);
+    let doc = old.mac.home(".local/share/doc/combined");
+    assert_eq!(
+        found[0]["command"],
+        json!(format!("rm -r {}", doc.display()))
+    );
+    assert!(doc.exists() && data.join("host.json").exists());
+    old.removed(&said);
+}
+
+#[test]
+fn locked_or_changed_since() {
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION - 1);
+    let id = old.plan().id;
+    let nothing = |id: &str, kind: &str| {
+        let before = tree(&old.mac.places.home);
+        let (code, said) = old.run_with(id, &mut &GO[..]);
+        assert_eq!((code, said.len(), &said[0]["plan"]), (0, 1, &json!(kind)));
+        assert_eq!(tree(&old.mac.places.home), before, "something was written");
+        assert_eq!(old.told(), Vec::<String>::new());
+    };
+    let lock = old.mac.home(".local/bin/.combine-install.lock");
+    fs::create_dir(&lock).unwrap();
+    assert_eq!(old.plan().plan, Kind::Locked);
+    nothing(&id, "locked");
+    fs::remove_dir(&lock).unwrap();
+    // Another program of the same version.
+    let path = old.mac.home(".local/bin/combine");
+    let text = fs::read_to_string(&path).unwrap() + "# another\n";
+    write_executable(&path, &text);
+    nothing(&id, "remove");
+    assert_ne!(old.plan().id, id);
+}
+
+/// Each file is looked at once more right before it is deleted.
+#[test]
+fn changed_right_before_it_is_deleted() {
+    let plugin = format!("{STARTERS}/github/plugin.json");
+    for (name, step) in [
+        (AGENT, "remove_service"),
+        (".local/bin/combined", "remove_programs"),
+        (".local/bin/combine", "remove_programs"),
+        (&plugin, "remove_programs"),
+        (NOTE, "remove_programs"),
+    ] {
+        let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+        let path = old.mac.home(name);
+        let mut app = After(|| old.mac.write(name, "mine"));
+        let said = old.run_with(&old.plan().id, &mut app);
+        assert!(
+            failed(&said, step).contains("changed meanwhile"),
+            "{said:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+        old.mac.tidy();
+    }
+    // The job, which then isn't told to end. Files that are gone are no error.
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let job = old
+        .job_text(Some(100))
+        .replace("\t\tserve\n", "\t\tother\n");
+    let mut app = After(|| old.mac.answer("job", &job));
+    let said = old.run_with(&old.plan().id, &mut app);
+    assert!(failed(&said, "remove_service").contains("service changed"));
+    assert_eq!(old.told(), Vec::<String>::new());
+    let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+    let gone = |path: &Path| fs::remove_file(path).unwrap();
+    let mut app = After(|| {
+        gone(&old.mac.home(".local/bin/combine"));
+        gone(&old.mac.home(AGENT));
+    });
+    let said = old.run_with(&old.plan().id, &mut app);
+    old.removed(&said);
+}

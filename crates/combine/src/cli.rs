@@ -1,6 +1,6 @@
 //! The command line: argument parsing and the `main` that runs it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use combine_protocol::PROTOCOL_VERSION;
 
 use crate::approvals::{self, mcp_discovery::Family, ApprovalsAction, McpAction, TtyConfirm};
+use crate::setup::Task;
 use crate::trust::{self, TrustAction};
 use crate::{host_files, plugins, relay, settings, setup, socket};
 
@@ -28,8 +29,8 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine trust revoke <panel> [--project <path>] [--config <path>]
-       combine setup plan [--update]
-       combine setup run [--update] <plan ID> [--delete-archive]
+       combine setup plan [--update | --remove]
+       combine setup run [--update | --remove] <plan ID> [--delete-archive]
        combine license
        combine --version";
 
@@ -71,10 +72,10 @@ pub enum Invocation {
         config: Option<PathBuf>,
     },
     SetupPlan {
-        update: bool,
+        task: Task,
     },
     SetupRun {
-        update: bool,
+        task: Task,
         id: String,
         delete_archive: bool,
     },
@@ -95,11 +96,11 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("license") => no_more(args, Invocation::License),
         Some("setup") => match args.next() {
             Some(action) if action == "plan" => match args.next() {
-                None => Ok(Invocation::SetupPlan { update: false }),
-                Some(flag) if flag == "--update" => {
-                    no_more(args, Invocation::SetupPlan { update: true })
-                }
-                Some(extra) => Err(format!("unexpected argument {}", extra.to_string_lossy())),
+                None => Ok(Invocation::SetupPlan { task: Task::SetUp }),
+                Some(flag) => match task_of(&flag) {
+                    Some(task) => no_more(args, Invocation::SetupPlan { task }),
+                    None => Err(format!("unexpected argument {}", flag.to_string_lossy())),
+                },
             },
             Some(action) if action == "run" => parse_setup_run(args),
             _ => Err("setup needs plan, or run <plan ID>".to_string()),
@@ -122,26 +123,36 @@ fn no_more(
     }
 }
 
+/// The task a flag of `combine setup` names.
+fn task_of(flag: &OsStr) -> Option<Task> {
+    match flag.to_str() {
+        Some("--update") => Some(Task::Update),
+        Some("--remove") => Some(Task::Remove),
+        _ => None,
+    }
+}
+
 fn parse_setup_run(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let mut first = args.next();
-    let update = first.as_ref().is_some_and(|flag| flag == "--update");
-    if update {
+    let task = first.as_deref().and_then(task_of);
+    if task.is_some() {
         first = args.next();
     }
+    let task = task.unwrap_or(Task::SetUp);
     let id = first
         .and_then(|id| id.into_string().ok())
         .filter(|id| trust::valid_hash(id))
         .ok_or("setup run needs the ID that setup plan gave")?;
     match args.next() {
         None => Ok(Invocation::SetupRun {
-            update,
+            task,
             id,
             delete_archive: false,
         }),
         Some(flag) if flag == "--delete-archive" => no_more(
             args,
             Invocation::SetupRun {
-                update,
+                task,
                 id,
                 delete_archive: true,
             },
@@ -556,27 +567,25 @@ pub fn main(peer_pid: fn(&UnixStream) -> io::Result<u32>) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Invocation::SetupPlan { update } => ExitCode::from(setup::run_plan(
+        Invocation::SetupPlan { task } => ExitCode::from(setup::run_plan(
             setup::Places::of_this_mac(peer_pid),
-            update,
+            task,
             &mut std::io::stdout().lock(),
         )),
         Invocation::SetupRun {
-            update,
+            task,
             id,
-            delete_archive,
+            delete_archive: delete,
         } => {
-            let run = if update {
-                setup::run::run_update
-            } else {
-                setup::run::run
-            };
-            ExitCode::from(run(
-                setup::Places::of_this_mac(peer_pid),
-                &id,
-                delete_archive,
-                &mut std::io::stdout().lock(),
-            ))
+            let mac = setup::Places::of_this_mac(peer_pid);
+            let out = &mut io::stdout().lock();
+            ExitCode::from(match task {
+                Task::SetUp => setup::run::run(mac, &id, delete, out),
+                Task::Update => setup::run::run_update(mac, &id, delete, out),
+                Task::Remove => {
+                    setup::run::run_remove(mac, &id, delete, &mut io::stdin().lock(), out)
+                }
+            })
         }
         Invocation::License => print_text(LICENSE),
         Invocation::Help => {
@@ -988,16 +997,36 @@ mod tests {
             ),
             (
                 vec!["setup", "plan"],
-                Ok(Invocation::SetupPlan { update: false }),
+                Ok(Invocation::SetupPlan { task: Task::SetUp }),
             ),
             (
                 vec!["setup", "plan", "--update"],
-                Ok(Invocation::SetupPlan { update: true }),
+                Ok(Invocation::SetupPlan { task: Task::Update }),
+            ),
+            (
+                vec!["setup", "plan", "--remove"],
+                Ok(Invocation::SetupPlan { task: Task::Remove }),
+            ),
+            (
+                vec!["setup", "plan", "--update", "--remove"],
+                Err("unexpected argument --remove".into()),
+            ),
+            (
+                vec!["setup", "run", "--remove", hash.as_str(), "--delete-archive"],
+                Ok(Invocation::SetupRun {
+                    task: Task::Remove,
+                    id: hash.clone(),
+                    delete_archive: true,
+                }),
+            ),
+            (
+                vec!["setup", "run", "--remove", "--update", hash.as_str()],
+                Err("setup run needs the ID that setup plan gave".into()),
             ),
             (
                 vec!["setup", "run", "--update", hash.as_str()],
                 Ok(Invocation::SetupRun {
-                    update: true,
+                    task: Task::Update,
                     id: hash.clone(),
                     delete_archive: false,
                 }),
@@ -1013,7 +1042,7 @@ mod tests {
             (
                 vec!["setup", "run", hash.as_str()],
                 Ok(Invocation::SetupRun {
-                    update: false,
+                    task: Task::SetUp,
                     id: hash.clone(),
                     delete_archive: false,
                 }),
@@ -1021,7 +1050,7 @@ mod tests {
             (
                 vec!["setup", "run", hash.as_str(), "--delete-archive"],
                 Ok(Invocation::SetupRun {
-                    update: false,
+                    task: Task::SetUp,
                     id: hash.clone(),
                     delete_archive: true,
                 }),
@@ -1144,8 +1173,8 @@ mod tests {
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust revoke <panel> [--project <path>] [--config <path>]",
-            "combine setup plan [--update]",
-            "combine setup run [--update] <plan ID> [--delete-archive]",
+            "combine setup plan [--update | --remove]",
+            "combine setup run [--update | --remove] <plan ID> [--delete-archive]",
             "combine license",
             "combine --version",
         ] {

@@ -331,6 +331,11 @@ fn dirs_of(path: &str) -> impl Iterator<Item = PathBuf> + '_ {
     std::env::split_paths(path)
 }
 
+/// The folders of the login shell's `PATH`.
+pub fn shell_path(mac: &Places) -> Result<Vec<PathBuf>, String> {
+    Ok(dirs_of(&shell_vars(mac)?["PATH"]).collect())
+}
+
 /// Finds the herdr-core of a setup. The other value is the login shell's `PATH` folders, where a
 /// Combine may be too.
 pub fn choose(mac: &Places) -> (Core, Vec<PathBuf>) {
