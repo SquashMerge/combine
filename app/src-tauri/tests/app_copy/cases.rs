@@ -396,9 +396,9 @@ fn a_point_goes_to_what_is_on_top() {
 
     // Another page of the same name comes in its place while a call waits. It gets no click.
     copy.ask(&json!({
-        "op": "cover", "title": "Lower", "place": [300, 200, 300, 200], "after_ms": 500,
+        "op": "cover", "title": "Lower", "place": [300, 200, 300, 200], "after_ms": 2500,
     }));
-    let wait = json!({ "type": "wait", "ms": 3000 });
+    let wait = json!({ "type": "wait", "ms": 5000 });
     let replaced = of(Some("Lower"), &[point(12, 14), wait, point(12, 14)]);
     assert_eq!(replaced["problem"], json!("the page is gone"), "{replaced}");
     assert_eq!(replaced["steps_done"], json!(2));
