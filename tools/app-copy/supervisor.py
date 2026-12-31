@@ -165,7 +165,7 @@ class Supervisor:
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(self.path("control.sock"))
         listener.listen(16)
-        slots.set_control(self.slot, self.copy, keeper.identity(self.path("control.sock")))
+        slots.note(self.slot, self.copy, control=keeper.identity(self.path("control.sock")))
         threading.Thread(target=self.accept, args=(listener,), daemon=True).start()
 
     def accept(self, listener):
@@ -270,6 +270,7 @@ class Supervisor:
         self.listen()
         os.mkfifo(self.path("alive"), 0o600)
         self.alive = os.open(self.path("alive"), os.O_RDWR | os.O_CLOEXEC)
+        slots.note(self.slot, self.copy, alive=keeper.identity(self.path("alive")))
         try:
             self.start_keeper()
             self.start_daemon()

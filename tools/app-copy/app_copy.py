@@ -6,7 +6,8 @@
 
 COPY is the name `start` gave, new for each run. `list` shows the slots that are taken. `stop` ends a
 copy and waits until nothing of it is left. `recover` is for the owner: it frees a slot whose copy ended
-in an unclear way, but only after it has proved what the keeper would have.
+in an unclear way, but only after it has proved what the keeper would have. When a program of the copy
+still runs, both name it under `processes`, and it has to be ended first.
 
 `start` is for programs so far: it takes a plan with the programs to run (see supervisor.py).
 
@@ -71,19 +72,47 @@ def about(number, entry, state):
     elif slots.find(state, entry["copy"]) is None:
         said["state"] = "ended"  # Just now.
     else:
-        said.update(state="left behind", why=why_kept(entry), by_hand=by_hand(entry["copy"]))
+        said.update(state="left behind", **why_kept(entry), by_hand=by_hand(entry["copy"]))
     return said
 
 
 def why_kept(entry):
+    """`why`, and `processes` with the programs that have to end before `recover` can go on, if any do."""
     if not os.path.lexists(entry["root"]):
-        return "its folder is gone, and nobody saw its end"
+        return {"why": "its folder is gone, and nobody saw its end"}
     if not is_its_root(entry):
-        return "another folder is in its place"
+        return {"why": "another folder is in its place"}
+    why = "nobody saw its end"
     with contextlib.suppress(OSError, IndexError):
         with open(os.path.join(entry["root"], "keeper.log"), encoding="utf-8") as file:
-            return file.read().splitlines()[-1]
-    return "nobody saw its end"
+            why = file.read().splitlines()[-1]
+    return {"why": why, **still_running(entry["root"])}
+
+
+def still_running(root):
+    """The processes that have the copy's pipe `alive` open: its app, its daemon and what those started,
+    and never its herdr-core. Only named: ending them is up to the owner."""
+    # It finds no pipe by its path, so it is asked for all that this account's programs have open.
+    try:
+        opened = subprocess.run(
+            ["/usr/sbin/lsof", "-nPw", "-u", str(os.getuid()), "-F", "pn"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+        ).stdout.decode(errors="replace").splitlines()
+        pid, seen, name = None, set(), "n" + os.path.join(os.path.realpath(root), "alive")
+        for line in opened:
+            if line.startswith("p"):
+                pid = line[1:]
+            elif line == name:
+                seen.add(pid)
+        if not seen:
+            return {}
+        found = subprocess.run(
+            ["/bin/ps", "-ww", "-o", "pid=,command=", "-p", ",".join(sorted(seen))],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        ).stdout.decode(errors="replace").splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return {"processes": [{"pid": int(pid), "command": command} for pid, command in (line.split(None, 1) for line in found)]}
 
 
 def listed(state):
@@ -147,7 +176,7 @@ def wait_for_end(copy, state):
             if slots.find(state, copy) is None:
                 return {"state": "ended", "copy": copy}
             said = {"state": "kept", "copy": copy, "root": entry["root"]}
-            return {**said, "why": why_kept(entry), "by_hand": by_hand(copy)}
+            return {**said, **why_kept(entry), "by_hand": by_hand(copy)}
         if time.monotonic() >= end:
             return {"state": "ending", "copy": copy, "root": entry["root"]}
         time.sleep(POLL)
@@ -165,14 +194,10 @@ def stop(copy, state):
 
 def recover(copy, state):
     """Frees the slot of a copy nobody looks after any more, if its end can be proved."""
-    found = slots.find(state, copy)
-    if found is None:
-        return {"state": "ended", "copy": copy}
-    number, entry = found
-    slot, root, core = slots.path(state, number), entry["root"], entry["core"]
+    root = slots.root_of(copy)
 
-    def kept(why):
-        return {"state": "kept", "copy": copy, "root": root, "why": why}
+    def kept(why, **more):
+        return {"state": "kept", "copy": copy, "root": root, "why": why, **more}
 
     try:
         held = slots.hold(state, copy)
@@ -181,6 +206,12 @@ def recover(copy, state):
     if held is None:
         return kept("somebody still looks after it")
     try:
+        # Read only now: until it let go, whoever had it before could change it.
+        found = slots.find(state, copy)
+        if found is None:
+            return {"state": "ended", "copy": copy}
+        number, entry = found
+        slot, core = slots.path(state, number), entry["core"]
         if not os.path.lexists(root):
             if uses(root):
                 return kept("its folder is gone, but a process still uses it")
@@ -197,18 +228,18 @@ def recover(copy, state):
         own = json.dumps({"slot": slot, "copy": copy, "back": 5})
         last = keeper.Keeper(library, os.getppid(), root, session, at, "", "", own)
         last.prepare()
-        try:
-            alive = os.open(os.path.join(root, "alive"), os.O_RDONLY | os.O_NONBLOCK)
-        except FileNotFoundError:
-            # It is made before anything is started.
-            if core is not slots.NO_CORE:
-                return kept("nobody can tell whether its programs still run")
-        else:
+        # It is noted before anything is started.
+        if entry["alive"] is not None or core is not slots.NO_CORE:
             try:
-                if not last.ended(alive):
-                    return kept("a program of its still runs")
+                alive = keeper.open_alive(root, entry["alive"] or ())
+            except ConnectionError as why:
+                return kept("nobody can tell whether its programs still run: %s" % why)
+            try:
+                has_ended = last.ended(alive)
             finally:
                 os.close(alive)
+            if not has_ended:
+                return kept("a program of its still runs; end it first", **still_running(root))
         last.pin, last.started = core, core is not slots.NO_CORE
         if last.clean_up() == 0:
             return {"state": "ended", "copy": copy}

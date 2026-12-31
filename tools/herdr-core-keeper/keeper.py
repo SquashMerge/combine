@@ -73,25 +73,50 @@ def is_same(path, noted):
         return False
 
 
+def check_folders(folder, root, noted_root):
+    """ConnectionError unless the root is still the folder that was noted, and it and each folder on the
+    way from it to `folder` is this account's own, with no link. FileNotFoundError at the first of them
+    that isn't there."""
+    if not is_same(root, noted_root):
+        raise ConnectionError("another folder is in the place of %s" % root)
+    at = root
+    for name in (".", *os.path.relpath(folder, root).split("/")):
+        at = os.path.normpath(os.path.join(at, name))
+        facts = os.lstat(at)
+        if name == ".." or not stat.S_ISDIR(facts.st_mode) or facts.st_uid != os.getuid():
+            raise ConnectionError("%s is no folder of %s" % (at, root))
+
+
+def open_alive(root, noted=None):
+    """The end of ROOT/alive that sees when the last of its writers has gone. ConnectionError when what is
+    there isn't this account's own pipe, or isn't the one that was noted: the end of another one says
+    nothing about the writers of this."""
+    path = os.path.join(root, "alive")
+    try:
+        alive = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise ConnectionError("%s can't be opened: %s" % (path, error.strerror)) from error
+    facts = os.fstat(alive)
+    its_own = stat.S_ISFIFO(facts.st_mode) and facts.st_uid == os.getuid()
+    if not its_own or noted is not None and (facts.st_dev, facts.st_ino) != tuple(noted):
+        os.close(alive)
+        raise ConnectionError("%s isn't the pipe that was made there" % path)
+    return alive
+
+
 def connect(path, root, noted_root, limit, noted=None):
     """An open connection to a socket in a root, for every one that is made there. ConnectionError unless
     the root is still that folder and what is at `path` is this account's own socket, with no link of
     either kind on the way: a socket with a second name may be somebody else's. `noted` is the socket's
     own identity, where whoever made it could note that; a herdr-core that restarts makes a new one."""
-    at = root
     try:
-        for name in os.path.relpath(os.path.dirname(path), root).split("/"):
-            at = os.path.normpath(os.path.join(at, name))
-            if name == ".." or not stat.S_ISDIR(os.lstat(at).st_mode):
-                raise ConnectionError("%s is no folder of %s" % (at, root))
+        check_folders(os.path.dirname(path), root, noted_root)
         facts = os.lstat(path)
         its_own = stat.S_ISSOCK(facts.st_mode) and facts.st_uid == os.getuid() and facts.st_nlink == 1
         if not its_own or noted is not None and (facts.st_dev, facts.st_ino) != tuple(noted):
             raise ConnectionError("%s isn't the socket that was made there" % path)
     except FileNotFoundError as error:
         raise ConnectionError("there is no %s" % error.filename) from error
-    if not is_same(root, noted_root):
-        raise ConnectionError("another folder is in the place of %s" % root)
     line = socket.socket(socket.AF_UNIX)
     try:
         line.settimeout(limit)
@@ -168,6 +193,7 @@ class Keeper:
         self.hc = hc
         self.default_ids = default_ids
         self.pin = None
+        self.alive = None  # the identity of ROOT/alive, where it was noted
         self.started = False
         self.keep = []
         self.copy = json.loads(copy) if copy else {}
@@ -214,6 +240,7 @@ class Keeper:
             entry = self.slots.find(os.path.dirname(self.copy["slot"]), self.copy["copy"])
             if entry is None or self.identity != (entry[1]["device"], entry[1]["inode"]):
                 sys.exit("herdr-core-keeper: %s isn't the root its slot was taken for" % self.root)
+            self.alive = entry[1]["alive"]
         printed = self.sh("lane_hc")
         if printed.returncode != 0:
             sys.exit("herdr-core-keeper: can't read the lane's environment")
@@ -221,7 +248,7 @@ class Keeper:
 
     def note_core(self, core):
         if self.copy:
-            self.slots.set_core(self.copy["slot"], self.copy["copy"], core)
+            self.slots.note(self.copy["slot"], self.copy["copy"], core=core)
 
     def run_hc(self, limit, *args):
         """One `hc` call; its standard output, or None when it fails or gives no answer in time."""
@@ -274,9 +301,26 @@ class Keeper:
                 raise
             return False
 
-    def start_and_pin(self):
+    def check_unused(self):
+        """Raises Unverified unless `hc` would start the core in the root's own folders, and none was
+        started there yet."""
+        for name in ("run", "state", "config"):
+            try:
+                check_folders(self.path(os.path.join(name, "herdr-core")), self.root, self.identity)
+            except FileNotFoundError:
+                pass  # `hc` makes what isn't there.
+            except OSError as why:
+                raise Unverified(str(why)) from why
         if os.path.lexists(self.socket):
             raise Unverified("something is in the place of its socket already")
+
+    def start_and_pin(self):
+        try:
+            self.check_unused()
+        except Unverified as why:
+            # Nothing of it was started, so what is there is somebody else's.
+            self.keep.append(str(why))
+            return
         self.note_core("starting")
         self.started = True
         if self.run_hc(START, "server", "start", "--json") is None:
@@ -352,6 +396,11 @@ class Keeper:
     def clean_up(self):
         if not self.installer_gone():
             self.keep.append("the installer helper or its installer may still run")
+        if not self.started and not self.keep:
+            try:
+                self.check_unused()
+            except Unverified as why:
+                self.keep.append(str(why))
         # A copy's core stays under a program that may still use it: `recover` can stop it later.
         if self.started and not (self.copy and self.keep):
             try:
@@ -389,11 +438,15 @@ def main(args):
         signal.signal(number, lambda *_: None)
     os.chdir("/")
     keeper.prepare()
-    alive = os.open(keeper.path("alive"), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        alive = open_alive(keeper.root, keeper.alive)
+    except ConnectionError as why:
+        sys.exit("herdr-core-keeper: %s" % why)
     if not keeper.lane_gone() and not keeper.ended(alive):
         try:
             keeper.start_and_pin()
-            keeper.wait_for_end(alive)
+            if keeper.started:
+                keeper.wait_for_end(alive)
         except (Unverified, OSError, LookupError) as why:
             keeper.say(str(why))
     return keeper.clean_up()

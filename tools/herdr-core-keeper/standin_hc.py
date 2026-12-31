@@ -76,7 +76,12 @@ def until_all_end():
 
 def core():
     threading.Thread(target=until_all_end, daemon=True).start()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Not the root: when that is gone already, this one came too late.
+    for folder in (os.environ["XDG_RUNTIME_DIR"], os.path.dirname(path)):
+        try:
+            os.mkdir(folder)
+        except FileExistsError:
+            pass
     listener = socket.socket(socket.AF_UNIX)
     if os.path.lexists(path):
         os.unlink(path)  # One that crashed before.
