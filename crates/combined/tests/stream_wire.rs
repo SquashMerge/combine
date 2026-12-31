@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
     GetPanelResult, PanelResult, PanelResultAppend, PanelResultReplace, PanelStreamState,
-    RequestId, UnwatchLayout,
+    RequestId, TermId, UnwatchLayout,
 };
 use combined::adapters::loader::{EngineShape, QuickJsLoaderEngine};
 use combined::adapters::sources::McpBroker;
@@ -31,6 +31,7 @@ use combined::ports::{
     ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
     McpAccess, McpExecution, McpFailure, McpResult, McpRunner, SettingsWatch, StreamEnd,
     StreamLine, StreamMode, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind, WallClock,
+    UPDATE_RECORDS_MAX_BYTES,
 };
 use combined::testing::{
     approve_all, wait_until, FakeStreamRunner, FixedHostTrust, FixedSettings, HeldLoaderEngine,
@@ -38,7 +39,7 @@ use combined::testing::{
 };
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
-use panel_support::{watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT};
+use panel_support::{attach, watch_panels, PanelRig, PanelServerConfig, PausedClient, ANSWER_WAIT};
 use plugin_support::{layout_names, log_result, LOADER, PLUGIN};
 use serde_json::{json, Value};
 
@@ -67,6 +68,7 @@ struct Rig {
     plugin_hash: String,
     client: WireClient,
     space: SpaceId,
+    term: TermId,
     mcp: McpWire,
     panel: String,
     next_request: u64,
@@ -115,7 +117,7 @@ impl Rig {
             scheduler: Some(scheduler),
             ..PanelServerConfig::default()
         });
-        rig.spawn_terminal();
+        let term = rig.spawn_terminal();
         let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
         mcp.wait_loaded();
         let space = rig.space.clone();
@@ -130,6 +132,7 @@ impl Rig {
             plugin_hash,
             client,
             space,
+            term,
             mcp,
             panel: String::new(),
             next_request: 100,
@@ -389,16 +392,20 @@ const CHART_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 /// A started chart or table: a line fed is what its `onLines` returns.
 impl Rig {
     fn data(plugin: &str, mode: StreamMode) -> Rig {
+        Rig::data_with(plugin, mode, short_grace(), "[]".to_owned())
+    }
+
+    fn data_with(plugin: &str, mode: StreamMode, limits: StreamLimits, base: String) -> Rig {
         let mut rig = Rig::start_with_plugin(
             &approve_all(ENTRY),
-            short_grace(),
+            limits,
             &[("plugin.json", plugin), ("l.js", LOADER)],
         );
         rig.lane.echo();
         rig.place_and_approve();
         assert!(rig.engine.wait_for_runs(1));
         assert_eq!(rig.engine.run(0).request.stream_mode, mode);
-        rig.finish_in(0, true, mode, "[]".to_owned());
+        rig.finish_in(0, true, mode, base);
         rig.offered();
         assert!(rig.runner.wait_for_starts(1));
         rig
@@ -414,6 +421,12 @@ impl Rig {
             _ => None,
         })
         .expect("a table's update")
+    }
+
+    /// Gives the `i`th started process a line.
+    fn feed_to(&self, i: usize, text: &str) {
+        let bytes = text.as_bytes().to_vec();
+        self.runner.feed(i, StreamLine { bytes, cut: false });
     }
 
     fn next_state(&self) -> PanelStreamState {
@@ -518,6 +531,400 @@ fn a_revoked_table_is_told_as_not_live_and_sends_nothing_after() {
     let pulled = rig.result(1).unwrap();
     assert!(!pulled.stream.expect("where the stream stands").live);
     assert_eq!(pulled.appended, 0, "the base again");
+}
+
+/// The largest answer of `onLines` a table may give.
+fn largest_table() -> String {
+    let text = wide_rows(16);
+    let over = text.len() - UPDATE_RECORDS_MAX_BYTES;
+    let text = text.replacen(&"w".repeat(4_000), &"w".repeat(4_000 - over), 1);
+    assert_eq!(text.len(), UPDATE_RECORDS_MAX_BYTES);
+    text
+}
+
+/// Rows with a cell of 4,000 characters each: 210 are about 850 KB, more than a socket takes.
+fn wide_rows(count: usize) -> String {
+    let rows: Vec<Value> = (0..count)
+        .map(|n| json!({"key": format!("k{n:03}"), "cells": {"a": "w".repeat(4_000)}}))
+        .collect();
+    json!(rows).to_string()
+}
+
+/// One message of a client as a test compares it.
+fn told(message: &DaemonMessage) -> Option<(&'static str, u64)> {
+    match message {
+        DaemonMessage::PanelResult(result) => Some(("result", result.request.0)),
+        DaemonMessage::PanelResultReplace(replace) => Some(("table", replace.seq)),
+        DaemonMessage::PanelResultAppend(append) => Some(("points", append.from_seq)),
+        DaemonMessage::Error(error) => Some(("error", error.request.map_or(0, |id| id.0))),
+        _ => None,
+    }
+}
+
+/// Promise: 16 tables of the largest size share 512 KiB a second per client. What a terminal
+/// prints and what a client pulls meanwhile don't wait for them: output goes before the next
+/// update, a result in the next turn.
+#[test]
+fn sixteen_of_the_largest_tables_leave_room_for_output_and_pulls() {
+    let mut rig = Rig::start_with_plugin(
+        &approve_all(ENTRY),
+        StreamLimits::production(),
+        &[("plugin.json", TABLE_PLUGIN), ("l.js", LOADER)],
+    );
+    rig.lane.echo();
+    for run in 0..16 {
+        rig.place_and_approve();
+        rig.finish_in(run, true, StreamMode::Replace, "[]".to_owned());
+        assert!(rig.runner.wait_for_starts(run + 1));
+    }
+    let term = rig.term.clone();
+    let mut clients = [rig.rig.client(), rig.rig.client()];
+    let mut results = Vec::new();
+    for client in &mut clients {
+        let (_, panels) = watch_panels(client, &rig.space, 1);
+        results.push(
+            panels
+                .panels
+                .iter()
+                .filter_map(|panel| {
+                    let offer = panel.plugin.as_ref()?.announcement.as_ref()?;
+                    Some((panel.id.clone(), offer.result_id))
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(results[results.len() - 1].len(), 16);
+        attach(client, &term);
+    }
+
+    let table = largest_table();
+    for process in 0..16 {
+        rig.feed_to(process, &table);
+    }
+    // The clients read on threads of their own, so what each got has its own time.
+    let mut seen = [Vec::new(), Vec::new()];
+    let mut printed = 0;
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let updates =
+        |seen: &[(&str, Instant)]| seen.iter().filter(|(what, _)| *what == "table").count();
+    while seen
+        .iter()
+        .any(|seen| updates(seen) < 16 || !seen.iter().any(|(what, _)| *what == "result"))
+    {
+        assert!(Instant::now() < deadline, "updates or results are missing");
+        for (n, client) in clients.iter_mut().enumerate() {
+            let Some((at, message)) = client.recv_timed(Duration::from_millis(5)) else {
+                continue;
+            };
+            let what = match &message {
+                DaemonMessage::PanelResultReplace(replace) => {
+                    assert_eq!(replace.records.as_str(), table);
+                    "table"
+                }
+                DaemonMessage::PanelResult(result) => {
+                    assert_eq!(result.request, RequestId(50));
+                    "result"
+                }
+                DaemonMessage::Data(data) if data.bytes.ends_with(b"!") => "output",
+                DaemonMessage::Error(error) => panic!("{error:?}"),
+                _ => continue,
+            };
+            seen[n].push((what, at));
+            if what == "table" && updates(&seen[n]) == 4 {
+                let (panel, result_id) = results[n][0].clone();
+                client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+                    request: RequestId(50),
+                    space: rig.space.0.clone(),
+                    panel,
+                    result_id,
+                }));
+                rig.rig.control.emit(&term, b"printed!");
+                printed += 1;
+            }
+        }
+    }
+    assert_eq!(printed, 2);
+    for seen in &seen {
+        let tables: Vec<Instant> = seen
+            .iter()
+            .filter(|(what, _)| *what == "table")
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(tables.len(), 16, "each table's update once");
+        // 15 updates of over 64,512 bytes take over 1.8 s at this rate; less for a first one
+        // that was read late.
+        let took = tables[15].duration_since(tables[0]);
+        assert!(took >= Duration::from_millis(1_500), "they took {took:?}");
+        // One update may already have been on its way when the pull and the output came.
+        for (wanted, most) in [("output", 2), ("result", 3)] {
+            let place = seen.iter().position(|(what, _)| *what == wanted);
+            let before = updates(&seen[..place.expect(wanted)]);
+            assert!(before <= 4 + most, "{wanted} after {before} updates");
+        }
+    }
+}
+
+/// Promise: an update that waits goes between two results, not after all of them, and one being
+/// written takes none of the four places a client's pulls have.
+#[test]
+fn an_update_goes_between_results_and_takes_no_place_from_the_pulls() {
+    let rig = Rig::data_with(
+        TABLE_PLUGIN,
+        StreamMode::Replace,
+        short_grace(),
+        wide_rows(210),
+    );
+    let mut paused = PausedClient::watching(&rig.rig, &rig.space);
+    let attachment = paused.attach(&rig.term);
+    let pull = |paused: &PausedClient, request| paused.pull(&rig.panel, request, 1);
+
+    // The base is far larger than a socket takes, so the writer stays with it.
+    let first = pull(&paused, 10);
+    paused.send(&[first]);
+    paused.wait_for_bytes();
+    let more = [11, 12, 13].map(|request| pull(&paused, request));
+    paused.send_and_see_taken(&rig.rig, &rig.term, attachment, &more);
+    let update = largest_table();
+    rig.feed(&update);
+    assert_eq!(rig.next_replace().seq, 1, "the other client has it");
+    // The terminal echoes the key: read too, so that the next bytes are the next update's.
+    let (mut seen, mut echoed) = (Vec::new(), false);
+    while seen.len() < 5 || !echoed {
+        let message = paused.recv();
+        echoed |= matches!(&message, DaemonMessage::Data(data) if data.bytes.contains(&b'k'));
+        seen.extend(told(&message));
+    }
+    assert_eq!(
+        seen,
+        [
+            ("result", 10),
+            ("table", 1),
+            ("result", 11),
+            ("result", 12),
+            ("result", 13)
+        ]
+    );
+
+    // Now the writer stays with an update.
+    rig.feed(&update);
+    assert_eq!(rig.next_replace().seq, 2);
+    paused.wait_for_bytes();
+    let four = [20, 21, 22, 23].map(|request| pull(&paused, request));
+    paused.send_and_see_taken(&rig.rig, &rig.term, attachment, &four);
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        seen.extend(told(&paused.recv()));
+    }
+    assert_eq!(
+        seen,
+        [
+            ("table", 2),
+            ("result", 20),
+            ("result", 21),
+            ("result", 22),
+            ("result", 23)
+        ]
+    );
+}
+
+/// Promise: a client that reads slowly isn't sent a table's old states: once it reads on it gets
+/// the newest alone. Nothing piles up for it, and the other client misses nothing.
+#[test]
+fn a_slow_client_gets_only_a_tables_newest_records() {
+    let rig = Rig::data_with(
+        TABLE_PLUGIN,
+        StreamMode::Replace,
+        StreamLimits {
+            data_gap_ms: 20,
+            ..short_grace()
+        },
+        wide_rows(210),
+    );
+    let mut paused = PausedClient::watching(&rig.rig, &rig.space);
+    // With everything its watch brings read, so that the next bytes are the result's.
+    paused.attach(&rig.term);
+    let pull = paused.pull(&rig.panel, 10, 1);
+    paused.send(&[pull]);
+    paused.wait_for_bytes();
+    for n in 1..=5 {
+        rig.feed(&rows(&format!("state {n}")));
+        assert_eq!(rig.next_replace().seq, n);
+    }
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let message = paused.recv();
+        if let DaemonMessage::PanelResultReplace(replace) = &message {
+            assert_eq!(replace.records.as_str(), rows("state 5"));
+        }
+        seen.extend(told(&message));
+    }
+    assert_eq!(seen, [("result", 10), ("table", 5)]);
+}
+
+/// Promise: a chart's points that a slow client missed are never skipped in silence: past one
+/// frame the client gets the newest with a `from_seq` that shows the gap, and the result it then
+/// pulls holds every point.
+#[test]
+fn a_slow_client_finds_the_gap_in_a_chart_and_a_pull_closes_it() {
+    let point = |second: usize| {
+        let series = "s".repeat(4_000);
+        json!({"series": series, "x": format!("2026-12-30T10:00:{second:02}Z"), "y": 1})
+    };
+    // Points an hour older, so that the streamed ones come after them.
+    let base: Vec<Value> = (0..210)
+        .map(|n| {
+            json!({"series": "s".repeat(4_000), "y": 1,
+                "x": format!("2026-12-30T09:{:02}:{:02}Z", n / 60, n % 60)})
+        })
+        .collect();
+    let rig = Rig::data_with(
+        CHART_PLUGIN,
+        StreamMode::Points,
+        StreamLimits {
+            data_gap_ms: 20,
+            ..short_grace()
+        },
+        json!(base).to_string(),
+    );
+    let mut paused = PausedClient::watching(&rig.rig, &rig.space);
+    // With everything its watch brings read, so that the next bytes are the result's.
+    paused.attach(&rig.term);
+    let pull = paused.pull(&rig.panel, 10, 1);
+    paused.send(&[pull]);
+    paused.wait_for_bytes();
+    // Ten points are about 40 KB: two updates don't fit in one frame.
+    for update in 0..3 {
+        let points: Vec<Value> = (0..10).map(|n| point(update * 10 + n)).collect();
+        rig.feed(&json!(points).to_string());
+        let append = rig
+            .next_append(ANSWER_WAIT)
+            .expect("the other client's points");
+        assert_eq!(append.from_seq, update as u64 * 10);
+    }
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        seen.extend(told(&paused.recv()));
+    }
+    assert_eq!(
+        seen,
+        [("result", 10), ("points", 20)],
+        "0 to 19 are missing"
+    );
+
+    let pull = paused.pull(&rig.panel, 11, 1);
+    paused.send(&[pull]);
+    let result = loop {
+        if let DaemonMessage::PanelResult(result) = paused.recv() {
+            break result;
+        }
+    };
+    assert_eq!(result.appended, 30);
+    let text: Value = serde_json::from_str(result.result.as_str()).unwrap();
+    let records = text["records"].as_array().unwrap();
+    assert_eq!(
+        records[records.len() - 30..],
+        (0..30).map(point).collect::<Vec<_>>()
+    );
+}
+
+/// Promise: a table's stream outlives a short absence of its last client: the process and the
+/// result stay, and updates go on where they were.
+#[test]
+fn a_table_streams_on_when_its_last_client_is_back_in_time() {
+    let mut rig = Rig::data_with(
+        TABLE_PLUGIN,
+        StreamMode::Replace,
+        StreamLimits::production(),
+        "[]".to_owned(),
+    );
+    rig.feed(&rows("one"));
+    assert_eq!(rig.next_replace().seq, 1);
+    rig.client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    rig.feed(&rows("two"));
+    assert!(wait_until(ANSWER_WAIT, || rig.lane.batches().len() == 2));
+    rig.rewatch();
+    rig.feed(&rows("three"));
+    let update = rig.next_replace();
+    assert_eq!((update.result_id, update.seq), (1, 3));
+    assert_eq!(update.records.as_str(), rows("three"));
+    assert_eq!((rig.runner.cancels(), rig.runner.starts().len()), (0, 1));
+    assert_eq!(rig.engine.runs(), 1, "no new load");
+}
+
+/// Promise: once the last client has been away past the grace, the process stops and the updates
+/// are gone: the result is the base again and says it isn't live. Watching again loads anew, and
+/// the stream goes on under the new result.
+#[test]
+fn a_tables_stream_stops_without_clients_and_starts_again_with_a_new_load() {
+    let mut rig = Rig::table();
+    rig.feed(&rows("one"));
+    rig.next_replace();
+    rig.unwatch_until_stopped(1);
+
+    let pulled = rig.result(1).unwrap();
+    assert_eq!(pulled.appended, 0);
+    let stream = pulled.stream.expect("where the stream stands");
+    assert_eq!((stream.live, stream.updated_ms), (false, None));
+
+    assert!(rig.engine.wait_for_runs(2), "watching again loaded nothing");
+    assert_eq!(rig.runner.starts().len(), 1, "started before its load");
+    rig.finish_in(1, true, StreamMode::Replace, "[]".to_owned());
+    assert!(rig.runner.wait_for_starts(2));
+    rig.feed_to(1, &rows("again"));
+    let update = rig.next_replace();
+    assert_eq!((update.result_id, update.seq), (2, 1));
+    assert_eq!(update.records.as_str(), rows("again"));
+}
+
+/// Promise: a refresh that fails takes nothing from a live table: updates go on during it and
+/// after it, under the same result, from the same process. One that succeeds moves the stream to
+/// the new result without a restart.
+#[test]
+fn a_failed_refresh_leaves_a_tables_stream_as_it_was() {
+    let mut rig = Rig::table();
+    rig.feed(&rows("before"));
+    assert_eq!(rig.next_replace().seq, 1);
+    let refresh = |rig: &mut Rig, runs| {
+        let panel = rig.panel.clone();
+        let asked = rig.mcp.tool("refresh_panel", json!({ "panel": panel }));
+        assert!(!asked.is_error, "{:?}", asked.body);
+        assert!(rig.engine.wait_for_runs(runs));
+    };
+    refresh(&mut rig, 2);
+    rig.feed(&rows("during"));
+    assert_eq!(rig.next_replace().seq, 2);
+    rig.engine.finish(
+        1,
+        Ok(LoaderRun {
+            output: LoaderOutput::NotJson,
+            trace: Trace::new(),
+            finished_ms: plugin_support::finished_ms(),
+            stream: None,
+        }),
+    );
+    // The next run starts only once the failed one has ended.
+    refresh(&mut rig, 3);
+    rig.feed(&rows("after"));
+    let update = rig.next_replace();
+    assert_eq!((update.result_id, update.seq), (1, 3));
+    let pulled = rig.result(1).unwrap();
+    assert!(pulled.result.as_str().contains("after"));
+    assert!(pulled.stream.expect("where the stream stands").live);
+
+    // Lines read before the new base was made are thrown away: it is made now, lines come later.
+    rig.rig.wall.set(plugin_support::finished_ms() + 1_000);
+    rig.finish_in(2, true, StreamMode::Replace, "[]".to_owned());
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let update = loop {
+        assert!(Instant::now() < deadline, "no update of the new result");
+        rig.feed(&rows("new"));
+        let update = rig.next_replace();
+        if update.result_id != 1 {
+            break update;
+        }
+    };
+    assert_eq!((update.result_id, update.seq), (2, 1));
+    assert_eq!((rig.runner.cancels(), rig.runner.starts().len()), (0, 1));
 }
 
 #[derive(Default)]

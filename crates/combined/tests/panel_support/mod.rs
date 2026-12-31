@@ -5,7 +5,9 @@
 //! runtime driving the server.
 
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
 use std::ops::{Deref, DerefMut};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -14,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, Layout, Panels, RequestId, WatchLayout,
+    read_message, write_message, Attach, AttachRequestOptions, AttachmentId, ClientMessage,
+    DaemonMessage, Display, ErrorCode, GetPanelResult, Input, Layout, Panels, RequestId, TermId,
+    WatchLayout,
 };
 use combine_protocol::{PanelState, Renderer};
 use combined::adapters::fs::file_store::FsFileStore;
@@ -33,7 +37,7 @@ pub use combined::testing::{
     ANSWER_WAIT, START_WALL_MS, TEST_TIMING,
 };
 
-use crate::daemon_support::{wait_until, WireClient};
+use crate::daemon_support::{connect_and_never_read, wait_until, WireClient};
 
 /// When a [`RacingStore`] hook fires relative to the read it hangs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,5 +800,139 @@ pub fn next_panels(client: &WireClient, within: Duration) -> Option<Panels> {
         if let DaemonMessage::Panels(panels) = client.recv_within(left)? {
             return Some(panels);
         }
+    }
+}
+
+/// A client that reads only when asked: until then the daemon's writes to it pile up, and a
+/// frame larger than the socket buffers stays partly written.
+pub struct PausedClient {
+    pub stream: UnixStream,
+    space: String,
+    /// The byte read to see that the daemon had started writing.
+    ahead: Vec<u8>,
+}
+
+impl PausedClient {
+    /// Connected, watching `space`, with the watch's answer read.
+    pub fn watching(rig: &PanelRig, space: &SpaceId) -> PausedClient {
+        let stream = connect_and_never_read(&rig.socket);
+        stream.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
+        let mut client = PausedClient {
+            stream,
+            space: space.0.clone(),
+            ahead: Vec::new(),
+        };
+        client.send(&[ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(1),
+            space: client.space.clone(),
+        })]);
+        loop {
+            if let DaemonMessage::Panels(panels) = client.recv() {
+                if panels.request == Some(RequestId(1)) {
+                    break;
+                }
+            }
+        }
+        client
+    }
+
+    /// Attached to `term`, with everything up to `started` and the screen that follows it read.
+    pub fn attach(&mut self, term: &TermId) -> AttachmentId {
+        self.send(&[ClientMessage::Attach(Attach {
+            request: RequestId(2),
+            terminal: term.clone(),
+            options: AttachRequestOptions {
+                cols: 80,
+                rows: 24,
+                display: Display {
+                    foreground: "#d4d4d4".to_string(),
+                    background: "#1e1e1e".to_string(),
+                    cursor_color: "#ffffff".to_string(),
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                observe: false,
+                history: 0,
+            },
+            instance: None,
+        })]);
+        let attachment = loop {
+            if let DaemonMessage::Attached(attached) = self.recv() {
+                break attached.attachment;
+            }
+        };
+        while !matches!(self.recv(), DaemonMessage::Started(_)) {}
+        while !matches!(self.recv(), DaemonMessage::Data(_)) {}
+        attachment
+    }
+
+    /// Sends `messages` and waits, still not reading, until the daemon has taken every one of
+    /// them: the key typed after them has reached the terminal `term`.
+    pub fn send_and_see_taken(
+        &mut self,
+        rig: &PanelRig,
+        term: &TermId,
+        attachment: AttachmentId,
+        messages: &[ClientMessage],
+    ) {
+        let typed = rig.control.typed_input(term).len();
+        self.send(messages);
+        self.send(&[ClientMessage::Input(Input {
+            attachment,
+            bytes: b"k".to_vec(),
+        })]);
+        assert!(wait_until(ANSWER_WAIT, || rig
+            .control
+            .typed_input(term)
+            .len()
+            > typed));
+    }
+
+    pub fn pull(&self, panel: &str, request: u64, result_id: u64) -> ClientMessage {
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(request),
+            space: self.space.clone(),
+            panel: panel.to_owned(),
+            result_id,
+        })
+    }
+
+    /// Sends `messages` in one write.
+    pub fn send(&mut self, messages: &[ClientMessage]) {
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, message).unwrap();
+        }
+        self.stream.write_all(&bytes).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    /// Waits, still not reading what follows, until the daemon has written something.
+    pub fn wait_for_bytes(&mut self) {
+        assert!(self.ahead.is_empty());
+        self.stream.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stream.read(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => panic!("the daemon closed the connection"),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the daemon never wrote");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        self.stream.set_nonblocking(false).unwrap();
+        self.ahead.push(byte[0]);
+    }
+
+    pub fn recv(&mut self) -> DaemonMessage {
+        let ahead = std::mem::take(&mut self.ahead);
+        let mut reader = ahead.as_slice().chain(&self.stream);
+        read_message::<DaemonMessage, _>(&mut reader)
+            .unwrap()
+            .expect("a message")
     }
 }
