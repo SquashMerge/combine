@@ -489,10 +489,10 @@ const LED: &str = r#"<!doctype html><title>led</title>
   <iframe style="padding: 9px; border: 3px solid; transform: scale(.6)"
     srcdoc="<body style='margin: 60px 0 0 90px'><input aria-label=Small style='width: 40px; height: 12px'>"></iframe>
   <div role="textbox" tabindex="0" aria-label="Editor" style="height: 40px">text</div> <textarea style="opacity: 0"></textarea>
-  <button>Find</button> <button>Stays</button> <button>Add</button> <button>Toggle</button>
+  <button>Find</button> <button>Stays</button> <button>Add</button> <button>Toggle</button> <button>Again</button> <button>Draws</button>
   <script>
     const [old, search] = document.querySelectorAll("input"), text = document.querySelector("textarea");
-    const [opens, find, stays, add, toggle] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
+    const [opens, find, stays, add, toggle, again, draws] = document.querySelectorAll("button"), [wrapper, editor] = document.querySelectorAll("div");
     // Then the mouse's own events don't come.
     for (const one of [opens, wrapper]) one.addEventListener("pointerdown", (event) => event.preventDefault());
     wrapper.addEventListener("pointerdown", () => search.focus());
@@ -501,6 +501,12 @@ const LED: &str = r#"<!doctype html><title>led</title>
     for (const one of [editor, find, stays, add]) one.addEventListener("mousedown", (event) => event.preventDefault());
     editor.addEventListener("mousedown", () => text.focus());
     find.onclick = () => search.focus();
+    again.onclick = () => { old.blur(); old.focus(); };
+    // It is busy with the click, and gives the cursor right after.
+    draws.onclick = () => {
+      for (const until = Date.now() + 150; Date.now() < until;);
+      setTimeout(() => search.focus());
+    };
     // A field of its own, which comes by itself.
     const asks = (name) => setTimeout(() => {
       const dialog = document.body.appendChild(document.createElement("dialog"));
@@ -552,6 +558,10 @@ pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copi
     }
     runs.done(7, TEST, vec![click("Old"), typed("Find", "found")]);
     assert_eq!(app.js(&copy, values), json!(["old", "found", "x", "b"]));
+    let given = vec![click("Old"), typed("Again", "had"), typed("Draws", "drawn")];
+    runs.done(8, TEST, given);
+    assert_eq!(app.js(&copy, values), json!(["had", "drawn", "x", "b"]));
+    runs.done(14, TEST, vec![typed("Old", "old")]);
     // Nothing but clearing it.
     runs.done(9, TEST, vec![typed("Find", "")]);
     assert_eq!(app.js(&copy, values), json!(["old", "", "x", "b"]));

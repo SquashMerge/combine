@@ -1,6 +1,7 @@
 //! One run of an agent's steps, in its test copy or in the page the user has open: takes the page,
 //! does the steps, and says what came of them. On a thread of its own, since it waits.
 
+use std::cell::Cell;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
@@ -126,6 +127,7 @@ impl Work {
             view: used.view,
             hold: Arc::clone(&self.hold),
             until: self.began + self.times.steps,
+            in_vain: Cell::default(),
         };
         let mut report = PageReport {
             version: used.version.clone(),

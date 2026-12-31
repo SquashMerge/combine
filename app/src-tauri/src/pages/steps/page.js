@@ -382,7 +382,7 @@ function expect(number, { el: hit }, named) {
   const page = (hit?.ownerDocument ?? document).defaultView, el = named ?? hit;
   // What was pressed with all that it is in, and whether what the step means is among that.
   let path = [], isOn = false;
-  let isDown = false, before, led;
+  let isDown = false, before, given, led;
   const controls = () => path.map((one) => one.localName === 'label' ? one.control : null).filter(Boolean);
   // What lets the pointer through to what is around it is still under the point.
   const isUnder = ({ clientX: x, clientY: y }) => {
@@ -406,14 +406,19 @@ function expect(number, { el: hit }, named) {
       return path.includes(at) || controls().includes(at) || (named !== undefined && holds(named, at))
         || at === led || (isOn && known.leads.get(el) === at);
     },
-    end() { for (const type of ['pointerdown', 'pointerup']) page.removeEventListener(type, hears, true); },
+    end() {
+      for (const type of ['pointerdown', 'pointerup']) page.removeEventListener(type, hears, true);
+      if (!click.landed) page.removeEventListener('focusin', hears, true);
+    },
   };
   // The page has had the click by now. What gets the cursor later may have nothing to do with it.
   const ends = () => {
     if (click.isOver) return;
     click.isOver = true;
+    page.removeEventListener('focusin', hears, true);
     const at = focused();
-    if (at === before) return;
+    // The page may have given it to the one that had it before.
+    if (at === before && at !== given) return;
     led = at;
     if (isOn) known.leads.set(el, at);
   };
@@ -424,16 +429,19 @@ function expect(number, { el: hit }, named) {
       isOn = Boolean(el) && (path.includes(el) || controls().includes(el));
       isDown = isOn || (Boolean(el) && isUnder(event));
       before = focused();
+      given = undefined;
+    } else if (event.type === 'focusin') {
+      [given] = event.composedPath();
     } else if (isDown) {
       click.landed = true;
       click.end();
       // The rest of the click comes with this. Some pages give the cursor as they draw next; a hidden
-      // one may not draw.
+      // one may not draw. The time starts once the page is done with the click.
       page.requestAnimationFrame(() => page.requestAnimationFrame(ends));
-      setTimeout(ends, 50);
+      setTimeout(() => setTimeout(ends, 50));
     }
   };
-  for (const type of ['pointerdown', 'pointerup']) page.addEventListener(type, hears, true);
+  for (const type of ['pointerdown', 'pointerup', 'focusin']) page.addEventListener(type, hears, true);
   return click;
 }
 function focusedHere() {
