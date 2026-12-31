@@ -628,8 +628,8 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     leads.onclick = () => { search.focus(); moves(old, 70); };
     nowhere.onclick = () => moves(search, 70);
     soon.onclick = () => moves(search, 200);
-    third.onclick = () => draws(3, () => search.focus());
-    // After the first 50 ms, and well before 400.
+    // Both after the first 50 ms, and well before 400.
+    third.onclick = () => draws(3, () => search.focus(), 60);
     second.onclick = () => draws(2, () => search.focus(), 60);
     // Something else keeps the page busy, so the helper's own timer comes late.
     busy.onclick = () => setTimeout(() => { for (const until = Date.now() + 90; Date.now() < until;); search.focus(); }, 10);
