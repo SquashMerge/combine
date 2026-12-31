@@ -96,7 +96,7 @@ class WallTest(unittest.TestCase):
         of_app = {it[len("app: "):] for it in found if it.startswith("app: ")}
         of_core = {it[len("core: "):] for it in found if it.startswith("core: ")}
         self.assertEqual(of_app - of_core, {"it could run an hc", "it could make a terminal"})
-        self.assertEqual(len(of_core), 19)
+        self.assertEqual(len(of_core), 20)
         self.assertEqual(found.count("a connection reached a port of this Mac"), 2)
 
     def test_a_hole_in_a_wall_is_noticed(self):
@@ -104,6 +104,7 @@ class WallTest(unittest.TestCase):
             ("(deny network-outbound (remote ip))", "reach 127.0.0.1"),
             ("(deny file-write*)", "change a file outside"),
             ("(deny signal)", "signal a process outside"),
+            ("(deny user-preference-write)", "write preferences"),
             ("(deny file-read-data (subpath \"/dev\"))", "read another's terminal"),
             ("(deny mach-lookup", "reach the service com.apple.SecurityServer"),
         ):
@@ -168,11 +169,12 @@ class WallTest(unittest.TestCase):
                 cat.stdin.close()
 
     def test_no_start_without_the_private_calls(self):
-        with mock.patch.object(own, "RESPONSIBLE", "responsibility_is_no_more"):
-            said = self.start()
-        self.assertEqual(said["state"], "cannot_separate")
-        self.assertIn("no responsibility_is_no_more", said["why"])
-        self.assertEqual(app_copy.exit_code(said), 75)
+        for name in ("DISCLAIM", "RESPONSIBLE", "WALLED"):
+            with self.subTest(name), mock.patch.object(own, name, "it_is_no_more"):
+                said = self.start()
+                self.assertEqual(said["state"], "cannot_separate")
+                self.assertIn("no it_is_no_more", said["why"])
+                self.assertEqual(app_copy.exit_code(said), 75)
         self.assertEqual(slots.read(self.state), {})
 
     def test_no_start_in_a_sandbox(self):
@@ -238,6 +240,25 @@ class WallTest(unittest.TestCase):
                 said = self.start(but)
                 self.assertEqual(said["state"], "ended", said)
                 self.assertRegex(said["why"], r"macOS holds process \d+ responsible for %s" % what)
+
+    def test_no_copy_when_one_runs_without_its_wall(self):
+        for part, what in (("app", "the app"), ("daemon", "the daemon"), ("hc", "the herdr-core")):
+            with self.subTest(part):
+
+                def but(root, plan, part=part):
+                    if part == "hc":
+                        script = Path(root, "hc")
+                        wall = "'%s' '-f' '%s' " % (walls.SANDBOX, walls.profile(root, walls.CORE))
+                        self.assertEqual(script.read_text().count(wall), 1)
+                        script.write_text(script.read_text().replace(wall, ""))
+                    else:
+                        run = plan[part]["run"]
+                        at = run.index(walls.SANDBOX)
+                        plan[part]["run"] = run[:at] + run[at + 3:]
+
+                said = self.start(but)
+                self.assertEqual(said["state"], "ended", said)
+                self.assertRegex(said["why"], r"%s \(\d+\) runs without a wall" % what)
 
     def test_no_copy_when_a_wall_has_a_hole(self):
         def but(root, _):

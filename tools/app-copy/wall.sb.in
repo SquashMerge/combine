@@ -27,6 +27,9 @@
 ; WebKit writes a page's rules to a file of a random name first, and then moves it.
 (allow file-write* (regex #"^@TEMPORARY@/T/SerializedNFA[A-Za-z0-9]+$"))
 
+; Preferences go through a service of macOS, which writes them in the owner's home, whatever is said above.
+(deny user-preference-write)
+
 ; Devices: these alone, so no terminal that another program made.
 (deny file-read-data (subpath "/dev"))
 (allow file-read-data (literal "/dev"))

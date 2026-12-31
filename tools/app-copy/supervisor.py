@@ -5,7 +5,7 @@
 `app_copy.start` runs this in a session of its own, with the plan in ROOT/plan.json. It outlives that
 call and answers on ROOT/control.sock. It tests the walls first. Then it starts, in this order, the keeper
 with the copy's herdr-core (tools/herdr-core-keeper), the daemon on its leash, and the app, and asks macOS
-whether each of them answers for itself. When it is asked to, when one of them ends or when a limit is
+whether each of them has a wall and answers for itself. When it is asked to, when one of them ends or when a limit is
 reached, it ends them: calls under way first, then the app, then the daemon.
 Closing ROOT/alive then lets the keeper stop the core, remove ROOT and clear the slot.
 
@@ -153,10 +153,14 @@ class Supervisor:
         if wrong:
             raise Ends("its walls don't hold: " + "; ".join(wrong))
 
-    def test_answers(self):
-        """Whom macOS holds responsible: this one for its helpers, each of the others for itself."""
+    def test_parts(self):
+        """Each of the three has a wall. Which one it is was tried before. And whom macOS holds responsible:
+        this one for its helpers, each of the others for itself."""
         me = os.getpid()
         daemon = listens(self.path(self.plan["daemon"]["ready"]), self.root, self.identity)
+        for what, process in (("the daemon", daemon), ("the app", self.app.pid), ("the herdr-core", self.core_process)):
+            if not own.is_walled(process):
+                raise Ends("%s (%d) runs without a wall" % (what, process))
         for what, process, answers in (
             ("the supervisor", me, me), ("the keeper", self.keeper.pid, me), ("the leash", self.daemon.pid, me),
             ("the daemon", daemon, daemon), ("the app", self.app.pid, self.app.pid),
@@ -313,7 +317,7 @@ class Supervisor:
             self.start_daemon()
             self.start_app()
             if self.plan["walled"]:
-                self.test_answers()
+                self.test_parts()
             with self.changed:
                 self.state, self.used = "ready", time.monotonic()
                 self.changed.notify_all()

@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 LEASE = "~/projects/squashmerge/trellis-evidence/heavy-lock"
 RECORD = "build.json"
+LOCKFILE = ".combine-lockfile"  # in node_modules: the hash of the lockfile its packages are of
 PROGRAMS = (
     ("combined", "combined", ["build", "-p", "combined", "--features", "test-support", "--bin", "combined"]),
     # By its folder: another package has the name `combine` too.
@@ -147,33 +148,48 @@ def program(repo, folder, name, cargo):
     return found.pop()
 
 
-def page(repo, folder, last):
+def install(web, repo, folder):
+    """Installs the packages of the lockfile, unless those that are there say that they are its. `npm ci`
+    begins by deleting the folder, and what it says with it, whoever runs it."""
+    noted = os.path.join(web, "node_modules", LOCKFILE)
+
+    def locks():
+        with open(os.path.join(web, "package-lock.json"), "rb") as file:
+            return hashlib.sha256(file.read()).hexdigest()
+
+    before = locks()
+    with contextlib.suppress(FileNotFoundError), open(noted, encoding="utf-8") as file:
+        if file.read() == before:
+            return
+    run(["npm", "ci", "--prefix", web, "--ignore-scripts"], repo, folder)
+    if locks() == before:
+        with open(noted, "w", encoding="utf-8") as file:
+            file.write(before)
+
+
+def page(repo, folder):
     """Builds the web part, always: a page that is left over may be of other files."""
     web = os.path.join(repo, "app", "web")
-    with open(os.path.join(web, "package-lock.json"), "rb") as file:
-        packages = hashlib.sha256(file.read()).hexdigest()
-    if packages != (last or {}).get("packages") or not os.path.isdir(os.path.join(web, "node_modules")):
-        run(["npm", "ci", "--prefix", web, "--ignore-scripts"], repo, folder)
+    install(web, repo, folder)
     run(["npm", "--prefix", web, "run", "build"], repo, folder)
-    return os.path.join(web, "dist"), packages
+    return os.path.join(web, "dist")
 
 
 def build(repo=REPO):
     folder = target(repo)
     with locked(folder, fcntl.LOCK_EX):
-        began, before, last = time.monotonic(), sources(repo), record(folder)
+        began, before = time.monotonic(), sources(repo)
         aside, new = os.path.join(folder, "app-copy"), os.path.join(folder, "app-copy.new")
         shutil.rmtree(new, ignore_errors=True)
         os.mkdir(new)
-        made, packages = page(repo, folder, last)
-        parts = {"page": made}
+        parts = {"page": page(repo, folder)}
         for part, name, cargo in PROGRAMS:
             parts[part] = program(repo, folder, name, cargo)
         for part, path in parts.items():
             subprocess.run(["/bin/cp", "-Rc", path, os.path.join(new, part)], check=True)
         if sources(repo) != before:
             raise Failed("files changed while it was built: build again")
-        said = {**commit(repo), "sources": before, "packages": packages}
+        said = {**commit(repo), "sources": before}
         with open(os.path.join(new, RECORD), "x", encoding="utf-8") as file:
             json.dump(said, file)
         shutil.rmtree(aside, ignore_errors=True)

@@ -37,8 +37,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
 NPM = """#!/bin/sh
 echo "npm $*" >>"$CARGO_TARGET_DIR/calls"
 case "$*" in
-  ci*) mkdir -p app/web/node_modules ;;
-  *) rm -rf app/web/dist; mkdir app/web/dist; cat app/web/main.ts >app/web/dist/index.html ;;
+  ci*) rm -rf app/web/node_modules; mkdir app/web/node_modules; cp app/web/package-lock.json app/web/node_modules/packages ;;
+  *) rm -rf app/web/dist; mkdir app/web/dist; cat app/web/main.ts app/web/node_modules/packages >app/web/dist/index.html ;;
 esac
 """
 
@@ -92,7 +92,7 @@ class BuildTest(unittest.TestCase):
         self.isnt_there("not built")
         self.assertEqual(self.build()["dirty"], False)
         parts, what = self.parts()
-        self.assertEqual(parts, {"combined": "combined\none", "combine": "combine\none", "app": "app_copy\none", "page": "page one"})
+        self.assertEqual(parts, {"combined": "combined\none", "combine": "combine\none", "app": "app_copy\none", "page": "page one{}"})
         self.assertEqual(what["dirty"], False)
         for change in (
             lambda: self.put("app.rs", "two"), lambda: self.put("new.rs", "not in git"),
@@ -141,6 +141,25 @@ class BuildTest(unittest.TestCase):
         self.put("app/web/package-lock.json", '{"new": 1}')
         self.build()
         self.assertEqual(installs(), 2)
+        self.assertIn('{"new": 1}', self.parts()[0]["page"])
+
+    def test_a_page_never_has_the_packages_of_another_lockfile(self):
+        self.build()
+        self.put("app/web/package-lock.json", '{"new": 1}')
+        self.put("break", "")
+        with self.assertRaises(build.Failed), mock.patch.object(build, "run", self.quiet(build.run)):
+            self.build()
+        (self.repo / "break").unlink()
+        self.put("app/web/package-lock.json", "{}")
+        self.build()
+        self.assertEqual(self.parts()[0]["page"], "page one{}")
+        # Nor when somebody else installed them.
+        packages = self.repo / "app/web/node_modules"
+        shutil.rmtree(packages)
+        packages.mkdir()
+        (packages / "packages").write_text("another")
+        self.build()
+        self.assertEqual(self.parts()[0]["page"], "page one{}")
 
     def test_a_start_and_a_build_wait_for_each_other(self):
         self.build()
