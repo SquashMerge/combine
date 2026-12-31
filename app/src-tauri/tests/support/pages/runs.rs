@@ -614,7 +614,8 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     // What came when after the last click, in ms.
     let clicked = 0, times = [];
     const notes = (what) => times.push([what, Math.round(performance.now() - clicked)]);
-    addEventListener("click", () => { clicked = performance.now(); times = []; }, true);
+    // The page's own handler has had the click by then, so it's no earlier than the helper's clock.
+    addEventListener("click", () => { clicked = performance.now(); });
     addEventListener("focusin", (event) => notes(event.target.ariaLabel), true);
     // Has `then` run in that frame after the click. Each takes this long.
     const draws = (frames, then, takes = 150) => requestAnimationFrame(() => {
@@ -655,7 +656,7 @@ pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies
         clear: true,
     };
     let acts = |run, on: &str| {
-        app.js(&copy, "old.focus()");
+        app.js(&copy, "old.focus(); times = []");
         let report = runs.acted(run, TEST, vec![typed(on)]);
         // What the page still does after it doesn't get into the next one.
         app.wait(Duration::from_millis(800));
@@ -686,8 +687,12 @@ pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies
             let cursor = times.as_array().unwrap().iter();
             let cursor = cursor.rev().find(|time| time[0] == "Search");
             let is_slow = cursor.is_some_and(|time| time[1].as_u64() > Some(400));
-            // Only a computer that was too slow for the test gets another try.
-            if is_slow && run < 10 && values != json!(["old", "taken", "x"]) {
+            let is_refused = report.problem.as_deref();
+            let is_refused = is_refused.is_some_and(|said| said.contains("led to no field"));
+            let is_unchanged = values == json!(["old", "taken", "search"]);
+            // Only a computer that was too slow for the test gets another try, and only after the
+            // refusal that is right then. A text in any field ends the test.
+            if is_slow && is_refused && is_unchanged && run < 10 {
                 continue;
             }
             let said = format!("try {}, ms after the click: {times} {report:?}", run - 7);
