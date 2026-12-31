@@ -177,7 +177,8 @@ fn a_table_and_a_charts_points_that_a_stream_updates_reach_the_client() {
             };
             assert_eq!(from, *host);
             assert_eq!((replace.panel.as_str(), replace.seq), ("p", 1));
-            assert_eq!(replace.records.as_str(), rows);
+            let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("JSON");
+            assert_eq!(json(replace.records.as_str()), json(rows));
             assert!(replace.updated_ms > 0);
         },
     );

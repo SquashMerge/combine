@@ -10376,6 +10376,7 @@ fn layout_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "test-support")]
     use crate::core::RecordType;
 
     #[tokio::test]
