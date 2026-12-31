@@ -1,7 +1,9 @@
 //! What an agent does in a page: in its own test copy, and in the page the user has open, which
 //! stays the user's.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ use combine_app::pages::steps::{parse_key, FIND};
 use combine_protocol::{
     PageAt, PageEnd, PageHosts, PageRefusal, PageReport, PageScheme, PageStep, PageTarget, PageTask,
 };
+use gtk::glib::Propagation;
 use gtk::prelude::*;
 use serde_json::{json, Value};
 use webkit2gtk::{WebView, WebViewExt};
@@ -848,17 +851,47 @@ pub fn a_click_as_an_agent_takes_the_page_counts(app: &App, _: &Net, dir: &Path)
     assert!(app.until(there), "the page's view");
     let shown = app.views().remove(0);
     app.wait(MOMENT);
+    // The engine hears of both only when the main loop gets to them, so the agent's event says when.
     let takes = |alone| {
         let hold = Arc::new(Hold::default());
         engine.hold(view, Some(Arc::clone(&hold)), alone);
-        app.wait(Duration::from_millis(50));
+        let (tell, told) = mpsc::channel();
+        let made = Box::new(move |made| tell.send(made).unwrap());
+        let input = Input::Move { x: 1.0, y: 1.0 };
+        engine.input(view, input, Arc::clone(&hold), made);
+        let mut made = None;
+        let answers = || {
+            made = told.try_recv().ok();
+            made.is_some()
+        };
+        assert!(app.until(answers), "no answer to the event");
         engine.hold(view, None, Duration::ZERO);
+        // One that may do something still is told that the page isn't guarded.
+        let not_made = match hold.ended() {
+            Some(_) => NotMade::No,
+            None => NotMade::Replaced,
+        };
+        assert_eq!(made, Some(Err(not_made)));
         hold.ended()
     };
+    // On a busy machine they come later than they are made.
+    let (scrolled, pressed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    let hears = Rc::clone(&scrolled);
+    shown.connect_scroll_event(move |_, _| {
+        hears.set(true);
+        Propagation::Proceed
+    });
+    let hears = Rc::clone(&pressed);
+    shown.connect_button_press_event(move |_, _| {
+        hears.set(true);
+        Propagation::Proceed
+    });
     // To scroll over it is only to look.
     wheel(app, &shown);
+    assert!(app.until(|| scrolled.get()), "the wheel");
     assert_eq!(takes(ALONE), None);
     app.press(&shown, 300, 200);
+    assert!(app.until(|| pressed.get()), "the click");
     assert_eq!(takes(ALONE), Some(HoldEnd::UserTookOver));
     // One they left alone for that long, and a page of the agent's own.
     assert_eq!(takes(Duration::ZERO), None);
