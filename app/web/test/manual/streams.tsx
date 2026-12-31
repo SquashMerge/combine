@@ -1,7 +1,7 @@
 /**
  * Charts and tables that a stream updates, with made-up data, in a real layout engine. Every tile is a
  * real data panel that a made-up daemon sends to, twice a second. `&light` is the light theme, `&still`
- * sends nothing, and `?bench` draws 16 full panels for 30 s and leaves the time each drawing took, its
+ * sends nothing, `?widths` is a table and a chart at four widths, and `?bench` draws 16 full panels for 30 s and leaves the time each drawing took, its
  * layout included, in `window.drawings`.
  */
 import { useState } from 'react';
@@ -68,6 +68,9 @@ const bars = (id: string, width: number, height: number): Tile => ({
 const TILES: Tile[] = query.has('bench')
   ? Array.from({ length: 16 }, (_, i) => (i % 4 === 3 ? table(`t${i}`, 380, 260, 200)
     : cpu(`c${i}`, `Load ${i}`, 380, 260, ['user', 'system', 'wait', 'idle', 'nice'], 200)))
+  : query.has('widths') ? [160, 300, 380, 600].flatMap((width) => [
+    table(`table${width}`, width, 200, 24), cpu(`chart${width}`, 'Load', width, 180, ['user']),
+  ])
   : [
     cpu('wide', 'Load of the machine', 780, 260, ['user', 'system']),
     bars('bars', 380, 260),

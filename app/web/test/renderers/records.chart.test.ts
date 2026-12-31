@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { adoptInPlace } from '../../src/renderers/inPlace';
 import { renderRecords } from '../../src/renderers/records/render';
-import { drawCharts, resizeCharts, sizeCharts } from '../support/chartSize';
+import { drawCharts, resizeCharts, setChartSize, sizeCharts } from '../support/chartSize';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -349,16 +349,15 @@ describe('the chart', () => {
       }
     });
 
-    it('draws once for sizes and records that come in one frame', async () => {
+    it('draws newer records at the new size, and not again for it', async () => {
       const root = await draw(CATEGORY, [{ series: 'a', x: 'one', y: 1 }]);
       const next = await draw(CATEGORY, [{ series: 'a', x: 'one', y: 2 }, { series: 'b', x: 'one', y: 2 }]);
-      const before = root.querySelector('svg');
-      resizeCharts(300, 180);
-      resizeCharts(250, 180);
-      expect(root.querySelector('svg')).toBe(before);
+      // The frame's callbacks run before the browser tells of the size.
+      setChartSize(250, 180);
       adoptInPlace(root, next);
       const drawn = root.querySelector('svg');
       expect(drawn?.getAttribute('width')).toBe('250');
+      resizeCharts(250, 180);
       await nextFrame();
       await nextFrame();
       expect(root.querySelector('svg')).toBe(drawn);

@@ -161,6 +161,24 @@ describe('updating a live table in place', () => {
     expect(row.textContent).toBe('item 2Done');
   });
 
+  it('the_keys_act_on_the_row_that_a_press_without_a_click_gave_the_focus', () => {
+    const onOpen = vi.fn();
+    const linked = (status: string) => build(many(4, status).map((row, i) => ({ ...row, url: `https://example.com/${i}` })));
+    const first = linked('Open');
+    const table = drawTable(first.columns, first.rows, { onOpen, nowMs: NOW, keys: first.keys });
+    document.body.append(table.root);
+    const at = (position: number) => table.root.querySelector(`[data-position="${position}"]`) as HTMLElement;
+    const row = at(2);
+    row.focus();
+    getSelection()?.selectAllChildren(row.children[0] as HTMLElement);
+    table.update(linked('Done'));
+    expect([document.activeElement === row, getSelection()?.toString()]).toEqual([true, 'item 2']);
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(onOpen.mock.calls).toEqual([['https://example.com/2']]);
+    fireEvent.keyDown(row, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(at(3));
+  });
+
   it('the_row_count_is_written_when_it_changes_and_announced_only_after_the_users_own_filter', () => {
     const table = mount(build(many(5)));
     const count = table.root.querySelector('.records-count') as HTMLElement;

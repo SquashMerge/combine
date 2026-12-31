@@ -934,7 +934,7 @@ describe('a data panel refreshing', () => {
       ({ ...where, kind: 'stream_state', live, linesDropped: n(linesDropped), pointsSkipped: n(pointsSkipped) });
     const drawnPoints = (section: HTMLElement) =>
       section.querySelector('polyline')?.getAttribute('points')?.split(' ').length ?? 0;
-    const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.getAttribute('title') ?? null;
+    const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.textContent.replace(/^· /u, '') ?? null;
 
     /** Frames that the test runs itself. */
     function frames() {
@@ -1013,11 +1013,11 @@ describe('a data panel refreshing', () => {
       const line = section().querySelector('[data-testid="stream-notice"]');
       expect(line?.closest('[role], [aria-live]')).toBeNull();
       expect(line?.closest('.data-panel-summary')).not.toBeNull();
-      expect(line?.textContent).toBe(`· ${notice(section())}`);
+      expect(line?.closest('.data-panel-summary')?.getAttribute('title')).toBe(`Current · updated just now · ${notice(section())}`);
       act(() => port.emit(told(true, 3, 12)));
       expect(notice(section())).toMatch(/^12 points left out: /u);
       act(() => port.emit(told(false, 3, 12)));
-      expect(notice(section())).toBe('Not live. Showing the last data.');
+      expect(section().querySelector('.data-panel-summary')?.textContent).toMatch(/^Not live· updated just now· 12 points left out: /u);
       expect(around()).toEqual(before);
     });
 
@@ -1090,6 +1090,35 @@ describe('a data panel refreshing', () => {
         vi.useRealTimers();
       }
       await waitFor(() => expect(drawnPoints(section())).toBe(7));
+    });
+
+    it('is drawn once in a frame when a new size comes just before newer points', async () => {
+      const { port, section } = await shown();
+      let frame = 0;
+      let counting = requestAnimationFrame(function count() {
+        frame += 1;
+        counting = requestAnimationFrame(count);
+      });
+      const drawn: { frame: number; width: string | null; points: number }[] = [];
+      const observer = new MutationObserver((all) => all.forEach(({ addedNodes }) => addedNodes.forEach((node) => {
+        if (node instanceof SVGSVGElement) {
+          drawn.push({ frame, width: node.getAttribute('width'), points: drawnPoints(section()) });
+        }
+      })));
+      observer.observe(section(), { childList: true, subtree: true });
+      try {
+        act(() => {
+          resizeCharts(250, 180);
+          port.emit(append(3, 1, 4));
+        });
+        await waitFor(() => expect(drawnPoints(section())).toBe(4));
+        await new Promise((resolve) => { setTimeout(resolve, 60); });
+        expect(new Set(drawn.map((one) => one.frame)).size).toBe(drawn.length);
+        expect(drawn.at(-1)).toMatchObject({ width: '250', points: 4 });
+      } finally {
+        cancelAnimationFrame(counting);
+        observer.disconnect();
+      }
     });
 
     it('is drawn again at another width without a pull', async () => {

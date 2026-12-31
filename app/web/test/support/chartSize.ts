@@ -6,6 +6,8 @@ interface Observed {
   observer: ResizeObserver;
 }
 
+/** A test may run the page's frames itself; the observer's are its own. */
+const frame = window.requestAnimationFrame.bind(window);
 let size = { width: 640, height: 260 };
 const observed = new Set<Observed>();
 
@@ -29,7 +31,8 @@ export function sizeCharts(width = 640, height = 260): void {
           if (target.isConnected) this.callback([], this);
           else if (observed.has(own)) setTimeout(first, 5);
         };
-        setTimeout(first);
+        // After the callbacks of the next frame, as in a browser.
+        frame(() => { setTimeout(first); });
       }
     }
     unobserve(): void { this.disconnect(); }
@@ -40,9 +43,15 @@ export function sizeCharts(width = 640, height = 260): void {
   });
 }
 
+/** What a browser does once in a frame, after the frame's callbacks. */
 export function resizeCharts(width: number, height: number): void {
-  size = { width, height };
+  setChartSize(width, height);
   tell();
+}
+
+/** The new size alone, of which the observers hear later. */
+export function setChartSize(width: number, height: number): void {
+  size = { width, height };
 }
 
 /** Lets a chart just put into the document draw now. */

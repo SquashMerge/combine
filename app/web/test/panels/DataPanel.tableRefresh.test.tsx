@@ -255,7 +255,7 @@ describe('a table that a stream replaces', () => {
   const stream = { live: true, pointsSkipped: n(0), updatedMs: null };
   const replace = (seq: number, records: JsonObject[]): PanelsEvent =>
     ({ ...where, kind: 'replace', seq: n(seq), records, updatedMs: NOW });
-  const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.getAttribute('title') || null;
+  const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.textContent.replace(/^· /u, '') || null;
 
   it('changes the cells that differ where they stand, and keeps the filter, the focus and the row', async () => {
     const mounted = await shownPlugin({ ...resultContent('5', many(4)), stream });
@@ -280,6 +280,32 @@ describe('a table that a stream replaces', () => {
     expect(filter.value).toBe('item');
     expect(toolbarStatus(mounted.section())?.textContent).toContain('updated just now');
     expectKept(seen, mounted.section());
+  });
+
+  it('says before the row count, whole, that its stream has stopped, until a newer result', async () => {
+    const mounted = await shownPlugin({ ...resultContent('5', many(2)), stream });
+    const told = (live: boolean): PanelsEvent => ({ ...where, kind: 'stream_state', live, linesDropped: n(4), pointsSkipped: n(0) });
+    const toolbar = mounted.section().querySelector('.records-toolbar') as HTMLElement;
+    const lead = toolbar.querySelector('.records-lead') as HTMLElement;
+    const tally = toolbar.querySelector('.records-tally') as HTMLElement;
+    // The tally as it is said when pointed at, where it is cut.
+    const text = () => {
+      fireEvent.pointerEnter(tally);
+      return [lead.textContent, tally.title];
+    };
+    const running = ['', '2 rows · Current · updated just now · 4 lines from the source couldn\'t be used.'];
+    act(() => mounted.port.emit(told(true)));
+    expect(text()).toEqual(running);
+    act(() => mounted.port.emit(told(false)));
+    expect(text()).toEqual(['Not live', '2 rows · updated just now · 4 lines from the source couldn\'t be used.']);
+    expect(lead.querySelector('[data-glyph="dashed-ring"]')).not.toBeNull();
+    expect(lead.nextElementSibling).toBe(tally);
+    // A result's stream doesn't come back; a newer result brings its own.
+    mounted.rerender(pluginEntry('6'));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    await act(async () => mounted.port.resultSends[1]?.resolve({ ...resultContent('6', many(2)), stream }));
+    await waitFor(() => expect(text()).toEqual(['', '2 rows · Current · updated just now']));
+    expect(tally.querySelector('.state-glyph + .data-panel-word')).not.toBeNull();
   });
 
   it('says what it lost though no valid replacement ever came', async () => {

@@ -247,10 +247,12 @@ function describing(drawn: DrawnResult, announcement: ResultAnnouncement | null,
   };
 }
 
+/** The word of a panel whose stream has stopped. */
+export const NOT_LIVE = 'Not live';
+
 /** The one line about a chart's or a table's stream: the first of these that applies. */
 function streamNotice({ live, repair, descriptor }: DrawnResult, nowMs: number): string | null {
   const standing = live?.standing ?? null;
-  if (standing?.live === false) return 'Not live. Showing the last data.';
   if (repair?.tried === true) return 'Some points are missing. Trying again.';
   if (standing === null) return null;
   const { pointsSkipped, linesDropped } = standing;
@@ -444,6 +446,10 @@ function pluginView(
   };
   const withProblem = { ...common, lines: [...common.lines, ...more] };
   const ago = `· ${updatedAgo(described.asOfMs, nowMs)}`;
+  // What a stopped stream left looks like a running one's, so the word that is never cut says it.
+  if (drawn.live?.standing?.live === false) {
+    return base(stale ? 'stale' : 'current', { glyph: 'dashed-ring', word: NOT_LIVE, detail: ago, ...withProblem });
+  }
   if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...withProblem });
   return base('current', { glyph: 'check', word: 'Current', detail: ago, ...withProblem });
 }

@@ -58,7 +58,7 @@ import {
   isViewEmitKind,
   matchesViewEmitOffer,
 } from './dataPanelMachine';
-import { PENDING_COPY, RETRYING_COPY, dataView, drawnIsOffered, shownError } from './dataPanelView';
+import { NOT_LIVE, PENDING_COPY, RETRYING_COPY, dataView, drawnIsOffered, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { attachRenderedLinks } from './renderedLinks';
@@ -1112,8 +1112,12 @@ function DataPanelInstance({
   const join = useMemo(() => branch.join?.(everyFile), [branch.join, everyFile]);
   // The daemon left files out for their number or size: the bar says so, in files.
   const firstFiles = changesBar && view.content && pages?.truncated === true && !pages.more ? pages.loaded : null;
+  const summaryTitle = [
+    view.word, view.detail, retrying ? `· ${RETRYING_COPY}` : view.pending ? `· ${PENDING_COPY}` : null,
+    view.streamNotice === null ? null : `· ${view.streamNotice}`,
+  ].filter((part) => part !== null).join(' ');
   const toolbarStatus: ToolbarStatus | null = view.word === null ? null : {
-    glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending,
+    glyph: view.glyph, word: view.word, leads: view.word === NOT_LIVE, detail: view.detail, pending: view.pending,
     loaded: firstFiles === null ? view.showing?.count ?? null : null,
     retrying,
     notice: view.streamNotice,
@@ -1484,7 +1488,7 @@ function DataPanelInstance({
           {/* The word, the age and the pending note share one line, cut with `…` when it is too
               narrow: a longer or shorter age, or the note, never wraps the header, so its height
               never changes and the content never moves. */}
-          <span className="data-panel-summary">
+          <span className="data-panel-summary" title={summaryTitle}>
             <span className="data-panel-word">{view.word}</span>
             {view.detail !== null && <span className="data-panel-detail">{view.detail}</span>}
             {/* Always there, so a refresh changes only its text; empty, it takes no room. A polite
@@ -1499,7 +1503,7 @@ function DataPanelInstance({
             </span>
             {/* No live region: a stream can change it every second. */}
             {view.streamNotice !== null && (
-              <span className="data-panel-notice" data-testid="stream-notice" title={view.streamNotice}>
+              <span className="data-panel-notice" data-testid="stream-notice">
                 <span aria-hidden="true">· </span>
                 {view.streamNotice}
               </span>
