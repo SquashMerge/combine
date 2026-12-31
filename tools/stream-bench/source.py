@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""A made-up source for stream-bench: twice a second, one JSON line with a chart's points or a table's rows.
+
+    python3 -I source.py chart | table | full-chart | full-table
+
+The full ones make as large an update as the daemon takes, 64,512 bytes of records.
+"""
+import datetime
+import json
+import sys
+import time
+
+FULL = 64_000
+
+
+def points(step, series):
+    at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return [{"series": "core %d" % n, "x": at, "y": (step * (n + 3)) % 100, "unit": "%"} for n in range(series)]
+
+
+def rows(step, count, note):
+    return [
+        {"key": "p%d" % n, "cells": {"name": "program %d" % n, "cpu": (step * (n + 7)) % 100, "memory": 80 + n * 9, "note": note}}
+        for n in range(count)
+    ]
+
+
+def filled(make):
+    """As many records as fit."""
+    count = 1000
+    while len(json.dumps(make(count), separators=(",", ":"))) > FULL:
+        count -= 10
+    return count
+
+
+def main():
+    kind = sys.argv[1]
+    make = {
+        "chart": lambda step: points(step, 5),
+        "table": lambda step: rows(step, 25, ""),
+        "full-chart": lambda step: points(step, most),
+        "full-table": lambda step: rows(step, most, "x" * 40),
+    }[kind]
+    most = filled((lambda n: points(99, n)) if kind == "full-chart" else (lambda n: rows(99, n, "x" * 40)))
+    step = 0
+    while True:
+        print(json.dumps(make(step), separators=(",", ":")), flush=True)
+        step += 1
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
