@@ -418,15 +418,12 @@ impl Run<'_> {
     fn restart(&mut self, plan: &Plan) -> Result<Ready, Failed> {
         let mac = self.mac;
         let failed = |text: String| Failed::new(Step::Restart, text);
+        let changed = "The background service changed; look again".to_owned();
         let target = format!("gui/{}/{}", mac.uid, service::LABEL);
         // From here on every start is one of the new program.
         let old = match service::job(mac).map_err(failed)? {
             Some(job) if job.is_stock(mac) => job.pid,
-            Some(_) => {
-                return Err(failed(
-                    "The background service changed; look again".to_owned(),
-                ))
-            }
+            Some(_) => return Err(failed(changed)),
             None => return Err(Failed::with(Step::Restart, vec![update::not_loaded(mac)])),
         };
         if old.is_some() {
@@ -434,33 +431,40 @@ impl Run<'_> {
             let _ = service::launchctl(mac, &["kill", "SIGTERM", &target]);
         }
         let told = Instant::now();
-        let (mut ended, mut idle, mut asked) = (None, None, false);
-        let mut why = "launchd hasn't started it yet".to_owned();
+        let (mut ended, mut idle) = (None, None);
+        // How the one `kickstart` went.
+        let mut asked: Option<Result<(), String>> = None;
+        let (mut why, mut came) = ("it wasn't started".to_owned(), false);
         let host = loop {
             match service::job(mac) {
                 Ok(None) => {
                     return Err(Failed::with(Step::Restart, vec![update::not_loaded(mac)]));
                 }
+                Ok(Some(job)) if !job.is_stock(mac) => return Err(failed(changed)),
                 Ok(Some(job)) if job.pid.is_none() => {
                     ended.get_or_insert_with(Instant::now);
                     let since = idle.get_or_insert_with(Instant::now);
                     // The loaded job may be one that launchd doesn't start again by itself. This
                     // does nothing to one that runs.
-                    if !asked && since.elapsed() >= mac.idle_limit {
-                        asked = true;
-                        let _ = service::launchctl(mac, &["kickstart", &target]);
+                    if asked.is_none() && since.elapsed() >= mac.idle_limit {
+                        let answer = service::launchctl(mac, &["kickstart", &target]);
+                        asked = Some(match answer {
+                            Ok(answer) if answer.code == Some(0) => Ok(()),
+                            Ok(_) => Err("launchctl refused to start it".to_owned()),
+                            Err(why) => Err(why),
+                        });
                     }
                 }
                 Ok(Some(job)) if job.pid != old => {
                     ended.get_or_insert_with(Instant::now);
-                    idle = None;
+                    (idle, came) = (None, true);
                     match self.is_new_daemon(plan, job.pid) {
                         Ok(host) => break host,
                         Err(text) => why = text,
                     }
                 }
-                // The old one still ends, or launchctl gave no answer.
-                _ => {}
+                // The old one still ends, or launchctl gave no answer that can be read.
+                _ => idle = None,
             }
             let stuck = ended.is_none() && told.elapsed() >= mac.stop_limit;
             let silent = ended.is_some_and(|ended: Instant| ended.elapsed() >= mac.answer_limit);
@@ -472,9 +476,23 @@ impl Run<'_> {
                         mac.stop_limit.as_secs()
                     )
                 } else {
+                    let then = match asked {
+                        // `KeepAlive` is in the service's file, so it hasn't been idle for long.
+                        None => ". launchd tries again by itself".to_owned(),
+                        Some(Err(why)) => format!(". launchd was asked to start it: {why}"),
+                        Some(Ok(())) if idle.is_some() => {
+                            let then = if came {
+                                "it ended again"
+                            } else {
+                                "it doesn't run"
+                            };
+                            format!(". launchd was asked to start it, and {then}")
+                        }
+                        Some(Ok(())) => String::new(),
+                    };
                     format!(
                         "The new programs are in place, but the new daemon didn't answer within \
-                         {} s: {why}. launchd tries again by itself",
+                         {} s: {why}{then}",
                         mac.answer_limit.as_secs()
                     )
                 };
@@ -497,19 +515,21 @@ impl Run<'_> {
     /// host as before. The error is what it is instead.
     fn is_new_daemon(&self, plan: &Plan, pid: Option<u32>) -> Result<Host, String> {
         let mac = self.mac;
-        let (socket, id) = match daemon::look(mac) {
+        let (daemon, more) = daemon::look_closer(mac);
+        let (socket, id) = match daemon {
             Daemon::Answers { socket, host_id } => (socket, host_id.0),
             Daemon::OtherProtocol { text, .. } => return Err(text),
             Daemon::Gone => return Err("nothing is at its socket".to_owned()),
             Daemon::Unclear(why) => return Err(why),
         };
-        if !daemon::has_socket(mac, pid.unwrap_or_default(), &socket)? {
+        let more = more.expect("it answers");
+        if Some(more.pid?) != pid {
             return Err("another program answers at its socket".to_owned());
         }
         if plan.host.as_ref().is_some_and(|host| host.id != id) {
             return Err("it has another host ID than before".to_owned());
         }
-        match daemon::version(mac, &socket) {
+        match more.version {
             Some(version) if version == mac.version => Ok(Host { socket, id }),
             Some(version) => Err(format!("it is version {version}")),
             None => Err("it doesn't say its version".to_owned()),

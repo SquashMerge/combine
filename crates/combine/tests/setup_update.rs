@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! `combine setup plan --update` and `run --update` on scratch Macs (`setup_support`). The old and
-//! the new daemon are listeners of the test, and their processes only numbers that the stand-ins of
-//! launchctl and lsof name.
+//! the new daemon are listeners of the test, and their processes only numbers that the stand-in of
+//! launchctl and `serves` name.
 
 mod setup_support;
 
@@ -123,7 +123,7 @@ impl Old {
     /// Answers as `before` until the job started again, and then as `after`.
     fn listen(&self, before: Says, after: Says) {
         let listener = UnixListener::bind(&self.socket).unwrap();
-        self.mac.answer("serves", &self.serves(100));
+        self.mac.answer("serves", "100");
         let started = self.mac.scratch.path().join("a/started");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -131,10 +131,6 @@ impl Old {
                 answer(stream.unwrap(), says);
             }
         });
-    }
-
-    fn serves(&self, pid: u32) -> String {
-        format!("{pid} {}\n", self.socket.display())
     }
 
     fn job_text(&self, pid: Option<u32>) -> String {
@@ -158,7 +154,7 @@ impl Old {
     fn starts(&self, pid: u32) -> String {
         self.mac
             .answer(&format!("job-{pid}"), &self.job_text(Some(pid)));
-        self.mac.answer(&format!("serves-{pid}"), &self.serves(pid));
+        self.mac.answer(&format!("serves-{pid}"), &pid.to_string());
         format!("cat job-{pid} >job; cat serves-{pid} >serves; : >started\n")
     }
 
@@ -354,7 +350,7 @@ fn older_same_protocol() {
     let mut old = Old::silent("0.0.0", PROTOCOL_VERSION);
     old.mac.places.answer_limit = Duration::from_millis(500);
     old.listen(before, NEW);
-    old.on("kill", &format!("{}rm serves\n", old.starts(200)));
+    old.on("kill", &format!("{}echo 201 >serves\n", old.starts(200)));
     assert!(failed(&old.run(), "restart").contains("another program answers"));
 }
 
@@ -369,12 +365,16 @@ fn up_to_date_and_newer() {
         assert_eq!(old.told(), Vec::<String>::new());
         plan.plan
     };
-    // Other bytes of the same version are no update.
+    // Other bytes of the same version are no update, nor are other starters.
     assert_eq!(same("0.0.1", PROTOCOL_VERSION), Kind::UpToDate);
     assert_eq!(same("0.0.2", PROTOCOL_VERSION), Kind::Newer);
     // From source: the version of the last release, and a higher protocol.
     assert_eq!(same("0.0.1", PROTOCOL_VERSION + 1), Kind::Newer);
     assert_eq!(same("0.0.0", PROTOCOL_VERSION + 1), Kind::Newer);
+
+    let old = Old::new("0.0.1", PROTOCOL_VERSION);
+    old.mac.write(".local/bin/combine-starters/mine", "x");
+    assert_eq!(old.plan().plan, Kind::UpToDate);
 
     // One of the two programs, or only the daemon that runs.
     let old = Old::new("0.0.0", PROTOCOL_VERSION - 1);
@@ -391,6 +391,57 @@ fn up_to_date_and_newer() {
     };
     old.listen(says, NEW);
     assert_eq!(old.plan().plan, Kind::Newer);
+}
+
+/// A daemon that doesn't say how old it is may be the old one, whatever the files are.
+#[test]
+fn a_daemon_of_no_known_version_is_never_up_to_date() {
+    for version in ["0.0.0", "0.0.1"] {
+        for says_welcome in [false, true] {
+            let mut old = Old::silent(version, PROTOCOL_VERSION);
+            old.mac.places.limit = Duration::from_secs(2);
+            let listener = UnixListener::bind(&old.socket).unwrap();
+            old.mac.answer("serves", "100");
+            std::thread::spawn(move || {
+                let mut open = Vec::new();
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    if says_welcome {
+                        let mut reader = stream.try_clone().unwrap();
+                        let host = HostId(HOST.into());
+                        let _ = daemon_handshake(&mut reader, &mut stream, &host);
+                    }
+                    open.push(stream);
+                }
+            });
+            old.stops("unclear");
+        }
+        // One whose list has no version, or one that can't be read.
+        let old = Old::silent(version, PROTOCOL_VERSION);
+        let says = Says {
+            version: "new",
+            ..NEW
+        };
+        old.listen(says, NEW);
+        old.stops("unclear");
+    }
+    // Which process it is isn't known.
+    let old = Old::new("0.0.0", PROTOCOL_VERSION - 1);
+    fs::remove_file(old.mac.scratch.path().join("a/serves")).unwrap();
+    old.stops("unclear");
+}
+
+#[test]
+fn a_config_that_the_new_daemon_refuses_stops_the_plan() {
+    let old = Old::new("0.0.0", PROTOCOL_VERSION - 1);
+    old.mac
+        .answer("refused-config", "daemon.json has version 2, not 1\n");
+    let plan = old.stops("daemon_config");
+    let found = plan
+        .found
+        .iter()
+        .find(|found| found.code == "daemon_config");
+    assert!(found.unwrap().text.ends_with("has version 2, not 1"));
 }
 
 #[test]
@@ -476,10 +527,16 @@ fn finishes_an_update() {
     let old = Old::new("0.0.0", PROTOCOL_VERSION);
     fs::remove_dir_all(old.mac.home(".local/bin/combine-starters")).unwrap();
     old.stops("not_ours");
-    // A program is never missing.
+    // A program is never missing. What stops the plan doesn't hide that an update began.
     old.note("0.0.1");
     fs::remove_file(old.mac.home(".local/bin/combine")).unwrap();
     old.stops("not_ours");
+    let plan = old.stops("update_unfinished");
+    let text = &plan.found.last().unwrap().text;
+    assert!(
+        text.starts_with("an update to Combine 0.0.1 began"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -515,7 +572,7 @@ fn the_restart_is_told_by_the_process_of_after_the_exchange() {
     let mut old = Old::new("0.0.0", PROTOCOL_VERSION);
     let id = old.plan().id;
     old.job(Some(150));
-    old.mac.answer("serves", &old.serves(150));
+    old.mac.answer("serves", "150");
     old.mac.places.stop_limit = Duration::from_millis(500);
     old.on("kill", "");
     assert!(failed(&old.run_id(&id), "restart").contains("old daemon didn't end"));
@@ -550,6 +607,44 @@ fn the_restart_is_told_by_the_process_of_after_the_exchange() {
     assert_eq!(said.0, 0, "{said:?}");
     assert_eq!(old.told(), [format!("launchctl kickstart {target}")]);
     old.updated();
+}
+
+/// The job as launchd gives it while the new daemon starts.
+#[test]
+fn only_an_idle_job_of_ours_is_started_once() {
+    let old = |on_kill: &str| {
+        let mut old = Old::silent("0.0.0", PROTOCOL_VERSION);
+        // Room for several looks on a busy computer.
+        old.mac.places.answer_limit = Duration::from_secs(8);
+        old.mac.places.stop_limit = Duration::from_secs(2);
+        old.mac.answer("job-none", &old.job_text(None));
+        old.on("kill", on_kill);
+        old
+    };
+    let kicks = |old: &Old| {
+        let told = old.told().into_iter();
+        told.filter(|call| call.contains("kickstart")).count()
+    };
+    // A process that can't be read isn't none.
+    let one = old("sed 's/pid = .*/pid = ?/' job >j; mv j job\n");
+    assert!(failed(&one.run(), "restart").contains("old daemon didn't end"));
+    assert_eq!(kicks(&one), 0);
+    // Another job under our label is left alone.
+    let one = old("sed 's/^\t\tserve$/\t\tother/' job-none >job\n");
+    assert!(failed(&one.run(), "restart").contains("service changed"));
+    assert_eq!(kicks(&one), 0);
+    // launchd refuses.
+    let one = old("cat job-none >job\n");
+    one.on("kickstart", "exit 3\n");
+    assert!(failed(&one.run(), "restart").contains("launchctl refused to start it"));
+    assert_eq!(kicks(&one), 1);
+    // It starts, and ends again.
+    let one = old("cat job-none >job\n");
+    let ends = "echo >>n; [ $(wc -l <n) -lt 2 ] || cat job-none >job";
+    let starts = one.starts(200);
+    one.on("kickstart", &format!("{starts}echo '{ends}' >last-print\n"));
+    assert!(failed(&one.run(), "restart").contains("it ended again"));
+    assert_eq!(kicks(&one), 1);
 }
 
 #[test]
@@ -716,10 +811,10 @@ fn edited_service() {
 #[test]
 fn another_daemon() {
     let old = Old::new("0.0.0", PROTOCOL_VERSION - 1);
-    old.mac.answer("serves", &old.serves(101));
+    old.mac.answer("serves", "101");
     old.stops("another_daemon");
     // The job has no process, and somebody answers.
-    old.mac.answer("serves", &old.serves(100));
+    old.mac.answer("serves", "100");
     old.job(None);
     old.stops("another_daemon");
 
@@ -816,6 +911,9 @@ fn changed_right_before_it_is_replaced() {
                 == fs::read(old.mac.places.release.join(name)).unwrap();
             assert_eq!(same, replaced.contains(&name), "{name}");
         }
+        // They were moved aside and back.
+        let text = fs::read_to_string(old.mac.home(BIN).join(starters)).unwrap();
+        assert_eq!(text.starts_with("old"), name == starters, "{text}");
         assert_eq!(old.told(), Vec::<String>::new());
         old.mac.tidy();
     }

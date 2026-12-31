@@ -240,6 +240,10 @@ fn launchctls_descriptions_are_read() {
             None
         );
         assert_eq!(read_job(&format!("{text}\tpath = /other\n")), None);
+        // Nor is a process that can't be read none.
+        for pid in ["\tpid = \n", "\tpid = 1x\n", "\tpid = 1\n\tpid = 2\n"] {
+            assert_eq!(read_job(&format!("{text}{pid}")), None);
+        }
     }
     // A description that can't be read is no answer.
     let mac = Mac::new();
@@ -568,7 +572,7 @@ fn a_test_build_follows_links_to_what_is_real() {
 /// The built command has a test build's features here, so it must not look at this Mac.
 #[test]
 fn a_test_build_refuses_this_mac() {
-    assert!(Places::of_this_mac().is_err());
+    assert!(Places::of_this_mac(|_| Ok(1)).is_err());
     let mac = Mac::new();
     let output = Command::new(env!("CARGO_BIN_EXE_combine"))
         .args(["setup", "plan"])

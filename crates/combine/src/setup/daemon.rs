@@ -1,6 +1,6 @@
 //! Looks for a Combine daemon at the socket `combine mcp` would use.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ use combine_protocol::{
     HandshakeError, HostId, RequestId, WatchTerminals,
 };
 
-use super::ask::ask;
 use super::Places;
 use crate::socket;
 
@@ -79,72 +78,58 @@ fn usable_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// The handshake, in a thread of its own: a peer that sends a byte now and then would outlast a
-/// limit for each read.
+/// Which process is at the other end of a connection. The program gives this: the call needs
+/// `unsafe`, which the library forbids.
+pub type PeerPid = fn(&UnixStream) -> io::Result<u32>;
+
+/// What a daemon that answers says besides its handshake, all on that one connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct More {
+    pub pid: Result<u32, String>,
+    /// One of this protocol says it with its list of terminals.
+    pub version: Option<String>,
+}
+
+type Hello = Result<combine_protocol::Welcome, HandshakeError>;
+
+/// The handshake, and the daemon's version if `with_version`, in a thread of its own: a peer that
+/// sends a byte now and then would outlast a limit for each read. Each of the two has `limit`.
 fn hello(
-    stream: UnixStream,
+    stream: &UnixStream,
     limit: Duration,
-) -> Option<Result<combine_protocol::Welcome, HandshakeError>> {
-    let (sender, receiver) = mpsc::channel();
+    with_version: bool,
+) -> Option<(Hello, Option<String>)> {
+    let (says_hello, hello) = mpsc::channel();
+    let (says_version, version) = mpsc::channel();
     let mut reader = stream.try_clone().ok()?;
     let mut writer = stream.try_clone().ok()?;
     std::thread::spawn(move || {
         let reader: &mut dyn Read = &mut reader;
         let writer: &mut dyn Write = &mut writer;
-        sender.send(client_handshake(reader, writer))
+        let hello = client_handshake(&mut *reader, &mut *writer);
+        let goes_on = with_version && hello.is_ok();
+        if says_hello.send(hello).is_ok() && goes_on {
+            let _ = says_version.send(version_from(reader, writer));
+        }
     });
-    let answer = receiver.recv_timeout(limit).ok();
+    let answer = hello.recv_timeout(limit).ok();
+    let version = match &answer {
+        Some(Ok(_)) if with_version => version.recv_timeout(limit).ok().flatten(),
+        _ => None,
+    };
     let _ = stream.shutdown(std::net::Shutdown::Both);
-    answer
+    Some((answer?, version))
 }
 
-/// Whether the process `pid` has the socket at `path`, by what `lsof` says.
-pub fn has_socket(mac: &Places, pid: u32, path: &Path) -> Result<bool, String> {
-    let pid = pid.to_string();
-    let args = ["-nP", "-a", "-p", &pid, "-U", "-Fn"];
-    let answer = ask(&mac.lsof, None, &args, &mac.env, &mac.home, mac.limit)?;
-    let real = |path: &Path| std::fs::canonicalize(path).ok();
-    let wanted = real(path);
-    let is_it = |line: &str| {
-        let name = line.strip_prefix('n').map(Path::new);
-        name.is_some_and(|name| name == path || (wanted.is_some() && real(name) == wanted))
-    };
-    match answer.code {
-        Some(0) => Ok(answer.out.lines().any(is_it)),
-        // Nothing of that process is a socket, or it is gone.
-        Some(1) => Ok(false),
-        _ => Err("lsof didn't say who answers at the daemon's socket".to_owned()),
+fn version_from(reader: &mut dyn Read, writer: &mut dyn Write) -> Option<String> {
+    let request = RequestId(1);
+    let watch = ClientMessage::WatchTerminals(WatchTerminals { request });
+    write_message(&mut *writer, &watch).ok()?;
+    loop {
+        if let DaemonMessage::Terminals(list) = read_message(&mut *reader).ok()?? {
+            return list.daemon_version;
+        }
     }
-}
-
-/// The version of the daemon at `socket`, if it says one within the limit: one of this protocol
-/// does with its list of terminals.
-pub fn version(mac: &Places, socket: &Path) -> Option<String> {
-    #[cfg(feature = "test-support")]
-    mac.refuse_outside(socket);
-    let Reached::Yes(stream) = reach(socket, mac.limit) else {
-        return None;
-    };
-    let (sender, receiver) = mpsc::channel();
-    let mut reader = stream.try_clone().ok()?;
-    let mut writer = stream.try_clone().ok()?;
-    std::thread::spawn(move || {
-        let mut said = || {
-            client_handshake(&mut reader, &mut writer).ok()?;
-            let request = RequestId(1);
-            let watch = ClientMessage::WatchTerminals(WatchTerminals { request });
-            write_message(&mut writer, &watch).ok()?;
-            loop {
-                if let DaemonMessage::Terminals(list) = read_message(&mut reader).ok()?? {
-                    return list.daemon_version;
-                }
-            }
-        };
-        sender.send(said())
-    });
-    let version = receiver.recv_timeout(mac.limit).ok().flatten();
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    version
 }
 
 /// The socket of the user's daemon.
@@ -157,25 +142,44 @@ pub fn socket_of(home: &Path) -> Result<PathBuf, String> {
 
 /// Looks at the user's daemon, which `daemon.json` may have moved.
 pub fn look(mac: &Places) -> Daemon {
+    look_at(mac, false).0
+}
+
+/// The same, and which process it is and of which version, if it answers in any protocol.
+pub fn look_closer(mac: &Places) -> (Daemon, Option<More>) {
+    look_at(mac, true)
+}
+
+fn look_at(mac: &Places, closer: bool) -> (Daemon, Option<More>) {
     let (home, limit) = (&*mac.home, mac.limit);
     let socket = match socket_of(home) {
         Ok(socket) => socket,
-        Err(why) => return Daemon::Unclear(why),
+        Err(why) => return (Daemon::Unclear(why), None),
     };
     #[cfg(feature = "test-support")]
     mac.refuse_outside(&socket);
     let stream = match reach(&socket, limit) {
         Reached::Yes(stream) => stream,
-        Reached::Unclear(why) => return Daemon::Unclear(why),
+        Reached::Unclear(why) => return (Daemon::Unclear(why), None),
         Reached::Nothing => {
-            return match socket.parent().map_or(Ok(()), usable_dir) {
+            let gone = match socket.parent().map_or(Ok(()), usable_dir) {
                 Ok(()) => Daemon::Gone,
                 Err(why) => Daemon::Unclear(why),
-            }
+            };
+            return (gone, None);
         }
     };
     let at = socket.display();
-    match hello(stream, limit) {
+    // Now, since macOS doesn't say it any more once the other end is closed.
+    let pid = closer.then(|| {
+        (mac.peer_pid)(&stream)
+            .map_err(|error| format!("macOS didn't say which process is at {at}: {error}"))
+    });
+    let (hello, version) = match hello(&stream, limit, closer) {
+        Some((hello, version)) => (Some(hello), version),
+        None => (None, None),
+    };
+    let daemon = match hello {
         None => Daemon::Unclear(format!("something at {at} accepts but doesn't answer")),
         Some(Ok(welcome)) => Daemon::Answers {
             socket,
@@ -194,5 +198,11 @@ pub fn look(mac: &Places) -> Daemon {
         Some(Err(error)) => Daemon::Unclear(format!(
             "something at {at} doesn't answer as Combine's daemon: {error}"
         )),
-    }
+    };
+    let answers = matches!(
+        daemon,
+        Daemon::Answers { .. } | Daemon::OtherProtocol { .. }
+    );
+    let more = pid.filter(|_| answers).map(|pid| More { pid, version });
+    (daemon, more)
 }

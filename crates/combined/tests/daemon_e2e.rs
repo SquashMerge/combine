@@ -208,6 +208,38 @@ fn combined_connect_without_a_daemon_fails_on_stderr_only() {
     assert!(!socket.exists(), "connect must not create the socket");
 }
 
+/// `combine setup` asks this of a new daemon before it replaces the old one.
+#[test]
+fn check_config_says_what_serve_would_refuse_and_starts_nothing() {
+    let scratch = ShortTempDir::new();
+    let config = scratch.path().join("daemon.json");
+    let data = scratch.path().join("data");
+    let check = |text: String| {
+        std::fs::write(&config, text).unwrap();
+        let mut command = combined_command(&scratch);
+        command.args(["check-config", "--config"]).arg(&config);
+        let output = run_to_exit(command, ANSWER_WAIT);
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let said = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), said)
+    };
+    let dir = data.to_str().unwrap();
+    let with = |fields: &str| format!(r#"{{"version":1,"data_dir":"{dir}"{fields}}}"#);
+    assert_eq!(check(with("")), (Some(0), String::new()));
+    let long = format!(r#","socket":"/{}""#, "s".repeat(200));
+    for (text, why) in [
+        (r#"{"version":2}"#.to_owned(), "has version 2, not 1"),
+        (with(r#","more":1"#), "unknown field"),
+        (with(r#","socket":"here""#), "must be an absolute path"),
+        (with(&long), "the limit is"),
+    ] {
+        let (code, said) = check(text);
+        assert_eq!(code, Some(2), "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+    assert!(!data.exists());
+}
+
 #[test]
 fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
     let scratch = ShortTempDir::new();
