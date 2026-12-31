@@ -611,10 +611,16 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     const [old, taken, search] = document.querySelectorAll("input"), buttons = [...document.querySelectorAll("button")];
     for (const one of buttons) one.addEventListener("mousedown", (event) => event.preventDefault());
     const [leads, nowhere, soon, third, second, busy] = buttons;
+    // What came when after the last click, in ms.
+    let clicked = 0, times = [];
+    const notes = (what) => times.push([what, Math.round(performance.now() - clicked)]);
+    addEventListener("click", () => { clicked = performance.now(); times = []; }, true);
+    addEventListener("focusin", (event) => notes(event.target.ariaLabel), true);
     // Has `then` run in that frame after the click. Each takes this long.
-    const draws = (frames, then) => requestAnimationFrame(() => {
-      for (const until = Date.now() + 150; Date.now() < until;);
-      if (frames === 1) then(); else draws(frames - 1, then);
+    const draws = (frames, then, takes = 150) => requestAnimationFrame(() => {
+      notes("frame");
+      for (const until = Date.now() + takes; Date.now() < until;);
+      if (frames === 1) then(); else draws(frames - 1, then, takes);
     });
     // So long after the page is done with the click, also where its first frame comes before that.
     const moves = (field, ms) => { setTimeout(() => setTimeout(() => field.focus(), ms)); draws(4, () => {}); };
@@ -623,7 +629,8 @@ const SLOW: &str = r#"<!doctype html><title>slow</title>
     nowhere.onclick = () => moves(search, 70);
     soon.onclick = () => moves(search, 200);
     third.onclick = () => draws(3, () => search.focus());
-    second.onclick = () => draws(2, () => search.focus());
+    // After the first 50 ms, and well before 400.
+    second.onclick = () => draws(2, () => search.focus(), 60);
     // Something else keeps the page busy, so the helper's own timer comes late.
     busy.onclick = () => setTimeout(() => { for (const until = Date.now() + 90; Date.now() < until;); search.focus(); }, 10);
     onload = () => { window.ready = true; };
@@ -673,8 +680,20 @@ pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies
     }
     // The second frame counts, however late. A page that isn't drawn isn't waited for so long.
     if app.js(&copy, "return document.visibilityState") == "visible" {
-        let (report, values) = acts(8, "Second");
-        assert_eq!(values, json!(["old", "taken", "x"]), "{report:?}");
+        for run in 8..=10 {
+            let (report, values) = acts(run, "Second");
+            let times = app.js(&copy, "return times");
+            let cursor = times.as_array().unwrap().iter();
+            let cursor = cursor.rev().find(|time| time[0] == "Search");
+            let is_slow = cursor.is_some_and(|time| time[1].as_u64() > Some(400));
+            // Only a computer that was too slow for the test gets another try.
+            if is_slow && run < 10 && values != json!(["old", "taken", "x"]) {
+                continue;
+            }
+            let said = format!("try {}, ms after the click: {times} {report:?}", run - 7);
+            assert_eq!(values, json!(["old", "taken", "x"]), "{said}");
+            break;
+        }
     }
 }
 
