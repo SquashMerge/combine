@@ -14,7 +14,7 @@ use serde::Deserialize;
 use super::archive::{delete_old, unpack, Archive, Unpacked};
 use super::helper;
 use super::model::{
-    During, Finding, Host, Kind, Line, Now, Plan, Progress, SetupState, Step, StepState,
+    During, Finding, Host, Kind, Line, Now, Plan, Progress, SetupState, Step, StepState, Task,
 };
 
 /// The helper's note that a setup began, in the app's data folder. It is the app's to remove, once
@@ -37,7 +37,32 @@ pub trait ThisMac: Send + Sync {
     fn is_connected(&self, id: Option<&str>) -> bool;
     /// Why it couldn't be added to the hosts now, by what `hosts.json` is like.
     fn may_add(&self) -> Result<(), String>;
+    /// Whether one of the hosts is this Mac, connected or not, and wasn't taken out.
+    fn is_host(&self, host: &Host) -> bool;
+    /// Adds it, or has it connect again if it is there.
     fn add(&self, host: &Host) -> Result<Joined, String>;
+    /// Its entries in `hosts.json`, by the daemon's socket and its ID if that is known.
+    fn entries(&self, socket: &str, id: Option<&str>) -> Result<Entries, String>;
+    /// Takes them out, if they still are `listed`. After an error nothing was changed.
+    fn take_out(&self, socket: &str, id: Option<&str>, listed: &[String]) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Entries {
+    pub names: Vec<String>,
+    /// Hosts that may be this Mac too, which nobody can tell. They stay.
+    pub unsure: Vec<String>,
+}
+
+/// What a look is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    /// Only a setup. A Mac that is connected needs none.
+    SetUp,
+    /// A setup, or an update of what is there.
+    ThisMac,
+    Removal,
 }
 
 /// This Mac is in the hosts. It may still have to connect.
@@ -69,6 +94,8 @@ struct Shown {
     state: SetupState,
     /// The archive of the last plan or run. The next look deletes it.
     unpacked: Option<Unpacked>,
+    /// What the last look was for.
+    look: Look,
     /// The daemon of the last plan or run, which may be in the hosts through SSH.
     daemon: Option<String>,
 }
@@ -100,8 +127,13 @@ impl SetupService {
             mac,
             sink,
             shown: Mutex::new(Shown {
-                state: SetupState { revision: 0, now },
+                state: SetupState {
+                    revision: 0,
+                    task: Task::SetUp,
+                    now,
+                },
                 unpacked: None,
+                look: Look::SetUp,
                 daemon: None,
             }),
             changed: Condvar::new(),
@@ -134,11 +166,16 @@ impl SetupService {
     }
 
     /// Looks at this Mac and shows the plan.
-    pub fn look(&self) -> Result<(), String> {
+    pub fn look(&self, look: Look) -> Result<(), String> {
         let archive = (self.0.places.archive.clone())
             .ok_or("this app carries no daemon archive to set up this Mac with")?;
         let mut shown = self.0.free()?;
         let before = shown.unpacked.take();
+        shown.look = look;
+        shown.state.task = match look {
+            Look::SetUp | Look::ThisMac => Task::SetUp,
+            Look::Removal => Task::Remove,
+        };
         self.0.show(&mut shown, Now::Looking);
         drop(shown);
         self.0.work(move |inner| {
@@ -146,7 +183,7 @@ impl SetupService {
             if let Some(before) = before.filter(|b| !b.handed_over || !inner.is_locked()) {
                 before.delete();
             }
-            inner.look(&archive)
+            inner.look(&archive, look)
         });
         Ok(())
     }
@@ -158,7 +195,7 @@ impl SetupService {
             Now::Planned { plan, .. } if plan.id == id => plan.clone(),
             _ => return Err("this plan isn't the newest one: look at this Mac again".to_owned()),
         };
-        if !matches!(plan.plan, Kind::Connect | Kind::SetUp | Kind::Finish) {
+        if !plan.plan.may_run() {
             return Err("there is nothing to do in this plan".to_owned());
         }
         let unpacked = shown.unpacked.take().ok_or("the plan's archive is gone")?;
@@ -285,9 +322,9 @@ impl Inner {
         }
     }
 
-    fn look(&self, archive: &Archive) -> Now {
+    fn look(&self, archive: &Archive, look: Look) -> Now {
         self.delete_old_archives();
-        if self.mac.is_connected(None) {
+        if look == Look::SetUp && self.mac.is_connected(None) {
             return Now::IsSetUp;
         }
         let Places {
@@ -297,12 +334,54 @@ impl Inner {
             Ok(unpacked) => unpacked,
             Err(why) => return self.failed(During::Look, "archive", why),
         };
-        let plan = helper::plan(&unpacked.release, env, PLAN_LIMIT);
+        let ask = |task| helper::plan(&unpacked.release, task, env, PLAN_LIMIT);
+        let (task, plan) = match look {
+            Look::SetUp => (Task::SetUp, ask(Task::SetUp)),
+            Look::ThisMac => self.setup_or_update(&ask),
+            Look::Removal => (Task::Remove, ask(Task::Remove)),
+        };
+        self.shown().state.task = task;
         self.plan(plan, unpacked, false)
     }
 
+    /// The helper's plan for a Mac as it is found: an update if it is connected, or if a setup has
+    /// nothing to do and the update knows why. Otherwise the setup's.
+    fn setup_or_update(
+        &self,
+        ask: &dyn Fn(Task) -> Result<Plan, String>,
+    ) -> (Task, Result<Plan, String>) {
+        if self.mac.is_connected(None) {
+            return (Task::Update, ask(Task::Update));
+        }
+        let setup = ask(Task::SetUp);
+        let Ok(plan) = &setup else {
+            return (Task::SetUp, setup);
+        };
+        let host = plan.host.as_ref();
+        if host.is_some_and(|host| self.mac.is_connected(Some(&host.id))) {
+            self.shown().daemon = host.map(|host| host.id.clone());
+            return (Task::Update, ask(Task::Update));
+        }
+        if matches!(plan.plan, Kind::OtherProtocol | Kind::Silent | Kind::Stop) {
+            if let Ok(update) = ask(Task::Update) {
+                let began = |found: &Finding| found.code == "update_unfinished";
+                let knows = match update.plan {
+                    Kind::Update | Kind::FinishUpdate | Kind::Newer => true,
+                    Kind::Stop => {
+                        plan.plan == Kind::OtherProtocol || update.found.iter().any(began)
+                    }
+                    _ => false,
+                };
+                if knows {
+                    return (Task::Update, Ok(update));
+                }
+            }
+        }
+        (Task::SetUp, setup)
+    }
+
     /// Shows the helper's plan, unless the app knows better: it alone knows whether it is connected,
-    /// and whether it could add the host at the end.
+    /// whether it could add the host at the end, and which hosts a removal takes out.
     fn plan(&self, plan: Result<Plan, String>, unpacked: Unpacked, changed: bool) -> Now {
         let mut plan = match plan {
             Ok(plan) => plan,
@@ -311,15 +390,20 @@ impl Inner {
                 return self.failed(During::Look, "unclear", why);
             }
         };
+        let task = self.shown().state.task;
         if let Some(host) = &plan.host {
             self.shown().daemon = Some(host.id.clone());
-            if self.mac.is_connected(Some(&host.id)) {
+            if task == Task::SetUp && self.mac.is_connected(Some(&host.id)) {
                 unpacked.delete();
                 return Now::IsSetUp;
             }
         }
         if plan.steps.contains(&Step::Host) {
-            if let Err(why) = self.mac.may_add() {
+            let hosts = match task {
+                Task::SetUp | Task::Update => self.may_join(&plan),
+                Task::Remove => self.list_entries(&mut plan),
+            };
+            if let Err(why) = hosts {
                 plan = Plan {
                     plan: Kind::Stop,
                     steps: Vec::new(),
@@ -332,14 +416,64 @@ impl Inner {
         Now::Planned { plan, changed }
     }
 
+    /// Why this Mac couldn't be a host at the end of `plan`. One that is a host already needs no
+    /// change of `hosts.json`.
+    fn may_join(&self, plan: &Plan) -> Result<(), String> {
+        match &plan.host {
+            Some(host) if self.mac.is_host(host) => Ok(()),
+            _ => self.mac.may_add(),
+        }
+    }
+
+    /// Puts the hosts that a removal takes out in its plan.
+    fn list_entries(&self, plan: &mut Plan) -> Result<(), String> {
+        let (socket, id) = place(plan)?;
+        let entries = self.mac.entries(&socket, id.as_deref())?;
+        if entries.names.is_empty() {
+            plan.steps.retain(|step| *step != Step::Host);
+        }
+        plan.entries = entries.names;
+        plan.found.extend(entries.unsure.iter().map(|name| {
+            let text = format!(
+                "the host \"{name}\" has no ID in hosts.json yet, so it may be this Mac too, over \
+                 SSH. It stays"
+            );
+            Finding::new("unsure_host", text)
+        }));
+        Ok(())
+    }
+
+    /// Takes this Mac out of the hosts, as the plan says, while the helper waits. After an error the
+    /// helper isn't told to go on.
+    fn leave_hosts(&self, plan: &Plan) -> Result<(), String> {
+        let progress = |state| {
+            if plan.steps.contains(&Step::Host) {
+                self.progress(Line::Step(Progress {
+                    step: Step::Host,
+                    state,
+                }));
+            }
+        };
+        progress(StepState::Running);
+        let (socket, id) = place(plan)?;
+        // Also without any: there may be one by now.
+        self.mac.take_out(&socket, id.as_deref(), &plan.entries)?;
+        progress(StepState::Done);
+        Ok(())
+    }
+
     fn run(&self, plan: Plan, mut unpacked: Unpacked) -> Now {
         let env = &self.places.env;
+        let (task, look) = {
+            let shown = self.shown();
+            (shown.state.task, shown.look)
+        };
         // Another app must not take it for an old one before the helper has its lock.
         unpacked.renew();
         // It may have done so since the plan.
         if let (false, Some(archive)) = (unpacked.is_whole(), &self.places.archive) {
             unpacked.delete();
-            return match self.look(archive) {
+            return match self.look(archive, look) {
                 Now::Planned { plan, .. } => Now::Planned {
                     plan,
                     changed: true,
@@ -348,12 +482,12 @@ impl Inner {
             };
         }
         // Before anything is done: without it the last step would fail.
-        if self.mac.may_add().is_err() {
+        if task != Task::Remove && self.may_join(&plan).is_err() {
             return self.plan(Ok(plan), unpacked, true);
         }
         if plan.plan == Kind::Connect {
             // Nothing is installed or started, only looked at again.
-            let again = helper::plan(&unpacked.release, env, PLAN_LIMIT);
+            let again = helper::plan(&unpacked.release, task, env, PLAN_LIMIT);
             return match again {
                 Ok(Plan {
                     id,
@@ -368,16 +502,47 @@ impl Inner {
                 other => self.plan(other, unpacked, true),
             };
         }
-        let ended = helper::run(&unpacked.release, &plan.id, env, &mut |line| {
-            self.progress(line);
-        });
+        let mut refused = None;
+        let ended = helper::run(
+            &unpacked.release,
+            task,
+            &plan.id,
+            env,
+            &mut |line| self.progress(line),
+            &mut || match self.leave_hosts(&plan) {
+                Ok(()) => true,
+                Err(why) => {
+                    refused = Some(why);
+                    false
+                }
+            },
+        );
         if let Ok(Line::Plan(plan)) = ended {
-            return self.plan(Ok(plan), unpacked, true);
+            return self.plan(Ok(*plan), unpacked, true);
         }
         // The helper deletes it if it can. If not, the next look does.
         unpacked.handed_over = true;
         self.shown().unpacked = Some(unpacked);
+        if let Some(why) = refused {
+            return Now::Failed {
+                during: During::Run,
+                step: Some(Step::Host),
+                steps: self.outcomes(Some(Progress {
+                    step: Step::Host,
+                    state: StepState::Failed,
+                })),
+                found: vec![Finding::new("hosts_file", why)],
+                log: Vec::new(),
+            };
+        }
         match ended {
+            Ok(Line::Ready { host, found, .. }) if task == Task::Update => {
+                self.updated(&host, plan.version, found)
+            }
+            Ok(Line::Removed { found }) => Now::Removed {
+                entries: plan.entries,
+                found,
+            },
             Ok(Line::Ready {
                 host,
                 combine,
@@ -404,7 +569,7 @@ impl Inner {
             },
             // It couldn't look, and did nothing.
             Ok(Line::Error(found)) => self.failed(During::Look, &found.code, found.text),
-            Ok(Line::Plan(_) | Line::Step(_) | Line::Output { .. }) => {
+            Ok(Line::Plan(_) | Line::Step(_) | Line::Output { .. } | Line::Waits) => {
                 unreachable!("not a run's last line")
             }
             Err(why) => self.failed(During::Run, "failed", why),
@@ -431,13 +596,32 @@ impl Inner {
         }
     }
 
-    fn add(&self, host: &Host, combine: Option<PathBuf>, found: Vec<Finding>) -> Now {
+    fn join(&self, host: &Host) -> Result<Joined, String> {
         self.shown().daemon = Some(host.id.clone());
         self.progress(Line::Step(Progress {
             step: Step::Host,
             state: StepState::Running,
         }));
-        match self.mac.add(host) {
+        self.mac.add(host)
+    }
+
+    fn updated(&self, host: &Host, version: String, found: Vec<Finding>) -> Now {
+        match self.join(host) {
+            Ok(Joined { name, .. }) => Now::Updated {
+                name,
+                version,
+                found,
+            },
+            Err(why) => Now::NotAdded {
+                why,
+                combine: None,
+                found,
+            },
+        }
+    }
+
+    fn add(&self, host: &Host, combine: Option<PathBuf>, found: Vec<Finding>) -> Now {
+        match self.join(host) {
             Ok(Joined { name, already }) => Now::Added {
                 name,
                 already,
@@ -484,6 +668,14 @@ impl Inner {
             archive.version == marker.version && archive.target == marker.target
         })
     }
+}
+
+/// The socket and the host ID that a removal's plan goes by.
+fn place(plan: &Plan) -> Result<(String, Option<String>), String> {
+    let removal = plan.removal.as_ref();
+    let removal = removal.ok_or("combine setup didn't say where the daemon listens")?;
+    let id = plan.host.as_ref().map(|host| host.id.clone());
+    Ok((removal.socket.clone(), id))
 }
 
 /// What the marker says.

@@ -20,6 +20,14 @@ pub enum ThisMac {
     },
 }
 
+/// The entries of `hosts.json` that a removal of this Mac's Combine takes out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Entries {
+    pub names: Vec<String>,
+    /// Those with `ssh` and no host ID, which stay: nobody can tell whether one is this Mac.
+    pub unsure: Vec<String>,
+}
+
 const NO_NAME: &str = "This Mac";
 
 /// The computer's name, as System Settings shows it.

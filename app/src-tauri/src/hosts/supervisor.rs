@@ -711,6 +711,7 @@ mod tests {
                 ConnectionState::Connected => "connected",
                 ConnectionState::Dropped { .. } => "dropped",
                 ConnectionState::Reconnecting { .. } => "reconnecting",
+                ConnectionState::Removed => "removed",
                 ConnectionState::Failed { .. } => "failed",
             });
         }

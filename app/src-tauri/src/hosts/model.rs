@@ -316,6 +316,8 @@ pub enum ConnectionState {
         message: String,
         detail: Option<String>,
     },
+    /// It was taken out of `hosts.json`. Its row goes at the next start.
+    Removed,
 }
 
 impl ConnectionState {

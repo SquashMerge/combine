@@ -1,14 +1,14 @@
 //! Runs the unpacked archive's `combine setup` and reads its lines.
 
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::model::{Line, Plan};
+use super::model::{Line, Plan, Task};
 
 /// Longer than any plan.
 const LINE_MAX: usize = 1024 * 1024;
@@ -25,9 +25,25 @@ pub fn environment() -> Vec<(OsString, OsString)> {
     given.chain([path]).collect()
 }
 
-/// `combine setup plan`. Each question it asks has a limit of its own; `limit` is for all of them.
-pub fn plan(release: &Path, env: &[(OsString, OsString)], limit: Duration) -> Result<Plan, String> {
-    let (mut child, stdout) = start(release, &["plan"], env)?;
+/// The helper's option for a plan of another kind than a setup.
+fn option(task: Task) -> Option<&'static str> {
+    match task {
+        Task::SetUp => None,
+        Task::Update => Some("--update"),
+        Task::Remove => Some("--remove"),
+    }
+}
+
+/// `combine setup plan` for `task`. Each question it asks has a limit of its own; `limit` is for all
+/// of them.
+pub fn plan(
+    release: &Path,
+    task: Task,
+    env: &[(OsString, OsString)],
+    limit: Duration,
+) -> Result<Plan, String> {
+    let args: Vec<&str> = ["plan"].into_iter().chain(option(task)).collect();
+    let (mut child, stdout) = start(release, &args, Stdio::null(), env)?;
     let (sender, receiver) = mpsc::channel();
     let last = std::thread::Builder::new()
         .name("setup-plan".into())
@@ -43,23 +59,44 @@ pub fn plan(release: &Path, env: &[(OsString, OsString)], limit: Duration) -> Re
     }
     let _ = child.wait();
     match last?? {
-        Line::Plan(plan) => Ok(plan),
+        Line::Plan(plan) => Ok(*plan),
         Line::Error(found) => Err(found.text),
         _ => Err("combine setup gave no plan".to_owned()),
     }
 }
 
-/// `combine setup run` for the plan `id`, to its end. It has no limit here, since the helper
+/// `combine setup run` for `task`'s plan `id`, to its end. It has no limit here, since the helper
 /// has one for each step. It also gets the unpacked archive, and deletes it at the end of a run that
-/// began.
+/// began. A removal waits once, and `may_go_on` says whether it goes on: it gets that word through a
+/// pipe that nobody else holds, so without the app it doesn't.
 pub fn run(
     release: &Path,
+    task: Task,
     id: &str,
     env: &[(OsString, OsString)],
     on_line: &mut dyn FnMut(Line),
+    may_go_on: &mut dyn FnMut() -> bool,
 ) -> Result<Line, String> {
-    let (mut child, stdout) = start(release, &["run", id, "--delete-archive"], env)?;
-    let last = last_line(stdout, on_line);
+    let args = ["run"].into_iter().chain(option(task));
+    let args: Vec<&str> = args.chain([id, "--delete-archive"]).collect();
+    let input = match task {
+        Task::Remove => Stdio::piped(),
+        Task::SetUp | Task::Update => Stdio::null(),
+    };
+    let (mut child, stdout) = start(release, &args, input, env)?;
+    let mut input = child.stdin.take();
+    let last = last_line(stdout, &mut |line| {
+        if line != Line::Waits {
+            return on_line(line);
+        }
+        if let Some(mut input) = input.take() {
+            if may_go_on() {
+                // If it is gone, its last line is missing too.
+                let _ = input.write_all(b"go\n");
+            }
+        }
+    });
+    drop(input);
     let _ = child.wait();
     last
 }
@@ -69,6 +106,7 @@ pub fn run(
 fn start(
     release: &Path,
     args: &[&str],
+    input: Stdio,
     env: &[(OsString, OsString)],
 ) -> Result<(Child, ChildStdout), String> {
     let mut child = Command::new(release.join("combine"))
@@ -78,7 +116,7 @@ fn start(
         .envs(env.iter().cloned())
         // Not the archive's folder, which goes away.
         .current_dir("/")
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
@@ -89,7 +127,8 @@ fn start(
 }
 
 /// Reads to the real end, whatever was said before: a full pipe would hold up the helper, and with it
-/// its own time limits. So `on_line` may not wait for anybody either. A line that is too long or not
+/// its own time limits. So `on_line` may not wait for anybody either, but for the answer to
+/// `waits`, when the helper says nothing more. A line that is too long or not
 /// understood is dropped.
 fn last_line(stdout: impl Read, on_line: &mut dyn FnMut(Line)) -> Result<Line, String> {
     let mut stdout = BufReader::new(stdout);
