@@ -153,10 +153,12 @@ impl Link for Host {
                 record_type: "combine/page@1".to_owned(),
                 columns: None,
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new(json).expect("JSON"),
             appended: 0,
             lines_dropped: 0,
+            stream: None,
         };
         self.say(page, FromHost::Result(Box::new(result)));
         Some(request)

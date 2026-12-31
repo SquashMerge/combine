@@ -139,7 +139,7 @@ fn a_long_time_limit_is_for_one_run_at_a_time(era: Era) {
         allowed_cli: None,
         mcp_access: McpAccess::Denied,
         events: Default::default(),
-        may_stream: false,
+        stream_mode: combined::ports::StreamMode::Off,
         time_limit_secs: 30,
         record_schema: None,
     };

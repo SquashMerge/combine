@@ -63,7 +63,7 @@ async fn the_default_scheduled_reply_has_no_view_receipt() {
                     allowed_cli: None,
                     mcp_access: McpAccess::Denied,
                     events: Default::default(),
-                    may_stream: false,
+                    stream_mode: combined::ports::StreamMode::Off,
                     time_limit_secs: combined::model::TIME_LIMIT_DEFAULT_SECS,
                     record_schema: None,
                 },

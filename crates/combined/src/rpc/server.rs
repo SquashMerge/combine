@@ -92,8 +92,8 @@ use crate::ports::{
     LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun,
     LoaderView, LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, Monotonic, ProjectFiles,
     ReadHostDirectory, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
-    SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork, StoreError, TerminalBackend,
-    Trace, TrustState, TrustWriteError, WallClock,
+    SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork, StoreError, StreamMode,
+    TerminalBackend, Trace, TrustState, TrustWriteError, WallClock,
 };
 #[cfg(feature = "test-support")]
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
@@ -2350,16 +2350,19 @@ async fn run_order(
         ..
     } = order;
     let shared = s2.selection.is_none();
-    let (may_stream, inputs) = match &descriptor {
+    let (stream_mode, inputs) = match &descriptor {
         RunDescriptor::Registry(descriptor) => (
-            descriptor.record_type == RecordType::Log,
+            match descriptor.record_type {
+                RecordType::Log => StreamMode::Log,
+                _ => StreamMode::Off,
+            },
             Some(Box::new(RunInputs {
                 source: Arc::clone(&loader),
                 params: Arc::from(params.as_str()),
                 descriptor: descriptor.clone(),
             })),
         ),
-        RunDescriptor::Own(_) => (false, None),
+        RunDescriptor::Own(_) => (StreamMode::Off, None),
     };
     let request = LoaderRequest {
         checkout,
@@ -2370,7 +2373,7 @@ async fn run_order(
         allowed_cli: Some(allowed_cli),
         mcp_access,
         events,
-        may_stream,
+        stream_mode,
         time_limit_secs,
         record_schema,
     };
@@ -9921,6 +9924,8 @@ fn append_message(key: &StreamKey, append: AppendMessage) -> Option<DaemonMessag
         from_seq: append.from_seq,
         records,
         lines_dropped: append.lines_dropped,
+        kept: None,
+        updated_ms: None,
     }))
 }
 

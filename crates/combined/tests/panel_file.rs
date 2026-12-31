@@ -74,6 +74,7 @@ fn a_records_panels_reply_is_measured_with_its_descriptor_and_raw_result() {
             record_type: "combine/log@1".to_owned(),
             columns: None,
             x_axis: None,
+            y_axis: None,
         })),
         result: Some(Box::new(ResultJson::new(result).unwrap())),
         next: None,

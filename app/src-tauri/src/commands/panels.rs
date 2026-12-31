@@ -1083,7 +1083,7 @@ pub enum IpcDetailEvent {
     Reply {
         call_id: u32,
         #[serde(flatten)]
-        reply: IpcDetailReply,
+        reply: Box<IpcDetailReply>,
     },
     Error {
         call_id: u32,
@@ -1183,7 +1183,7 @@ pub(super) fn detail_event(delivery: &DetailDelivery) -> IpcPanelsEvent {
         },
         DetailEvent::Reply { call_id, reply } => IpcDetailEvent::Reply {
             call_id,
-            reply: reply.into(),
+            reply: Box::new(reply.into()),
         },
         DetailEvent::Error {
             call_id,
@@ -2803,6 +2803,7 @@ mod tests {
                     },
                 ]),
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new(
                 r#"{"schema":"combine/row@1","records":[{"title":"Fix it","state":"open"}],"errors":[]}"#
@@ -2811,6 +2812,7 @@ mod tests {
             .expect("result"),
             appended: 12,
             lines_dropped: 3,
+            stream: None,
         }
     }
 
@@ -2846,6 +2848,7 @@ mod tests {
                 record_type: "combine/log@1".to_string(),
                 columns: None,
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new(
                 r#"{"type":"combine/log@1","records":[{"at":"2026-01-01T00:00:00Z","text":"Issue opened"}]}"#
@@ -2854,6 +2857,7 @@ mod tests {
             .expect("result"),
             appended: 0,
             lines_dropped: 0,
+            stream: None,
         }
     }
 
@@ -3781,6 +3785,8 @@ mod tests {
                         )
                         .expect("records"),
                         lines_dropped: 2,
+                        kept: None,
+                        updated_ms: None,
                     },
                 ),
             ),
@@ -3885,6 +3891,8 @@ mod tests {
             from_seq: 0,
             records: RecordsJson::new(format!("[{}]", records.join(","))).expect("records"),
             lines_dropped: 0,
+            kept: None,
+            updated_ms: None,
         };
         let event =
             serde_json::to_value(append_event(&HostId("h".to_string()), 1, append)).expect("json");

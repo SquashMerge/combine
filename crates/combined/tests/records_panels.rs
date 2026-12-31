@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{PanelState, Renderer, RequestId, ResultDescriptor, MAX_FRAME_LEN};
 use combined::core::{
-    check_records_file, panel_reply, records_file, result_descriptor, Descriptor, DescriptorSpec,
-    FileWrite, IdSource, PanelApiError, PanelCreate, PanelEffect, PanelFolder, PanelRead,
-    PanelStore, PanelTiming, PanelUpdate, PanelView, RecordTypeRegistry, SaveEnd, SaveReport,
-    RECORDS_FILE, RECORDS_PANEL_AS_OF_BOUND_MS,
+    check_records_file, descriptor_canonical, panel_reply, records_file, records_parts,
+    result_descriptor, Descriptor, DescriptorSpec, FileWrite, IdSource, PanelApiError, PanelCreate,
+    PanelEffect, PanelFolder, PanelRead, PanelStore, PanelTiming, PanelUpdate, PanelView,
+    RecordTypeRegistry, SaveEnd, SaveReport, RECORDS_FILE, RECORDS_PANEL_AS_OF_BOUND_MS,
 };
 use combined::model::{ContentHash, Lifetime, Millis, PanelBody, SpaceId};
 use combined::ports::{ScratchDir, ScratchListing};
@@ -39,6 +39,7 @@ fn log_descriptor() -> Descriptor {
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: None,
     })
     .unwrap()
@@ -270,6 +271,7 @@ fn a_large_static_detail_round_trips_but_an_empty_detail_with_errors_is_refused(
             record_type: "combine/issue_detail@1".to_owned(),
             columns: None,
             x_axis: None,
+            y_axis: None,
         }
     );
     assert_eq!(reply.result.unwrap().as_str(), result);
@@ -296,6 +298,7 @@ fn static_detail_count_and_error_policy_apply_on_create_and_reload() {
             record_type: ty.clone(),
             columns: None,
             x_axis: None,
+            y_axis: None,
         };
         let file_of = |result: &str| {
             let descriptor = serde_json::to_string(&descriptor).unwrap();
@@ -638,6 +641,61 @@ fn a_descriptor_may_leave_out_columns_and_x_axis() {
         ("combine/log@1", None, None)
     );
     assert_eq!(reply.result.unwrap().as_str(), "[]");
+}
+
+/// A declared range reaches the reply in its one spelling, and only a declared one is in the
+/// descriptor's canonical text, so every older descriptor keeps its hash.
+#[test]
+fn a_series_descriptor_carries_its_declared_range() {
+    let result = r#"{"type":"combine/series@1","records":[]}"#;
+    let file = |range: &str| {
+        format!(
+            r#"{{"descriptor":{{"record_type":"combine/series@1","x_axis":"time"{range}}},"result":{result}}}"#
+        )
+    };
+    let without = check_records_file(registry(), &file("")).unwrap().0;
+    assert_eq!(without.y_axis, None);
+    assert_eq!(
+        serde_json::to_string(&without).unwrap(),
+        r#"{"record_type":"combine/series@1","columns":null,"x_axis":"time"}"#
+    );
+    let text = file(r#","y_axis":{"min":0.0,"max":100}"#);
+    let with = check_records_file(registry(), &text).unwrap().0;
+    assert_eq!(
+        with.y_axis,
+        combine_protocol::YAxis::new(0.0, 100.0).map(Box::new)
+    );
+    assert_eq!(records_parts(&text).unwrap().0, with);
+
+    for bad in [
+        r#"{"min":100,"max":0}"#,
+        r#"{"min":0,"max":100,"step":5}"#,
+        r#"{"min":0}"#,
+    ] {
+        let text = file(&format!(r#","y_axis":{bad}"#));
+        let refused = check_records_file(registry(), &text);
+        assert_eq!(refused.unwrap_err().code, "invalid_output", "{bad}");
+    }
+
+    let checked = |y_axis| {
+        Descriptor::check(&DescriptorSpec {
+            record_type: "combine/series@1",
+            paging: None,
+            columns: None,
+            x_axis: Some("time"),
+            y_axis,
+            plugin: None,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        descriptor_canonical(&checked(None)),
+        r#"{"columns":null,"record_type":"combine/series@1","x_axis":"time"}"#
+    );
+    assert_eq!(
+        descriptor_canonical(&checked(Some((-0.5, 100.0)))),
+        r#"{"columns":null,"record_type":"combine/series@1","x_axis":"time","y_axis":{"max":100,"min":-0.5}}"#
+    );
 }
 
 #[test]

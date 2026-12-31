@@ -323,6 +323,7 @@ pub struct PanelType {
     pub paging: Option<Value>,
     pub columns: Option<Value>,
     pub x_axis: Option<Value>,
+    pub y_axis: Option<Value>,
     pub params: ParamSchema,
     /// The kind this panel type fills.
     pub kind: Option<KindRef>,
@@ -1011,7 +1012,7 @@ fn parse_mcp_capabilities(
     Ok(names)
 }
 
-const PANEL_FIELDS: [&str; 17] = [
+const PANEL_FIELDS: [&str; 18] = [
     "title",
     "produces",
     "min_minor",
@@ -1021,6 +1022,7 @@ const PANEL_FIELDS: [&str; 17] = [
     "paging",
     "columns",
     "x_axis",
+    "y_axis",
     "params",
     "kind",
     "reads",
@@ -1032,16 +1034,24 @@ const PANEL_FIELDS: [&str; 17] = [
 ];
 
 /// The fields a panel type that fills a kind can't have: it takes them from the kind.
-const KIND_EXCLUDED: [&str; 5] = ["produces", "min_minor", "paging", "columns", "x_axis"];
+const KIND_EXCLUDED: [&str; 6] = [
+    "produces",
+    "min_minor",
+    "paging",
+    "columns",
+    "x_axis",
+    "y_axis",
+];
 
 /// The fields a panel type that draws its own page can't have.
-const PAGE_EXCLUDED: [&str; 7] = [
+const PAGE_EXCLUDED: [&str; 8] = [
     "kind",
     "produces",
     "min_minor",
     "paging",
     "columns",
     "x_axis",
+    "y_axis",
     "reads",
 ];
 
@@ -1243,6 +1253,7 @@ fn parse_panel_type(
         paging: plain("paging"),
         columns: plain("columns"),
         x_axis: plain("x_axis"),
+        y_axis: plain("y_axis"),
         params,
         kind,
         reads,
@@ -1833,9 +1844,9 @@ const COLUMNS_MAX: usize = 32;
 const COLUMN_LABEL_MAX_BYTES: usize = 512;
 const PLUGIN_NAME_MAX_BYTES: usize = 64;
 
-/// A panel type's descriptor rules, in the daemon's order: the shape of `paging`, `columns` and
-/// `x_axis`, then the record type's own rules for columns, `x_axis` and `paging`, then the
-/// plugin's name. A JSON null for any of the three is refused.
+/// A panel type's descriptor rules, in the daemon's order: the shape of `paging`, `columns`,
+/// `x_axis` and `y_axis`, then the record type's own rules for columns, `x_axis`, `y_axis` and
+/// `paging`, then the plugin's name. A JSON null for any of the four is refused.
 fn check_descriptor(
     plugin_name: &str,
     panel_type: &str,
@@ -1880,6 +1891,17 @@ fn check_descriptor(
                 .ok_or_else(|| shape("x_axis must be a string"))?,
         ),
     };
+    let y_axis = match &panel.y_axis {
+        None => None,
+        Some(value) => {
+            let number = |name: &str| value.get(name).and_then(Value::as_f64);
+            let exact = value.as_object().is_some_and(|object| object.len() == 2);
+            match (exact, number("min"), number("max")) {
+                (true, Some(min), Some(max)) => Some((min, max)),
+                _ => return Err(shape("y_axis must be an object with a number min and max")),
+            }
+        }
+    };
     let record_type = produces;
     let is_row = record_type == "combine/row@1";
     let is_series = record_type == "combine/series@1";
@@ -1889,6 +1911,7 @@ fn check_descriptor(
     );
     let refusal = check_columns(is_row, columns.as_deref())
         .or_else(|| check_x_axis(is_series, x_axis))
+        .or_else(|| check_y_axis(is_series, y_axis))
         .or_else(|| check_paging(record_type, is_table, paging))
         .or_else(|| {
             let valid = (1..=PLUGIN_NAME_MAX_BYTES).contains(&plugin_name.len())
@@ -1955,6 +1978,17 @@ fn check_x_axis(is_series: bool, x_axis: Option<&str>) -> Option<String> {
         (false, None) | (true, Some("time" | "category")) => None,
         (true, Some(_)) => Some("x_axis is time or category".to_owned()),
     }
+}
+
+fn check_y_axis(is_series: bool, y_axis: Option<(f64, f64)>) -> Option<String> {
+    let (min, max) = y_axis?;
+    if !is_series {
+        return Some("y_axis is only for combine/series@1".to_owned());
+    }
+    combine_protocol::YAxis::new(min, max).is_none().then(|| {
+        "y_axis is {min, max}: two numbers from -1e15 to 1e15, min below max and not almost the same"
+            .to_owned()
+    })
 }
 
 fn check_paging(record_type: &str, is_table: bool, paging: Option<(&str, &str)>) -> Option<String> {

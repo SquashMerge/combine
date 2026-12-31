@@ -356,6 +356,7 @@ fn create_panel_states_the_records_form(era: Era) {
     assert_eq!(properties["records"]["type"], "object");
     assert_eq!(properties["columns"]["type"], "array");
     assert_eq!(properties["x_axis"]["enum"], json!(["time", "category"]));
+    assert_eq!(properties["y_axis"]["required"], json!(["min", "max"]));
 }
 
 both_eras!(create_panel_states_the_records_form);
@@ -457,6 +458,7 @@ fn create_panel_takes_objects_and_update_panel_their_title(era: Era) {
             json!([{"id": "a", "label": "A", "type": "text"}]),
         ),
         ("x_axis", json!("time")),
+        ("y_axis", json!({"min": 0, "max": 1})),
     ] {
         let mut args = args("bad", &result);
         args[field] = value;

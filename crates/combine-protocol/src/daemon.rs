@@ -26,7 +26,7 @@ use crate::pages::{PageApproved, PageChanged, PageData, PageFiles, PageProblem, 
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
 use crate::plugin_management::{PluginManagementResult, PluginTarget};
 use crate::plugins::SpacePlugins;
-use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson};
+use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson, ResultStream};
 use crate::space_management::SpaceManagementResult;
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
@@ -288,7 +288,9 @@ pub struct Panel {
 /// the envelope object or bare array of records the loader returned, as exact JSON text.
 /// `appended` is how many records streamed onto it so far (the next append's `from_seq`) and
 /// `lines_dropped` how many stream lines were dropped; both are 0 for a result no stream
-/// extends. It is control traffic.
+/// extends. For a table a stream replaces whole, `appended` is how often it did (the last
+/// `panel_result_replace`'s `seq`). `stream` is there for a chart or a table with a stream, and
+/// belongs to the same moment as `result` (version 34). It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelResult {
     pub request: RequestId,
@@ -303,6 +305,12 @@ pub struct PanelResult {
     pub result: ResultJson,
     pub appended: u64,
     pub lines_dropped: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stream: Option<Box<ResultStream>>,
 }
 
 /// An exact JSON object span, without decoding into a tree or escaping the text again.
@@ -362,7 +370,11 @@ pub struct Kind {
 /// Records streamed onto a plugin panel's result `result_id`, a push with no request. The
 /// records are the exact JSON text of an array, and `from_seq` is the count of records appended
 /// to that result before them. `lines_dropped` is the stream's running count of dropped lines.
-/// It is control traffic.
+///
+/// Both optional fields are there for a chart's points and absent for a log (version 34).
+/// `kept` is how many records the result holds after this append: a client drops the oldest
+/// until that many are left. It is never a position. `updated_ms` is when the newest line behind
+/// the records was read, in milliseconds since the epoch. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelResultAppend {
     pub space: String,
@@ -371,6 +383,51 @@ pub struct PanelResultAppend {
     pub from_seq: u64,
     pub records: RecordsJson,
     pub lines_dropped: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kept: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub updated_ms: Option<u64>,
+}
+
+/// The records a stream put in place of all records of the plugin panel's result `result_id`: a
+/// table or a category chart (version 34). A push with no request. `seq` counts the
+/// replacements of that result from 1; a client takes one only when its `seq` is higher than
+/// what it has, and a skipped number is no gap. No records is an empty table. `updated_ms` is
+/// when the newest line behind the records was read, in milliseconds since the epoch. It is
+/// control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelResultReplace {
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+    pub seq: u64,
+    pub records: RecordsJson,
+    pub updated_ms: u64,
+}
+
+/// Where the stream behind a chart's or a table's result `result_id` stands (version 34). A push
+/// with no request, sent when one of the three changed. It touches neither the records nor their
+/// age. The counts only grow under one result ID, and `live` never turns true again under it. It
+/// is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelStreamState {
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+    /// As in [`ResultStream`].
+    pub live: bool,
+    /// The stream's running count of lines that gave no update.
+    pub lines_dropped: u64,
+    /// As in [`ResultStream`].
+    pub points_skipped: u64,
 }
 
 /// A plugin panel's execution manifest, answering a `get_execution_manifest` with that `request`.
@@ -1564,6 +1621,8 @@ pub enum DaemonMessage {
     PanelResult(PanelResult),
     Kind(Kind),
     PanelResultAppend(PanelResultAppend),
+    PanelResultReplace(PanelResultReplace),
+    PanelStreamState(PanelStreamState),
     ExecutionManifest(ExecutionManifest),
     PanelApproved(PanelApproved),
     PanelCreated(PanelCreated),
@@ -1657,6 +1716,8 @@ impl DaemonMessage {
             Self::PanelResult(_) => "panel_result",
             Self::Kind(_) => "kind",
             Self::PanelResultAppend(_) => "panel_result_append",
+            Self::PanelResultReplace(_) => "panel_result_replace",
+            Self::PanelStreamState(_) => "panel_stream_state",
             Self::ExecutionManifest(_) => "execution_manifest",
             Self::PanelApproved(_) => "panel_approved",
             Self::PanelCreated(_) => "panel_created",
@@ -1753,7 +1814,7 @@ impl DaemonMessage {
     /// in-order `gap { request: None }` after the last of them. Control
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`, `space_management_result`, `plugin_management_result`,
-    /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
+    /// `panels`, `panel`, `panel_result`, `panel_result_append`, `panel_result_replace`, `panel_stream_state`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `files`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`, `terminal_renamed`,
     /// `prompt_sent`, `page_files`, `page_problem`, `page_data`, `page_approved`, `page_revoked`, `page_changed`, `drive_page`, `stop_page_drive`, `page_agent_gone`, `page_part_arrived`, `app_urls`, the answers

@@ -649,10 +649,12 @@ pub mod tests {
                 record_type: "combine/page@1".to_owned(),
                 columns: None,
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new(json.to_owned()).expect("JSON"),
             appended: 0,
             lines_dropped: 0,
+            stream: None,
         }))
     }
 

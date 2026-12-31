@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 
-PROTOCOL_VERSION = 33
+PROTOCOL_VERSION = 34
 
 # Frame kinds (SPEC.md, "Kinds").
 KIND_CONTROL = 1

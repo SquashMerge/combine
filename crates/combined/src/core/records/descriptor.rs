@@ -1,5 +1,6 @@
 //! What a panel type declares about its loader's output, checked the way a manifest would be.
 
+use combine_protocol::YAxis;
 use sha2::{Digest, Sha256};
 
 use super::registry::RecordType;
@@ -69,7 +70,7 @@ pub enum XAxis {
     Category,
 }
 
-/// A checked declaration: the record type, and the paging, columns, x axis and producing
+/// A checked declaration: the record type, and the paging, columns, axes and producing
 /// plugin that go with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Descriptor {
@@ -77,6 +78,7 @@ pub struct Descriptor {
     pub paging: Option<Paging>,
     pub columns: Vec<Column>,
     pub x_axis: Option<XAxis>,
+    pub y_axis: Option<YAxis>,
     pub plugin: Option<String>,
 }
 
@@ -117,7 +119,7 @@ impl RunDescriptor {
         match self {
             Self::Registry(descriptor) => descriptor_hash(descriptor),
             Self::Own(descriptor) => ContentHash(
-                Sha256::digest(descriptor_json("null", descriptor.name(), "null")).into(),
+                Sha256::digest(descriptor_json("null", descriptor.name(), "null", None)).into(),
             )
             .to_hex(),
         }
@@ -142,12 +144,14 @@ pub struct ColumnSpec<'a> {
 }
 
 /// A declaration as written, before it is checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DescriptorSpec<'a> {
     pub record_type: &'a str,
     pub paging: Option<(&'a str, &'a str)>,
     pub columns: Option<Vec<ColumnSpec<'a>>>,
     pub x_axis: Option<&'a str>,
+    /// The `min` and `max` of `y_axis`.
+    pub y_axis: Option<(f64, f64)>,
     pub plugin: Option<&'a str>,
 }
 
@@ -165,6 +169,8 @@ pub enum DescriptorRefusal {
     XAxisMissing,
     XAxisNotSeries,
     XAxisValue,
+    YAxisNotSeries,
+    YAxisValue,
     PagingNotAllowed,
     PagingNotAllowedFor(RecordType),
     PagingMode,
@@ -211,6 +217,8 @@ impl DescriptorRefusal {
             }
             DescriptorRefusal::XAxisNotSeries => "x_axis is only for combine/series@1".to_owned(),
             DescriptorRefusal::XAxisValue => "x_axis is time or category".to_owned(),
+            DescriptorRefusal::YAxisNotSeries => "y_axis is only for combine/series@1".to_owned(),
+            DescriptorRefusal::YAxisValue => Y_AXIS_RULE.to_owned(),
             DescriptorRefusal::PagingNotAllowed => {
                 "combine/log@1 and combine/series@1 take no paging".to_owned()
             }
@@ -226,13 +234,16 @@ impl DescriptorRefusal {
     }
 }
 
+/// Also in the `combine` CLI's manifest check, which gives the same message.
+const Y_AXIS_RULE: &str =
+    "y_axis is {min, max}: two numbers from -1e15 to 1e15, min below max and not almost the same";
 const COLUMNS_MAX: usize = 32;
 const COLUMN_LABEL_MAX_BYTES: usize = 512;
 const PLUGIN_MAX_BYTES: usize = 64;
 
 impl Descriptor {
     /// The descriptor of a panel that fills a kind: the kind's record type and paging as they
-    /// are. A kind declares no columns or x axis.
+    /// are. A kind declares no columns or axes.
     pub fn of_kind(
         record_type: RecordType,
         paging: Option<Paging>,
@@ -243,6 +254,7 @@ impl Descriptor {
             paging,
             columns: Vec::new(),
             x_axis: None,
+            y_axis: None,
             plugin: plugin.map(str::to_owned),
         }
     }
@@ -253,6 +265,7 @@ impl Descriptor {
             RecordType::from_name(spec.record_type).ok_or(DescriptorRefusal::UnknownType)?;
         let columns = check_columns(record_type, spec.columns.as_deref())?;
         let x_axis = check_x_axis(record_type, spec.x_axis)?;
+        let y_axis = check_y_axis(record_type, spec.y_axis)?;
         let paging = check_paging(record_type, spec.paging)?;
         let plugin = match spec.plugin {
             None => None,
@@ -264,6 +277,7 @@ impl Descriptor {
             paging,
             columns,
             x_axis,
+            y_axis,
             plugin,
         })
     }
@@ -276,7 +290,9 @@ fn json_text(text: &str) -> String {
 /// The descriptor's view inputs as compact JSON, keys in byte order:
 /// `{"columns":[{"id":…,"label":…,"type":…}]|null,"record_type":…,"x_axis":…|null}`. The columns
 /// are `null` unless the record type is `combine/row@1`, the x axis unless it is
-/// `combine/series@1`; the paging and the plugin are not part of it.
+/// `combine/series@1`; the paging and the plugin are not part of it. A declared range of the
+/// value axis follows as `"y_axis":{"max":…,"min":…}`; without one there is no such key, so a
+/// descriptor that declares none keeps the hash it had before there were any.
 pub fn descriptor_canonical(descriptor: &Descriptor) -> String {
     let columns = if descriptor.record_type == RecordType::Row {
         let entries: Vec<String> = descriptor
@@ -300,12 +316,24 @@ pub fn descriptor_canonical(descriptor: &Descriptor) -> String {
         Some(XAxis::Category) => "\"category\"",
         None => "null",
     };
-    descriptor_json(&columns, descriptor.record_type.name(), x_axis)
+    descriptor_json(
+        &columns,
+        descriptor.record_type.name(),
+        x_axis,
+        descriptor.y_axis.as_ref(),
+    )
 }
 
-fn descriptor_json(columns: &str, name: &str, x_axis: &str) -> String {
+fn descriptor_json(columns: &str, name: &str, x_axis: &str, y_axis: Option<&YAxis>) -> String {
+    let y_axis = y_axis.map_or_else(String::new, |range| {
+        format!(
+            ",\"y_axis\":{{\"max\":{},\"min\":{}}}",
+            range.max(),
+            range.min()
+        )
+    });
     format!(
-        "{{\"columns\":{columns},\"record_type\":{},\"x_axis\":{x_axis}}}",
+        "{{\"columns\":{columns},\"record_type\":{},\"x_axis\":{x_axis}{y_axis}}}",
         json_text(name)
     )
 }
@@ -364,6 +392,21 @@ fn check_x_axis(
         (true, Some("category")) => Ok(Some(XAxis::Category)),
         (true, Some(_)) => Err(DescriptorRefusal::XAxisValue),
     }
+}
+
+fn check_y_axis(
+    record_type: RecordType,
+    y_axis: Option<(f64, f64)>,
+) -> Result<Option<YAxis>, DescriptorRefusal> {
+    let Some((min, max)) = y_axis else {
+        return Ok(None);
+    };
+    if record_type != RecordType::Series {
+        return Err(DescriptorRefusal::YAxisNotSeries);
+    }
+    YAxis::new(min, max)
+        .map(Some)
+        .ok_or(DescriptorRefusal::YAxisValue)
 }
 
 fn check_paging(

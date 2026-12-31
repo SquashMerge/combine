@@ -19,10 +19,12 @@ fn panel_result(record_type: &str, raw: String) -> PanelResult {
             record_type: record_type.into(),
             columns: None,
             x_axis: None,
+            y_axis: None,
         },
         result: ResultJson::new(raw).unwrap(),
         appended: 0,
         lines_dropped: 0,
+        stream: None,
     }
 }
 

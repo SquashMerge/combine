@@ -213,7 +213,7 @@ impl HeldLoaderEngine {
                 }),
                 ..LoaderEvents::default()
             };
-            request.may_stream = false;
+            request.stream_mode = crate::ports::StreamMode::Off;
             let engine = self
                 .shared
                 .checker

@@ -103,12 +103,13 @@ Key fields:
 
 Each entry under `panels.<type>` defines a panel type that users place from the panel picker or agents create with `create_panel`, in a tile the user names:
 
-- **Kind-backed panel type (`"kind"`):** set `"kind": "<plugin>@<major>/<kind>"` (for example `combine@1/issue-list` or your own `tracker@1/work-item`). You get that kind's record contract, paging, selection and View. Do not set `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
+- **Kind-backed panel type (`"kind"`):** set `"kind": "<plugin>@<major>/<kind>"` (for example `combine@1/issue-list` or your own `tracker@1/work-item`). You get that kind's record contract, paging, selection and View. Do not set `produces`, `min_minor`, `paging`, `columns`, `x_axis` or `y_axis`.
   - **`reads`**: optional array of 1–4 distinct setter kind references (not raw key names), such as `["combine@1/issue-list", "combine@1/pr-list"]`. Replaces the kind's default `selection.reads`. Cannot be combined with `refresh.on_event`.
 - **Direct record panel type (`"produces"`):** set `"produces"` to a shipped record type. The app draws seven of them with its built-in records renderer: `combine/row@1`, `combine/issue@1`, `combine/pull_request@1`, `combine/check@1`, `combine/log@1`, `combine/series@1` and `combine/object@1`. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are accepted too but have no default renderer; to display them, fill a kind with a View instead.
   - `combine/row@1` requires `columns` (1–32 `{ id, label, type }` objects, where `type` is `text`, `number`, `time`, `url`, `state`, `user` or `tags`).
   - `combine/series@1` requires `x_axis` (`"time"` or `"category"`). With `"time"`, each `x` is an RFC 3339 time with `Z` or an offset; a time without one is refused. The app shows times in the reader's time zone, so any offset will do. For one value per day, give every point at midnight in one offset, such as `2026-12-30T00:00:00Z`: the app then shows the dates as you gave them.
   - `combine/log@1`: each `at` is an RFC 3339 time with `Z` or an offset. The app shows it in the reader's time zone, and as you gave it on hover and in copied lines.
+  - `combine/series@1` can also declare `y_axis`, for example `"y_axis": { "min": 0, "max": 100 }` for a percentage. It is the least range the value axis shows: a value outside extends the axis, so nothing is cut off. Both numbers are required, from -10^15 to 10^15, with `min` below `max`. Without `y_axis` the range follows the values.
   - `combine/object@1` shows one thing that isn't a row, such as a deployment's facts: `{ title?, fields: [{ label, value }] }`. The fields keep their order, a label may repeat, and a `value` is any JSON: at most 8 levels deep, each text and name in it up to 4 KiB. Several records are drawn one under the other. The app rounds whole numbers above 9,007,199,254,740,991, so send a longer ID as text.
   - Table types may declare `paging`: `{ "mode": "append" | "snapshot", "key": ... }`, with `key` `/key` for `combine/row@1` and `/ref` for issue, pull request and check tables (note: only kind panels with a View currently draw Load more in the app).
 - **Page panel type (`"page"`):** your own web page draws what the loader returns. See [Pages](#pages-draw-a-panel-with-your-own-html).
@@ -232,7 +233,7 @@ export default async function load(ctx) {
 
 ### Testing loaders
 
-If you have an agent connected to `combine mcp`, use `run_loader` to iterate on a loader before installing it (pass `source`, `type`, optional `params`, `paging`, `columns`, `x_axis`, `plugin`, or `lines` to test `onLines`). Note that `run_loader`:
+If you have an agent connected to `combine mcp`, use `run_loader` to iterate on a loader before installing it (pass `source`, `type`, optional `params`, `paging`, `columns`, `x_axis`, `y_axis`, `plugin`, or `lines` to test `onLines`). Note that `run_loader`:
 
 - runs approved CLI commands for real in the space's folder;
 - supports shipped registry types and `combine/page@1` only — test kind-defined records, View validation/binding, selection (`ctx.state`) and `ctx.mcp.call` by installing the plugin and placing a panel.
@@ -447,7 +448,7 @@ A panel type has exactly one of `kind`, `produces` and `page`. With `page`:
 - **`selects`** and **`follows`**: the selection keys your page may set, and those it is told of. At most 4 each, of lower-case letters, digits and `_`, starting with a letter.
 - **`loads_for`**: those of `follows` for which your loader runs again when the user selects something else. The loader finds the values in `ctx.state`. It also runs with nothing selected, when `ctx.state` is `{}`: return something to choose from. Can't be combined with `refresh.on_event`.
 - **`without_pages`**: another panel type of your plugin, one without `page`. Where Combine can't show pages, such as on a Mac before macOS 14, it offers that one with a button.
-- `params`, `refresh` and `time_limit_secs` work as for any panel. `min_minor`, `paging`, `columns`, `x_axis` and `reads` can't be used, and a page can't be a tab of the detail popup.
+- `params`, `refresh` and `time_limit_secs` work as for any panel. `min_minor`, `paging`, `columns`, `x_axis`, `y_axis` and `reads` can't be used, and a page can't be a tab of the detail popup.
 
 Sizes: at most **1 MiB** for one file of a page and **3 MiB** for all page files of the plugin. They count among its 64 files, but not against the limits for its other files. What the loader returns is at most **960 KiB**.
 

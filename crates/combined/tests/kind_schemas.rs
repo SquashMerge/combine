@@ -241,6 +241,7 @@ fn check_result_records_agrees_with_check_result_for_a_single_fault_registry_res
         paging: None,
         columns: None,
         x_axis: None,
+        y_axis: None,
         plugin: None,
     })
     .expect("a valid descriptor");

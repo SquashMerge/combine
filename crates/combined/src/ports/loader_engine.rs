@@ -144,6 +144,20 @@ pub enum McpAccess {
     Declared(Arc<[String]>),
 }
 
+/// What a `load` run may ask a stream for. It follows from what the panel's records are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamMode {
+    /// `ctx.cli.stream` throws.
+    #[default]
+    Off,
+    /// Lines are appended to a log.
+    Log,
+    /// Points are appended to a time chart.
+    Points,
+    /// Each update replaces a table or a category chart whole.
+    Replace,
+}
+
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderRequest {
@@ -165,8 +179,8 @@ pub struct LoaderRequest {
     /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
     /// started the run and the ring events before it.
     pub events: LoaderEvents,
-    /// The loader may ask to stream: a `stream` in its result is honoured.
-    pub may_stream: bool,
+    /// Whether the loader may ask to stream, and what a stream does with its result.
+    pub stream_mode: StreamMode,
     /// How long a `load` run may take; past [`TIME_LIMIT_DEFAULT_SECS`] it is a long run
     /// ([`is_long_run`]). An `onLines` run ignores it.
     pub time_limit_secs: u32,

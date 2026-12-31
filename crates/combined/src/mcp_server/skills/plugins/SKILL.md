@@ -52,7 +52,7 @@ Rules:
 
 A kind defines a shared record contract and View, with optional selection and paging. To ship your own, list its name in the top-level `kinds` array and add `kinds/<name>.json` with `version` (1), `title`, `record` and `view`, and optionally `description`, `selection` and `paging`. The `record` can name an eligible shipped registry type (not `combine/row@1` or `combine/series@1`) or define the kind's own object-rooted record schema.
 
-To fill a kind, set the panel type's `kind` to `<plugin>@<major>/<kind>`, for example `combine@1/issue-list`. You can fill a built-in kind or one shipped by an installed plugin, including your own at its major. A panel type with `kind` can't declare `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
+To fill a kind, set the panel type's `kind` to `<plugin>@<major>/<kind>`, for example `combine@1/issue-list`. You can fill a built-in kind or one shipped by an installed plugin, including your own at its major. A panel type with `kind` can't declare `produces`, `min_minor`, `paging`, `columns`, `x_axis` or `y_axis`.
 
 To see what you can fill, call `list_kinds`: the built-in kinds, then those of the plugins this space can place, each with its reference, record type, keys, hashes and availability. `get_kind` with `kind` set to a reference returns that kind's whole definition with its `selection`, as a panel type naming it would fill it in this space. A kind the space can't fill is `unknown_kind`, with the reason.
 

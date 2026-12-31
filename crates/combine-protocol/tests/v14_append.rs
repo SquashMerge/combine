@@ -96,6 +96,8 @@ fn a_hundred_records_of_8192_bytes_fit_a_frame() {
         from_seq: u64::MAX,
         records: RecordsJson::new(records).unwrap(),
         lines_dropped: u64::MAX,
+        kept: None,
+        updated_ms: None,
     });
     let frame = append.encode().unwrap();
     assert!(frame.len() <= MAX_FRAME_LEN as usize + 4);

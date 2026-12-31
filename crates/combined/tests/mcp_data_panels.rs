@@ -16,7 +16,7 @@ use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::PanelRig;
 use serde_json::{json, Value};
 
-const FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
+const FIELDS_RULE: &str = "records, columns, x_axis and y_axis go only with renderer records";
 
 fn rig_and_wire(era: Era) -> (PanelRig, McpWire) {
     let rig = PanelRig::with_options(wire_options());
@@ -108,6 +108,7 @@ fn a_row_records_panel_takes_columns_and_a_series_takes_x_axis(era: Era) {
                 "errors": [],
             },
             "x_axis": "time",
+            "y_axis": {"min": 0, "max": 100},
         }),
     );
     assert!(!series.is_error, "{:?}", series.body);
@@ -227,6 +228,12 @@ fn the_records_check_refuses_as_a_field(era: Era) {
         "invalid_field",
         Some("x_axis"),
     );
+    refused(
+        &mut wire,
+        json!({"renderer": "records", "records": log_envelope(), "y_axis": {"min": 0, "max": 1}}),
+        "invalid_field",
+        Some("y_axis"),
+    );
     assert!(rig.list_ids().is_empty());
 }
 
@@ -239,6 +246,7 @@ fn records_columns_and_x_axis_go_only_with_renderer_records(era: Era) {
             json!({"records": log_envelope()}),
             json!({"columns": columns()}),
             json!({"x_axis": "time"}),
+            json!({"y_axis": {"min": 0, "max": 1}}),
         ] {
             let mut arguments = json!({"renderer": renderer, "content": "x"});
             arguments
@@ -260,6 +268,7 @@ fn records_columns_and_x_axis_are_refused_on_the_plugin_form(era: Era) {
         json!({"records": log_envelope()}),
         json!({"columns": columns()}),
         json!({"x_axis": "time"}),
+        json!({"y_axis": {"min": 0, "max": 1}}),
     ] {
         let mut arguments = json!({"plugin": "jira@1/list"});
         arguments

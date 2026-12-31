@@ -737,6 +737,7 @@ pub fn panel_result(
         result,
         appended,
         lines_dropped,
+        stream: None,
     })
 }
 

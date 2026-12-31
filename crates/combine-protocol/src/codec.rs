@@ -23,10 +23,10 @@ use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, EventEmitted, ExecutionManifest, Facts,
     FileBase, Files, Gap, ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, PageRequested,
     Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested,
-    PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
-    SelectionCleared, SelectionSet, SettingSaved, Snippet, Spawned, Started, SubscriptionEnded,
-    Templates, TerminalEnded, TerminalRemoved, TerminalRenamed, Terminals, Welcome, WorktreeChosen,
-    WorktreeCount, Worktrees,
+    PanelReopened, PanelResult, PanelResultAppend, PanelResultReplace, PanelStreamState, Panels,
+    PromptSent, Resized, Resumed, Resynced, SelectionCleared, SelectionSet, SettingSaved, Snippet,
+    Spawned, Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved,
+    TerminalRenamed, Terminals, Welcome, WorktreeChosen, WorktreeCount, Worktrees,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -458,6 +458,12 @@ impl sealed::Sealed for DaemonMessage {
                     "kind" => Self::Kind(parse::<Kind>(text)?),
                     "panel_result_append" => {
                         Self::PanelResultAppend(parse::<PanelResultAppend>(text)?)
+                    }
+                    "panel_result_replace" => {
+                        Self::PanelResultReplace(parse::<PanelResultReplace>(text)?)
+                    }
+                    "panel_stream_state" => {
+                        Self::PanelStreamState(parse::<PanelStreamState>(text)?)
                     }
                     "execution_manifest" => {
                         Self::ExecutionManifest(parse::<ExecutionManifest>(text)?)

@@ -161,6 +161,8 @@ impl IpcTerminalEvent {
             | DaemonMessage::PanelResult(_)
             | DaemonMessage::Kind(_)
             | DaemonMessage::PanelResultAppend(_)
+            | DaemonMessage::PanelResultReplace(_)
+            | DaemonMessage::PanelStreamState(_)
             | DaemonMessage::ExecutionManifest(_)
             | DaemonMessage::PanelApproved(_)
             | DaemonMessage::PanelCreated(_)

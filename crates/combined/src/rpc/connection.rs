@@ -556,10 +556,12 @@ mod tests {
                 record_type: "combine/log@1".to_string(),
                 columns: None,
                 x_axis: None,
+                y_axis: None,
             },
             result: ResultJson::new(format!("[\"{}\"]", "x".repeat(2_000_000))).unwrap(),
             appended: 0,
             lines_dropped: 0,
+            stream: None,
         };
         expect_internal(
             written(DaemonMessage::PanelResult(big)),

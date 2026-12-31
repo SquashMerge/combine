@@ -37,7 +37,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 84] = [
+const NOT_TOOLS: [&str; 85] = [
     "app_gone",
     "approve_panel",
     "as_of",
@@ -122,6 +122,7 @@ const NOT_TOOLS: [&str; 84] = [
     "validated_parser_only",
     "waiting_on_operator",
     "x_axis",
+    "y_axis",
 ];
 
 struct NoPanels;
@@ -983,7 +984,7 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
             &[
                 "`kinds/<name>.json`",
                 "`<plugin>@<major>/<kind>`, for example `combine@1/issue-list`",
-                "can't declare `produces`, `min_minor`, `paging`, `columns` or `x_axis`",
+                "can't declare `produces`, `min_minor`, `paging`, `columns`, `x_axis` or `y_axis`",
                 "eligible shipped registry type (not `combine/row@1` or `combine/series@1`)",
                 "own object-rooted record schema",
                 "A direct `produces` panel uses the registry records renderer",

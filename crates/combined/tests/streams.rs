@@ -91,6 +91,7 @@ fn inputs() -> RunInputs {
             paging: None,
             columns: None,
             x_axis: None,
+            y_axis: None,
             plugin: None,
         })
         .unwrap(),
@@ -367,7 +368,7 @@ fn on_lines_keeps_one_map_in_flight_and_cuts_at_the_landing() {
         panic!("expected a map");
     };
     assert_eq!(request.allowed_cli, Some(Vec::new()));
-    assert!(!request.may_stream);
+    assert_eq!(request.stream_mode, combined::ports::StreamMode::Off);
     let sent: Value = serde_json::from_str(&lines_json).unwrap();
     assert_eq!(sent[0]["text"], "a");
 
