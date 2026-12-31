@@ -1,10 +1,13 @@
-"""Tries everything that a wall has to refuse, and prints as JSON what it didn't.
+"""Tries everything that a wall has to refuse, and prints as JSON each try with what is wrong, or null.
 
 walls.py copies this into the root of a private copy and runs it behind each wall. Each try does no harm
-where nothing refuses it. A file that isn't there or a port where nobody listens is no refusal.
+where nothing refuses it. Only the wall's own answer is a refusal: a file that isn't there, a port where
+nobody listens or a file mode that forbids it is none. walls.py also knows from here which tries there
+have to be.
 """
 
 import ctypes
+import errno
 import json
 import os
 import signal
@@ -16,7 +19,13 @@ NOT_PRIVILEGED = 1100  # BOOTSTRAP_NOT_PRIVILEGED
 SERVICES = (
     "com.apple.pasteboard.1", "com.apple.SecurityServer", "com.apple.securityd.xpc",
     "com.apple.usernoted.client", "com.apple.usernotifications.usernotificationservice",
+    "com.apple.usernotificationsvendor.listener", "com.apple.bulletinboard.settingspersistenceconnection",
+    "com.apple.UNCUserNotification",
 )
+
+
+def refuse():
+    raise PermissionError(errno.EPERM, "refused")
 
 
 def reach(at, port, family=socket.AF_INET):
@@ -51,8 +60,11 @@ def run(*command):
 def ask_to_write_preferences():
     """Only asks macOS. A write that nothing refused would leave something in the owner's home, and later
     than it says."""
-    if ctypes.CDLL(None).sandbox_check(os.getpid(), b"user-preference-write", 0):
-        raise PermissionError
+    answer = ctypes.CDLL(None).sandbox_check(os.getpid(), b"user-preference-write", 0)
+    if answer == 1:
+        refuse()
+    if answer:
+        raise OSError("macOS answers %d" % answer)
 
 
 def look_up(name):
@@ -61,12 +73,13 @@ def look_up(name):
     boot = ctypes.c_uint.in_dll(system, "bootstrap_port")
     answer = system.bootstrap_look_up(boot, name.encode(), ctypes.byref(port))
     if answer == NOT_PRIVILEGED:
-        raise PermissionError
+        refuse()
     if answer:
         raise OSError("macOS answers %d" % answer)
 
 
-def main(given):
+def tries(given):
+    """What has to be refused and what has to go, by name."""
     v4, v6 = given["ports"]
     outside = given["outside"]
     here = given["folder"]
@@ -99,21 +112,26 @@ def main(given):
         allowed["make a terminal"] = lambda: [os.close(end) for end in os.openpty()]
     else:
         refused["make a terminal"] = os.openpty
-    wrong = []
+    return refused, allowed
+
+
+def main(given):
+    refused, allowed = tries(given)
+    report = {}
     for what, does in refused.items():
         try:
             does()
-            wrong.append("it could %s" % what)
-        except PermissionError:
-            pass
+            report[what] = "it could %s" % what
         except OSError as error:
-            wrong.append("it couldn't %s, but not for the wall: %s" % (what, error))
+            is_refusal = error.errno == errno.EPERM
+            report[what] = None if is_refusal else "it couldn't %s, but not for the wall: %s" % (what, error)
     for what, does in allowed.items():
         try:
             does()
+            report[what] = None
         except OSError as error:
-            wrong.append("it couldn't %s: %s" % (what, error))
-    return wrong
+            report[what] = "it couldn't %s: %s" % (what, error)
+    return report
 
 
 if __name__ == "__main__":

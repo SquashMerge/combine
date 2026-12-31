@@ -37,8 +37,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
 NPM = """#!/bin/sh
 echo "npm $*" >>"$CARGO_TARGET_DIR/calls"
 case "$*" in
-  ci*) rm -rf app/web/node_modules; mkdir app/web/node_modules; cp app/web/package-lock.json app/web/node_modules/packages ;;
-  *) rm -rf app/web/dist; mkdir app/web/dist; cat app/web/main.ts app/web/node_modules/packages >app/web/dist/index.html ;;
+  ci*) rm -rf app/web/node_modules; mkdir app/web/node_modules; cp app/web/package-lock.json app/web/node_modules/packages; cp app/web/package-lock.json app/web/node_modules/.package-lock.json ;;
+  *) while [ "$1" != --outDir ]; do shift; done; mkdir "$2"; cat app/web/main.ts app/web/node_modules/packages >"$2/index.html" ;;
 esac
 """
 
@@ -110,8 +110,37 @@ class BuildTest(unittest.TestCase):
         self.build()
         for path in (self.target / "deps").iterdir():
             path.write_text("another build")
-        (self.repo / "app/web/dist/index.html").write_text("another build")
         self.assertNotIn("another build", self.parts()[0].values())
+
+    def test_a_page_built_beside_it_is_not_taken(self):
+        dist = self.repo / "app/web/dist"
+        make = build.program
+
+        def while_another_builds(*args):
+            dist.mkdir(exist_ok=True)
+            (dist / "index.html").write_text("another build")
+            return make(*args)
+
+        with mock.patch.object(build, "program", while_another_builds):
+            self.build()
+        self.assertEqual(self.parts()[0]["page"], "page one{}")
+
+    def test_a_part_that_changed_is_no_build(self):
+        for name in build.PARTS:
+            with self.subTest(name):
+                self.build()
+                self.parts()
+                part = self.target / "app-copy" / name
+                (part / "index.html" if name == "page" else part).write_text("another")
+                self.isnt_there("not built")
+        self.build()
+        (self.target / "app-copy/combine").unlink()
+        self.isnt_there("not built")
+
+    def test_no_copy_is_made_while_a_file_changes(self):
+        self.build()
+        with self.assertRaisesRegex(build.NotThere, "while the copy was made"), build.finished(str(self.repo)):
+            self.put("app.rs", "two")
 
     def test_a_build_that_fails_is_none(self):
         self.build()
@@ -153,8 +182,13 @@ class BuildTest(unittest.TestCase):
         self.put("app/web/package-lock.json", "{}")
         self.build()
         self.assertEqual(self.parts()[0]["page"], "page one{}")
-        # Nor when somebody else installed them.
+        # Nor when somebody adds one with `npm install`, which leaves the note.
         packages = self.repo / "app/web/node_modules"
+        (packages / "packages").write_text("one more")
+        (packages / ".package-lock.json").write_text("one more")
+        self.build()
+        self.assertEqual(self.parts()[0]["page"], "page one{}")
+        # Nor when somebody else installed them.
         shutil.rmtree(packages)
         packages.mkdir()
         (packages / "packages").write_text("another")
