@@ -7,160 +7,24 @@ mod setup_support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use combine_cli::setup::{self, update, HerdrCore, Kind, Plan, Step};
-use combine_protocol::{
-    daemon_handshake, read_message, write_message, BackendInfo, ClientMessage, DaemonMessage,
-    HostId, Terminals, VersionMismatch, PROTOCOL_VERSION,
-};
+use combine_protocol::{daemon_handshake, HostId, PROTOCOL_VERSION};
 use combined::testing::{wait_until, write_executable};
 use serde_json::{json, Value};
+use setup_support::old::{
+    answer, failed, host_file, program, target, Dies, Old, Says, BIN, NEW, NOTE,
+};
 use setup_support::{lines, tree, Mac, AGENT, APP_DATA, DATA, HOST};
 
-const NOTE: &str = "Library/Application Support/com.squashmerge.combine/update-unfinished.json";
-const BIN: &str = ".local/bin";
 const ALL: [Step; 3] = [Step::Replace, Step::Restart, Step::Host];
 
-/// A program that is older or newer than the archive's.
-fn program(path: &Path, version: &str, protocol: u32) {
-    let name = path.file_name().unwrap().to_str().unwrap();
-    let answer = format!("{name} {version} (protocol {protocol})");
-    write_executable(path, &format!("#!/bin/sh\necho '{answer}'\n"));
-}
-
-/// What a daemon says of itself: its protocol, and its version if that is this one.
-#[derive(Clone)]
-struct Says {
-    protocol: u32,
-    version: &'static str,
-    host: &'static str,
-}
-
-const NEW: Says = Says {
-    protocol: PROTOCOL_VERSION,
-    version: "0.0.1",
-    host: HOST,
-};
-
-fn answer(mut stream: UnixStream, says: &Says) -> Option<()> {
-    let mut reader = stream.try_clone().ok()?;
-    if says.protocol != PROTOCOL_VERSION {
-        let _: Option<ClientMessage> = read_message(&mut reader).ok()?;
-        let mismatch = VersionMismatch {
-            client: PROTOCOL_VERSION,
-            daemon: says.protocol,
-        };
-        write_message(&mut stream, &DaemonMessage::Error(mismatch.into())).ok()?;
-        return Some(());
-    }
-    daemon_handshake(&mut reader, &mut stream, &HostId(says.host.into())).ok()?;
-    let ClientMessage::WatchTerminals(watch) = read_message(&mut reader).ok()?? else {
-        return None;
-    };
-    let list = Terminals {
-        request: Some(watch.request),
-        terminals: Vec::new(),
-        spaces: Vec::new(),
-        backend: BackendInfo {
-            id: "stand-in".into(),
-            instance: None,
-            version: None,
-        },
-        daemon_version: Some(says.version.into()),
-    };
-    write_message(&mut stream, &DaemonMessage::Terminals(list)).ok()
-}
-
-/// A Mac with an older Combine, as a setup or the guide leaves it, whose service is loaded.
-struct Old {
-    mac: Mac,
-    socket: PathBuf,
-}
-
 impl Old {
-    /// Everything but a daemon that answers.
-    fn silent(version: &str, protocol: u32) -> Old {
-        let mut mac = Mac::new();
-        for name in ["combined", "combine"] {
-            fs::create_dir_all(mac.home(BIN)).unwrap();
-            program(&mac.home(BIN).join(name), version, protocol);
-        }
-        let starters = format!("{BIN}/combine-starters");
-        mac.write(&format!("{starters}/github/plugin.json"), "old");
-        mac.places.starters = vec![update::tree_hash(&mac.home(&starters)).unwrap()];
-        mac.write(AGENT, &mac.service_text());
-        mac.herdr_core("h/.local/bin/herdr-core", "0.1.23");
-        mac.write(&format!("{DATA}/host.json"), &host_file(HOST));
-        mac.write(".config/combine/trust.json", "{}");
-        mac.write("project/.workspace/layout.json", "{}");
-        let data = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(mac.home(DATA), data).unwrap();
-        let socket = mac.home(DATA).join("combined.sock");
-        let old = Old { mac, socket };
-        old.job(Some(100));
-        old.on("kill", &old.starts(200));
-        old
-    }
-
-    /// With its daemon, which the new one follows once launchd's stand-in started that.
-    fn new(version: &'static str, protocol: u32) -> Old {
-        let old = Old::silent(version, protocol);
-        let says = Says {
-            protocol,
-            version,
-            host: HOST,
-        };
-        old.listen(says, NEW);
-        old
-    }
-
-    /// Answers as `before` until the job started again, and then as `after`.
-    fn listen(&self, before: Says, after: Says) {
-        let listener = UnixListener::bind(&self.socket).unwrap();
-        self.mac.answer("serves", "100");
-        let started = self.mac.scratch.path().join("a/started");
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let says = if started.exists() { &after } else { &before };
-                answer(stream.unwrap(), says);
-            }
-        });
-    }
-
-    fn job_text(&self, pid: Option<u32>) -> String {
-        let text = include_str!("fixtures/launchctl/macos-26-print-loaded.txt")
-            .replace("/Users/runner", self.mac.places.home.to_str().unwrap());
-        let line = pid.map_or(String::new(), |pid| format!("\tpid = {pid}\n"));
-        assert!(text.contains("\tpid = 1445\n"));
-        // As launchctl says it of a job without a process.
-        let state = pid.map_or("\tstate = spawn scheduled\n", |_| "\tstate = running\n");
-        text.replace("\tpid = 1445\n", &line)
-            .replace("\tstate = running\n", state)
-    }
-
-    fn job(&self, pid: Option<u32>) {
-        self.mac.answer("job", &self.job_text(pid));
-    }
-
-    /// What `launchctl` does when it is told to `kill` or `kickstart`.
-    fn on(&self, verb: &str, script: &str) {
-        self.mac.answer(&format!("on-{verb}"), script);
-    }
-
-    /// The script in which the job starts as `pid`.
-    fn starts(&self, pid: u32) -> String {
-        self.mac
-            .answer(&format!("job-{pid}"), &self.job_text(Some(pid)));
-        self.mac.answer(&format!("serves-{pid}"), &pid.to_string());
-        format!("cat job-{pid} >job; cat serves-{pid} >serves; : >started\n")
-    }
-
     /// The plan. It wrote nothing and only asked.
     fn plan(&self) -> Plan {
         let before = tree(&self.mac.places.home);
@@ -168,17 +32,6 @@ impl Old {
         assert_eq!(tree(&self.mac.places.home), before, "it wrote something");
         assert_eq!(self.told(), Vec::<String>::new());
         plan
-    }
-
-    /// What launchd was told to do.
-    fn told(&self) -> Vec<String> {
-        let verbs = ["kill", "kickstart", "bootstrap", "bootout"];
-        let calls = self.mac.calls().into_iter().filter(|call| {
-            verbs
-                .iter()
-                .any(|verb| call.starts_with(&format!("launchctl {verb} ")))
-        });
-        calls.collect()
     }
 
     #[track_caller]
@@ -199,27 +52,6 @@ impl Old {
 
     fn run(&self) -> (u8, Vec<Value>) {
         self.run_id(&update::plan(&self.mac.places).id)
-    }
-
-    fn note(&self, version: &str) {
-        let text = json!({"version": version, "target": "aarch64-apple-darwin"});
-        self.mac.write(NOTE, &text.to_string());
-    }
-
-    /// Puts one of the archive's files in place.
-    fn put(&self, name: &str) {
-        let (from, to) = (
-            self.mac.places.release.join(name),
-            self.mac.home(BIN).join(name),
-        );
-        if from.is_dir() {
-            let _ = fs::remove_dir_all(&to);
-        }
-        let copied = std::process::Command::new("/bin/cp")
-            .arg("-R")
-            .args([&from, &to])
-            .status();
-        assert!(copied.unwrap().success());
     }
 
     #[track_caller]
@@ -247,25 +79,6 @@ impl Old {
             .map(|(path, (mode, _, _, bytes))| (path, (mode, bytes)))
             .collect()
     }
-}
-
-fn host_file(id: &str) -> String {
-    json!({"version": 1, "host_id": id}).to_string()
-}
-
-#[track_caller]
-fn failed(said: &(u8, Vec<Value>), step: &str) -> String {
-    let last = said.1.last().unwrap();
-    assert_eq!(
-        (said.0, &last["type"], &last["step"]),
-        (1, &json!("failed"), &json!(step)),
-        "{said:?}"
-    );
-    last["found"].to_string()
-}
-
-fn target(mac: &Mac) -> String {
-    format!("gui/{}/com.squashmerge.combined", mac.places.uid)
 }
 
 #[test]
@@ -467,23 +280,6 @@ fn only_restarts() {
         let said = old.run();
         assert_eq!(said.0, 0, "{said:?}");
         old.updated();
-    }
-}
-
-/// Takes `left` lines and then ends the run by a panic, as a kill at that point would.
-struct Dies(usize);
-
-impl Write for Dies {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0 == 0 {
-            panic!("killed");
-        }
-        self.0 -= 1;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

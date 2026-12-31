@@ -33,7 +33,7 @@ pub const STARTERS_OF_RELEASES: [&str; 2] = [
 /// The file that says an update began, in the app's data folder. The run deletes it at its end.
 pub const NOTE: &str = "update-unfinished.json";
 
-/// What the note says.
+/// What the note says, and that of a setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Note {
@@ -44,20 +44,20 @@ struct Note {
 /// The installed files by their hashes, `None` for one that is missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Files {
-    combined: Option<String>,
-    combine: Option<String>,
-    starters: Option<String>,
+    pub combined: Option<String>,
+    pub combine: Option<String>,
+    pub starters: Option<String>,
 }
 
 /// A version of Combine with its protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Version {
-    numbers: [u32; 3],
+pub(super) struct Version {
+    pub numbers: [u32; 3],
     protocol: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Age {
+pub(super) enum Age {
     Older,
     Same,
     Newer,
@@ -72,6 +72,14 @@ fn numbers(text: &str) -> Option<[u32; 3]> {
 }
 
 impl Version {
+    /// The archive's.
+    pub fn of(mac: &Places) -> Option<Version> {
+        Some(Version {
+            numbers: numbers(&mac.version)?,
+            protocol: PROTOCOL_VERSION,
+        })
+    }
+
     /// Reads the whole answer of a program to `--version`, such as `combine 0.3.0 (protocol 33)`.
     fn read(name: &str, answer: &str) -> Option<Version> {
         let line = answer.strip_suffix('\n').unwrap_or(answer);
@@ -88,7 +96,7 @@ impl Version {
 
     /// A program whose protocol is higher is newer, whatever its version: it was built between two
     /// releases.
-    fn age(self, ours: Version) -> Age {
+    pub fn age(self, ours: Version) -> Age {
         if self.numbers > ours.numbers || self.protocol > ours.protocol {
             Age::Newer
         } else if self == ours {
@@ -104,7 +112,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The hash of a regular file, or `None` if nothing is there.
-fn file_hash(path: &Path) -> io::Result<Option<String>> {
+pub(super) fn file_hash(path: &Path) -> io::Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -160,7 +168,7 @@ fn starters_hash(dir: &Path) -> io::Result<Option<String>> {
 }
 
 /// The hashes of Combine's files in `dir`. The error names the file.
-fn files(dir: &Path) -> Result<Files, Finding> {
+pub(super) fn files(dir: &Path) -> Result<Files, Finding> {
     let not_ours = |name: &str, error: io::Error| {
         let at = dir.join(name);
         Finding::new("not_ours", format!("{}: {error}", at.display()))
@@ -173,9 +181,14 @@ fn files(dir: &Path) -> Result<Files, Finding> {
     })
 }
 
+/// Whether `tree` is the archive's starters or a release's.
+pub(super) fn is_known(mac: &Places, archive: &Files, tree: &String) -> bool {
+    archive.starters.as_ref() == Some(tree) || mac.starters.contains(tree)
+}
+
 /// The version of the installed program `name`. A script is never asked, also not one that would
 /// pass the question on.
-fn version_of(mac: &Places, name: &str) -> Result<Version, String> {
+pub(super) fn version_of(mac: &Places, name: &str) -> Result<Version, String> {
     let path = mac.bin().join(name);
     let at = path.display();
     let not_ours = || format!("{at} isn't a program of Combine's");
@@ -200,23 +213,24 @@ fn note_path(mac: &Places) -> PathBuf {
 
 /// The version of an update that began. The error is something else in the note's place.
 fn noted(mac: &Places) -> Result<Option<String>, Finding> {
-    let path = note_path(mac);
-    if !is_there(&path) {
+    version_noted(&note_path(mac)).map_err(|at| {
+        let text = format!("{at} isn't Combine's note that an update began");
+        Finding::new("update_note", text)
+    })
+}
+
+/// The version in the note at `path`, if one is there. The error is the path of something else.
+pub(super) fn version_noted(path: &Path) -> Result<Option<String>, String> {
+    if !is_there(path) {
         return Ok(None);
     }
-    let is_file = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
-    let bytes = fs::read(&path).unwrap_or_default();
-    if let Some(note) = serde_json::from_slice::<Note>(&bytes)
+    let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let bytes = fs::read(path).unwrap_or_default();
+    serde_json::from_slice::<Note>(&bytes)
         .ok()
         .filter(|note| is_file && numbers(&note.version).is_some())
-    {
-        return Ok(Some(note.version));
-    }
-    let text = format!(
-        "{} isn't Combine's note that an update began",
-        path.display()
-    );
-    Err(Finding::new("update_note", text))
+        .map(|note| Some(note.version))
+        .ok_or_else(|| path.display().to_string())
 }
 
 /// Notes that an update began, in the place of an earlier note.
@@ -324,13 +338,9 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         return Plan::locked(mac);
     }
     let stop = |found| Plan::stop(mac, found);
-    let (Some(ours), Ok(archive)) = (numbers(&mac.version), files(&mac.release)) else {
+    let (Some(ours), Ok(archive)) = (Version::of(mac), files(&mac.release)) else {
         let text = "the unpacked daemon archive isn't whole";
         return stop(vec![Finding::new("archive", text)]);
-    };
-    let ours = Version {
-        numbers: ours,
-        protocol: PROTOCOL_VERSION,
     };
     let files = match files(&mac.bin()) {
         Ok(files) => files,
@@ -358,12 +368,9 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     let are_programs = found.is_empty();
     let installed = versions.iter().map(|version| version.numbers).min();
     let mut ages: Vec<Age> = versions.iter().map(|version| version.age(ours)).collect();
-    let known = |tree: &String| {
-        archive.starters.as_ref() == Some(tree) || mac.starters.iter().any(|known| known == tree)
-    };
     let starters = mac.bin().join(STARTERS);
     match &files.starters {
-        Some(tree) if known(tree) => {}
+        Some(tree) if is_known(mac, &archive, tree) => {}
         None if noted => {}
         Some(_) => found.push(Finding::new(
             "not_ours",
@@ -417,25 +424,7 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         found.extend(problem.map(|text| Finding::new("folder", text)));
     }
     service_problems(mac, more.as_ref(), &mut found, &mut unclear);
-    let host = match (daemon::socket_of(&mac.home), host_id(&mac.home)) {
-        (Ok(socket), Ok(Some(id))) => Some(Host { socket, id }),
-        (Ok(_), Ok(None)) if more.is_none() => None,
-        (Ok(_), Ok(None)) => {
-            let text = "a Combine daemon answers, but its data folder has no host ID";
-            found.push(Finding::new("another_daemon", text));
-            None
-        }
-        (Err(why), _) | (_, Err(why)) => {
-            unclear.push(why);
-            None
-        }
-    };
-    if let (Daemon::Answers { host_id, .. }, Some(host)) = (&daemon, &host) {
-        if host_id.0 != host.id {
-            let text = "the Combine daemon that answers has another host ID than its data folder";
-            found.push(Finding::new("another_daemon", text));
-        }
-    }
+    let host = host(mac, &daemon, &mut found, &mut unclear);
     match another_core(mac) {
         Ok(finding) => found.extend(finding),
         Err(why) => unclear.push(why),
@@ -499,6 +488,84 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     }
 }
 
+/// The host that the daemon's data folder names, and what keeps it from being the one that answers.
+pub(super) fn host(
+    mac: &Places,
+    daemon: &Daemon,
+    found: &mut Vec<Finding>,
+    unclear: &mut Vec<String>,
+) -> Option<Host> {
+    let answers = matches!(
+        daemon,
+        Daemon::Answers { .. } | Daemon::OtherProtocol { .. }
+    );
+    let host = match (daemon::socket_of(&mac.home), host_id(&mac.home)) {
+        (Ok(socket), Ok(Some(id))) => Host { socket, id },
+        (Ok(_), Ok(None)) => {
+            if answers {
+                let text = "a Combine daemon answers, but its data folder has no host ID";
+                found.push(Finding::new("another_daemon", text));
+            }
+            return None;
+        }
+        (Err(why), _) | (_, Err(why)) => {
+            unclear.push(why);
+            return None;
+        }
+    };
+    if matches!(daemon, Daemon::Answers { host_id, .. } if host_id.0 != host.id) {
+        let text = "the Combine daemon that answers has another host ID than its data folder";
+        found.push(Finding::new("another_daemon", text));
+    }
+    Some(host)
+}
+
+/// Notes a daemon that answers and isn't the process `pid` of our job.
+pub(super) fn is_of_the_job(
+    answers: Option<&More>,
+    pid: Option<u32>,
+    found: &mut Vec<Finding>,
+    unclear: &mut Vec<String>,
+) {
+    match answers.map(|more| &more.pid) {
+        None => {}
+        Some(Ok(answers)) if Some(*answers) == pid => {}
+        Some(Ok(_)) => {
+            let text = "a Combine daemon answers that isn't the background service's";
+            found.push(Finding::new("another_daemon", text));
+        }
+        Some(Err(why)) => unclear.push(why.clone()),
+    }
+}
+
+/// The state of the service's file, and what is wrong with one that isn't ours.
+pub(super) fn service_file(
+    mac: &Places,
+    found: &mut Vec<Finding>,
+    unclear: &mut Vec<String>,
+) -> State {
+    let file = mac.service_file();
+    match mac.service_text() {
+        Ok(text) => {
+            let state = compare(&file, text.as_bytes(), false);
+            if state == State::Other {
+                let text = format!("{} was changed, or isn't Combine's", file.display());
+                found.push(Finding::new("service_file", text));
+            }
+            state
+        }
+        Err(error) => {
+            unclear.push(format!("the archive's service file can't be read: {error}"));
+            State::Other
+        }
+    }
+}
+
+pub(super) fn other_job() -> Finding {
+    let text = "launchd has Combine's service loaded with other settings than its file's";
+    Finding::new("service_loaded", text)
+}
+
 /// What keeps the service from being ours, or from being started again. `answers` is what the daemon
 /// says that answers.
 fn service_problems(
@@ -508,34 +575,14 @@ fn service_problems(
     unclear: &mut Vec<String>,
 ) {
     let file = mac.service_file();
-    let at = file.display();
-    let text = mac.service_text();
-    match text.map(|text| compare(&file, text.as_bytes(), false)) {
-        Ok(State::Same) => {}
-        Ok(State::Missing) => {
-            let text = format!("{at}, Combine's background service, isn't there");
-            found.push(Finding::new("service_file", text));
-        }
-        Ok(State::Other) => {
-            let text = format!("{at} was changed, or isn't Combine's");
-            found.push(Finding::new("service_file", text));
-        }
-        Err(error) => unclear.push(format!("the archive's service file can't be read: {error}")),
+    if service_file(mac, found, unclear) == State::Missing {
+        let at = file.display();
+        let text = format!("{at}, Combine's background service, isn't there");
+        found.push(Finding::new("service_file", text));
     }
     match service::job(mac) {
-        Ok(Some(job)) if !job.is_stock(mac) => {
-            let text = "launchd has Combine's service loaded with other settings than its file's";
-            found.push(Finding::new("service_loaded", text));
-        }
-        Ok(Some(job)) => match answers.map(|more| &more.pid) {
-            None => {}
-            Some(Ok(pid)) if Some(*pid) == job.pid => {}
-            Some(Ok(_)) => {
-                let text = "a Combine daemon answers that isn't the background service's";
-                found.push(Finding::new("another_daemon", text));
-            }
-            Some(Err(why)) => unclear.push(why.clone()),
-        },
+        Ok(Some(job)) if !job.is_stock(mac) => found.push(other_job()),
+        Ok(Some(job)) => is_of_the_job(answers, job.pid, found, unclear),
         Ok(None) => found.push(not_loaded(mac)),
         Err(why) => unclear.push(why),
     }
@@ -610,7 +657,7 @@ pub(super) fn replace(mac: &Places, old: &Files) -> Result<(), String> {
 
 /// Moves the starters that are at `place` to `aside`, if they are still those of the plan. If they
 /// can't go back otherwise, they stay there, and the error says so.
-fn take_away(place: &Path, aside: &Path, old: &str) -> Result<(), String> {
+pub(super) fn take_away(place: &Path, aside: &Path, old: &str) -> Result<(), String> {
     fs::rename(place, aside)
         .map_err(|error| format!("{} can't be replaced: {error}", place.display()))?;
     if tree_hash(aside).is_ok_and(|hash| hash == old) {
@@ -630,7 +677,7 @@ fn put_back(place: &Path, aside: &Path, why: &str) -> String {
     }
 }
 
-fn changed(path: &Path) -> String {
+pub(super) fn changed(path: &Path) -> String {
     format!("{} changed meanwhile; look again", path.display())
 }
 

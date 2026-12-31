@@ -9,6 +9,7 @@ pub mod ask;
 pub mod core;
 pub mod daemon;
 pub mod files;
+pub mod remove;
 pub mod run;
 pub mod service;
 pub mod update;
@@ -55,6 +56,7 @@ pub struct Places {
     pub osascript: PathBuf,
     pub sw_vers: PathBuf,
     pub sysctl: PathBuf,
+    pub ps: PathBuf,
     pub peer_pid: daemon::PeerPid,
     /// How a program of Combine's begins, so that no script is taken for one.
     pub magic: Vec<[u8; 4]>,
@@ -120,6 +122,7 @@ impl Places {
             osascript: "/usr/bin/osascript".into(),
             sw_vers: "/usr/bin/sw_vers".into(),
             sysctl: "/usr/sbin/sysctl".into(),
+            ps: "/bin/ps".into(),
             peer_pid,
             magic: update::MACH_O.into(),
             starters: update::STARTERS_OF_RELEASES.map(str::to_owned).into(),
@@ -194,6 +197,7 @@ impl Places {
             &self.osascript,
             &self.sysctl,
             &self.sw_vers,
+            &self.ps,
         ];
         let system = programs.into_iter().chain(&self.shared_bins);
         let system = system.filter(|path| {
@@ -203,6 +207,14 @@ impl Places {
         });
         homes.chain(system.cloned()).next()
     }
+}
+
+/// What a plan is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    SetUp,
+    Update,
+    Remove,
 }
 
 /// Which plan it is.
@@ -231,6 +243,10 @@ pub enum Kind {
     UpToDate,
     /// The installed Combine is newer than this one, which never goes back.
     Newer,
+    /// Only of a removal: what is there is Combine's, and can go.
+    Remove,
+    /// Nothing of Combine is there to remove.
+    NotInstalled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -242,12 +258,16 @@ pub enum Step {
     HerdrCore,
     ServiceFile,
     Start,
-    /// The app adds this Mac to its hosts.
+    /// The app adds this Mac to its hosts, or takes it out before a removal.
     Host,
     /// The installed programs and starters make way for the archive's.
     Replace,
     /// The service starts again, with the new program.
     Restart,
+    /// The service is stopped, and its file deleted.
+    RemoveService,
+    /// The programs, the starters and our own notes are deleted.
+    RemovePrograms,
 }
 
 /// Something that was found and stops the plan, or explains it.
@@ -333,6 +353,9 @@ pub struct Plan {
     /// The files an update found, which it replaces.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<update::Files>,
+    /// What a removal found of Combine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removal: Option<remove::Removal>,
 }
 
 impl Plan {
@@ -350,6 +373,7 @@ impl Plan {
             log: Vec::new(),
             installed: None,
             files: None,
+            removal: None,
         }
     }
 
@@ -730,9 +754,13 @@ fn say(out: &mut dyn Write, kind: &str, value: impl Serialize) -> io::Result<()>
 }
 
 /// `combine setup plan` for `mac`. It returns the exit code: 0 whenever there is a plan, also one
-/// that stops. With `update`, `combine setup plan --update`.
-pub fn run_plan(mac: Result<Places, String>, update: bool, out: &mut dyn Write) -> u8 {
-    let plan = if update { update::plan } else { plan };
+/// that stops. With another `task`, `combine setup plan --update` or `--remove`.
+pub fn run_plan(mac: Result<Places, String>, task: Task, out: &mut dyn Write) -> u8 {
+    let plan = match task {
+        Task::SetUp => plan,
+        Task::Update => update::plan,
+        Task::Remove => remove::plan,
+    };
     let said = match mac {
         Ok(mac) => say(out, "plan", plan(&mac)).map(|()| 0),
         Err(text) => say(out, "error", Finding::new("unclear", text)).map(|()| 1),

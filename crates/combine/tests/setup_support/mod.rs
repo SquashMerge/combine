@@ -3,6 +3,8 @@
 //! `test-support` build refuses this account's home folder and the system's programs.
 #![allow(dead_code)]
 
+pub mod old;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -98,12 +100,17 @@ bootstrap)
   if [ -f refuses ]; then cat refuses >&2; exit 5; fi
   cat job-to-be >job
   echo \"$3\" >bootstrapped ;;
-kill|kickstart) [ ! -f \"on-$1\" ] || . \"./on-$1\" ;;
+kill|kickstart|bootout) [ ! -f \"on-$1\" ] || . \"./on-$1\" ;;
 *) exit 9 ;;
 esac",
         );
         tool("osascript", "cat switch");
         tool("sw_vers", "cat macos");
+        // `-p <pid> -o pid=`, padded as the real one's.
+        tool(
+            "ps",
+            "[ \"$(cat runs 2>/dev/null)\" = \"$2\" ] && echo \"  $2\"",
+        );
         tool(
             "sysctl",
             "[ ! -f when-asked ] || . ./when-asked; cat arm64 2>/dev/null",
@@ -434,6 +441,7 @@ fn places(root: &Path, release: PathBuf) -> Places {
         osascript: at("t/osascript"),
         sw_vers: at("t/sw_vers"),
         sysctl: at("t/sysctl"),
+        ps: at("t/ps"),
         peer_pid: serves,
         magic: vec![*b"#!/b"],
         starters: Vec::new(),

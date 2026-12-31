@@ -1,10 +1,14 @@
-# Combine — Spec (rev 261)
+# Combine — Spec (rev 262)
 
 Updated 2026-12-31
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 261 (#618, step 2: the helper's part of a removal):**
+
+- **`combine setup plan --remove` and `run --remove`** take Combine off this Mac (Setting up a Mac from the app, "A removal"): the service, the programs with the starters, and the setup's own notes. herdr-core and all data stay. Nothing calls them yet: the app's part, which takes this Mac out of `hosts.json`, and its page come after this.
 
 **Changes from rev 260 (#618, step 1: the helper's part of an update):**
 
@@ -6075,6 +6079,22 @@ A service that was switched off is seen in step 4, after its file was written. W
 - **`replace`:** the note `update-unfinished.json` (`version`, `target`) comes first, in the app's data folder. The new files are staged beside the old ones; then the starters, `combined` and `combine` are renamed into place in this order, each compared with the plan: a program right before, the starters once they were moved aside. If those were changed, they go back; if they can't, they are kept and the error names their place.
 - **`restart`:** only then the job's process is noted, and gets one `SIGTERM`. `combined` writes its pending layouts and ends, and launchd's `KeepAlive` starts the new one. A loaded job, still ours, that by launchctl's `state` has no process for 5 s on end gets one `launchctl kickstart` without `-k`, which does nothing to one that runs: a job that was loaded from an edited file may have no `KeepAlive`. It is done when another process of the job answers at the socket with this protocol, version and host ID, and the note goes. The old process has 30 s to end, the new one 75 s to answer.
 - **What ended stays,** and the note with it, so the next plan is `finish_update`, which always restarts. There is no way back to the old programs: they may refuse files that the new daemon wrote.
+
+**A removal** (#618). `combine setup plan --remove` says what of Combine is on this Mac, and `combine setup run --remove <plan ID>` takes it off, with the same lock, second look and kind of output. What is Combine's is told by the update's first table, of any version, but each part may be missing, so the next plan after an interruption lists the rest.
+
+| Found | `plan` | Steps |
+|---|---|---|
+| `install-cli`'s lock | `locked` | None |
+| Anything there that isn't Combine's by that table, or by its data folder's host ID; something else in the place of one of the two notes; another Combine on the shell's `PATH` or in Homebrew's folders; a daemon that answers without a loaded job; a question without an answer | `stop`, with everything that was found | None |
+| Starters that aren't known, beside a program that is newer than the archive | `stop` with the code `newer`: the newer app knows them | None |
+| Nothing | `not_installed`, with what an interrupted run left | None |
+| Anything else, also without a herdr-core, with a service that is disabled, switched off or not loaded, or after a setup or an update that didn't end | `remove`, with the daemon's socket and, if its data folder names one, the host ID | `host`, `remove_service`, `remove_programs`, without what is missing |
+
+- **`host` is the app's and comes first.** Once the run holds the lock and has looked again, it prints `waits` and reads from its input. The app takes this Mac out of `hosts.json` and then writes `go` and a line feed. With anything else, or when the app is gone, the run ends as `failed` without a step, and nothing was done. After `go` nobody has to listen.
+- **`remove_service`:** `launchctl bootout`, if the job still is ours. When launchd has no job any more and `ps` doesn't know its process, the service file is deleted. After 30 s it fails with no file deleted; there is no harder signal.
+- **`remove_programs`:** `combined`, `combine`, the starters, and last `setup-unfinished.json` and `update-unfinished.json`. The starters get a `.combine-install.*` name first, so that half of them never stand in their place. Each file is compared with the plan right before it goes, and one that was changed stops the run. One that is gone by then is no error.
+- **The last line is `removed`,** with what stays and may matter (`found`): what an interrupted run left and the notices of an installation by hand (code `left`, with the command that deletes it), and a `daemon.json`, with which a setup from the app refuses this Mac.
+- **It never takes** herdr-core and its terminals, the daemon's data, `~/.config/combine`, the app's other data, the log, anything of a project, shell files or agents' settings.
 
 **The app's part.** The page asks for a plan, and runs it by its ID; that is all it can give. The app keeps one state, which it shows: looking, the plan, the run with its steps and the installation's last 20 lines, each cut at 500 characters, and how it ended. A run that failed keeps what every step of its plan came to: done, failed, not started (all of them when it stopped before the first), or perhaps still running, after a time limit or when the helper ended without saying how. A look that failed says that it was one, also the look a run begins with: nothing was done, and it has no steps.
 
