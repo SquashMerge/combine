@@ -48,6 +48,8 @@ export interface LiveRecords {
   heard: bigint;
   /** Fewer points are here than the daemon keeps. */
   short: boolean;
+  /** The daemon no longer holds the result, so no pull brings what is missing. */
+  gone: boolean;
   /** Whether all records came from the stream, so nothing of the base result is left. */
   replaced: boolean;
   /** Null while nothing tells of a stream. */
@@ -66,14 +68,16 @@ export interface Pulled {
   stream?: ResultStream | undefined;
 }
 
-export function liveRecords({ records, appended, linesDropped, stream }: Pulled): LiveRecords {
+/** `whole` says that an update brings all records, as a table's does. */
+export function liveRecords({ records, appended, linesDropped, stream }: Pulled, whole = false): LiveRecords {
   const count = BigInt(appended);
   return {
     records,
     count,
     heard: count,
     short: false,
-    replaced: false,
+    gone: false,
+    replaced: whole && count > 0n,
     standing: stream === undefined ? null
       : { live: stream.live, linesDropped: BigInt(linesDropped), pointsSkipped: BigInt(stream.pointsSkipped) },
     updatedMs: stream?.updatedMs ?? null,
@@ -93,11 +97,11 @@ function joined(held: Standing | null, told: Standing | null): Standing | null {
 }
 
 /** Joins what a later pull of the same result answered: its records unless they are older. */
-export function pulledAgain(held: LiveRecords, pulled: Pulled): LiveRecords {
+export function pulledAgain(held: LiveRecords, pulled: Pulled, whole = false): LiveRecords {
   const next = liveRecords(pulled);
   const standing = joined(held.standing, next.standing);
   if (next.count < held.count) return { ...held, standing };
-  return { ...next, heard: larger(held.heard, next.heard), replaced: held.replaced, standing };
+  return { ...next, heard: larger(held.heard, next.heard), replaced: held.replaced || (whole && next.count > 0n), standing };
 }
 
 /** Notes how far the stream is, from a message that can't be taken yet. */
@@ -145,11 +149,11 @@ export function taken(held: LiveRecords, message: StreamMessage): LiveRecords {
 }
 
 /** Whether points are missing that a pull could still bring. */
-export function hasGap({ heard, count, short, standing }: LiveRecords): boolean {
-  return standing?.live !== false && (heard > count || short);
+export function hasGap({ heard, count, short, gone, standing }: LiveRecords): boolean {
+  return !gone && standing?.live !== false && (heard > count || short);
 }
 
-/** Ends a gap that no pull can close: the daemon no longer holds the result. */
-export function withoutGap(held: LiveRecords): LiveRecords {
-  return { ...held, heard: held.count, short: false };
+/** The daemon no longer holds the result: no pull can close a gap, also not one that comes later. */
+export function withoutResult(held: LiveRecords): LiveRecords {
+  return { ...held, gone: true };
 }

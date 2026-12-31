@@ -10,7 +10,7 @@ import type {
   ResultAnnouncement,
 } from '../model/panels';
 import {
-  hasGap, heardOf, liveRecords, pulledAgain, taken, withoutGap,
+  hasGap, heardOf, liveRecords, pulledAgain, taken, withoutResult,
   type LiveRecords, type Replace, type StreamState,
 } from '../model/liveRecords';
 import { viewKind, type JsonObject, type RecordsDescriptor, type RecordsResult, type ResultError } from '../model/records';
@@ -439,7 +439,8 @@ function reconcilePull(state: DataState, fetching: NonNullable<PluginState['fetc
   const announcement = plugin?.announcement;
   if (listed == null || plugin == null || announcement == null
       || matchesResultOffer(fetching, announcement, state.session)) return null;
-  return pluginSync(retirePluginWork(state), listed.summary, plugin, listed.focused);
+  // The answer is not used, so the points it was to bring are still missing.
+  return repairGap(pluginSync(retirePluginWork(state), listed.summary, plugin, listed.focused));
 }
 
 function pluginFetched(state: DataState, token: number, content: PanelContent | PanelResultContent): Decision {
@@ -481,7 +482,7 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
   }
   if (previous?.live !== undefined && previous.resultId === content.resultId) {
     // The same result again, for points that were missing: what is drawn takes it, with no new draw.
-    const live = pulledAgain(previous.live, pulledOf(content));
+    const live = pulledAgain(previous.live, pulledOf(content), previous.hasTable);
     const settled = { ...state, plugin: { ...state.plugin, fetching: null, failed: null } };
     return flushAppends(...withLive(settled, previous, live, true));
   }
@@ -519,11 +520,17 @@ function pulledOf({ result, appended, linesDropped, stream }: PanelResultContent
   return { records: result.records, appended, linesDropped, stream };
 }
 
+/** Whether the panel's newest result is `drawn`. One it has replaced isn't pulled again, even if the newer one can't be shown. */
+function isOffered(state: DataState, drawn: DrawnResult): boolean {
+  const announcement = listedAnnouncement(state);
+  return announcement === null || announcement.resultId === drawn.resultId;
+}
+
 /** `drawn` with the records `live`, and what has to be drawn for it. `pulled` says that a pull has just settled. */
 function withLive(state: DataState, drawn: DrawnResult, live: LiveRecords, pulled = false): [DataState, Effect[]] {
   const { repair: held, ...rest } = drawn;
   const waiting = held?.waiting ?? null;
-  const gap = hasGap(live);
+  const gap = hasGap(live) && isOffered(state, drawn);
   const repair = gap || waiting !== null ? { waiting, tried: gap && (pulled || held?.tried === true) } : undefined;
   const next: DrawnResult = {
     ...rest, live,
@@ -542,7 +549,7 @@ function repairGap(decision: Decision): Decision {
   const { state } = decision;
   const drawn = newestDrawn(state);
   const { fetching, rendering, gone } = state.plugin;
-  if (drawn?.live === undefined || !hasGap(drawn.live) || drawn.repair?.waiting != null || !state.connected || drawn.session !== state.session
+  if (drawn?.live === undefined || !hasGap(drawn.live) || !isOffered(state, drawn) || drawn.repair?.waiting != null || !state.connected || drawn.session !== state.session
     || fetching !== null || rendering !== null || gone?.resultId === drawn.resultId) return decision;
   const waiting = state.nextToken;
   const repair = { waiting, tried: drawn.repair?.tried === true };
@@ -565,6 +572,7 @@ function startDraw(
   kind: MatchedKind | null,
 ): Decision {
   const token = state.nextToken;
+  const hasTable = kind === null && viewKind(content.descriptor.recordType) === 'table';
   const drawn: DrawnResult = {
     resultId: fetching.resultId,
     session: fetching.session,
@@ -574,9 +582,9 @@ function startDraw(
     linesDropped: content.linesDropped,
     kind,
     view: null,
-    hasTable: kind === null && viewKind(content.descriptor.recordType) === 'table',
+    hasTable,
     ...(kind === null && LIVE_RECORD_TYPES.includes(content.descriptor.recordType)
-      ? { live: liveRecords(pulledOf(content)), descriptor: content.descriptor } : {}),
+      ? { live: liveRecords(pulledOf(content), hasTable), descriptor: content.descriptor } : {}),
   };
   const preparing = kind === null ? undefined : { token, kind, content };
   return {
@@ -668,7 +676,7 @@ function pluginFetchFailed(state: DataState, token: number, message: string, cod
   const held = newestDrawn(state);
   if (held?.live !== undefined && held.resultId === fetching.resultId && held.session === fetching.session) {
     // What is drawn stands, and the points it lacks are asked for again, unless the daemon has them no more.
-    const live = code === RESULT_GONE ? withoutGap(held.live) : held.live;
+    const live = code === RESULT_GONE ? withoutResult(held.live) : held.live;
     return flushAppends(...withLive({ ...state, plugin: { ...state.plugin, fetching: null } }, held, live, true));
   }
   const offer: ResultOffer = {

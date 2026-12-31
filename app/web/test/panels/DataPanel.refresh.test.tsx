@@ -934,7 +934,7 @@ describe('a data panel refreshing', () => {
       ({ ...where, kind: 'stream_state', live, linesDropped: n(linesDropped), pointsSkipped: n(pointsSkipped) });
     const drawnPoints = (section: HTMLElement) =>
       section.querySelector('polyline')?.getAttribute('points')?.split(' ').length ?? 0;
-    const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.textContent ?? null;
+    const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.getAttribute('title') ?? null;
 
     /** Frames that the test runs itself. */
     function frames() {
@@ -1005,13 +1005,58 @@ describe('a data panel refreshing', () => {
 
     it('says in one line, which is not announced, what a stream left out, the first that applies', async () => {
       const { port, section } = await shown(content(3, stream({ pointsSkipped: n(1) })));
+      // In the status line, which is one line high: nothing above the chart comes or goes with it.
+      const around = () => [...section().children].map((child) => child.className);
+      const before = around();
       const newest = timeLabels([{ x: time(2), t: NOW + 2_000 }], NOW, localZone)[0]?.text;
       expect(notice(section())).toBe(`1 point left out: older than the newest point, ${newest}, or in another unit.`);
-      expect(section().querySelector('[data-testid="stream-notice"]')?.closest('[role], [aria-live]')).toBeNull();
+      const line = section().querySelector('[data-testid="stream-notice"]');
+      expect(line?.closest('[role], [aria-live]')).toBeNull();
+      expect(line?.closest('.data-panel-summary')).not.toBeNull();
+      expect(line?.textContent).toBe(`· ${notice(section())}`);
       act(() => port.emit(told(true, 3, 12)));
       expect(notice(section())).toMatch(/^12 points left out: /u);
       act(() => port.emit(told(false, 3, 12)));
       expect(notice(section())).toBe('Not live. Showing the last data.');
+      expect(around()).toEqual(before);
+    });
+
+    it('paints nothing of an earlier connection, and what waited once the same one is back', async () => {
+      const clock = frames();
+      const { port, section, rerender, draw } = await shown();
+      const listed = pluginEntry('5', { announce: { recordType: SERIES } });
+      clock.waiting.clear();
+      act(() => port.emit(append(3, 1, 4)));
+      rerender(listed, 1, { connected: false });
+      await clock.run();
+      expect(drawnPoints(section())).toBe(3);
+      rerender(listed, 1);
+      await clock.run();
+      await waitFor(() => expect(drawnPoints(section())).toBe(4));
+
+      act(() => port.emit(append(4, 1, 5)));
+      rerender(listed, 2);
+      await clock.run();
+      await clock.run();
+      expect(drawnPoints(section())).toBe(4);
+      expect(draw).toHaveBeenCalledTimes(2);
+    });
+
+    it('paints nothing of an earlier connection that ended while it was drawn', async () => {
+      const clock = frames();
+      let finish: () => void = () => undefined;
+      const { port, section, rerender, draw } = await shown();
+      clock.waiting.clear();
+      draw.mockImplementationOnce(async (...args) => {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        return lazy.renderRecords(...args);
+      });
+      act(() => port.emit(append(3, 1, 4)));
+      await clock.run();
+      rerender(pluginEntry('5', { announce: { recordType: SERIES } }), 2);
+      await act(async () => { finish(); await Promise.resolve(); });
+      await clock.run();
+      expect(drawnPoints(section())).toBe(3);
     });
 
     it('says how many lines it couldn\'t use, and nothing while all is well', async () => {
@@ -1050,7 +1095,7 @@ describe('a data panel refreshing', () => {
     it('is drawn again at another width without a pull', async () => {
       const { port, section, draw } = await shown();
       act(() => resizeCharts(250, 180));
-      expect(section().querySelector('.records-chart-svg')?.getAttribute('width')).toBe('250');
+      await waitFor(() => expect(section().querySelector('.records-chart-svg')?.getAttribute('width')).toBe('250'));
       expect(port.resultSends).toHaveLength(1);
       expect(draw).toHaveBeenCalledTimes(1);
     });

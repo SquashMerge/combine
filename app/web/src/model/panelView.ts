@@ -98,7 +98,11 @@ export type Pending = 'arriving' | 'more' | null;
 export interface SiteAccess {
   /** This run's parts over the stored ones. */
   read(): SiteView | undefined;
-  write(next: SiteView, columns: readonly Column[] | null): void;
+  /**
+   * A place that an update alone changed is written with `later`: it is stored with what the user does
+   * next (`now`), or when the panel goes. A table can be updated every second.
+   */
+  write(next: SiteView, columns: readonly Column[] | null, place?: 'now' | 'later'): void;
   /** It has a place it has not come back to. */
   returning(): boolean;
   /** Was returning since the mount or the last reset, and is back. */

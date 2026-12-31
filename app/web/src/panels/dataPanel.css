@@ -34,12 +34,14 @@
   color: var(--text-muted);
 }
 
-/* Empty, it has no margin and no text, so it takes no room. */
-.data-panel-pending {
+/* Empty, they have no margin and no text, so they take no room. */
+.data-panel-pending,
+.data-panel-notice {
   color: var(--text-muted);
 }
 
-.data-panel-pending:not(:empty) {
+.data-panel-pending:not(:empty),
+.data-panel-notice:not(:empty) {
   margin-left: 8px;
 }
 

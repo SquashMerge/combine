@@ -82,12 +82,19 @@ function labelled(count: number, spacing: number): boolean[] {
     index === 0 || index === last || (index % every === 0 && (last - index) * spacing >= LINE));
 }
 
-/** `text`, or as much of its start as has room, with `…`. */
-function fitted(text: string, room: number, measure: Measure): string {
-  if (measure(text) <= room) return text;
-  const chars = Array.from(text);
-  while (chars.length > 1 && measure(`${chars.join('')}…`) > room) chars.pop();
-  return `${chars.join('')}…`;
+/** As much of the start of a text that is wider than `room` as has room with `…`, in a few measurements. */
+function cut(text: string, room: number, measure: Measure): string {
+  // No more characters than pixels: a name may be thousands long.
+  const chars = Array.from(text).slice(0, Math.max(1, Math.floor(room)));
+  const start = (length: number): string => `${chars.slice(0, length).join('')}…`;
+  let fits = 1;
+  let wide = chars.length + 1;
+  while (wide - fits > 1) {
+    const middle = Math.floor((fits + wide) / 2);
+    if (measure(start(middle)) <= room) fits = middle;
+    else wide = middle;
+  }
+  return start(fits);
 }
 
 interface Placed {
@@ -101,19 +108,22 @@ interface Placed {
 function placedNames(names: readonly string[], centre: (index: number) => number, width: number, measure: Measure): Placed[] {
   const room = width - 2 * EDGE;
   const all = names.map((name, index) => {
-    const text = fitted(name, room, measure);
-    const half = measure(text) / 2;
+    const wide = measure(name);
+    const half = Math.min(wide, room) / 2;
     const x = Math.min(Math.max(centre(index), EDGE + half), width - EDGE - half);
-    return { text, title: text === name ? null : name, x, half };
+    return { name, long: wide > room, x, half };
   });
+  // A name that has to be cut takes the whole width, so it stands alone: one at most is cut.
+  const placed = (some: typeof all): Placed[] => some.map(({ name, long, x }) => (
+    long ? { text: cut(name, room, measure), title: name, x } : { text: name, title: null, x }));
   for (let every = 1; every < all.length; every += 1) {
     const some = all.filter((_, index) => index % every === 0);
     if (some.every((name, index) => {
       const before = some[index - 1];
       return before === undefined || name.x - name.half - (before.x + before.half) >= APART;
-    })) return some;
+    })) return placed(some);
   }
-  return all.slice(0, 1);
+  return placed(all.slice(0, 1));
 }
 
 /** The value labels, and the lines at their height. */
@@ -229,7 +239,36 @@ export function drawChart(drawing: Drawing): HTMLElement {
   let now = drawing;
   let colours: ReadonlyMap<string, number> = new Map();
   let size: Size | null = null;
+  let entries = '';
+  let frame = 0;
 
+  /** The legend and the note, which stay as they are while they say the same, with a text selected in them. */
+  function drawAround(shown: readonly Coloured[], count: number): void {
+    const text = `Showing ${shown.length} of ${count} series`;
+    if (shown.length === count) note.remove();
+    else {
+      if (note.textContent !== text) note.textContent = text;
+      if (note.parentNode === null) plot.before(note);
+    }
+    const labels = shown.map(({ series, colour }) => ({ colour, label: seriesLabel(series) }));
+    const next = JSON.stringify(labels);
+    if (next !== entries) {
+      entries = next;
+      legend.replaceChildren(...labels.map(({ colour, label }) => {
+        const item = el('li', 'records-legend-item');
+        item.append(el('span', `records-swatch records-series-${colour}`), el('span', 'records-legend-name', label));
+        return item;
+      }));
+    }
+    if (legend.parentNode === null) plot.after(legend);
+  }
+
+  function measured(): Size | null {
+    const { width, height } = plot.getBoundingClientRect();
+    return width <= 0 || height <= 0 ? null : { width, height };
+  }
+
+  /** Draws once, at the size that the legend and the note leave. */
   function draw(): void {
     const data = chartData(now.xAxis, now.records);
     colours = seriesColours(colours, data.series.map(({ name }) => name));
@@ -237,48 +276,61 @@ export function drawChart(drawing: Drawing): HTMLElement {
       plot.replaceChildren(empty);
       note.remove();
       legend.remove();
+      size = measured();
       return;
     }
     const shown = data.series.flatMap((series): Coloured[] => {
       const colour = colours.get(series.name);
       return colour === undefined ? [] : [{ series, colour }];
     });
-    if (shown.length < data.series.length) {
-      note.textContent = `Showing ${shown.length} of ${data.series.length} series`;
-      plot.before(note);
-    } else note.remove();
+    drawAround(shown, data.series.length);
+    size = measured();
     plot.replaceChildren(drawSvg(data, shown, now, size ?? UNMEASURED, textMeasurer(root, FONT)));
-    legend.replaceChildren(...shown.map(({ series, colour }) => {
-      const item = el('li', 'records-legend-item');
-      item.append(el('span', `records-swatch records-series-${colour}`), el('span', 'records-legend-name', seriesLabel(series)));
-      return item;
-    }));
-    plot.after(legend);
   }
 
-  /** Draws at the size there is. Twice at most: a legend that comes or grows takes some of the height. */
-  function fit(changed: boolean): void {
-    for (let pass = 0; pass < 2; pass += 1) {
-      const { width, height } = plot.getBoundingClientRect();
-      if (width <= 0 || height <= 0) {
-        size = null;
-        return;
-      }
-      if (size?.width === width && size.height === height && !(changed && pass === 0)) return;
-      size = { width, height };
-      draw();
+  function rest(): void {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    document.removeEventListener('visibilitychange', nextFrame);
+  }
+
+  /** Draws in the next frame. In a hidden window, once it shows again. */
+  function nextFrame(): void {
+    if (document.hidden) {
+      document.addEventListener('visibilitychange', nextFrame);
+      return;
     }
+    if (frame === 0) frame = requestAnimationFrame(fit);
+  }
+
+  /** Draws the newest records at the newest size, in place of a drawing that waits for its frame. */
+  function fit(): void {
+    rest();
+    if (measured() === null) size = null;
+    else if (document.hidden) nextFrame();
+    else draw();
+  }
+
+  function resized(): void {
+    const next = measured();
+    if (next === null) size = null;
+    // The first drawing comes before the first paint.
+    else if (size === null) fit();
+    else if (size.width !== next.width || size.height !== next.height) nextFrame();
   }
 
   root.append(plot);
-  // The first size comes before the first paint, and nothing is drawn while there is none.
-  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => fit(false));
+  // Nothing is drawn while there is no size.
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resized);
   observer?.observe(root);
   if (observer === null) draw();
   registerInPlace<Drawing>(root, 'chart', drawing, (next) => {
     now = next;
     if (observer === null) draw();
-    else fit(true);
-  }, () => observer?.disconnect());
+    else fit();
+  }, () => {
+    observer?.disconnect();
+    rest();
+  });
   return root;
 }
