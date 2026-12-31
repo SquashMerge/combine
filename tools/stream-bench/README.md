@@ -6,10 +6,16 @@
 It starts an isolated herdr-core (the lane's keeper and rules) and a daemon of its own, installs a made-up plugin, and watches its panels over `combined connect`, as the app does. Three spaces, one after the other:
 
 - `idle`: no panels, for the echo to compare with;
-- `usual`: two charts of 5 series and two tables of 25 rows, each updated twice a second;
+- `usual`: eight charts of 2 series and two tables of 100 rows, each updated once a second;
 - `full`: 16 panels, each updated twice a second with as many records as the daemon takes (64,512 bytes).
 
-For each it prints the daemon's CPU time as a share of one core (`ps`), the bytes and updates a second the client read, the time from a keystroke to its echo (`tools/latency`), and how many large updates came between the two. It exits 1 unless the `usual` panels take under 5 % of a core and 40,000 bytes/s, and 95 % of the echoes with 16 `full` panels wait behind one large update at most. A measurement that the small lane overlapped doesn't count: look for `heavy.lock.small.lease*` before and after.
+For each it prints the daemon's CPU time as a share of one core (`ps`), the bytes and updates a second the client read, the time from a keystroke to its echo (`tools/latency`), and how many large updates came between the two. It exits 1 unless all of this holds:
+
+- every panel was updated while it measured, `usual` 9 times a second in all, and `full` with 470,000 bytes/s, near the daemon's limit of 512 KiB/s;
+- `usual` takes under 5 % of a core and 40,000 bytes/s;
+- with `full`, no echo waits behind more than one large update, and at p50 and p95 an echo comes no later than with `idle` plus one flush (16 ms) and the time one large update takes to read.
+
+Keystrokes come at random moments, independent of the updates. A measurement that the small lane overlapped doesn't count: look for `heavy.lock.small.lease*` before and after.
 
 ## Drawing
 
