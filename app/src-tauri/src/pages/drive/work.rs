@@ -18,7 +18,7 @@ use super::super::console::cut;
 use super::super::engine::Picture;
 use super::super::hold::{Hold, HoldEnd};
 use super::super::needs::{Approved, NoUse, PagesHandle, Used};
-use super::super::steps::{Held, Trouble, BY_PAGE};
+use super::super::steps::{CommandKeys, Held, Trouble, BY_PAGE};
 use super::{wire_console, wire_picture, Drives, Later, Times};
 
 const LOOK: Duration = Duration::from_millis(20);
@@ -128,6 +128,7 @@ impl Work {
             hold: Arc::clone(&self.hold),
             until: self.began + self.times.steps,
             in_vain: Cell::default(),
+            commands: CommandKeys::default(),
         };
         let mut report = PageReport {
             version: used.version.clone(),

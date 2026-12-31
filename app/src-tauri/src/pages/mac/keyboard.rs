@@ -21,10 +21,11 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSString};
 use objc2_web_kit::WKWebView;
 
-use super::super::engine::{EngineEvent, ViewEvent, ViewId};
+use super::super::engine::{EngineEvent, Key, ViewEvent, ViewId};
 use super::super::gesture::Gestures;
 use super::super::hold::{Hold, HoldEnd};
 use super::super::service::EngineReports;
+use super::super::steps::parse_key;
 use super::border::caught;
 use super::input;
 
@@ -71,6 +72,21 @@ const SHORTCUTS: [Shortcut; 4] = [
 #[cfg(test)]
 pub fn shortcuts() -> Vec<(&'static str, bool)> {
     SHORTCUTS.iter().map(|one| (one.key, one.shift)).collect()
+}
+
+/// The shortcut that a step names, such as `Meta+k` or `Shift+Meta+[`. None for any other key.
+pub fn shortcut(name: &str) -> Option<Key> {
+    let (before, after) = name.split_once("Meta+")?;
+    if !before.is_empty() && !before.ends_with('+') {
+        return None;
+    }
+    let mut key = parse_key(&format!("{before}{after}")).ok()?;
+    let is = |one: &Shortcut| one.code == key.code && one.shift == key.shift;
+    if key.control || key.option || !SHORTCUTS.iter().any(is) {
+        return None;
+    }
+    key.command = true;
+    Some(key)
 }
 
 struct Page {
