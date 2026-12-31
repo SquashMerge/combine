@@ -308,11 +308,12 @@ pub fn control<'a>(report: &'a PageReport, name: &str) -> &'a PageControl {
 const FIELDS: &str = r#"<!doctype html><title>fields</title>
   <input aria-label="Full" maxlength="2" value="ab"> <input aria-label="Nearly" maxlength="3" value="ab">
   <img name="execCommand"> <img name="queryCommandEnabled"> <input aria-label="Same" value="ab"> <input aria-label="Vetoed" value="ab"> <input aria-label="Own" value="ab">
-  <input aria-label="Turned" value="ab">
+  <input aria-label="Turned" value="ab"> <input aria-label="Quiet" value="ab">
   <div id="host"></div> <iframe style="height: 60px"></iframe>
   <script>
     const field = (name) => document.querySelector(`[aria-label=${name}]`);
     field("Vetoed").addEventListener("beforeinput", (event) => event.preventDefault());
+    addEventListener("input", (event) => { if (event.target === field("Quiet")) event.stopImmediatePropagation(); }, true);
     field("Turned").addEventListener("beforeinput", (event) => {
       event.preventDefault();
       event.target.setSelectionRange(0, 0);
@@ -601,6 +602,80 @@ pub fn a_text_goes_where_its_click_led<A: Views>(app: &A, rig: &Rig<'_, A>, copi
     assert_eq!(app.js(&copy, values), json!(["old", "", "x", "b"]));
 }
 
+/// Each click makes the page draw slowly for a while, and it moves the cursor by a timer between two
+/// frames, or as it draws one of them.
+const SLOW: &str = r#"<!doctype html><title>slow</title>
+  <input aria-label="Old" value="old"> <input aria-label="Taken" value="taken"> <input aria-label="Search" value="search">
+  <button>Leads</button> <button>Nowhere</button> <button>Soon</button> <button>Third</button> <button>Second</button>
+  <script>
+    const [old, taken, search] = document.querySelectorAll("input"), buttons = [...document.querySelectorAll("button")];
+    for (const one of buttons) one.addEventListener("mousedown", (event) => event.preventDefault());
+    const [leads, nowhere, soon, third, second] = buttons;
+    // Has `then` run in that frame after the click. Each takes this long.
+    const draws = (frames, then) => requestAnimationFrame(() => {
+      for (const until = Date.now() + 150; Date.now() < until;);
+      if (frames === 1) then(); else draws(frames - 1, then);
+    });
+    // So long after the page is done with the click, also where its first frame comes before that.
+    const moves = (field, ms) => { setTimeout(() => setTimeout(() => field.focus(), ms)); draws(4, () => {}); };
+    taken.onclick = () => moves(old, 70);
+    leads.onclick = () => { search.focus(); moves(old, 70); };
+    nowhere.onclick = () => moves(search, 70);
+    soon.onclick = () => moves(search, 200);
+    third.onclick = () => draws(3, () => search.focus());
+    second.onclick = () => draws(2, () => search.focus());
+    onload = () => { window.ready = true; };
+    window.values = () => [old, taken, search].map((one) => one.value);
+  </script>"#;
+
+/// While a page draws slowly, a text goes to no field that something else gives the cursor.
+pub fn a_text_goes_by_no_other_focus<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copies) {
+    const TEST: PageTarget = PageTarget::Test;
+    rig.put("p", &[], &[("index.html", SLOW)]);
+    ask(rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let copy = app.views().remove(0);
+    assert!(app.until(|| app.js(&copy, "return window.ready ?? false") == json!(true)));
+    let runs = Runs { app, rig, copies };
+    let at = |on: &str| PageAt::Text {
+        text: on.to_owned(),
+    };
+    let typed = |on: &str| PageStep::Type {
+        text: "x".to_owned(),
+        at: Some(at(on)),
+        clear: true,
+    };
+    let acts = |run, on: &str| {
+        app.js(&copy, "old.focus()");
+        let report = runs.acted(run, TEST, vec![typed(on)]);
+        // What the page still does after it doesn't get into the next one.
+        app.wait(Duration::from_millis(800));
+        let values = app.js(&copy, "const now = values(); [old.value, taken.value, search.value] = ['old', 'taken', 'search']; return now");
+        (report, values)
+    };
+    // The right field had it, and may have the text. The one that has it now hasn't.
+    for (run, on, right) in [
+        (2, "Taken", json!(["old", "x", "search"])),
+        (3, "Leads", json!(["old", "taken", "x"])),
+    ] {
+        let (report, values) = acts(run, on);
+        let is_done = report.steps_done == Some(1);
+        assert_eq!(values == right, is_done, "{on}: {values} {report:?}");
+        assert!(is_done || values[0] == "old", "{on}: {values} {report:?}");
+    }
+    for (run, on) in [(4, "Nowhere"), (5, "Soon"), (6, "Third")] {
+        let (report, values) = acts(run, on);
+        assert_eq!(values, json!(["old", "taken", "search"]), "{on}");
+        let problem = report.problem.expect("a reason");
+        assert!(problem.contains("led to no field"), "{on}: {problem}");
+    }
+    // The second frame counts, however late. A page that isn't drawn isn't waited for so long.
+    if app.js(&copy, "return document.visibilityState") == "visible" {
+        let (report, values) = acts(7, "Second");
+        assert_eq!(values, json!(["old", "taken", "x"]), "{report:?}");
+    }
+}
+
 /// A field that has the cursor, and is no part of what is clicked any more.
 const STALE: &str = r#"<!doctype html><title>stale</title>
   <style>.off, button:disabled { pointer-events: none }</style>
@@ -884,11 +959,14 @@ pub fn a_text_is_taken_or_not<A: Views>(app: &A, rig: &Rig<'_, A>, copies: &Copi
     assert_eq!(report.steps_done, Some(2), "{report:?}");
     let problem = report.problem.expect("a note");
     assert!(problem.starts_with(itself), "{problem}");
-    let turned = typed("Turned", "c", false);
-    let report = runs.acted(8, TEST, vec![turned, wait(1)]);
-    assert_eq!(report.steps_done, Some(2), "{report:?}");
-    let problem = report.problem.expect("a note");
-    assert!(problem.starts_with(itself), "{problem}");
+    // The last one has the same text again, and nobody hears that it came.
+    let (turned, quiet) = (typed("Turned", "c", false), typed("Quiet", "ab", true));
+    for (run, one) in [(8, turned), (9, quiet)] {
+        let report = runs.acted(run, TEST, vec![one, wait(1)]);
+        assert_eq!(report.steps_done, Some(2), "{report:?}");
+        let problem = report.problem.expect("a note");
+        assert!(problem.starts_with(itself), "{problem}");
+    }
     let report = runs.acted(5, TEST, vec![vetoed, full]);
     assert_eq!(report.steps_done, Some(1), "{report:?}");
     let problem = report.problem.expect("a reason");
