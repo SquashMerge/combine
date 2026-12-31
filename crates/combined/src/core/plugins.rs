@@ -63,7 +63,8 @@ pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
     Ok(())
 }
 
-const COLUMNS_SHAPE: &str = "columns must be a list of objects with a string id, label and type";
+const COLUMNS_SHAPE: &str =
+    "columns must be a list of objects with a string id, label and type, and a boolean highlight if any";
 
 /// The checked descriptor of a panel type, built as `run_loader` builds it from its `type`,
 /// `paging`, `columns`, `x_axis`, `y_axis` and `plugin` arguments.
@@ -99,12 +100,20 @@ pub fn panel_descriptor(
             let mut specs = Vec::with_capacity(items.len());
             for item in items {
                 let text = |name: &str| item.get(name).and_then(Value::as_str);
-                let exact = item.as_object().is_some_and(|object| object.len() == 3);
+                let highlight = match item.get("highlight") {
+                    None => Some((3, false)),
+                    Some(value) => value.as_bool().map(|on| (4, on)),
+                };
+                let (members, highlight) = highlight.ok_or_else(|| shape(COLUMNS_SHAPE))?;
+                let exact = item
+                    .as_object()
+                    .is_some_and(|object| object.len() == members);
                 match (exact, text("id"), text("label"), text("type")) {
                     (true, Some(id), Some(label), Some(column_type)) => specs.push(ColumnSpec {
                         id,
                         label,
                         column_type,
+                        highlight,
                     }),
                     _ => return Err(shape(COLUMNS_SHAPE)),
                 }

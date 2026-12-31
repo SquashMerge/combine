@@ -27,7 +27,8 @@ export type MemberKind =
   | 'about'
   | 'plugin_topic'
   | 'emit_payload'
-  | 'state_key';
+  | 'state_key'
+  | 'animate';
 
 export interface MemberSpec {
   kind: MemberKind;
@@ -52,6 +53,8 @@ function members(
 }
 
 const TOOLTIP = ['tooltip', member('binding')] as const;
+/** Only on the pieces: the one transition there is marks a value that changed. */
+const ANIMATE = ['animate', member('animate')] as const;
 const ON = ['on', member('on')] as const;
 const EMPTY = ['empty', member('empty')] as const;
 const ITEMS = ['items', member('pointer', 'in_item')] as const;
@@ -116,6 +119,7 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
       members: members([
         ['value', member('binding', true)],
         ['tone', member('tone')],
+        ANIMATE,
         TOOLTIP,
         ON,
         EMPTY,
@@ -129,19 +133,21 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
         ['value', member('binding', true)],
         ['tones', member('tones')],
         ['tone', member('tone')],
+        ANIMATE,
         TOOLTIP,
         ON,
         EMPTY,
       ]),
     },
   ],
-  ['chips', { members: members([['value', member('pointer', true)], TOOLTIP, ON, EMPTY]) }],
+  ['chips', { members: members([['value', member('pointer', true)], ANIMATE, TOOLTIP, ON, EMPTY]) }],
   [
     'time',
     {
       members: members([
         ['value', member('pointer', true)],
         ['format', member('time_format')],
+        ANIMATE,
         TOOLTIP,
         ON,
         EMPTY,
@@ -156,6 +162,7 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
         ['url', member('pointer', 'unless_related_ref')],
         ['optional', member('true')],
         ['related_ref', member('true')],
+        ANIMATE,
         TOOLTIP,
         EMPTY,
       ]),
@@ -174,7 +181,7 @@ export const UNSUPPORTED_NODES: ReadonlyMap<string, string> = new Map([
   ['image', ''],
 ]);
 
-/** Reserved node members, each with the feature and ticket that will take it. */
+/** Reserved node members, each with the feature and ticket that will take it. A node that has the member already takes it. */
 export const RESERVED_MEMBERS: ReadonlyMap<string, string> = new Map([
   ['animate', 'animations (V9, issue 248)'],
   ['timer', 'timers (V8, issue 247)'],

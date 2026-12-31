@@ -70,10 +70,10 @@ fn a_new_first_that_isnt_a_boolean_is_malformed() {
 
 #[test]
 fn the_split_side_is_in_this_protocol() {
-    assert_eq!(PROTOCOL_VERSION, 34);
-    let hello = control_frame(r#"{"type":"hello","protocol_version":34}"#);
+    assert_eq!(PROTOCOL_VERSION, 35);
+    let hello = control_frame(r#"{"type":"hello","protocol_version":35}"#);
     let welcome = control_frame(&format!(
-        r#"{{"type":"welcome","protocol_version":34,"host_id":"{HOST}"}}"#
+        r#"{{"type":"welcome","protocol_version":35,"host_id":"{HOST}"}}"#
     ));
     let mut sent = Vec::new();
     daemon_handshake(&mut hello.as_slice(), &mut sent, &HostId(HOST.into())).unwrap();
@@ -84,20 +84,22 @@ fn the_split_side_is_in_this_protocol() {
 }
 
 #[test]
-fn versions_before_34_are_refused_in_both_directions() {
-    for older in [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] {
+fn versions_before_35_are_refused_in_both_directions() {
+    for older in [
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    ] {
         let hello = control_frame(&format!(r#"{{"type":"hello","protocol_version":{older}}}"#));
         let mut sent = Vec::new();
         let error =
             daemon_handshake(&mut hello.as_slice(), &mut sent, &HostId(HOST.into())).unwrap_err();
         assert!(matches!(
             error,
-            HandshakeError::VersionMismatch(VersionMismatch { client, daemon: 34 }) if client == older
+            HandshakeError::VersionMismatch(VersionMismatch { client, daemon: 35 }) if client == older
         ));
         assert_eq!(
             sent,
             control_frame(&format!(
-                r#"{{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client {older}, daemon 34","request":null,"attachment":null}}"#
+                r#"{{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client {older}, daemon 35","request":null,"attachment":null}}"#
             ))
         );
 
@@ -107,11 +109,11 @@ fn versions_before_34_are_refused_in_both_directions() {
         let error = client_handshake(&mut welcome.as_slice(), &mut Vec::new()).unwrap_err();
         assert!(matches!(
             error,
-            HandshakeError::VersionMismatch(VersionMismatch { client: 34, daemon }) if daemon == older
+            HandshakeError::VersionMismatch(VersionMismatch { client: 35, daemon }) if daemon == older
         ));
 
         let refused = control_frame(&format!(
-            r#"{{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 34, daemon {older}","request":null,"attachment":null}}"#
+            r#"{{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 35, daemon {older}","request":null,"attachment":null}}"#
         ));
         let error = client_handshake(&mut refused.as_slice(), &mut Vec::new()).unwrap_err();
         assert!(matches!(
@@ -125,7 +127,7 @@ fn versions_before_34_are_refused_in_both_directions() {
         ));
         assert_eq!(
             error.to_string(),
-            format!("protocol version mismatch: client 34, daemon {older}")
+            format!("protocol version mismatch: client 35, daemon {older}")
         );
     }
 }

@@ -216,7 +216,7 @@ describe('error classes', () => {
     ],
     [
       'reserved member',
-      { ...LEAF, animate: {} },
+      { node: 'stack', children: [], animate: {} },
       [err('/animate', 'is reserved for animations (V9, issue 248)')],
     ],
     [
@@ -401,7 +401,6 @@ describe('gesture-only matrix', () => {
 
 describe('reserved', () => {
   it.each([
-    ['animate', { enter: 'fade' }, 'animations (V9, issue 248)'],
     ['timer', { every_ms: 1000 }, 'timers (V8, issue 247)'],
     ['countdown', { until: '/due' }, 'countdowns (V8, issue 247)'],
   ])('refuses the member %s and ignores its content', (member, content, what) => {
@@ -411,8 +410,52 @@ describe('reserved', () => {
   });
 
   it('refuses a reserved member on a nested node', () => {
-    expect(validateView({ node: 'stack', children: [{ ...LEAF, animate: {} }] })).toEqual([
-      err('/children/0/animate', 'is reserved for animations (V9, issue 248)'),
+    expect(validateView({ node: 'stack', children: [{ ...LEAF, timer: {} }] })).toEqual([
+      err('/children/0/timer', 'is reserved for timers (V8, issue 247)'),
+    ]);
+  });
+});
+
+describe('animate', () => {
+  const MARK = { change: 'highlight' };
+  const PIECES = [
+    { node: 'text', value: '/t' },
+    { node: 'badge', value: '/t' },
+    { node: 'chips', value: '/t' },
+    { node: 'time', value: '/t' },
+    { node: 'link', label: '/t', url: '/u' },
+  ];
+
+  it('marks a change on each of the pieces, wherever a piece may stand', () => {
+    for (const piece of PIECES) {
+      const marked = { ...piece, animate: MARK };
+      expect(validateView(marked)).toEqual([]);
+      expect(validateView({ node: 'table', columns: [{ label: 'A', cell: marked }] })).toEqual([]);
+      expect(validateView({ node: 'list', item: { node: 'row', children: [marked] } })).toEqual([]);
+      expect(validateView({ node: 'fields', fields: [{ label: 'A', value: marked }] })).toEqual([]);
+    }
+  });
+
+  it.each([
+    {}, { enter: 'fade' }, { change: 'fade' }, { change: 'highlight', enter: 'fade' }, { highlight: true },
+    { change: ['highlight'] }, 'highlight', true, null, [MARK],
+  ])('refuses %j on a piece, naming the issue', (animate) => {
+    expect(validateView({ ...PIECES[0], animate })).toEqual([
+      err('/animate', 'must be { "change": "highlight" }: the others are reserved for animations (V9, issue 248)'),
+    ]);
+  });
+
+  it.each([
+    { node: 'stack', children: [] },
+    { node: 'row', children: [] },
+    { node: 'section', title: 'A', children: [] },
+    { node: 'list', item: PIECES[0] },
+    { node: 'table', columns: [] },
+    { node: 'fields', fields: [] },
+    { node: 'markdown', value: '/t' },
+  ])('is still reserved around the value: $node', (node) => {
+    expect(validateView({ ...node, animate: MARK })).toEqual([
+      err('/animate', 'is reserved for animations (V9, issue 248)'),
     ]);
   });
 });

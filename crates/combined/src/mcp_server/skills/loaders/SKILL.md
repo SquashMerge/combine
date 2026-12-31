@@ -85,7 +85,7 @@ A kind panel uses its kind's `paging` declaration. Direct `produces` paging is t
 
 Read a type's schema before writing records; the envelope's is `references/envelope.json`.
 
-- Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes.
+- Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes. In a panel type a column can have `highlight: true`: the app then marks a value there for 2 s when it changes after standing for 30 s. Use it for the few values whose change matters, such as a state, and keep each row's `key` the same from run to run. Combine 0.3 and earlier refuse it.
 - Series need `x_axis`: `time` or `category`. With `y_axis: { min, max }` the value axis shows at least that range, `0` to `100` for a percentage say, and grows for a value outside. Without it, the range follows the values.
 - Issues, pull requests and checks each carry a `ref`, unique within a result. Issues, pull requests and both details may carry `links`.
 - A detail holds its list record (capped at 8 KiB), a Markdown body up to 64 KiB and up to 100 comments of up to 16 KiB each. Set `comments_total` only above the number returned, else an issue's `comments_coverage` if known: `All comments shown` or `More comments not counted`.

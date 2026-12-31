@@ -62,6 +62,7 @@ fn column<'a>(id: &'a str, column_type: &'a str) -> ColumnSpec<'a> {
         id,
         label: "Label",
         column_type,
+        highlight: false,
     }
 }
 

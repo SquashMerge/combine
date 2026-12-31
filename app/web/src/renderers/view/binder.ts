@@ -465,7 +465,11 @@ export type BoundNode = (
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
   | BoundLink
-) & { tooltip?: string };
+) & {
+  tooltip?: string;
+  /** On a piece with `animate`: its value as the record has it, for telling whether it changed. */
+  mark?: string;
+};
 
 export interface BoundItem {
   at: string;
@@ -897,6 +901,29 @@ function withOn<T extends object>(bound: T, on: BoundOn | undefined): T {
   return bound;
 }
 
+/**
+ * What the change of a value goes by: the record's value, not its text. So neither another format, nor an age
+ * that grew, nor the same instant with another offset is a change. Absent and null are the same.
+ */
+function markValue(value: unknown, instant: boolean): unknown {
+  if (value === undefined || value === null) return null;
+  return instant ? parseInstant(value) : value;
+}
+
+function bindingMark(run: Run, ctx: Context, text: string): unknown {
+  const binding = parseCached(run, text);
+  if (binding.kind === 'pointer') return markValue(walk(ctx.value, binding.tokens), false);
+  return binding.parts.flatMap((part) => part.kind === 'text' ? [] : [markValue(
+    walk(ctx.value, part.tokens),
+    part.formatter !== null && (part.formatter.name === 'time' || part.formatter.name === 'relative'),
+  )]);
+}
+
+function withMark<T extends object>(bound: T, node: { [name: string]: unknown }, value: () => unknown): T {
+  if (member(node, 'animate') !== undefined) (bound as { mark?: string }).mark = JSON.stringify(value());
+  return bound;
+}
+
 function bindChildren(run: Run, ctx: Context, children: unknown): BoundNode[] {
   return needList(children).map((child) => bindNode(run, ctx, child));
 }
@@ -968,7 +995,10 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
         : formatInstant(ms, run.inputs.zone, format === 'date');
   }
   const tooltip = bindTooltip(run, ctx, node);
-  return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
+  return withMark(
+    withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip),
+    node, () => markValue(value, true),
+  );
 }
 
 /** The value at an optional pointer. Absent and null are both `undefined`. */
@@ -1171,20 +1201,23 @@ function bindRelatedRef(run: Run, ctx: Context): RelatedRefLocator | false | und
 }
 
 function bindLink(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
+  // By its label: a new address behind the same words is nothing to see.
+  const marked = (link: BoundLink) =>
+    withMark(link, node, () => link.label === '' ? null : bindingMark(run, ctx, needString(node, 'label')));
   const label = () => bindText(run, ctx, needString(node, 'label'));
   let bound: BoundLink;
   if (member(node, 'related_ref') === true) {
     const related = bindRelatedRef(run, ctx);
-    if (related === undefined) return { node: 'link', label: '' };
+    if (related === undefined) return marked({ node: 'link', label: '' });
     bound = { node: 'link', label: label(), related_ref: related };
   } else if (member(node, 'optional') === true) {
     const url = walk(ctx.value, pointerCached(run, needString(node, 'url')));
-    if (typeof url !== 'string' || url === '') return { node: 'link', label: '' };
+    if (typeof url !== 'string' || url === '') return marked({ node: 'link', label: '' });
     bound = { node: 'link', label: label(), url, optional: true };
   } else {
     bound = { node: 'link', label: label(), url: pointerText(run, ctx, needString(node, 'url')) };
   }
-  return withTooltip(bound, bindTooltip(run, ctx, node));
+  return marked(withTooltip(bound, bindTooltip(run, ctx, node)));
 }
 
 function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): BoundNode {
@@ -1299,13 +1332,13 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
       const text = bindText(run, ctx, needString(node, 'value'));
       const tone = member(node, 'tone');
       const tooltip = bindTooltip(run, ctx, node);
-      return withTooltip(
+      return withMark(withTooltip(
         withOn(
           { node: 'text', text, tone: tone === undefined ? DEFAULT_TONE : (needString(node, 'tone') as Tone) },
           bindOn(run, ctx, member(node, 'on')),
         ),
         tooltip,
-      );
+      ), node, () => bindingMark(run, ctx, needString(node, 'value')));
     }
     case 'badge': {
       const text = bindText(run, ctx, needString(node, 'value'));
@@ -1317,12 +1350,18 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
         if (hasOwn.call(table, text)) tone = table[text] as Tone;
       }
       const tooltip = bindTooltip(run, ctx, node);
-      return withTooltip(withOn({ node: 'badge', text, tone }, bindOn(run, ctx, member(node, 'on'))), tooltip);
+      return withMark(
+        withTooltip(withOn({ node: 'badge', text, tone }, bindOn(run, ctx, member(node, 'on'))), tooltip),
+        node, () => bindingMark(run, ctx, needString(node, 'value')),
+      );
     }
     case 'chips': {
       const texts = bindChips(run, ctx, needString(node, 'value'));
       const tooltip = bindTooltip(run, ctx, node);
-      return withTooltip(withOn({ node: 'chips', texts }, bindOn(run, ctx, member(node, 'on'))), tooltip);
+      return withMark(
+        withTooltip(withOn({ node: 'chips', texts }, bindOn(run, ctx, member(node, 'on'))), tooltip),
+        node, () => texts,
+      );
     }
     case 'time':
       return bindTime(run, ctx, node);

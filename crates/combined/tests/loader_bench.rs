@@ -492,6 +492,7 @@ fn descriptor(source: &str) -> Descriptor {
                         id,
                         label: id,
                         column_type: "text",
+                        highlight: false,
                     })
                     .collect(),
             ),

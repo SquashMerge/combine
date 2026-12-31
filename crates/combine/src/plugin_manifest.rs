@@ -1839,7 +1839,8 @@ pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
     Ok(())
 }
 
-const COLUMNS_SHAPE: &str = "columns must be a list of objects with a string id, label and type";
+const COLUMNS_SHAPE: &str =
+    "columns must be a list of objects with a string id, label and type, and a boolean highlight if any";
 const COLUMNS_MAX: usize = 32;
 const COLUMN_LABEL_MAX_BYTES: usize = 512;
 const PLUGIN_NAME_MAX_BYTES: usize = 64;
@@ -1872,7 +1873,14 @@ fn check_descriptor(
             let mut specs = Vec::with_capacity(items.len());
             for item in items {
                 let text = |name: &str| item.get(name).and_then(Value::as_str);
-                let exact = item.as_object().is_some_and(|object| object.len() == 3);
+                let members = match item.get("highlight") {
+                    None => 3,
+                    Some(Value::Bool(_)) => 4,
+                    Some(_) => return Err(shape(COLUMNS_SHAPE)),
+                };
+                let exact = item
+                    .as_object()
+                    .is_some_and(|object| object.len() == members);
                 match (exact, text("id"), text("label"), text("type")) {
                     (true, Some(id), Some(label), Some(column_type)) => {
                         specs.push((id, label, column_type));

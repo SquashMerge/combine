@@ -72,7 +72,7 @@ const NOT_A_PLUGIN_PANEL: &str =
 const SPACE_LOADING: &str =
     "the space's settings and plugin lockfile are still being read; try again";
 const UNTRUSTED: &str = "the execution manifest isn't approved on this host";
-const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, y_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, y_axis {min, max} of numbers, time_limit_secs an integer, lines an array of strings, and no other field";
+const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, y_axis, plugin, time_limit_secs, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type, highlight}] with highlight an optional boolean, x_axis and plugin strings, y_axis {min, max} of numbers, time_limit_secs an integer, lines an array of strings, and no other field";
 /// How many sample lines `run_loader` maps through `onLines`: one stream batch.
 const RUN_LOADER_LINES_MAX: usize = 100;
 /// The most bytes of the `run_loader` tool result in the request's era, MCP text wrapper included.
@@ -418,7 +418,7 @@ struct RunLoaderArgs<'a> {
     #[serde(borrow, default, deserialize_with = "present")]
     params: Option<&'a RawValue>,
     paging: Option<PagingArgs>,
-    columns: Option<Vec<ColumnArgs>>,
+    columns: Option<Vec<LoaderColumnArgs>>,
     x_axis: Option<String>,
     y_axis: Option<YAxisArgs>,
     plugin: Option<String>,
@@ -451,6 +451,18 @@ struct ColumnArgs {
     label: String,
     #[serde(rename = "type")]
     column_type: String,
+}
+
+/// A column of `run_loader`, which also takes what only a panel type's column has.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoaderColumnArgs {
+    id: String,
+    label: String,
+    #[serde(rename = "type")]
+    column_type: String,
+    #[serde(default)]
+    highlight: bool,
 }
 
 /// A panel as a tool result shows it. The field order is part of the contract.
@@ -1590,6 +1602,7 @@ fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
                 id: &column.id,
                 label: &column.label,
                 column_type: &column.column_type,
+                highlight: false,
             })
             .collect()
     });
@@ -3010,6 +3023,7 @@ impl McpServer {
                     id: &column.id,
                     label: &column.label,
                     column_type: &column.column_type,
+                    highlight: column.highlight,
                 })
                 .collect()
         });

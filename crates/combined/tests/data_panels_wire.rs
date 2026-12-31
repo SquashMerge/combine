@@ -6265,6 +6265,7 @@ fn the_largest_result_reply_fits_one_frame() {
             id,
             label,
             column_type: "text",
+            highlight: false,
         })
         .collect();
     let descriptor = Descriptor::check(&DescriptorSpec {

@@ -2861,11 +2861,13 @@ mod tests {
                         id: "title".to_string(),
                         label: "Title".to_string(),
                         kind: ColumnKind::Text,
+                        highlight: false,
                     },
                     ResultColumn {
                         id: "state".to_string(),
                         label: "State".to_string(),
                         kind: ColumnKind::State,
+                        highlight: false,
                     },
                 ]),
                 x_axis: None,

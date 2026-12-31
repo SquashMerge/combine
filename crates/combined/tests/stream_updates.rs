@@ -296,6 +296,7 @@ fn a_paged_table_and_other_types_do_not_stream() {
             id: "a",
             label: "A",
             column_type: "text",
+            highlight: false,
         }];
         let columns = (record_type == "combine/row@1").then_some(columns);
         let spec = DescriptorSpec {
@@ -563,6 +564,7 @@ fn a_streamed_row_needs_a_key() {
             id: "a",
             label: "A",
             column_type: "text",
+            highlight: false,
         }]),
         x_axis: None,
         y_axis: None,

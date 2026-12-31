@@ -224,6 +224,14 @@ fn the_records_check_refuses_as_a_field(era: Era) {
     );
     refused(
         &mut wire,
+        json!({"renderer": "records", "records": row_envelope(), "columns": [
+            {"id": "name", "label": "Name", "type": "text", "highlight": true},
+        ]}),
+        "invalid_arguments",
+        None,
+    );
+    refused(
+        &mut wire,
         json!({"renderer": "records", "records": log_envelope(), "x_axis": "time"}),
         "invalid_field",
         Some("x_axis"),
