@@ -334,6 +334,11 @@ pub fn a_text_goes_where_its_click_led(app: &App, _: &Net, dir: &Path) {
     runs::a_text_goes_where_its_click_led(app, &rig, &rig.copies(dir, Times::default()));
 }
 
+pub fn a_text_goes_by_no_other_focus(app: &App, _: &Net, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    runs::a_text_goes_by_no_other_focus(app, &rig, &rig.copies(dir, Times::default()));
+}
+
 pub fn a_text_goes_to_no_field_of_before(app: &App, _: &Net, dir: &Path) {
     let rig = Rig::new(app, dir);
     runs::a_text_goes_to_no_field_of_before(app, &rig, || rig.shown("p"));

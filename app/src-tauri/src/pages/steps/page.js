@@ -383,6 +383,8 @@ function expect(number, { el: hit }, named) {
   // What was pressed with all that it is in, and whether what the step means is among that.
   let path = [], isOn = false;
   let isDown = false, before, given, led;
+  // Whether only what the page does as it draws counts, and whether it is drawing.
+  let isLate = false, draws = false;
   const controls = () => path.map((one) => one.localName === 'label' ? one.control : null).filter(Boolean);
   // What lets the pointer through to what is around it is still under the point.
   const isUnder = ({ clientX: x, clientY: y }) => {
@@ -411,6 +413,11 @@ function expect(number, { el: hit }, named) {
       if (!click.landed) page.removeEventListener('focusin', hears, true);
     },
   };
+  /** Whether a field has the cursor by this click already. */
+  const isLed = () => {
+    const at = focused();
+    return takesText(at) && (at !== before || at === given || click.leads());
+  };
   // The page has had the click by now. What gets the cursor later may have nothing to do with it.
   const ends = () => {
     if (click.isOver) return;
@@ -419,10 +426,27 @@ function expect(number, { el: hit }, named) {
     const at = focused();
     // The page may have given it to the one that had it before. When the click gives the view itself
     // the focus, that one gets no `focusin`.
-    if (at === before && at !== given) return;
+    if (at !== given && (isLate || at === before)) return;
     led = at;
     if (isOn) known.leads.set(el, at);
   };
+  const goesOn = () => {
+    if (isLed()) return ends();
+    isLate = true;
+    given = undefined;
+  };
+  // Has `over` run as soon as the page has drawn next: before any timer, also one that is due.
+  const drawn = (begins, over) => page.requestAnimationFrame(() => {
+    begins();
+    if (click.isOver) return;
+    draws = true;
+    const sees = new page.ResizeObserver(() => {
+      sees.disconnect();
+      draws = false;
+      over();
+    });
+    sees.observe(page.document.documentElement);
+  });
   const hears = (event) => {
     if (!event.isTrusted) return;
     if (event.type === 'pointerdown') {
@@ -432,16 +456,19 @@ function expect(number, { el: hit }, named) {
       before = focused();
       given = undefined;
     } else if (event.type === 'focusin') {
+      if (isLate && !draws) return ends();
       [given] = event.composedPath();
     } else if (isDown) {
       click.landed = true;
       click.end();
       // The rest of the click comes with this. Some pages give the cursor as they draw next, or once
-      // more after that, and what they ask for then comes after ours. A hidden one may not draw, and a
-      // busy machine draws late. That time starts once the page is done with the click.
-      page.requestAnimationFrame(() => page.requestAnimationFrame(() => setTimeout(ends)));
-      const long = document.visibilityState === 'hidden' ? 50 : 400;
-      setTimeout(() => setTimeout(ends, long));
+      // more after that. A busy machine draws late, and a hidden page may not draw. So after 50 ms,
+      // from when the page is done with the click, only what it does in these two counts.
+      drawn(() => drawn(goesOn, ends), () => { if (isLate && given) ends(); });
+      setTimeout(() => {
+        setTimeout(document.visibilityState === 'hidden' ? ends : goesOn, 50);
+        setTimeout(ends, 400);
+      });
     }
   };
   for (const type of ['pointerdown', 'pointerup', 'focusin']) page.addEventListener(type, hears, true);

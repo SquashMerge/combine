@@ -38,6 +38,7 @@ for (const type of ['beforeinput', 'input']) page.removeEventListener(type, hear
 const after = now();
 if (after[0] !== before[0]) return 'took';
 // The same text again moves the cursor alone. So may a page that refuses a text.
-if (isIn && !asked?.defaultPrevented && after.some((one, n) => one !== before[n])) return 'took';
+const isMoved = after.some((one, n) => one !== before[n]);
+if (isIn && !asked?.defaultPrevented && isMoved) return 'took';
 // It was refused by the page, put back by it, or kept from us.
-return asked === null || asked.defaultPrevented || came ? 'itself' : 'none';
+return asked === null || asked.defaultPrevented || came || isMoved ? 'itself' : 'none';
