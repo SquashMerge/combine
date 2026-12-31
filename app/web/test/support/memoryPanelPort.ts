@@ -716,6 +716,10 @@ export type PanelsFixture = Record<
   | 'settingSaved'
   | 'spacePlugins'
   | 'append'
+  | 'chartAppend'
+  | 'chartResult'
+  | 'replace'
+  | 'streamState'
   | 'error'
   | 'disconnected',
   Record<string, unknown>

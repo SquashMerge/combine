@@ -572,6 +572,18 @@ pub struct IpcPanelResult {
     pub envelope_bytes: Option<u32>,
     pub appended: DecimalU64,
     pub lines_dropped: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<IpcResultStream>,
+}
+
+/// Where the stream behind a chart or a table stood when its result was read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcResultStream {
+    pub live: bool,
+    pub points_skipped: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_ms: Option<u64>,
 }
 
 impl From<PanelResult> for IpcPanelResult {
@@ -589,6 +601,11 @@ impl From<PanelResult> for IpcPanelResult {
             envelope_bytes,
             appended: DecimalU64(result.appended),
             lines_dropped: DecimalU64(result.lines_dropped),
+            stream: result.stream.map(|stream| IpcResultStream {
+                live: stream.live,
+                points_skipped: DecimalU64(stream.points_skipped),
+                updated_ms: stream.updated_ms,
+            }),
         }
     }
 }
@@ -882,6 +899,32 @@ pub enum IpcPanelsEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         record_bytes: Option<Vec<u32>>,
         lines_dropped: DecimalU64,
+        /// For a chart: how many points are left once these are added and the oldest dropped.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kept: Option<DecimalU64>,
+        /// When the newest line behind the records was read, in milliseconds since the epoch.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        updated_ms: Option<u64>,
+    },
+    Replace {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        panel: String,
+        result_id: DecimalU64,
+        seq: DecimalU64,
+        records: RecordsJson,
+        updated_ms: u64,
+    },
+    StreamState {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        panel: String,
+        result_id: DecimalU64,
+        live: bool,
+        lines_dropped: DecimalU64,
+        points_skipped: DecimalU64,
     },
     Created {
         host_id: String,
@@ -1281,6 +1324,26 @@ pub fn session_event(
         SessionPanels::Reply(reply) => reply_event(host_id, native_session, reply),
         SessionPanels::Thread(push) => thread_event(host_id, native_session, push),
         SessionPanels::Append(append) => append_event(host_id, native_session, append),
+        SessionPanels::Replace(replace) => IpcPanelsEvent::Replace {
+            host_id: host_id.0.clone(),
+            native_session: DecimalU64(native_session),
+            space: replace.space,
+            panel: replace.panel,
+            result_id: DecimalU64(replace.result_id),
+            seq: DecimalU64(replace.seq),
+            records: replace.records,
+            updated_ms: replace.updated_ms,
+        },
+        SessionPanels::StreamState(state) => IpcPanelsEvent::StreamState {
+            host_id: host_id.0.clone(),
+            native_session: DecimalU64(native_session),
+            space: state.space,
+            panel: state.panel,
+            result_id: DecimalU64(state.result_id),
+            live: state.live,
+            lines_dropped: DecimalU64(state.lines_dropped),
+            points_skipped: DecimalU64(state.points_skipped),
+        },
         SessionPanels::SelectionReply { pending, outcome }
         | SessionPanels::DetailSelection {
             pending, outcome, ..
@@ -1394,6 +1457,8 @@ pub fn append_event(
         record_bytes: array_bytes(append.records.as_str()),
         records: append.records,
         lines_dropped: DecimalU64(append.lines_dropped),
+        kept: append.kept.map(DecimalU64),
+        updated_ms: append.updated_ms,
     }
 }
 
@@ -2555,7 +2620,8 @@ mod tests {
 
     use combine_protocol::{
         ColumnKind, Kind, KindDefinition, PagePlugin, PanelApproved, PanelClosed, PanelCreated,
-        PanelPinned, PanelReopened, ParamSource, PluginHome, RequestId, ResultColumn, SettingSaved,
+        PanelPinned, PanelReopened, PanelResultReplace, PanelStreamState, ParamSource, PluginHome,
+        RequestId, ResultColumn, SettingSaved,
     };
     use serde_json::{json, Value};
 
@@ -2813,6 +2879,34 @@ mod tests {
             appended: 12,
             lines_dropped: 3,
             stream: None,
+        }
+    }
+
+    fn chart_result() -> PanelResult {
+        PanelResult {
+            request: RequestId(24),
+            space: "/work".to_string(),
+            panel: "cpu".to_string(),
+            result_id: 8,
+            descriptor_hash: "ab".repeat(32),
+            kind_hash: None,
+            descriptor: ResultDescriptor {
+                record_type: "combine/series@1".to_string(),
+                columns: None,
+                x_axis: Some(combine_protocol::XAxis::Time),
+                y_axis: combine_protocol::YAxis::new(0.0, 100.0).map(Box::new),
+            },
+            result: ResultJson::new(
+                r#"[{"series":"user","x":"2026-12-30T10:00:00Z","y":1.5}]"#.to_string(),
+            )
+            .expect("result"),
+            appended: 42,
+            lines_dropped: 2,
+            stream: Some(Box::new(combine_protocol::ResultStream {
+                live: true,
+                points_skipped: 12,
+                updated_ms: Some(1_798_621_200_123),
+            })),
         }
     }
 
@@ -3790,6 +3884,61 @@ mod tests {
                     },
                 ),
             ),
+            (
+                "chartResult",
+                reply_event(&host, 1, PanelReply::Result(chart_result())),
+            ),
+            (
+                "chartAppend",
+                session_event(
+                    &host,
+                    1,
+                    SessionPanels::Append(PanelResultAppend {
+                        space: "/work".to_string(),
+                        panel: "cpu".to_string(),
+                        result_id: 8,
+                        from_seq: 42,
+                        records: RecordsJson::new(
+                            r#"[{"series":"user","x":"2026-12-30T10:00:01Z","y":2}]"#.to_string(),
+                        )
+                        .expect("records"),
+                        lines_dropped: 2,
+                        kept: Some(1),
+                        updated_ms: Some(1_798_621_201_123),
+                    }),
+                ),
+            ),
+            (
+                "replace",
+                session_event(
+                    &host,
+                    1,
+                    SessionPanels::Replace(PanelResultReplace {
+                        space: "/work".to_string(),
+                        panel: "procs".to_string(),
+                        result_id: 9_007_199_254_740_993,
+                        seq: 9_007_199_254_740_995,
+                        records: RecordsJson::new(r#"[{"key":"a","cells":{"cpu":1.5}}]"#.to_string())
+                            .expect("records"),
+                        updated_ms: 1_798_621_200_123,
+                    }),
+                ),
+            ),
+            (
+                "streamState",
+                session_event(
+                    &host,
+                    1,
+                    SessionPanels::StreamState(PanelStreamState {
+                        space: "/work".to_string(),
+                        panel: "cpu".to_string(),
+                        result_id: 8,
+                        live: false,
+                        lines_dropped: 3,
+                        points_skipped: 12,
+                    }),
+                ),
+            ),
             ("spacePlugins", space_plugins_event(&host, space_plugins())),
             ("disconnected", reply_event(&host, 1, PanelReply::Disconnected)),
         ];
@@ -3808,6 +3957,8 @@ mod tests {
                 "append",
                 "approved",
                 "changesReviews",
+                "chartAppend",
+                "chartResult",
                 "closed",
                 "created",
                 "disconnected",
@@ -3826,6 +3977,7 @@ mod tests {
                 "plugins",
                 "push",
                 "reopened",
+                "replace",
                 "result",
                 "selectionApplied",
                 "selectionCleared",
@@ -3836,6 +3988,7 @@ mod tests {
                 "snippet",
                 "snippetReview",
                 "spacePlugins",
+                "streamState",
                 "worktreeChosen",
                 "worktreeCount",
                 "worktrees"

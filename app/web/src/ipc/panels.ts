@@ -369,6 +369,8 @@ export function createTauriPanelPort(): PanelPort {
           parsed.kind === 'changes_reviews' ||
           parsed.kind === 'disconnected' ||
           parsed.kind === 'append' ||
+          parsed.kind === 'replace' ||
+          parsed.kind === 'stream_state' ||
           parsed.kind === 'selection_reply' ||
           parsed.kind === 'selection_cleared' ||
           parsed.kind === 'thread'

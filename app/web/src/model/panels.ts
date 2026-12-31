@@ -282,6 +282,17 @@ export interface PanelResultContent {
   appended: DecimalU64;
   /** The stream's running count of lines it dropped. */
   linesDropped: DecimalU64;
+  /** Where the stream behind a chart or a table stood; left out for any other result. */
+  stream?: ResultStream;
+}
+
+export interface ResultStream {
+  /** False once the stream has stopped: no update follows under this result ID. */
+  live: boolean;
+  /** How many points the chart left out, in all: older than its newest, or in another unit. */
+  pointsSkipped: DecimalU64;
+  /** When the newest line of the last accepted update was read; null before the first. */
+  updatedMs: number | null;
 }
 
 export type ParamSource = 'panel' | 'setting' | 'default';
@@ -427,6 +438,33 @@ export type PanelsChanged =
       fromSeq: DecimalU64;
       records: JsonObject[];
       linesDropped: DecimalU64;
+      /** For a chart: how many points are left once these are added and the oldest dropped. */
+      kept?: DecimalU64;
+      updatedMs?: number;
+    }
+  /** The records a stream put in place of all records of a table or a category chart. */
+  | {
+      kind: 'replace';
+      hostId: string;
+      nativeSession: DecimalU64;
+      space: string;
+      panel: string;
+      resultId: DecimalU64;
+      seq: DecimalU64;
+      records: JsonObject[];
+      updatedMs: number;
+    }
+  /** Where the stream behind a chart or a table stands. */
+  | {
+      kind: 'stream_state';
+      hostId: string;
+      nativeSession: DecimalU64;
+      space: string;
+      panel: string;
+      resultId: DecimalU64;
+      live: boolean;
+      linesDropped: DecimalU64;
+      pointsSkipped: DecimalU64;
     }
   | { kind: 'disconnected'; hostId: string; nativeSession: DecimalU64 }
   | PageRequested
@@ -773,7 +811,7 @@ export function isRelatedSelectionKey(key: string): boolean {
   return key === 'selected_issue' || key === 'selected_pr';
 }
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'replace' | 'stream_state' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -1159,6 +1197,16 @@ function parseResultContent(value: unknown): PanelResultContent {
     result: parseRecordsResult(r['result'], 'panel result.result', r['recordBytes'], r['envelopeBytes']),
     appended: parseDecimalU64(r['appended']),
     linesDropped: parseDecimalU64(r['linesDropped']),
+    ...(r['stream'] === undefined ? {} : { stream: parseResultStream(r['stream']) }),
+  };
+}
+
+function parseResultStream(value: unknown): ResultStream {
+  const r = asRecord(value, 'panel result.stream');
+  return {
+    live: bool(r['live'], 'panel result.stream.live'),
+    pointsSkipped: parseDecimalU64(r['pointsSkipped']),
+    updatedMs: r['updatedMs'] === undefined ? null : count(r['updatedMs'], 'panel result.stream.updatedMs'),
   };
 }
 
@@ -1495,6 +1543,32 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         fromSeq: parseDecimalU64(r['fromSeq']),
         records: parseAppendRecords(r['records'], r['recordBytes']),
         linesDropped: parseDecimalU64(r['linesDropped']),
+        ...(r['kept'] === undefined ? {} : { kept: parseDecimalU64(r['kept']) }),
+        ...(r['updatedMs'] === undefined ? {} : { updatedMs: count(r['updatedMs'], 'panels event.updatedMs') }),
+      };
+    case 'replace':
+      return {
+        kind: 'replace',
+        hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        resultId: parseDecimalU64(r['resultId']),
+        seq: parseDecimalU64(r['seq']),
+        records: array(r['records'], 'panels event.records').map((item, i) => asRecord(item, `panels event.records[${i}]`)),
+        updatedMs: count(r['updatedMs'], 'panels event.updatedMs'),
+      };
+    case 'stream_state':
+      return {
+        kind: 'stream_state',
+        hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        resultId: parseDecimalU64(r['resultId']),
+        live: bool(r['live'], 'panels event.live'),
+        linesDropped: parseDecimalU64(r['linesDropped']),
+        pointsSkipped: parseDecimalU64(r['pointsSkipped']),
       };
     case 'disconnected':
       return { kind: 'disconnected', hostId, nativeSession: parseDecimalU64(r['nativeSession']) };
@@ -1547,7 +1621,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     }
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "snippet", "worktrees", "worktree_count", "worktree_chosen", "setting_saved", "error", "append", "changes_reviews" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "files", "file_base", "snippet", "worktrees", "worktree_count", "worktree_chosen", "setting_saved", "error", "append", "replace", "stream_state", "changes_reviews" or "disconnected"');
   }
 }
 
@@ -1746,7 +1820,7 @@ export const FILE_BASE_TIMEOUT_MS = 90_000;
 export const WORKTREE_COUNT_TIMEOUT_MS = 180_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'replace' | 'stream_state' | 'selection_reply' | 'selection_cleared' | 'thread' | 'changes_reviews' }>;
 
 interface PendingWait {
   hostId: string;
@@ -1936,7 +2010,7 @@ export class PanelReplies {
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared' || event.kind === 'thread' || event.kind === 'changes_reviews') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'replace' || event.kind === 'stream_state' || event.kind === 'selection_reply' || event.kind === 'selection_cleared' || event.kind === 'thread' || event.kind === 'changes_reviews') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;
