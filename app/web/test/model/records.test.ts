@@ -374,17 +374,21 @@ describe('showingFirst', () => {
 });
 
 describe('logLine', () => {
-  it('takes the time as given, not in the local zone', () => {
-    expect(logLine({ at: '2026-12-01T09:08:07.123+05:30', text: 't', level: 'warn' })).toEqual({
-      time: '09:08:07',
-      title: '2026-12-01T09:08:07.123+05:30',
+  it('takes the time in the zone, and keeps the one given', () => {
+    expect(logLine({ at: '2026-12-01T09:08:07.123+05:30', text: 't', level: 'warn' }, () => -300)).toEqual({
+      at: '2026-12-01T09:08:07.123+05:30',
+      day: '2026-11-30',
+      time: '22:38:07',
+      title: '2026-11-30 22:38:07.123 UTC-05:00, given as 2026-12-01T09:08:07.123+05:30',
       level: { shape: 'bang', word: 'warn', tone: 'amber' },
       text: 't',
     });
   });
 
   it('keeps an at it cannot read, and a missing level', () => {
-    expect(logLine({ at: 'yesterday', text: 'a\u0007b' })).toEqual({
+    expect(logLine({ at: 'yesterday', text: 'a\u0007b' }, () => -300)).toEqual({
+      at: 'yesterday',
+      day: null,
       time: 'yesterday',
       title: 'yesterday',
       level: null,

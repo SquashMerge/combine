@@ -175,6 +175,8 @@ To follow single events, tick **Specific topics…** and type their names with a
 
 A line about an agent or a terminal starts with its name as it was then. Look for **blocked** in amber: that agent needs you. Click the name to go to the terminal, if it is still in this space. When two terminals have names that look the same, their IDs stand behind it.
 
+The times are in your own time zone, and a date stands over the first line of a day unless the log starts today. Point at a time to see all of it, with its offset and the time as it was sent. Lines that you copy have that original time. All log panels work this way.
+
 Text between quotation marks comes from another program: what an agent says it is doing, the start of a message one agent sent the others, a panel's ID, or an issue's title. Combine doesn't check it.
 
 ### Seeing local changes

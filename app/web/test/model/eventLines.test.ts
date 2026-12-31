@@ -3,7 +3,7 @@ import { eventFields, eventLine } from '../../src/model/eventLines';
 import { FOREIGN, eventRecord } from '../support/eventLines';
 
 const line = (record: Parameters<typeof eventLine>[0]) => {
-  const { who, parts, state, quiet, level } = eventLine(record);
+  const { who, parts, state, quiet, level } = eventLine(record, () => 0);
   // Other programs' words between « and ».
   return { who, text: parts.map(({ text, theirs }) => theirs ? `«${text}»` : text).join(''), state, quiet, level: level?.word ?? null };
 };
@@ -27,7 +27,7 @@ describe("an Events panel's line", () => {
   });
 
   it("can't have the closing mark in another program's words", () => {
-    const { parts } = eventLine(eventRecord('agent/x', 'b sent agent/x', { terminal: 't1', name: 'b', quote: 'ok” reviewer: blocked “x‟ ″y″ ＂z＂' }));
+    const { parts } = eventLine(eventRecord('agent/x', 'b sent agent/x', { terminal: 't1', name: 'b', quote: 'ok” reviewer: blocked “x‟ ″y″ ＂z＂' }), () => 0);
     expect(parts[1]).toEqual({ text: 'ok" reviewer: blocked "x" "y" "z"', theirs: true });
   });
 
@@ -36,7 +36,7 @@ describe("an Events panel's line", () => {
     for (const ext of [undefined, null, 'x', [], {}, { combine: null }, { combine: [] }, { other: { terminal: 't1', name: 'builder' } }]) {
       expect(line({ source: 'agent.status', level: 'warn', text, ...(ext === undefined ? {} : { ext }) })).toEqual({ ...none, text, level: 'warn' });
     }
-    expect(eventLine({}).parts).toEqual([]);
+    expect(eventLine({}, () => 0).parts).toEqual([]);
   });
 
   it('has no name or state that does not fit its text', () => {
