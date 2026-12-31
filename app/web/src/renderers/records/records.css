@@ -384,6 +384,22 @@
   align-items: baseline;
 }
 
+/* The date over the first line of a day. Drawn, not text of the line: a copied line has its whole time. */
+.records-log-line[data-day] {
+  position: relative;
+  padding-top: calc(1.5em + 5px);
+}
+
+.records-log-line[data-day]::before {
+  position: absolute;
+  top: 3px;
+  left: 8px;
+  color: var(--text-muted);
+  font-weight: 600;
+  line-height: 1.5;
+  content: attr(data-day);
+}
+
 /* The line whose fields are shown beside the log. */
 .records-log-line[aria-current] {
   background: var(--selection);

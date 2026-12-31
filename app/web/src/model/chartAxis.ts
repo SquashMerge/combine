@@ -1,3 +1,5 @@
+import { offsetText, wall, type ZoneAt } from './localZone';
+
 /** The most steps between the lowest and the highest value; rounding both ends out can add two. */
 const STEPS = 5;
 /** Below this a range is no range: its steps would be too small for a number to hold. */
@@ -93,20 +95,6 @@ export interface TimeLabel {
   text: string;
   /** The whole time in the reader's zone, and the time as given. */
   title: string;
-}
-
-/** Minutes east of UTC at an instant. */
-type ZoneAt = (ms: number) => number;
-
-/** `2026-12-30 14:05:07.250`, the clock on a wall in the zone. */
-function wall(ms: number, zone: ZoneAt): string {
-  return new Date(ms + zone(ms) * MINUTE_MS).toISOString().slice(0, 23).replace('T', ' ');
-}
-
-function offsetText(minutes: number): string {
-  const size = Math.abs(Math.round(minutes));
-  const two = (n: number): string => String(n).padStart(2, '0');
-  return `UTC${minutes < 0 ? '-' : '+'}${two(Math.floor(size / 60))}:${two(size % 60)}`;
 }
 
 /** Whether every point is at midnight in one and the same offset. In several, a later day can come first. */

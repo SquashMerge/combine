@@ -1,4 +1,5 @@
 import type { GlyphShape } from './glyphs';
+import { localTime, type LocalTime, type ZoneAt } from './localZone';
 import { openableUrl } from './urls';
 import { envelopeBytes } from './logRetention';
 
@@ -72,9 +73,9 @@ export interface TableRow {
   url: string | null;
 }
 
-export interface LogLine {
-  time: string;
-  title: string;
+export interface LogLine extends LocalTime {
+  /** The time as the source gave it. */
+  at: string;
   level: StateView | null;
   text: string;
 }
@@ -518,15 +519,13 @@ export function tableRow(
   };
 }
 
-const LOG_TIME = /T(\d\d:\d\d:\d\d)/u;
-
-/** A log record's time as the source gave it, its level and its text. */
-export function logLine(record: JsonObject): LogLine {
-  const at = field(record, 'at');
+/** A log record's time in the zone, its level and its text. */
+export function logLine(record: JsonObject, zone: ZoneAt): LogLine {
+  const at = displayCell(field(record, 'at'));
   const level = field(record, 'level');
   return {
-    time: displayCell(LOG_TIME.exec(at)?.[1] ?? at),
-    title: displayCell(at),
+    at,
+    ...localTime(at, zone),
     level: level === '' ? null : stateCell('level', level),
     text: displayCell(field(record, 'text')),
   };

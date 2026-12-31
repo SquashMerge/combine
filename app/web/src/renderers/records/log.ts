@@ -1,7 +1,8 @@
 import { logLine } from '../../model/records';
 import { LogPause } from '../../model/logPause';
 import { BARE_ENVELOPE_BYTES, LogRetention, recordBytes } from '../../model/logRetention';
-import type { JsonObject } from '../../model/records';
+import type { JsonObject, LogLine } from '../../model/records';
+import { wall, type ZoneAt } from '../../model/localZone';
 import { EVENT_STATES, eventFields, eventLine } from '../../model/eventLines';
 import { el, glyph, stateNode } from './dom';
 import { INSTANCE_ATTRIBUTE, TERMINAL_ATTRIBUTE } from '../eventNames';
@@ -15,16 +16,51 @@ function pausedLabel(newLines: number): string {
   return newLines > 0 ? `Paused · ${newLines} new · Resume` : 'Paused · Resume';
 }
 
+/** How often an open log looks whether its day is over. */
+const DAY_CHECK_MS = 60_000;
+
 const recordOfLine = new WeakMap<Element, JsonObject>();
+/** The day of each line in the reader's zone, of those whose time can be read. */
+const dayOfLine = new WeakMap<Element, string>();
+
+function timeNode(row: HTMLElement, line: Pick<LogLine, 'at' | 'day' | 'time' | 'title'>): HTMLElement {
+  const time = el('time', 'records-log-time', line.time);
+  time.dateTime = line.at;
+  time.title = line.title;
+  if (line.day !== null) dayOfLine.set(row, line.day);
+  return time;
+}
+
+/**
+ * Copies lines with their times as given, which mean the same to every reader, one line for each. A
+ * part of one line without its time is copied as it is shown.
+ */
+function copyLines(event: ClipboardEvent, scroller: HTMLElement): void {
+  const selection = document.getSelection();
+  if (event.clipboardData === null || selection === null || selection.rangeCount === 0) return;
+  const range = selection.getRangeAt(0);
+  if (!scroller.contains(range.commonAncestorContainer)) return;
+  const copied = range.cloneContents();
+  if (copied.querySelector('.records-log-time') === null) return;
+  const rows = copied.querySelectorAll('.records-log-line');
+  const lines = [...(rows.length === 0 ? [copied] : rows)].map((row) => {
+    const time = row.querySelector<HTMLTimeElement>('.records-log-time');
+    return [
+      time === null || time.textContent === '' ? '' : time.dateTime,
+      row.querySelector('.records-state')?.textContent ?? '',
+      row.querySelector('.records-log-text')?.textContent ?? '',
+    ].filter((part) => part !== '').join(' ');
+  });
+  event.clipboardData.setData('text/plain', lines.filter((line) => line !== '').join('\n'));
+  event.preventDefault();
+}
 
 /** One row of a log. */
-export function lineRow(record: JsonObject): HTMLElement {
-  const line = logLine(record);
+export function lineRow(record: JsonObject, zone: ZoneAt): HTMLElement {
+  const line = logLine(record, zone);
   const row = el('div', 'records-log-line');
   recordOfLine.set(row, record);
-  const time = el('span', 'records-log-time', line.time);
-  time.title = line.title;
-  row.append(time);
+  row.append(timeNode(row, line));
   row.append(line.level ? stateNode(line.level) : el('span', 'records-log-nolevel'));
   row.append(el('span', 'records-log-text', line.text));
   return row;
@@ -35,13 +71,11 @@ export function lineRow(record: JsonObject): HTMLElement {
  * quotation marks, and are named as such to a screen reader, whatever they say. Each name and quote
  * has its own text direction, so none moves the words around it.
  */
-export function eventRow(record: JsonObject): HTMLElement {
-  const line = eventLine(record);
+export function eventRow(record: JsonObject, zone: ZoneAt): HTMLElement {
+  const line = eventLine(record, zone);
   const row = el('div', 'records-log-line');
   if (line.quiet) row.dataset.quiet = '';
   recordOfLine.set(row, eventFields(record));
-  const time = el('span', 'records-log-time', line.time);
-  time.title = line.title;
   const text = el('span', 'records-log-text');
   if (line.who !== null) {
     const name = el('bdi', 'records-event-name', line.who.name);
@@ -69,10 +103,21 @@ export function eventRow(record: JsonObject): HTMLElement {
       text.append(el('span', `records-event-words${tone}`, words));
     }
   });
-  row.append(time);
+  row.append(timeNode(row, line));
   if (line.level) row.append(stateNode(line.level));
   row.append(text);
   return row;
+}
+
+interface LogOptions {
+  /** When it is drawn. */
+  nowMs: number;
+  zone: ZoneAt;
+  pause?: LogPause<DocumentFragment> | undefined;
+  /** The result text's bytes outside its records. */
+  envelope?: number | undefined;
+  recordType?: string;
+  rowOf?: (record: JsonObject, zone: ZoneAt) => HTMLElement;
 }
 
 function droppedLabel(n: number): string {
@@ -84,14 +129,12 @@ function droppedLabel(n: number): string {
  * until it is resumed or scrolled back to the end. The pause lives in `pause`, which outlives this
  * drawing: a result drawn while paused is held there until resume. Appends keep log retention as
  * the daemon does, counting the result text's `envelope` bytes outside its records, so the rows
- * kept are the ones a re-pull would show.
+ * kept are the ones a re-pull would show. A date stands over the first line of each day, but for the
+ * first line of all when that is from today.
  */
 export function drawLog(
   records: readonly JsonObject[],
-  panelPause?: LogPause<DocumentFragment>,
-  envelope: number = BARE_ENVELOPE_BYTES,
-  recordType = 'combine/log@1',
-  rowOf: (record: JsonObject) => HTMLElement = lineRow,
+  { nowMs, zone, pause: panelPause, envelope = BARE_ENVELOPE_BYTES, recordType = 'combine/log@1', rowOf = lineRow }: LogOptions,
 ): HTMLElement {
   const pause = panelPause ?? new LogPause<DocumentFragment>();
   const root = el('div', 'records-log');
@@ -118,7 +161,28 @@ export function drawLog(
   scroller.tabIndex = 0;
   scroller.dataset.focusId = 'log-scroller';
 
-  for (const record of records) scroller.append(rowOf(record));
+  const drawnAt = Date.now();
+  const today = (): string => wall(nowMs + Date.now() - drawnAt, zone).slice(0, 10);
+  /** The day of the newest line drawn, and before there is one the day it needs no date on. */
+  let newestDay = today();
+  const datedRow = (record: JsonObject): HTMLElement => {
+    const row = rowOf(record, zone);
+    const day = dayOfLine.get(row);
+    if (day !== undefined && day !== newestDay) row.dataset.day = newestDay = day;
+    return row;
+  };
+  /** The first line loses its place to the next as lines leave, and today becomes yesterday. */
+  const dateFirst = (): void => {
+    for (const row of scroller.children) {
+      const day = dayOfLine.get(row);
+      if (day === undefined) continue;
+      if (day === today()) delete (row as HTMLElement).dataset.day;
+      else (row as HTMLElement).dataset.day = day;
+      return;
+    }
+  };
+  for (const record of records) scroller.append(datedRow(record));
+  scroller.addEventListener('copy', (event) => copyLines(event, scroller));
 
   // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
@@ -204,13 +268,15 @@ export function drawLog(
     if (olderOut) {
       scroller.replaceChildren();
       retention = new LogRetention(envelope);
+      newestDay = today();
     }
     const out = retention.push(more.map(recordBytes));
     const kept = out > scroller.childElementCount ? more.slice(out - scroller.childElementCount) : more;
     for (let i = Math.min(out, scroller.childElementCount); i > 0; i--) scroller.firstElementChild?.remove();
     const rows = document.createDocumentFragment();
-    for (const record of kept) rows.append(rowOf(record));
+    for (const record of kept) rows.append(datedRow(record));
     scroller.append(rows);
+    dateFirst();
     toEnd();
     return retention.count;
   };
@@ -245,7 +311,16 @@ export function drawLog(
     });
   }
   if (typeof ResizeObserver === 'function') {
+    // A log that is taken out of the window stops looking at the day; its size changes as it comes back.
+    let dayCheck: ReturnType<typeof setTimeout> | null = null;
+    const checkDay = (): void => {
+      dayCheck = null;
+      if (!scroller.isConnected) return;
+      dateFirst();
+      dayCheck = setTimeout(checkDay, DAY_CHECK_MS);
+    };
     new ResizeObserver(() => {
+      if (dayCheck === null) checkDay();
       if (!pause.isPaused) toEnd();
     }).observe(scroller);
   }

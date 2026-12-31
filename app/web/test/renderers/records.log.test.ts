@@ -12,11 +12,12 @@ async function draw(
   descriptor: unknown,
   result: unknown,
   onOpen: (url: string) => void = () => undefined,
+  { nowMs = NOW, zone = () => 0 }: { nowMs?: number; zone?: (ms: number) => number } = {},
 ): Promise<HTMLElement> {
   const parsed = parseDescriptor(descriptor);
   const records = parseResult(result);
   if (parsed === null || records === null) throw new Error('bad fixture');
-  const outcome = await renderRecords(parsed, records, { onOpen, nowMs: NOW });
+  const outcome = await renderRecords(parsed, records, { onOpen, nowMs, zone });
   if (!outcome.ok) throw new Error(outcome.error.message);
   const mount = document.createElement('div');
   mount.append(outcome.fragment);
@@ -39,7 +40,7 @@ function scrollTo(scroller: HTMLElement, top: number): void {
 }
 
 describe('the log', () => {
-  it('draws the time as given, the level glyph and word, and the text', async () => {
+  it('draws the time in the zone of the reader, the level glyph and word, and the text', async () => {
     const root = await draw(DESCRIPTOR, [
       { at: '2026-12-01T09:08:07.250+05:30', level: 'error', text: 'boom <b>x</b>' },
       { at: '2026-12-01T09:08:08Z', text: 'plain' },
@@ -47,8 +48,8 @@ describe('the log', () => {
     const lines = root.querySelectorAll('.records-log-line');
     expect(lines).toHaveLength(2);
     const time = lines[0]?.querySelector('.records-log-time') as HTMLElement;
-    expect(time.textContent).toBe('09:08:07');
-    expect(time.title).toBe('2026-12-01T09:08:07.250+05:30');
+    expect(time.textContent).toBe('03:38:07');
+    expect(time.title).toBe('2026-12-01 03:38:07.250 UTC+00:00, given as 2026-12-01T09:08:07.250+05:30');
     const level = lines[0]?.querySelector('.records-state') as HTMLElement;
     expect(level.textContent).toBe('error');
     expect(level.classList.contains('records-tone-danger')).toBe(true);
@@ -56,6 +57,86 @@ describe('the log', () => {
     expect(lines[0]?.querySelector('.records-log-text')?.textContent).toBe('boom <b>x</b>');
     expect(lines[0]?.querySelector('b')).toBeNull();
     expect(lines[1]?.querySelector('.records-state')).toBeNull();
+  });
+
+  const days = (root: HTMLElement): (string | undefined)[] =>
+    [...root.querySelectorAll<HTMLElement>('.records-log-line')].map((line) => line.dataset.day);
+  const EAST_COAST = () => -300;
+
+  it('has a date over the first line of each day, but not over a first line from today', async () => {
+    const lines = ['2026-11-30T04:00:00Z', '2026-11-30T05:30:00Z', '2026-12-01T04:59:59Z', 'not a time', '2026-12-01T05:00:00Z', '2026-12-01T06:00:00Z']
+      .map((at) => ({ at, text: 'x' }));
+    const at = { nowMs: NOW, zone: EAST_COAST };
+    expect(days(await draw(DESCRIPTOR, lines, undefined, at)))
+      .toEqual(['2026-11-29', '2026-11-30', undefined, undefined, '2026-12-01', undefined]);
+    expect(days(await draw(DESCRIPTOR, lines.slice(4), undefined, at))).toEqual([undefined, undefined]);
+  });
+
+  it('dates its first line once that is from yesterday, and a line of the new day', async () => {
+    vi.useFakeTimers({ now: NOW });
+    let resized = (): void => undefined;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(told: () => void) { resized = told; }
+      observe(): void { /* The test tells of the size. */ }
+    });
+    try {
+      const pause = new LogPause<DocumentFragment>();
+      const outcome = await renderRecords(parseDescriptor(DESCRIPTOR)!, parseResult({ records: [{ at: '2026-12-01T11:59:00Z', text: 'a' }] })!, {
+        onOpen: () => undefined, nowMs: NOW, zone: () => 0, logPause: pause,
+      });
+      if (!outcome.ok) throw new Error(outcome.error.message);
+      const { fragment } = outcome;
+      document.body.append(fragment);
+      pause.stamp(fragment, { resultId: 1, appended: 0 });
+      pause.arrive(fragment);
+      resized();
+      vi.advanceTimersByTime(11 * 3_600_000);
+      expect(days(document.body)).toEqual([undefined]);
+      vi.advanceTimersByTime(3_600_000 + 60_000);
+      expect(days(document.body)).toEqual(['2026-12-01']);
+      pause.append(1, [{ at: '2026-12-02T00:00:30Z', text: 'b' }, { at: '2026-12-02T00:00:31Z', text: 'c' }]);
+      expect(days(document.body)).toEqual(['2026-12-01', '2026-12-02', undefined]);
+      // Out of the window it stops looking.
+      document.body.replaceChildren();
+      vi.advanceTimersByTime(60_000);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  function copied(from: [Node, number], to: [Node, number]): string | null {
+    const range = document.createRange();
+    range.setStart(...from);
+    range.setEnd(...to);
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+    let text: string | null = null;
+    const event = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { setData: (_: string, data: string) => { text = data; } } });
+    (from[0] instanceof Element ? from[0] : from[0].parentElement!).dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(text !== null);
+    return text;
+  }
+
+  it('copies lines with their times as given, and a part of a line as it is shown', async () => {
+    const root = await draw(DESCRIPTOR, [
+      { at: '2026-12-01T09:08:07.250Z', level: 'error', text: 'boom' },
+      { at: '2026-12-01T09:08:08Z', text: 'two words' },
+      { at: '2026-12-01T09:08:09Z', text: 'not selected' },
+    ], undefined, { zone: EAST_COAST });
+    const [first, second, third] = root.querySelectorAll('.records-log-line');
+    const word = second!.querySelector('.records-log-text')!.firstChild!;
+    const both = '2026-12-01T09:08:07.250Z error boom\n2026-12-01T09:08:08Z two';
+    expect(copied([first!.querySelector('time')!.firstChild!, 0], [word, 3])).toBe(both);
+    expect(copied([first!.querySelector('time')!.firstChild!, 3], [word, 3])).toBe(both);
+    expect(copied([first!, 0], [third!.querySelector('time')!.firstChild!, 0])).toBe(`${both} words`);
+    expect(copied([second!, 0], [second!, 3])).toBe('2026-12-01T09:08:08Z two words');
+    expect(copied([first!.querySelector('.records-log-text')!.firstChild!, 0], [word, 3])).toBe('boom\n2026-12-01T09:08:08Z two');
+    expect(copied([word, 0], [word, 3])).toBeNull();
+    const shown = second!.querySelector('time')!.firstChild!;
+    expect(copied([shown, 0], [shown, 8])).toBeNull();
   });
 
   it('pauses by the button and resumes by it, following the tail again', async () => {

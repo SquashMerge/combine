@@ -24,7 +24,7 @@ describe('the Events panel result', () => {
     const descriptor = parseDescriptor(DESCRIPTOR);
     const records = parseResult(RESULT);
     if (descriptor === null || records === null) throw new Error('bad fixture');
-    const outcome = await renderRecords(descriptor, records, { onOpen: () => undefined, nowMs: NOW });
+    const outcome = await renderRecords(descriptor, records, { onOpen: () => undefined, nowMs: NOW, zone: () => 60 });
     if (!outcome.ok) throw new Error(outcome.error.message);
     const root = document.createElement('div');
     root.append(outcome.fragment);
@@ -33,7 +33,7 @@ describe('the Events panel result', () => {
     const lines = root.querySelectorAll('.records-log-line');
     expect(lines).toHaveLength(2);
     const times = [...lines].map((line) => line.querySelector('.records-log-time')?.textContent);
-    expect(times).toEqual(['10:15:03', '10:15:04']);
+    expect(times).toEqual(['11:15:03', '11:15:04']);
     expect([...lines].map((line) => line.querySelector('.records-state')?.textContent)).toEqual(['warn', 'info']);
     expect([...lines].map((line) => line.querySelector('.records-log-text')?.textContent)).toEqual([
       'blocked — Allow Bash?',

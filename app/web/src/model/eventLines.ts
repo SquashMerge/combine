@@ -1,6 +1,7 @@
 import type { AgentState } from './hosts';
 import { type JsonObject, type LogLine, type Tone, logLine } from './records';
 import type { GlyphShape } from './glyphs';
+import type { ZoneAt } from './localZone';
 
 /** Words of a line. Another program's can hold nothing that looks like the marks drawn around them. */
 export interface EventWords {
@@ -9,7 +10,7 @@ export interface EventWords {
 }
 
 /** A line of the Events panel: Combine's own words apart from another program's text. */
-export interface EventLine extends Pick<LogLine, 'time' | 'title'> {
+export interface EventLine extends Pick<LogLine, 'at' | 'day' | 'time' | 'title'> {
   /** The terminal the line is about, the backend instance it is of if the line says, and its name at the time, which the text starts with. */
   who: { terminal: string; instance: string | null; name: string } | null;
   /** The rest of the line in order, with whose words each part is. */
@@ -60,13 +61,13 @@ function spans(theirs: unknown, length: number): [number, number][] | null {
  * are another program's, in UTF-16 units. A record that says nothing is an older daemon's: all one
  * text, with its level. One whose spans don't fit its text is all another program's.
  */
-export function eventLine(record: JsonObject): EventLine {
-  const { time, title, level } = logLine(record);
+export function eventLine(record: JsonObject, zone: ZoneAt): EventLine {
+  const { level, text: _, ...when } = logLine(record, zone);
   const text = typeof record['text'] === 'string' ? record['text'] : '';
   const told = isObject(record['ext']) && isObject(record['ext']['combine']) ? record['ext']['combine'] : null;
   const quiet = typeof record['source'] === 'string' && QUIET.test(record['source']);
   if (told === null) {
-    return { time, title, who: null, parts: text === '' ? [] : [{ text, theirs: false }], state: null, level, quiet };
+    return { ...when, who: null, parts: text === '' ? [] : [{ text, theirs: false }], state: null, level, quiet };
   }
   const { terminal, instance, name, state, theirs = [] } = told;
   const foreign = spans(theirs, text.length) ?? (text === '' ? [] : [[0, text.length]]);
@@ -83,7 +84,7 @@ export function eventLine(record: JsonObject): EventLine {
     at = end;
   }
   if (at < text.length) parts.push({ text: text.slice(at), theirs: false });
-  return { time, title, who, parts, state: who !== null && isState(state) ? state : null, level: null, quiet };
+  return { ...when, who, parts, state: who !== null && isState(state) ? state : null, level: null, quiet };
 }
 
 /** The record without what only draws its line, for the sheet of its fields. */
