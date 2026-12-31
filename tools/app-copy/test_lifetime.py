@@ -20,6 +20,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -484,7 +485,13 @@ class CopyTest(unittest.TestCase):
         self.until(lambda: "app-ends" in self.lines())
         self.left(copy, "may still run")
         self.assertIn("its daemon ended by itself", self.why(copy))
-        self.assertIn("a program of its still runs", app_copy.recover(copy, self.state)["why"])
+        said = app_copy.recover(copy, self.state)
+        self.assertIn("a program of its still runs", said["why"])
+        # Each says which: the daemon, and not the core.
+        for it in (said, app_copy.listed(self.state)["slots"][0], self.stop(copy)):
+            ((pid, words),) = [process.values() for process in it["processes"]]
+            self.assertEqual(str(pid), self.log("daemon")[0])
+            self.assertIn("standin.py daemon", words)
         self.assertNotEqual(command(self.log("daemon")[0]), "")
         self.assertEqual(self.log("stop"), [])
         os.kill(int(self.log("daemon")[0]), signal.SIGTERM)
@@ -540,6 +547,89 @@ class CopyTest(unittest.TestCase):
         self.assertEqual(said["state"], "ended", said)
         self.gone(said["copy"], stops=0)
         self.assertEqual(self.log("start"), [])
+
+    # What `recover` and the keeper go by.
+
+    def test_recover_goes_by_what_is_noted_once_nobody_else_can(self):
+        """Whoever looked after the copy may have changed its reservation just before letting go."""
+        hold = slots.hold
+        for change, state, why in (
+            (lambda file, copy: slots.note(file, copy, core=slots.STARTING), "kept", "nobody knows its ID"),
+            (slots.clear, "ended", None),
+        ):
+            number, entry, held = slots.reserve(self.state)
+            os.close(held)
+            copy, file = entry["copy"], slots.path(self.state, number)
+            self.addCleanup(keeper.remove, entry["root"], (entry["device"], entry["inode"]))
+
+            def last_change(state, copy, change=change, file=file):
+                held = hold(state, copy)
+                change(file, copy)
+                return held
+
+            with self.subTest(state), mock.patch.object(slots, "hold", last_change):
+                said = app_copy.recover(copy, self.state)
+                self.assertEqual(said["state"], state, said)
+                self.assertTrue(os.path.isdir(entry["root"]))
+                if why:
+                    self.assertIn(why, said["why"])
+
+    def test_the_end_of_another_pipe_proves_nothing(self):
+        self.limits["client"] = 1
+        copy = self.ready()
+        os.kill(self.pids(copy)["leash"], signal.SIGKILL)
+        self.until(lambda: "app-ends" in self.lines())
+        self.left(copy, "may still run")
+        root = Path(slots.root_of(copy))
+        (root / "alive").rename(root / "aside")
+        # The daemon still has the one that was moved.
+        for put in (lambda _: None, os.mkfifo, Path.touch, lambda at: os.symlink("aside", at)):
+            put(root / "alive")
+            with self.subTest(put=put):
+                said = app_copy.recover(copy, self.state)
+                self.assertEqual(said["state"], "kept")
+                self.assertIn("nobody can tell whether its programs still run", said["why"])
+                self.assertEqual(self.log("stop"), [])
+            (root / "alive").unlink(missing_ok=True)
+        (root / "aside").rename(root / "alive")
+        os.kill(int(self.log("daemon")[0]), signal.SIGTERM)
+        self.until(lambda: command(self.log("daemon")[0]) == "")
+        self.assertEqual(app_copy.recover(copy, self.state)["state"], "ended")
+        self.gone(copy)
+
+    def test_no_core_starts_in_anything_that_is_there_already(self):
+        plan, other = self.plan, self.dir / "other"
+        other.mkdir()
+
+        def linked(root, name):
+            at = Path(root) / name
+            at.parent.mkdir(exist_ok=True)
+            at.symlink_to(other)
+            return at
+
+        def taken(root):
+            at = Path(self.core(root.rsplit(".", 1)[1])[0])
+            at.parent.mkdir(parents=True)
+            at.touch()
+            return at
+
+        for name in ("run", "state", "config", "run/herdr-core", "state/herdr-core", "its socket"):
+            with self.subTest(name):
+                put = []
+
+                def with_it(root, name=name, put=put):
+                    put.append(taken(root) if name == "its socket" else linked(root, name))
+                    return plan(root)
+
+                self.plan = with_it
+                said = self.start()
+                self.assertEqual(said["state"], "kept", said)
+                self.assertIn("in the place of its socket" if name == "its socket" else "is no folder of", said["why"])
+                self.assertTrue(os.path.lexists(put[0]))
+                self.assertEqual((self.log("start"), os.listdir(other)), ([], []))
+                put[0].unlink()
+                self.assertEqual(app_copy.recover(said["copy"], self.state)["state"], "ended")
+                self.gone(said["copy"], stops=0)
 
     # Its folder is another one.
 

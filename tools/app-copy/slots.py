@@ -72,7 +72,7 @@ def _load(file):
         with open(file, encoding="utf-8") as text:
             entry = json.load(text)
         if entry["version"] == VERSION and is_copy(entry["copy"]) and entry["root"] == root_of(entry["copy"]):
-            if isinstance(entry["device"], int) and isinstance(entry["inode"], int) and "core" in entry and "control" in entry:
+            if isinstance(entry["device"], int) and isinstance(entry["inode"], int) and {"core", "control", "alive"} <= entry.keys():
                 return entry
     except FileNotFoundError:
         return None
@@ -176,6 +176,8 @@ def reserve(state):
             "core": NO_CORE,
             # The identity of the supervisor's socket, once it listens.
             "control": None,
+            # The identity of the pipe `alive`, before the first of its programs.
+            "alive": None,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         held = _hold(state, copy)
@@ -190,14 +192,10 @@ def _own(file, copy):
     return entry
 
 
-def set_core(file, copy, core):
+def note(file, copy, **what):
+    """Changes `core`, `control` or `alive` in the reservation of a copy."""
     with locked(os.path.dirname(file)):
-        _store(file, dict(_own(file, copy), core=core))
-
-
-def set_control(file, copy, control):
-    with locked(os.path.dirname(file)):
-        _store(file, dict(_own(file, copy), control=control))
+        _store(file, {**_own(file, copy), **what})
 
 
 def clear(file, copy):
