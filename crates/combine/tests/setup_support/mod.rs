@@ -106,10 +106,14 @@ esac",
         );
         tool("osascript", "cat switch");
         tool("sw_vers", "cat macos");
-        // `-p <pid> -o pid=`, padded as the real one's.
+        // `-x -ww -o pid=,args=`, padded as the real one's. `runs` has the daemons.
         tool(
             "ps",
-            "[ \"$(cat runs 2>/dev/null)\" = \"$2\" ] && echo \"  $2\"",
+            "combined=$HOME/.local/bin/combined
+echo '    1 /sbin/launchd'
+echo \"   40 $combined connect\"
+echo \"   41 $combined-else serve\"
+if [ -f runs ]; then for pid in $(cat runs); do echo \"  $pid $combined serve\"; done; fi",
         );
         tool(
             "sysctl",

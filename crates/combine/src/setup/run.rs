@@ -596,19 +596,34 @@ impl Run<'_> {
             let text = "The app didn't say to go on, so nothing was removed";
             return Err(Failed::before_the_steps(text.to_owned()));
         }
-        let step = Step::RemoveService;
-        if plan.steps.contains(&step) {
-            self.step(step, State::Running);
-            remove::stop_service(mac).map_err(|(why, still_runs)| Failed {
+        // That may have taken long, and only the lock was held.
+        let now = remove::look(mac, true);
+        if now.id != plan.id {
+            let text = "This Mac changed since the plan, so nothing was deleted. Look again";
+            let mut failed = Failed::before_the_steps(text.to_owned());
+            failed.found.extend(now.found);
+            return Err(failed);
+        }
+        let stop = |step, is_planned| {
+            remove::stop_service(mac, is_planned).map_err(|(why, still_runs)| Failed {
                 still_runs,
                 ..Failed::new(step, why)
-            })?;
+            })
+        };
+        let step = Step::RemoveService;
+        let has_service = plan.steps.contains(&step);
+        if has_service {
+            self.step(step, State::Running);
+            stop(step, true)?;
             remove::delete_service_file(mac).map_err(|why| Failed::new(step, why))?;
             self.step(step, State::Done);
         }
         let step = Step::RemovePrograms;
         if plan.steps.contains(&step) {
             self.step(step, State::Running);
+            if !has_service {
+                stop(step, false)?;
+            }
             remove::delete_programs(mac, removal).map_err(|why| Failed::new(step, why))?;
             self.step(step, State::Done);
         }

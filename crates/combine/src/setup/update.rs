@@ -224,11 +224,12 @@ pub(super) fn version_noted(path: &Path) -> Result<Option<String>, String> {
     if !is_there(path) {
         return Ok(None);
     }
+    // Never opened otherwise: a pipe would hold this up.
     let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-    let bytes = fs::read(path).unwrap_or_default();
-    serde_json::from_slice::<Note>(&bytes)
-        .ok()
-        .filter(|note| is_file && numbers(&note.version).is_some())
+    let bytes = is_file.then(|| fs::read(path).ok()).flatten();
+    bytes
+        .and_then(|bytes| serde_json::from_slice::<Note>(&bytes).ok())
+        .filter(|note| numbers(&note.version).is_some())
         .map(|note| Some(note.version))
         .ok_or_else(|| path.display().to_string())
 }
@@ -659,7 +660,7 @@ pub(super) fn replace(mac: &Places, old: &Files) -> Result<(), String> {
 /// can't go back otherwise, they stay there, and the error says so.
 pub(super) fn take_away(place: &Path, aside: &Path, old: &str) -> Result<(), String> {
     fs::rename(place, aside)
-        .map_err(|error| format!("{} can't be replaced: {error}", place.display()))?;
+        .map_err(|error| format!("{} can't be moved: {error}", place.display()))?;
     if tree_hash(aside).is_ok_and(|hash| hash == old) {
         return Ok(());
     }

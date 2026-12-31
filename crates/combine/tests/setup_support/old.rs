@@ -186,6 +186,15 @@ impl Old {
     }
 }
 
+/// Whoever opens it to read waits for good.
+pub fn pipe(at: &Path) {
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(at)
+        .status();
+    assert!(made.unwrap().success());
+}
+
 pub fn host_file(id: &str) -> String {
     json!({"version": 1, "host_id": id}).to_string()
 }

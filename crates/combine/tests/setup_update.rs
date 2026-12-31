@@ -18,7 +18,7 @@ use combine_protocol::{daemon_handshake, HostId, PROTOCOL_VERSION};
 use combined::testing::{wait_until, write_executable};
 use serde_json::{json, Value};
 use setup_support::old::{
-    answer, failed, host_file, program, target, Dies, Old, Says, BIN, NEW, NOTE,
+    answer, failed, host_file, pipe, program, target, Dies, Old, Says, BIN, NEW, NOTE,
 };
 use setup_support::{lines, tree, Mac, AGENT, APP_DATA, DATA, HOST};
 
@@ -573,6 +573,7 @@ fn not_ours() {
     for text in ["mine", r#"{"version":"0.0.1","target":"x","more":1}"#] {
         with(&|mac| mac.write(NOTE, text), "update_note");
     }
+    with(&|mac| pipe(&mac.home(NOTE)), "update_note");
 
     // A script that would pass the question on is not even asked.
     let old = Old::new("0.0.0", PROTOCOL_VERSION - 1);

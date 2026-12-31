@@ -390,12 +390,17 @@ impl Plan {
         Plan::new(mac, Kind::Locked, Vec::new(), vec![found])
     }
 
-    /// Gives the plan its ID. The log and `combine` are only shown, so they don't count.
+    /// Gives the plan its ID. The log and `combine` are only shown, so they don't count, and a
+    /// process that a removal waits for may end at any time.
     fn identified(mut self) -> Plan {
         let facts = Plan {
             id: String::new(),
             combine: None,
             log: Vec::new(),
+            removal: self.removal.clone().map(|removal| remove::Removal {
+                still_runs: None,
+                ..removal
+            }),
             ..self.clone()
         };
         let json = serde_json::to_vec(&facts).expect("a plan is plain JSON");

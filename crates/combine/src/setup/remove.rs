@@ -34,7 +34,18 @@ pub struct Removal {
     pub files: Files,
     pub service_loaded: bool,
     pub service_file: bool,
-    pub notes: Vec<&'static str>,
+    pub notes: Vec<Note>,
+    /// The process of an installed `combined` that isn't the loaded job's: one that still ends after
+    /// launchd forgot it, or that was started by hand. The run waits for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub still_runs: Option<u32>,
+}
+
+/// One of our own notes, as the plan saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Note {
+    name: &'static str,
+    hash: String,
 }
 
 /// Looks at this Mac and says what a removal would do. It writes nothing.
@@ -60,6 +71,11 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     let (Some(ours), Ok(archive)) = (Version::of(mac), update::files(&mac.release)) else {
         return stop("archive", "the unpacked daemon archive isn't whole");
     };
+    // First, since programs in them are asked below.
+    let folders = folder_problems(mac);
+    if !folders.is_empty() {
+        return Plan::stop(mac, folders);
+    }
     let files = match update::files(&mac.bin()) {
         Ok(files) => files,
         Err(finding) => return Plan::stop(mac, vec![finding]),
@@ -97,15 +113,13 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         }
         Err(why) => unclear.push(why),
     }
-    for below in [".local/bin", AGENTS, APP_DATA] {
-        let problem = folder_problem(&mac.home, below, mac.uid);
-        found.extend(problem.map(|text| Finding::new("folder", text)));
-    }
     let mut notes = Vec::new();
     for name in NOTES {
-        match update::version_noted(&note(mac, name)) {
+        let path = note(mac, name);
+        let noted = update::version_noted(&path);
+        match noted.and_then(|_| file_hash(&path).map_err(|_| path.display().to_string())) {
             Ok(None) => {}
-            Ok(Some(_)) => notes.push(name),
+            Ok(Some(hash)) => notes.push(Note { name, hash }),
             Err(at) => {
                 let text = format!("{at} isn't Combine's note that a setup or an update began");
                 found.push(Finding::new("note", text));
@@ -118,13 +132,17 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         unclear.push(why.clone());
     }
     let service_file = update::service_file(mac, &mut found, &mut unclear) == State::Same;
-    let mut service_loaded = false;
+    let (mut service_loaded, mut still_runs) = (false, None);
     match service::job(mac) {
         Ok(Some(job)) if !job.is_stock(mac) => found.push(update::other_job()),
         Ok(job) => {
             service_loaded = job.is_some();
             let pid = job.and_then(|job| job.pid);
             update::is_of_the_job(more.as_ref(), pid, &mut found, &mut unclear);
+            match running(mac) {
+                Ok(pids) => still_runs = pids.into_iter().find(|other| Some(*other) != pid),
+                Err(why) => unclear.push(why),
+            }
         }
         Err(why) => unclear.push(why),
     }
@@ -151,6 +169,16 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     if has_files || !notes.is_empty() {
         steps.push(Step::RemovePrograms);
     }
+    if let (1, Some(pid)) = (steps.len(), still_runs) {
+        let text = format!(
+            "Combine's files are gone, but its daemon still runs or is still ending (process {pid}). \
+             Look again in a moment, or restart this Mac"
+        );
+        return Plan {
+            host,
+            ..stop("still_ending", &text)
+        };
+    }
     if steps.len() == 1 {
         return Plan {
             host,
@@ -166,16 +194,25 @@ fn decide(mac: &Places, holding: bool) -> Plan {
             service_loaded,
             service_file,
             notes,
+            still_runs,
         }),
         ..Plan::new(mac, Kind::Remove, steps, Vec::new())
     }
+}
+
+/// What is wrong with the folders that something is deleted in. A link in the place of one would lead
+/// to other files.
+fn folder_problems(mac: &Places) -> Vec<Finding> {
+    let folders = [".local/bin", AGENTS, APP_DATA].into_iter();
+    let problems = folders.filter_map(|below| folder_problem(&mac.home, below, mac.uid));
+    problems.map(|text| Finding::new("folder", text)).collect()
 }
 
 fn note(mac: &Places, name: &str) -> PathBuf {
     mac.home.join(APP_DATA).join(name)
 }
 
-/// What a removal leaves and the user may want to know of: what an interrupted run left, the
+/// What a removal leaves and the user may want to know of: what an interrupted run may have left, the
 /// notices of an installation by hand, and a `daemon.json`, with which a setup refuses this Mac.
 pub(super) fn left(mac: &Places) -> Vec<Finding> {
     let mut paths = Vec::new();
@@ -191,14 +228,18 @@ pub(super) fn left(mac: &Places) -> Vec<Finding> {
         }));
     }
     paths.sort();
+    // Only by their names, so nothing says to delete them.
+    let texts = paths.iter().map(|path| {
+        let at = path.display();
+        format!("{at} may be left of an interrupted installation")
+    });
     let notices = mac.home.join(NOTICES);
-    paths.extend(is_there(&notices).then_some(notices));
-    let mut found = Vec::new();
-    for path in paths {
-        let text = format!("{} is left of an installation", path.display());
-        let command = format!("rm -r {}", core::quoted(&path));
-        found.push(Finding::new("left", text).with(Some(command)));
-    }
+    let notices = is_there(&notices).then(|| {
+        let at = notices.display();
+        format!("{at} may be left of an installation by hand")
+    });
+    let texts = texts.chain(notices);
+    let mut found: Vec<_> = texts.map(|text| Finding::new("left", text)).collect();
     let config = crate::socket::default_config_path(Some(&mac.home)).expect("there is a home");
     if is_there(&config) {
         let text = format!(
@@ -210,56 +251,62 @@ pub(super) fn left(mac: &Places) -> Vec<Finding> {
     found
 }
 
-/// Whether the process `pid` is gone.
-fn is_gone(mac: &Places, pid: u32) -> Result<bool, String> {
-    let pid = pid.to_string();
-    let args = ["-p", &pid, "-o", "pid="];
-    let answer = ask(&mac.ps, None, &args, &mac.env, &mac.home, mac.limit)?;
-    match (answer.code, answer.out.trim()) {
-        (Some(1), "") => Ok(true),
-        (Some(0), found) if found == pid => Ok(false),
-        _ => Err("ps didn't say whether its process still runs".to_owned()),
+/// The user's processes that serve from the installed `combined`, whatever launchd knows of them: a
+/// daemon may go on for a while after its job and its socket are gone. A `combined connect` of
+/// another computer has no data to write, and doesn't count.
+fn running(mac: &Places) -> Result<Vec<u32>, String> {
+    let args = ["-x", "-ww", "-o", "pid=,args="];
+    let mut env = mac.env.clone();
+    // Without it a path's letters beyond ASCII are written in another way.
+    env.push(("LC_ALL".into(), "en_US.UTF-8".into()));
+    let answer = ask(&mac.ps, None, &args, &env, &mac.home, mac.limit)?;
+    let unclear = "ps didn't say which programs run";
+    // It lists at least itself.
+    if answer.code != Some(0) || answer.out.trim().is_empty() {
+        return Err(unclear.to_owned());
     }
+    let serves = format!("{} serve", mac.bin().join("combined").display());
+    let mut found = Vec::new();
+    for line in answer.out.lines() {
+        let (pid, args) = line.trim_start().split_once(' ').ok_or(unclear)?;
+        let more = args.trim_start().strip_prefix(&serves);
+        if more.is_some_and(|more| more.is_empty() || more.starts_with(' ')) {
+            found.push(pid.parse().map_err(|_| unclear)?);
+        }
+    }
+    Ok(found)
 }
 
-/// Has launchd stop our job and forget it, and waits until its process is gone. The error also says
-/// whether it may still be stopping.
-pub(super) fn stop_service(mac: &Places) -> Result<(), (String, bool)> {
+/// Has launchd stop our job and forget it if `is_planned`, and waits until no process of it is left,
+/// also one that launchd forgot before. The error also says whether it may still be stopping.
+pub(super) fn stop_service(mac: &Places, is_planned: bool) -> Result<(), (String, bool)> {
     let not_ours = || {
         (
             "The background service changed; look again".to_owned(),
             false,
         )
     };
-    let mut pid = match service::job(mac).map_err(|why| (why, false))? {
-        None => return Ok(()),
-        Some(job) if job.is_stock(mac) => job.pid,
-        Some(_) => return Err(not_ours()),
-    };
-    let target = format!("gui/{}/{}", mac.uid, service::LABEL);
-    let args = ["bootout", &target];
     let told = Instant::now();
-    // It may wait for the job's end itself. Whether it worked shows below.
-    let _ = ask(
-        &mac.launchctl,
-        None,
-        &args,
-        &mac.env,
-        &mac.home,
-        mac.stop_limit,
-    );
+    match service::job(mac).map_err(|why| (why, false))? {
+        None => {}
+        Some(job) if is_planned && job.is_stock(mac) => {
+            let target = format!("gui/{}/{}", mac.uid, service::LABEL);
+            let args = ["bootout", &target];
+            let (env, home) = (&mac.env, &mac.home);
+            // It may wait for the job's end itself. Whether it worked shows below.
+            let _ = ask(&mac.launchctl, None, &args, env, home, mac.stop_limit);
+        }
+        Some(_) => return Err(not_ours()),
+    }
     loop {
         let why = match service::job(mac) {
-            Ok(None) => match pid.map_or(Ok(true), |pid| is_gone(mac, pid)) {
-                Ok(true) => return Ok(()),
-                Ok(false) => "its process still runs".to_owned(),
-                Err(why) => why,
+            Ok(None) => match running(mac).as_deref() {
+                Ok([]) => return Ok(()),
+                Ok([pid, ..]) => format!("its process {pid} still runs"),
+                Err(why) => why.clone(),
             },
             Ok(Some(job)) if !job.is_stock(mac) => return Err(not_ours()),
-            Ok(Some(job)) => {
-                pid = job.pid.or(pid);
-                "launchd still has it".to_owned()
-            }
+            Ok(Some(_)) => "launchd still has it".to_owned(),
             Err(why) => why,
         };
         if told.elapsed() >= mac.stop_limit {
@@ -272,6 +319,12 @@ pub(super) fn stop_service(mac: &Places) -> Result<(), (String, bool)> {
         }
         std::thread::sleep(PAUSE);
     }
+}
+
+/// The folders once more, right before something in them is deleted.
+fn check_folders(mac: &Places) -> Result<(), String> {
+    let problem = folder_problems(mac).into_iter().next();
+    problem.map_or(Ok(()), |finding| Err(finding.text))
 }
 
 fn failed(path: &Path, error: io::Error) -> String {
@@ -297,6 +350,7 @@ fn sync(dir: &Path) -> Result<(), String> {
 }
 
 pub(super) fn delete_service_file(mac: &Places) -> Result<(), String> {
+    check_folders(mac)?;
     let file = mac.service_file();
     let text = mac.service_text().map_err(|error| failed(&file, error))?;
     delete(&file, compare(&file, text.as_bytes(), false))?;
@@ -305,6 +359,7 @@ pub(super) fn delete_service_file(mac: &Places) -> Result<(), String> {
 
 /// Deletes the programs, the starters and last our notes, each only as the plan saw it.
 pub(super) fn delete_programs(mac: &Places, removal: &Removal) -> Result<(), String> {
+    check_folders(mac)?;
     let bin = mac.bin();
     let files = &removal.files;
     for (name, old) in PROGRAMS.into_iter().zip([&files.combined, &files.combine]) {
@@ -320,10 +375,13 @@ pub(super) fn delete_programs(mac: &Places, removal: &Removal) -> Result<(), Str
     sync(&bin)?;
     for name in NOTES {
         let path = note(mac, name);
-        let state = match update::version_noted(&path) {
+        let state = match file_hash(&path) {
             Ok(None) => State::Missing,
-            Ok(Some(_)) if removal.notes.contains(&name) => State::Same,
-            _ => State::Other,
+            Ok(Some(hash)) => match removal.notes.contains(&Note { name, hash }) {
+                true => State::Same,
+                false => State::Other,
+            },
+            Err(_) => State::Other,
         };
         delete(&path, state)?;
     }
