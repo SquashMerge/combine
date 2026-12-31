@@ -11,7 +11,8 @@ still runs, both name it under `processes`, and it has to be ended first.
 
 `start` is for programs so far: it takes a plan with the programs to run (see supervisor.py).
 
-Each prints one JSON object. The exit code is 0 when what was asked is so, and 1 otherwise.
+Each prints one JSON object. The exit code is 0 when what was asked is so, 75 when this Mac can't have
+copies, and 1 otherwise.
 """
 
 import contextlib
@@ -26,11 +27,17 @@ TOOLS = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(TOOLS, "herdr-core-keeper")]
 
 import keeper  # noqa: E402
+import own  # noqa: E402
 import slots  # noqa: E402
+import walls  # noqa: E402
 
 # Longer than the limits of an end add up to, a call under way included.
 ENDS = 300
 POLL = 0.05
+# What the supervisor and the keeper get of the caller's environment, which may have keys in it.
+KNOWN = ("HOME", "LANG", "LOGNAME", "PATH", "TMPDIR", "USER")
+CANNOT = "cannot_separate"
+ENDS_SAYS = "it ends: "  # supervisor.py
 
 
 def ask(entry, operation, limit=None, **more):
@@ -126,9 +133,21 @@ def listed(state):
     return {"slots": [about(number, entry, state) for number, entry in slots.read(state).items()]}
 
 
-def start(plan, state):
+def why_not():
+    """Why a copy couldn't be kept apart here, or None."""
+    try:
+        own.check()
+    except own.Cannot as why:
+        return str(why)
+    return walls.why_none()
+
+
+def start(plan, state, walled=True):
     """Starts a copy and waits until it can be used, or says `busy` when no slot is free. `plan` gives
-    the plan for the root it is called with."""
+    the plan for the root and the slot's number it is called with. Only stand-ins run without walls."""
+    why = why_not()
+    if why is not None:
+        return {"state": CANNOT, "why": "a copy can't be kept apart from the rest here: " + why}
     try:
         number, entry, held = slots.reserve(state)
     except slots.Busy as busy:
@@ -136,13 +155,15 @@ def start(plan, state):
     copy, root = entry["copy"], entry["root"]
     try:
         with open(os.path.join(root, "plan.json"), "x", encoding="utf-8") as file:
-            json.dump(plan(root), file)
+            json.dump({**plan(root, number), "walled": walled}, file)
         with open(os.path.join(root, "supervisor.log"), "xb") as log:
             supervisor = subprocess.Popen(
                 [
+                    walls.PYTHON, "-I", "-B", os.path.join(HERE, "own.py"),
                     sys.executable, "-I", "-B", os.path.join(HERE, "supervisor.py"),
                     root, slots.path(state, number), str(held),
                 ],
+                env={name: os.environ[name] for name in KNOWN if name in os.environ},
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(held,), start_new_session=True,
             )
     except BaseException:
@@ -159,7 +180,8 @@ def start(plan, state):
         if said is not None or is_gone:
             break
         time.sleep(POLL)
-    why = (said or {}).get("why", "its supervisor ended by itself")
+    # One that ends before it has started anything may be gone before it answers.
+    why = (said or {}).get("why") or last_words(root) or "its supervisor ended by itself"
     ended = wait_for_end(copy, state)
     found = slots.find(state, copy)
     if ended["state"] == "kept" and found is not None and found[1]["core"] is slots.NO_CORE:
@@ -168,6 +190,16 @@ def start(plan, state):
     if "why" in ended:
         why += "; " + ended["why"]
     return {**ended, "why": why}
+
+
+def last_words(root):
+    """Why a supervisor said that it ends, if it did."""
+    with contextlib.suppress(OSError):
+        with open(os.path.join(root, "supervisor.log"), encoding="utf-8") as file:
+            for line in file:
+                if line.startswith(ENDS_SAYS):
+                    return line[len(ENDS_SAYS):].strip()
+    return None
 
 
 def wait_for_end(copy, state):
@@ -271,7 +303,11 @@ def main(args):
     else:
         sys.exit(__doc__)
     print(json.dumps(said, indent=2))
-    return 0 if said.get("state", "ended") == "ended" else 1
+    return exit_code(said)
+
+
+def exit_code(said):
+    return {"ended": 0, "ready": 0, CANNOT: 75}.get(said.get("state", "ended"), 1)
 
 
 if __name__ == "__main__":

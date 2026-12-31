@@ -7,7 +7,7 @@
 //! (`copy.rs`). Otherwise it is the test of that, which starts copies with a small page of its own,
 //! no daemon and no herdr-core. Like pages_mac it needs the account logged in at the Mac's screen.
 //!
-//! A copy has the caller's rights: what walls it in is the business of who starts it.
+//! Who starts a copy walls it in (tools/app-copy). The copy tests that itself (`wall.rs`).
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -35,6 +35,8 @@ mod place;
 #[cfg(target_os = "macos")]
 #[path = "../support/pages/program.rs"]
 mod program;
+#[cfg(target_os = "macos")]
+mod wall;
 
 #[cfg(target_os = "macos")]
 fn main() {

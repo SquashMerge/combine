@@ -1,0 +1,29 @@
+#!/bin/sh
+# A private copy of the app with its real parts: builds them, then runs tools/app-copy/test_real.py.
+#
+#   sh tools/verify-app-copy
+#
+# It isn't in ./tools/verify, since it needs `hc` (COMBINE_HC_BIN, else the one on PATH). Its herdr-core is
+# its own, under /tmp/chc.XXXXXX. The default one is never asked for anything. A change to
+# tools/app-copy, or to what `combined` or `combine` do as they start, should pass it. It takes about 20 s
+# once built.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
+if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
+  exec "$heavy" sh "$root/tools/verify-app-copy" "$@"
+fi
+
+hc=${COMBINE_HC_BIN:-$(command -v hc || true)}
+if [ -z "$hc" ] || [ ! -x "$hc" ] || ! command -v python3 >/dev/null; then
+  echo "verify-app-copy: needs hc (COMBINE_HC_BIN) and python3" >&2
+  exit 2
+fi
+COMBINE_HC_BIN=$hc
+export COMBINE_HC_BIN
+
+python3 -I -B tools/app-copy/build.py
+python3 -I -B tools/app-copy/test_real.py

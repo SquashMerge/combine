@@ -3,9 +3,10 @@
     python3 -I -B supervisor.py ROOT SLOT-FILE HELD
 
 `app_copy.start` runs this in a session of its own, with the plan in ROOT/plan.json. It outlives that
-call and answers on ROOT/control.sock. It starts, in this order, the keeper with the copy's herdr-core
-(tools/herdr-core-keeper), the daemon on its leash, and the app. When it is asked to, when one of them
-ends or when a limit is reached, it ends them: calls under way first, then the app, then the daemon.
+call and answers on ROOT/control.sock. It tests the walls first. Then it starts, in this order, the keeper
+with the copy's herdr-core (tools/herdr-core-keeper), the daemon on its leash, and the app, and asks macOS
+whether each of them answers for itself. When it is asked to, when one of them ends or when a limit is
+reached, it ends them: calls under way first, then the app, then the daemon.
 Closing ROOT/alive then lets the keeper stop the core, remove ROOT and clear the slot.
 
 If this one is killed, the app and the leash see the end of their input and the keeper that of the pipe,
@@ -30,7 +31,9 @@ TOOLS = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(TOOLS, "herdr-core-keeper")]
 
 import keeper  # noqa: E402
+import own  # noqa: E402
 import slots  # noqa: E402
+import walls  # noqa: E402
 
 POLL = 0.05
 LIMITS = {
@@ -44,10 +47,17 @@ LIMITS = {
 }
 LOGS_KEPT = 5
 RECORD = "copy.json"  # in a folder with logs
+SOL_LOCAL, LOCAL_PEERPID = 0, 2  # sys/un.h
 
 
 class Ends(Exception):
     """The copy can't go on."""
+
+
+def listens(path, root, noted_root):
+    """The process that listens on a socket of the copy."""
+    with keeper.connect(path, root, noted_root, 10) as line:
+        return line.getsockopt(SOL_LOCAL, LOCAL_PEERPID)
 
 
 class Supervisor:
@@ -55,6 +65,7 @@ class Supervisor:
         self.root, self.slot, self.held = root, slot, int(held)
         self.identity = keeper.identity(root)
         self.copy = root.rsplit(".", 1)[1]
+        self.state_folder = os.path.dirname(slot)
         with open(self.path("plan.json"), encoding="utf-8") as file:
             self.plan = json.load(file)
         self.limits = {**LIMITS, **self.plan.get("limits", {})}
@@ -106,7 +117,8 @@ class Supervisor:
         """Opens a connection that ends when the core does."""
         try:
             self.core = keeper.connect(self.core_socket, self.root, self.identity, keeper.STATUS)
-            same = keeper.status(self.core)[0] == self.pin
+            core, self.core_process = keeper.status(self.core)
+            same = core == self.pin
         except (OSError, ValueError):
             same = False
         if not same:
@@ -122,14 +134,37 @@ class Supervisor:
         self.wait_for(self.plan["daemon"]["ready"], "its daemon")
 
     def start_app(self):
+        env = {**self.plan["app"]["env"], "COPY_ALIVE": str(self.alive)}
+        if self.plan["walled"]:
+            # The app tests its wall by itself too.
+            env.update(COPY_OUTSIDE=walls.outside(self.state_folder), COPY_OUTSIDE_HOME=walls.home())
         with self.log("app.log") as log:
             self.app = subprocess.Popen(
                 self.plan["app"]["run"],
-                env={**self.plan["app"]["env"], "COPY_ALIVE": str(self.alive)}, cwd=self.root,
+                env=env, cwd=self.root,
                 stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
             )
         self.wait_for("drive.sock", "the app")
         self.drive = keeper.identity(self.path("drive.sock"))
+
+    def test_walls(self):
+        """Before anything runs behind them."""
+        wrong = walls.problems(self.root, self.state_folder)
+        if wrong:
+            raise Ends("its walls don't hold: " + "; ".join(wrong))
+
+    def test_answers(self):
+        """Whom macOS holds responsible: this one for its helpers, each of the others for itself."""
+        me = os.getpid()
+        daemon = listens(self.path(self.plan["daemon"]["ready"]), self.root, self.identity)
+        for what, process, answers in (
+            ("the supervisor", me, me), ("the keeper", self.keeper.pid, me), ("the leash", self.daemon.pid, me),
+            ("the daemon", daemon, daemon), ("the app", self.app.pid, self.app.pid),
+            ("the herdr-core", self.core_process, self.core_process),
+        ):
+            found = own.responsible(process)
+            if found != answers:
+                raise Ends("macOS holds process %d responsible for %s (%d), not %d" % (found, what, process, answers))
 
     def wait_for(self, name, what):
         end = time.monotonic() + self.limits["ready"]
@@ -272,9 +307,13 @@ class Supervisor:
         self.alive = os.open(self.path("alive"), os.O_RDWR | os.O_CLOEXEC)
         slots.note(self.slot, self.copy, alive=keeper.identity(self.path("alive")))
         try:
+            if self.plan["walled"]:
+                self.test_walls()
             self.start_keeper()
             self.start_daemon()
             self.start_app()
+            if self.plan["walled"]:
+                self.test_answers()
             with self.changed:
                 self.state, self.used = "ready", time.monotonic()
                 self.changed.notify_all()
@@ -329,7 +368,7 @@ class Supervisor:
             pass
 
     def keep_logs(self):
-        state = os.path.dirname(self.slot)
+        state = self.state_folder
         kept = os.path.join(state, self.copy)
         shutil.copytree(self.path("logs"), kept)
         with open(os.path.join(kept, "why"), "w", encoding="utf-8") as file:
