@@ -317,6 +317,11 @@ impl Replaced {
         self.seq
     }
 
+    /// The records alone, to be put in place of a base that is older than they are.
+    pub fn into_records(self) -> Vec<Arc<str>> {
+        self.records
+    }
+
     /// How many updates replaced the base.
     pub fn seq(&self) -> u64 {
         self.seq

@@ -156,7 +156,27 @@ struct Stale {
 
 impl Stale {
     fn covers(self, line: &Line) -> bool {
-        line.at_wall_ms < self.as_of_ms && line.read_ms <= self.landed
+        self.covers_at(Stamp::of(line))
+    }
+
+    fn covers_at(self, stamp: Stamp) -> bool {
+        stamp.at_wall_ms < self.as_of_ms && stamp.read_ms <= self.landed
+    }
+}
+
+/// When a line was read, by the wall clock and by the monotonic one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    at_wall_ms: u64,
+    read_ms: Millis,
+}
+
+impl Stamp {
+    fn of(line: &Line) -> Stamp {
+        Stamp {
+            at_wall_ms: line.at_wall_ms,
+            read_ms: line.read_ms,
+        }
     }
 }
 
@@ -704,8 +724,8 @@ struct Entry {
     last_cut: Option<Millis>,
     /// Points left out: older than the chart's newest, or in another unit.
     points_skipped: u64,
-    /// When the newest line of the last accepted update was read, by the wall clock.
-    updated_ms: Option<u64>,
+    /// When the newest line of the last accepted update was read. `None` while the base shows.
+    newest: Option<Stamp>,
     /// What clients were last told of a chart's or a table's stream, and when.
     reported: Told,
 }
@@ -804,6 +824,8 @@ impl Streams {
             self.forget(&key);
             return;
         };
+        // The records of a table that are newer than this base, with when they were read.
+        let mut newer = None;
         let mut entry = match self.entries.remove(&key) {
             Some(mut entry) if entry.spec == request.spec && entry.mode == request.mode => {
                 // The run under way was for the old base: its answer is ignored, and a chart's or
@@ -823,6 +845,17 @@ impl Streams {
                         lines.retain(|line| !stale.covers(line));
                     }
                     entry.inbox.forget(stale);
+                    // The replay takes a moment, and a pull meanwhile must not show the table as
+                    // it was before: the records stay until the replay has mapped them again.
+                    // Under another descriptor they can't, and the base shows until then.
+                    if let (Some(Held::Replaced(replaced)), Some(newest)) =
+                        (entry.held.take(), entry.newest)
+                    {
+                        let same = entry.inputs.descriptor == inputs.descriptor;
+                        if same && !stale.covers_at(newest) {
+                            newer = Some((replaced.into_records(), newest));
+                        }
+                    }
                 }
                 entry.replay.retain(|lines| !lines.is_empty());
                 entry.on_lines = request.on_lines;
@@ -833,7 +866,7 @@ impl Streams {
                 entry.lines_dropped = 0;
                 entry.reported_dropped = 0;
                 entry.points_skipped = 0;
-                entry.updated_ms = None;
+                entry.newest = None;
                 entry
             }
             old => {
@@ -871,7 +904,7 @@ impl Streams {
                     applied: Vec::new(),
                     last_cut: None,
                     points_skipped: 0,
-                    updated_ms: None,
+                    newest: None,
                     reported: Told {
                         standing: Standing {
                             live: true,
@@ -900,7 +933,12 @@ impl Streams {
         // Only a stream holding a place keeps the base's records, so a stream that waits holds
         // its base once, in the scheduler's last good result.
         if entry.run != Run::Down {
-            entry.held = Some(Held::new(&entry, &base_text, &self.limits));
+            let mut held = Held::new(&entry, &base_text, &self.limits);
+            if let (Held::Replaced(replaced), Some((records, newest))) = (&mut held, newer) {
+                replaced.replace(records);
+                entry.newest = Some(newest);
+            }
+            entry.held = Some(held);
         }
         // A client pulls the new result, which says where the stream stands now.
         entry.reported = Told {
@@ -1105,7 +1143,7 @@ impl Streams {
                 result_stream(
                     entry.run != Run::Down,
                     entry.points_skipped,
-                    entry.updated_ms,
+                    entry.newest.map(|newest| newest.at_wall_ms),
                 )
             }),
         })
@@ -1310,7 +1348,7 @@ impl Streams {
         entry.replay.clear();
         entry.applied.clear();
         entry.last_cut = None;
-        entry.updated_ms = None;
+        entry.newest = None;
         if entry.is_data() {
             // The counts stay: they never start again under one result.
             tell(key, entry, now, 0, &mut self.effects);
@@ -1593,13 +1631,13 @@ fn apply(
         return;
     }
     let records = run.and_then(|run| update_records(&entry.inputs.descriptor, run));
-    let updated_ms = flight.lines.iter().map(|line| line.at_wall_ms).max();
+    let newest = flight.lines.iter().map(Stamp::of).max();
     let update = |change| {
         let update = Update {
             key: key.clone(),
             result_id: entry.base_id,
             change,
-            updated_ms: updated_ms.unwrap_or_default(),
+            updated_ms: newest.map(|newest| newest.at_wall_ms).unwrap_or_default(),
             lines_dropped: entry.lines_dropped,
         };
         update.frame_bytes().is_some().then_some(update)
@@ -1637,7 +1675,7 @@ fn apply(
     entry.points_skipped = entry.points_skipped.saturating_add(skipped);
     if let Some((held, update)) = next {
         entry.held = Some(held);
-        entry.updated_ms = updated_ms;
+        entry.newest = newest;
         if entry.mode == StreamMode::Replace {
             entry.applied = flight.lines;
         }

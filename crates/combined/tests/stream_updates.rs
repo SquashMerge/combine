@@ -51,7 +51,7 @@ fn key(n: u32) -> StreamKey {
     }
 }
 
-fn descriptor(mode: StreamMode) -> Descriptor {
+fn descriptor(mode: StreamMode, y_axis: Option<(f64, f64)>) -> Descriptor {
     let (record_type, x_axis) = match mode {
         StreamMode::Log => ("combine/log@1", None),
         StreamMode::Points => ("combine/series@1", Some("time")),
@@ -63,7 +63,7 @@ fn descriptor(mode: StreamMode) -> Descriptor {
         paging: None,
         columns: None,
         x_axis,
-        y_axis: None,
+        y_axis,
         plugin: None,
     })
     .unwrap();
@@ -106,6 +106,7 @@ struct Landing {
     base: Value,
     /// By the wall clock, after [`WALL`].
     as_of: u64,
+    y_axis: Option<(f64, f64)>,
 }
 
 fn landing(mode: StreamMode) -> Landing {
@@ -114,6 +115,7 @@ fn landing(mode: StreamMode) -> Landing {
         program: "top",
         base: json!([]),
         as_of: 0,
+        y_axis: None,
     }
 }
 
@@ -148,7 +150,7 @@ impl Rig {
             RunInputs {
                 source: Arc::from(format!("// {id}")),
                 params: Arc::from("{}"),
-                descriptor: descriptor(landing.mode),
+                descriptor: descriptor(landing.mode, landing.y_axis),
             },
             Millis(now),
             &self.world,
@@ -785,14 +787,23 @@ fn a_new_base_of_a_table_takes_over_what_was_applied_since_its_as_of() {
     rig.mapped(&key, one, json!([bar("a", 1)]), 410);
     let two = rig.batch(&started, "two", 800, 900);
 
+    // A client that pulls before the replay is through never sees the table go back to the base.
+    let kept = |rig: &Rig, id| {
+        let result = rig.result(&key, id);
+        assert_eq!(records(&result.text)["records"], json!([bar("a", 1)]));
+        assert_eq!(result.appended, 1);
+        assert_eq!(result.stream.and_then(|s| s.updated_ms), Some(WALL + 300));
+    };
     // Both were read after 200: the applied one first, then the one under way.
     rig.land(&key, 8, as_of(200), 1_000);
     rig.effects();
+    kept(&rig, 8);
     let replay = maps(&rig.mapped(&key, two, json!([bar("a", 2)]), 1_010));
     assert_eq!(texts(&replay[0].1), ["one"]);
     // A second base before the replay is through changes neither.
     rig.land(&key, 9, as_of(250), 1_020);
     rig.effects();
+    kept(&rig, 9);
     let replay = maps(&rig.mapped(&key, replay[0].0, json!([bar("a", 1)]), 1_030));
     assert_eq!(texts(&replay[0].1), ["one"]);
     let replay = maps(&rig.mapped(&key, replay[0].0, json!([bar("a", 1)]), 1_040));
@@ -806,6 +817,21 @@ fn a_new_base_of_a_table_takes_over_what_was_applied_since_its_as_of() {
     rig.land(&key, 10, as_of(900), 2_000);
     assert!(maps(&rig.tick(3_000)).is_empty());
     assert_eq!(rig.result(&key, 10).appended, 0);
+}
+
+/// Records made for another descriptor can't stand in the new base.
+#[test]
+fn a_new_base_with_another_descriptor_shows_until_the_replay_is_through() {
+    let (mut rig, key, started) = started(StreamMode::Replace);
+    let one = rig.batch(&started, "one", 300, 400);
+    rig.mapped(&key, one, json!([bar("a", 1)]), 410);
+    let other = Landing {
+        as_of: 200,
+        y_axis: Some((0.0, 10.0)),
+        ..landing(StreamMode::Replace)
+    };
+    rig.land(&key, 8, other, 1_000);
+    assert_eq!(rig.result(&key, 8).appended, 0);
 }
 
 /// Promise: with a full inbox and a run of the largest batch under way, a refresh loses nothing.
