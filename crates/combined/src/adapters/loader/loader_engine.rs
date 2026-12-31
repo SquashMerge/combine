@@ -2164,6 +2164,48 @@ mod tests {
         }
     }
 
+    /// Promise: with a run of each of 16 streams on the lane and one stuck in native code, the
+    /// other 15 are answered while it is stuck. It is given up, and the lane has all its workers
+    /// again.
+    #[test]
+    fn a_stuck_lines_run_holds_none_of_the_other_fifteen() {
+        let _serial = serial();
+        native_stall::close();
+        let engine = QuickJsLoaderEngine::start_shaped(
+            EngineShape {
+                limits: LoaderLimits {
+                    grace: Duration::from_secs(2),
+                    ..EngineShape::stream_lane().limits
+                },
+                ..EngineShape::stream_lane()
+            },
+            Arc::new(Clock),
+            Arc::new(NoCliSources),
+            None,
+            None,
+        );
+        let mut stuck =
+            Box::pin(engine.run_lines(mapper("__nativeStall(); return [];"), LINES.into()));
+        assert!((&mut stuck).now_or_never().is_none());
+        native_stall::wait_for(1);
+        let answered = |runs| {
+            let runs = (0..runs)
+                .map(|_| engine.run_lines(mapper("return [lines[0].text];"), LINES.into()));
+            for run in block_on(futures::future::join_all(runs)) {
+                assert_eq!(
+                    run.expect("an answer").output,
+                    LoaderOutput::Returned(r#"["a"]"#.to_owned())
+                );
+            }
+        };
+        answered(LINES_PLACES - 1);
+        assert!((&mut stuck).now_or_never().is_none(), "still stuck");
+        let given_up = failure(block_on(stuck).expect("an answer").output);
+        assert_eq!(given_up.code, RunErrorCode::TimeLimit);
+        answered(LINES_PLACES);
+        native_stall::open();
+    }
+
     #[test]
     fn a_lines_run_past_100_ms_is_a_time_limit() {
         let _serial = serial();

@@ -11,18 +11,18 @@ mod panel_support;
 mod plugin_support;
 
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Read, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, AttachmentId,
-    ClientMessage, ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage,
-    GetExecutionManifest, GetKind, GetPanelResult, Input, PageRequestedOutcome, PanelLifetime,
-    PanelState, ParamSource, PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId,
-    RequestPage, ResultMark, SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
+    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
+    ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
+    GetPanelResult, PageRequestedOutcome, PanelLifetime, PanelState, ParamSource,
+    PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId, RequestPage, ResultMark,
+    SaveSetting, UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
@@ -42,7 +42,7 @@ use combined::ports::{
 };
 use combined::testing::{attach, wait_until, HeldLoaderEngine, ShortTempDir, WireClient};
 use combined::wiring::loader::build_view_check;
-use panel_support::{markdown, named, StallingStore, StoreOp, ANSWER_WAIT};
+use panel_support::{markdown, named, PausedClient, StallingStore, StoreOp, ANSWER_WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
     QUIET, SETTINGS,
@@ -348,7 +348,7 @@ fn a_pending_kind_request_is_fenced_by_watch_identity() {
             space: world.space.0.clone(),
         })
     };
-    let mut raw = PausedClient::watching(&world);
+    let mut raw = PausedClient::watching(&world.rig, &world.space);
     // Finish the initial batch, then supply consecutive commands before the next flush.
     raw.send(&[
         ask(20),
@@ -411,7 +411,7 @@ fn switching_directly_to_another_listed_space_and_back_retires_the_first_watch()
     world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
     let mut other_watcher = world.rig.client();
     panel_support::watch_panels(&mut other_watcher, &other, 1);
-    let mut raw = PausedClient::watching(&world);
+    let mut raw = PausedClient::watching(&world.rig, &world.space);
     let hash = dot_hash(DOTS);
     let watch = |request, space: &SpaceId| {
         ClientMessage::WatchLayout(WatchLayout {
@@ -501,7 +501,7 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
                 hash: hash.clone(),
             })
         };
-        let mut paused = PausedClient::watching(&world);
+        let mut paused = PausedClient::watching(&world.rig, &world.space);
         // Everything the watch brings, so that the next bytes are the pull's.
         let (mut plugins, mut app_urls) = (false, false);
         while !(plugins && app_urls) {
@@ -513,7 +513,7 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
         }
         let stats = world.rig.server.stats();
         let connections = stats.connections();
-        paused.send(&[paused.pull(10, id)]);
+        paused.send(&[paused.pull("p", 10, id)]);
         paused.wait_for_bytes();
         // The large pull has started but does not fit in the socket's buffers. Leave its
         // writer blocked and let one whole Kind batch transfer into the writer channel.
@@ -581,7 +581,7 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
 #[test]
 fn kind_replies_share_the_unflushed_panel_control_limit() {
     let world = World::flushing(Duration::from_millis(500));
-    let mut raw = PausedClient::watching(&world);
+    let mut raw = PausedClient::watching(&world.rig, &world.space);
     let messages: Vec<_> = (20..37)
         .map(|n| {
             let request = RequestId(n);
@@ -615,7 +615,7 @@ fn kind_controls_follow_terminal_commands_and_precede_data_and_the_exact_pull() 
     world.watch();
     world.run_to_result("dots", 0, r#"[{"x":1}]"#);
     let id = announced(&world, "dots").result_id;
-    let mut raw = PausedClient::watching(&world);
+    let mut raw = PausedClient::watching(&world.rig, &world.space);
     raw.attach(&world.term);
     let hash = dot_hash(DOTS);
     world.rig.control.emit(&world.term, b"before the result");
@@ -5470,7 +5470,7 @@ fn shared_result_pulls_do_not_acquire_the_selected_offer_watch_fence() {
     world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
     world.run_to_result("dots", 0, r#"[{"x":1}]"#);
     let id = announced(&world, "dots").result_id;
-    let mut raw = PausedClient::watching(&world);
+    let mut raw = PausedClient::watching(&world.rig, &world.space);
     let pull = |request| {
         ClientMessage::GetPanelResult(GetPanelResult {
             request: RequestId(request),
@@ -6066,140 +6066,6 @@ fn big_log_result() -> String {
     text
 }
 
-/// A client that reads only when asked: until then the daemon's writes to it pile up, and a
-/// frame larger than the socket buffers stays partly written.
-struct PausedClient {
-    stream: UnixStream,
-    space: String,
-    /// The byte read to see that the daemon had started writing.
-    ahead: Vec<u8>,
-}
-
-impl PausedClient {
-    /// Connected, watching the world's space, with the watch's answer read.
-    fn watching(world: &World) -> PausedClient {
-        let stream = daemon_support::connect_and_never_read(&world.rig.socket);
-        stream.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
-        let mut client = PausedClient {
-            stream,
-            space: world.space.0.clone(),
-            ahead: Vec::new(),
-        };
-        client.send(&[ClientMessage::WatchLayout(WatchLayout {
-            request: RequestId(1),
-            space: client.space.clone(),
-        })]);
-        loop {
-            if let DaemonMessage::Panels(panels) = client.recv() {
-                if panels.request == Some(RequestId(1)) {
-                    break;
-                }
-            }
-        }
-        client
-    }
-
-    /// Attached to `term`, with everything up to `started` and the screen that follows it read.
-    fn attach(&mut self, term: &TermId) -> AttachmentId {
-        self.send(&[ClientMessage::Attach(Attach {
-            request: RequestId(2),
-            terminal: term.clone(),
-            options: AttachRequestOptions {
-                cols: 80,
-                rows: 24,
-                display: Display {
-                    foreground: "#d4d4d4".to_string(),
-                    background: "#1e1e1e".to_string(),
-                    cursor_color: "#ffffff".to_string(),
-                    cell_width: 8,
-                    cell_height: 16,
-                },
-                observe: false,
-                history: 0,
-            },
-            instance: None,
-        })]);
-        let attachment = loop {
-            if let DaemonMessage::Attached(attached) = self.recv() {
-                break attached.attachment;
-            }
-        };
-        while !matches!(self.recv(), DaemonMessage::Started(_)) {}
-        while !matches!(self.recv(), DaemonMessage::Data(_)) {}
-        attachment
-    }
-
-    /// Sends `messages` and waits, still not reading, until the daemon has taken every one of
-    /// them: the key typed after them has reached `world`'s terminal.
-    fn send_and_see_taken(
-        &mut self,
-        world: &World,
-        attachment: AttachmentId,
-        messages: &[ClientMessage],
-    ) {
-        let typed = world.rig.control.typed_input(&world.term).len();
-        self.send(messages);
-        self.send(&[ClientMessage::Input(Input {
-            attachment,
-            bytes: b"k".to_vec(),
-        })]);
-        assert!(wait_until(ANSWER_WAIT, || world
-            .rig
-            .control
-            .typed_input(&world.term)
-            .len()
-            > typed));
-    }
-
-    fn pull(&self, request: u64, result_id: u64) -> ClientMessage {
-        ClientMessage::GetPanelResult(GetPanelResult {
-            request: RequestId(request),
-            space: self.space.clone(),
-            panel: "p".to_owned(),
-            result_id,
-        })
-    }
-
-    /// Sends `messages` in one write.
-    fn send(&mut self, messages: &[ClientMessage]) {
-        let mut bytes = Vec::new();
-        for message in messages {
-            write_message(&mut bytes, message).unwrap();
-        }
-        self.stream.write_all(&bytes).unwrap();
-        self.stream.flush().unwrap();
-    }
-
-    /// Waits, still not reading what follows, until the daemon has written something.
-    fn wait_for_bytes(&mut self) {
-        assert!(self.ahead.is_empty());
-        self.stream.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + ANSWER_WAIT;
-        let mut byte = [0u8; 1];
-        loop {
-            match self.stream.read(&mut byte) {
-                Ok(1) => break,
-                Ok(_) => panic!("the daemon closed the connection"),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "the daemon never wrote");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("{error}"),
-            }
-        }
-        self.stream.set_nonblocking(false).unwrap();
-        self.ahead.push(byte[0]);
-    }
-
-    fn recv(&mut self) -> DaemonMessage {
-        let ahead = std::mem::take(&mut self.ahead);
-        let mut reader = ahead.as_slice().chain(&self.stream);
-        read_message::<DaemonMessage, _>(&mut reader)
-            .unwrap()
-            .expect("a message")
-    }
-}
-
 /// An answer the writer is still writing is unanswered: with one result partly written to a
 /// client that has stopped reading, only three more pulls are taken, so at most four results
 /// are outstanding end to end.
@@ -6210,14 +6076,16 @@ fn a_result_still_being_written_counts_toward_the_limit() {
     world.watch();
     world.run_to_result("p", 0, &big_log_result());
     let id = announced(&world, "p").result_id;
-    let mut paused = PausedClient::watching(&world);
+    let mut paused = PausedClient::watching(&world.rig, &world.space);
     let attachment = paused.attach(&world.term);
 
-    paused.send(&[paused.pull(10, id)]);
+    paused.send(&[paused.pull("p", 10, id)]);
     paused.wait_for_bytes();
     // All read while the first is still being written: none may find a place it has freed.
-    let more: Vec<ClientMessage> = (11..16).map(|request| paused.pull(request, id)).collect();
-    paused.send_and_see_taken(&world, attachment, &more);
+    let more: Vec<ClientMessage> = (11..16)
+        .map(|request| paused.pull("p", request, id))
+        .collect();
+    paused.send_and_see_taken(&world.rig, &world.term, attachment, &more);
 
     let mut results = Vec::new();
     let mut refused = Vec::new();
@@ -6254,16 +6122,16 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
     world.run_to_result("p", 0, &big_log_result());
     let id = announced(&world, "p").result_id;
     let term = world.term.clone();
-    let mut paused = PausedClient::watching(&world);
+    let mut paused = PausedClient::watching(&world.rig, &world.space);
     let attachment = paused.attach(&term);
     let stats = world.rig.server.stats();
 
-    paused.send(&[paused.pull(10, id)]);
+    paused.send(&[paused.pull("p", 10, id)]);
     paused.wait_for_bytes();
     // A second pull while the first frame is going out, then a flush for it.
     let flushed = stats.flushes();
-    let second = paused.pull(11, id);
-    paused.send_and_see_taken(&world, attachment, &[second]);
+    let second = paused.pull("p", 11, id);
+    paused.send_and_see_taken(&world.rig, &world.term, attachment, &[second]);
     assert!(wait_until(ANSWER_WAIT, || stats.flushes() > flushed));
     world.rig.control.emit(&term, b"output behind one frame");
     assert!(wait_until(ANSWER_WAIT, || world
@@ -6272,8 +6140,8 @@ fn output_waits_behind_one_result_while_the_writer_is_busy() {
         .pending_output(&term)
         == 0));
     // The key after it shows the daemon is done with that output, before the client reads on.
-    let third = paused.pull(12, id);
-    paused.send_and_see_taken(&world, attachment, &[third]);
+    let third = paused.pull("p", 12, id);
+    paused.send_and_see_taken(&world.rig, &world.term, attachment, &[third]);
 
     let mut seen = Vec::new();
     let mut output = Vec::new();

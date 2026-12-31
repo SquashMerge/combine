@@ -111,7 +111,7 @@ use prompt::PromptCall;
 use questions::KeptQuestions;
 use reviews::{reviews_owed, reviews_target};
 use same_file::{FileLookedUp, TurnedCreate};
-use streams::{streams_result, DataQueue, SlotTurn, StreamHost, StreamWake};
+use streams::{fill_slot, streams_result, DataQueue, SlotTurn, StreamHost, StreamWake};
 use threads::{Look, ThreadKey, Threads};
 use tracker::KeptTracker;
 use web_pages::{PageDone, PageLane, PageRead, PageWritten};
@@ -273,6 +273,8 @@ struct ConnState {
     data_queue: DataQueue,
     /// What goes first in the next free writer slot.
     slot_turn: SlotTurn,
+    /// Whether what the slot last took was a result, which counts as unanswered until written.
+    slot_has_result: bool,
     /// The `approve_panel` requests whose trust write is running, at most [`APPROVALS_MAX`].
     approvals: usize,
     /// The `send_prompt` requests whose send is running, at most [`PROMPT_REQUESTS_MAX`].
@@ -3943,6 +3945,7 @@ impl Server {
                 stream_appends: BTreeMap::new(),
                 data_queue: DataQueue::default(),
                 slot_turn: SlotTurn::default(),
+                slot_has_result: false,
                 approvals: 0,
                 prompts: 0,
                 image_paste: None,
@@ -5049,7 +5052,12 @@ impl Server {
             .iter()
             .filter(|ask| ask.private.is_some() == is_private)
             .count();
-        let unanswered = queued + state.results_unwritten.load(Ordering::SeqCst);
+        // An update or a part of a page in the slot is no result: it takes no place from them.
+        let writing = match state.slot_has_result {
+            true => state.results_unwritten.load(Ordering::SeqCst),
+            false => 0,
+        };
+        let unanswered = queued + writing;
         if unanswered >= RESULT_REQUESTS_MAX {
             let message =
                 format!("too many result requests in flight; the limit is {RESULT_REQUESTS_MAX}");
@@ -9363,14 +9371,9 @@ impl Server {
             // The updates of charts and tables, the pages' parts and the app URLs' bytes take
             // turns with the results in that place.
             let mut results = 0;
-            let turns = match state.results_unwritten.load(Ordering::SeqCst) {
-                0 => SlotTurn::ALL,
-                _ => 0,
-            };
-            for _ in 0..turns {
-                let turn = state.slot_turn;
-                state.slot_turn = turn.next();
-                let parts = match turn {
+            if state.results_unwritten.load(Ordering::SeqCst) == 0 {
+                let mut turn = state.slot_turn;
+                let filled = fill_slot(&mut turn, |kind| match kind {
                     SlotTurn::Results => {
                         let reader = DetailReader {
                             terminals: &self.terminals,
@@ -9437,12 +9440,13 @@ impl Server {
                         Some(part) => vec![part],
                         None => Self::stream_parts(state, &batch, now),
                     },
-                };
-                if !parts.is_empty() {
+                });
+                state.slot_turn = turn;
+                if let Some((kind, parts)) = filled {
                     results = 1;
                     state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                    state.slot_has_result = kind == SlotTurn::Results;
                     batch.extend(parts);
-                    break;
                 }
             }
             if batch.is_empty() {

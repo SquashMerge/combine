@@ -740,6 +740,46 @@ fn runs_of_stopped_streams_keep_their_places_and_new_ones_wait_in_order() {
     }
 }
 
+/// Promise: a run that hangs holds its own panel's lines and one place. The 15 other streams go
+/// on batch after batch, and its own waiting lines go as one batch when it answers.
+#[test]
+fn a_hanging_run_holds_back_only_its_own_panel() {
+    let mut rig = Rig::new();
+    let keys: Vec<StreamKey> = (0..16).map(key).collect();
+    for (n, key) in keys.iter().enumerate() {
+        rig.land(key, n as u64 + 1, landing(StreamMode::Replace), 0);
+    }
+    let started = starts(rig.effects());
+    for started in &started {
+        started.inbox.push(started.gen, line(0, "round 0"));
+    }
+    let mut running = maps(&rig.tick(100));
+    assert_eq!(running.len(), 16);
+    let hanging = running.remove(0).0;
+    for round in 1..=4 {
+        let at = round * 500;
+        for (key, (batch, _)) in keys[1..].iter().zip(&running) {
+            let effects = rig.mapped(key, *batch, json!([bar("a", 1)]), at);
+            assert_eq!(updates(&effects).len(), 1);
+        }
+        for started in &started {
+            started
+                .inbox
+                .push(started.gen, line(at, &format!("round {round}")));
+        }
+        running = maps(&rig.tick(at + 100));
+        assert_eq!(running.len(), 15, "round {round}");
+    }
+    let next = maps(&rig.mapped(&keys[0], hanging, json!([]), 2_200));
+    assert_eq!(
+        texts(&next[0].1),
+        ["round 1", "round 2", "round 3", "round 4"]
+    );
+    for (n, key) in keys.iter().enumerate() {
+        assert_eq!(rig.result(key, n as u64 + 1).lines_dropped, 0);
+    }
+}
+
 // what waits for one connection
 
 fn points(key: &StreamKey, from_seq: u64, count: usize, pad: usize) -> Arc<Update> {

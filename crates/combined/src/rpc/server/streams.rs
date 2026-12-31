@@ -148,15 +148,32 @@ pub(super) enum SlotTurn {
 }
 
 impl SlotTurn {
-    pub(super) const ALL: usize = 3;
+    const ALL: usize = 3;
 
-    pub(super) fn next(self) -> SlotTurn {
+    fn next(self) -> SlotTurn {
         match self {
             SlotTurn::Results => SlotTurn::Updates,
             SlotTurn::Updates => SlotTurn::Rest,
             SlotTurn::Rest => SlotTurn::Results,
         }
     }
+}
+
+/// What goes in a free slot: what `parts` gives for the first kind, from `turn` on, that has
+/// something. The turn is then the next kind's.
+pub(super) fn fill_slot<T>(
+    turn: &mut SlotTurn,
+    mut parts: impl FnMut(SlotTurn) -> Vec<T>,
+) -> Option<(SlotTurn, Vec<T>)> {
+    for _ in 0..SlotTurn::ALL {
+        let kind = *turn;
+        *turn = kind.next();
+        let parts = parts(kind);
+        if !parts.is_empty() {
+            return Some((kind, parts));
+        }
+    }
+    None
 }
 
 /// The streams of one server and the processes they started.
@@ -780,24 +797,28 @@ mod tests {
         assert!(!queue.due(Millis(2_000)), "nothing waits after a stop");
     }
 
+    /// With results, updates and pages all waiting, none goes twice before the others went once;
+    /// one that has nothing costs the others no slot.
     #[test]
-    fn each_kind_has_its_turn_in_the_slot() {
-        let mut turn = SlotTurn::default();
-        let turns: Vec<SlotTurn> = (0..SlotTurn::ALL + 1)
-            .map(|_| {
-                let now = turn;
-                turn = now.next();
-                now
-            })
-            .collect();
-        assert_eq!(
-            turns,
-            [
-                SlotTurn::Results,
-                SlotTurn::Updates,
-                SlotTurn::Rest,
-                SlotTurn::Results
-            ]
-        );
+    fn over_a_hundred_slots_every_kind_that_waits_has_its_turn() {
+        let kinds = [SlotTurn::Results, SlotTurn::Updates, SlotTurn::Rest];
+        for waiting in [&kinds[..], &kinds[..2], &kinds[1..], &kinds[1..2]] {
+            let mut turn = SlotTurn::default();
+            let slots: Vec<SlotTurn> = (0..100)
+                .map(|slot| {
+                    let filled = fill_slot(&mut turn, |kind| {
+                        Vec::from_iter(waiting.contains(&kind).then_some(slot))
+                    });
+                    let (kind, parts) = filled.expect("something waits");
+                    assert_eq!(parts, [slot]);
+                    kind
+                })
+                .collect();
+            let expected: Vec<SlotTurn> = waiting.iter().copied().cycle().take(100).collect();
+            assert_eq!(slots, expected);
+        }
+        let mut turn = SlotTurn::Updates;
+        assert!(fill_slot(&mut turn, |_| Vec::<()>::new()).is_none());
+        assert_eq!(turn, SlotTurn::Updates);
     }
 }
