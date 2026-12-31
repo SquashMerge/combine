@@ -13,7 +13,9 @@ For each it prints the daemon's CPU time as a share of one core (`ps`), the byte
 
 - every panel was updated while it measured, `usual` 9 times a second in all, and `full` with 470,000 bytes/s, near the daemon's limit of 512 KiB/s;
 - `usual` takes under 5 % of a core and 40,000 bytes/s;
-- with `full`, no echo waits behind more than one large update, and at p50 and p95 an echo comes no later than with `idle` plus one flush (16 ms) and the time one large update takes to read.
+- with `full`, no echo waits behind more than one large update, and at p50 and p95 an echo comes at most one flush (16 ms) and one large update later than with `idle`. That update's time is measured once, with one panel alone before the load, and counts as 5 ms at most.
+
+The design says "no more than one 64 KiB frame later than with none". That is one frame *ahead of the echo*, not the frame's transfer time alone: the daemon flushes a connection at most every 16 ms, so an echo behind an update goes in the next flush.
 
 Keystrokes come at random moments, independent of the updates. A measurement that the small lane overlapped doesn't count: look for `heavy.lock.small.lease*` before and after.
 

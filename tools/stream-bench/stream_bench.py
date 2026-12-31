@@ -35,6 +35,7 @@ MAX_BYTES_S = 40_000
 ONE_FRAME = 65_536
 # The daemon flushes a connection at most this often (SPEC.md, Limits).
 FLUSH_MS = 16
+MAX_ONE_UPDATE_MS = 5
 # What must arrive while it is measured, or the panels weren't loaded as they should be: the usual ones
 # send 10 updates a second, and the full ones are held to 512 KiB a second by the daemon.
 MIN_USUAL_UPDATES_S = 9
@@ -112,21 +113,9 @@ class Bridge(wire.Bridge):
     """Counts the frames that carry a panel's data, for each echo that waits behind them."""
     updates = 0
     large = 0
-    began = 0.0
     heard = frozenset()
     spaces = ()
     panels = ()
-
-    def __init__(self, argv):
-        super().__init__(argv)
-        self.large_ms = []
-        feed = self.decoder.feed
-
-        def timed(chunk):
-            if not self.decoder.pending():
-                self.began = time.perf_counter()
-            feed(chunk)
-        self.decoder.feed = timed
 
     def read_message(self, deadline):
         message = super().read_message(deadline)
@@ -139,8 +128,26 @@ class Bridge(wire.Bridge):
             self.heard |= {message["panel"]}
             if len(json.dumps(message, separators=(",", ":"))) > ONE_FRAME // 2:
                 self.large += 1
-                self.large_ms.append(1000 * (time.perf_counter() - self.began))
         return message
+
+    def one_large_ms(self, count, seconds):
+        """The median time one large update takes to read, of `count` that come with nothing before them."""
+        times, deadline = [], time.monotonic() + seconds
+        while len(times) < count:
+            try:
+                if self.decoder.pending():
+                    # The rest of what began earlier: no telling when.
+                    self.read_message(deadline)
+                    continue
+                if not select.select([self.out_fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise wire.Timeout("nothing came")
+                began, before = time.perf_counter(), self.large
+                self.read_message(deadline)
+            except wire.Timeout:
+                raise SystemExit("stream-bench: the load didn't arrive: %d of %d large updates in %d s" % (len(times), count, seconds))
+            if self.large > before:
+                times.append(1000 * (time.perf_counter() - began))
+        return sorted(times)[count // 2]
 
 
 class Client:
@@ -244,9 +251,9 @@ def p(values, share):
 
 def judged(results):
     """What must hold, by name. An echo may find one large update ahead of it: then it goes in the next
-    flush, FLUSH_MS later, once that update is through."""
+    flush, FLUSH_MS later, once that update is through, which counts as MAX_ONE_UPDATE_MS at most."""
     idle, usual, full = results["idle"], results["usual"], results["full"]
-    allowed = FLUSH_MS + full["large_update_ms"]["p50"]
+    allowed = FLUSH_MS + min(MAX_ONE_UPDATE_MS, idle["one_large_update_ms"])
     later = {share: full["echo_ms"][share] - idle["echo_ms"][share] for share in ("p50", "p95")}
     return {
         "usual: every panel was updated, %g times a second in all" % MIN_USUAL_UPDATES_S:
@@ -300,12 +307,15 @@ def main():
             times, behind = client.echoes(args.samples)
             result.update({"echo_ms": {"p50": p(times, 0.5), "p95": p(times, 0.95), "max": times[-1]},
                            "large_updates_before_an_echo": {"p95": p(behind, 0.95), "max": behind[-1]}})
-            if client.bridge.large_ms:
-                result["large_update_ms"] = {"p50": p(sorted(client.bridge.large_ms), 0.5), "p95": p(sorted(client.bridge.large_ms), 0.95)}
+            if space == "idle":
+                # One panel alone, once the echoes are measured and before any load.
+                client.open_panels(["full-table"])
+                client.settle_streams(1)
+                result["one_large_update_ms"] = client.bridge.one_large_ms(9, 30)
             results[space] = result
             client.close()
             print(space, json.dumps(result), flush=True)
-            if panels and space != "full":
+            if space != "full":
                 time.sleep(GRACE_S)
     except BaseException:
         sys.stderr.write(open(log.name, errors="replace").read()[-2000:])
