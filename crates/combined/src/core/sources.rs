@@ -993,7 +993,7 @@ impl Shared {
             _ => return Err(StreamRefusal::NotApproved),
         };
         let args = entry
-            .resolve(Some(args_text))
+            .resolve((!args_text.is_empty()).then_some(args_text))
             .map_err(|_| StreamRefusal::BadArgs)?;
         Ok(StreamSpec {
             label: entry.label.clone(),
