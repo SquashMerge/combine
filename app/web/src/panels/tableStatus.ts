@@ -8,6 +8,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 export interface ToolbarStatus {
   glyph: GlyphShape | null;
   word: string;
+  /** The glyph and the word stand before the row count, where they are never cut. */
+  leads?: boolean;
   /** What follows the word, such as `· updated 3 min ago`. */
   detail: string | null;
   /** A newer result is being pulled or drawn. */
@@ -21,6 +23,8 @@ export interface ToolbarStatus {
 }
 
 interface Painted {
+  lead: HTMLElement | undefined;
+  separator: HTMLElement;
   loaded: HTMLElement;
   loadedText: Text;
   summary: HTMLElement;
@@ -66,7 +70,7 @@ function glyph(shape: GlyphShape): SVGSVGElement {
  * pending note the header would show. The pending note is the same polite status as the header's:
  * always there, so a refresh changes only its text, and announced without taking the focus.
  */
-function build(slot: HTMLElement): Painted {
+function build(slot: HTMLElement, lead: HTMLElement | undefined): Painted {
   const loadedText = document.createTextNode('');
   const loaded = span('data-panel-loaded');
   loaded.title = slot.dataset.loadedCopy ?? LOADED_ROWS_COPY;
@@ -79,9 +83,10 @@ function build(slot: HTMLElement): Painted {
   pending.setAttribute('aria-live', 'polite');
   const notice = span('data-panel-notice');
   notice.dataset.testid = 'stream-notice';
-  summary.append(separator(), word, detail, pending, notice);
+  const before = separator();
+  summary.append(before, word, detail, pending, notice);
   slot.replaceChildren(loaded, summary);
-  return { loaded, loadedText, summary, glyph: null, shape: null, word, detail, pending, notice };
+  return { lead, separator: before, loaded, loadedText, summary, glyph: null, shape: null, word, detail, pending, notice };
 }
 
 function setText(node: Node, text: string): void {
@@ -94,6 +99,14 @@ function paint(painted: Painted, status: ToolbarStatus | null): void {
   painted.loaded.hidden = loaded === null;
   setText(painted.loadedText, loaded === null ? '' : `first ${loaded.toLocaleString('en-US')} loaded`);
   painted.summary.hidden = status === null;
+  const { lead } = painted;
+  const leads = status?.leads === true;
+  if (lead !== undefined && leads !== (painted.word.parentNode === lead)) {
+    const moved = painted.glyph === null ? [painted.word] : [painted.glyph, painted.word];
+    if (leads) lead.append(...moved);
+    else painted.separator.after(...moved);
+    painted.separator.hidden = leads;
+  }
   const shape = status?.glyph ?? null;
   if (shape !== painted.shape) {
     painted.glyph?.remove();
@@ -110,8 +123,7 @@ function paint(painted: Painted, status: ToolbarStatus | null): void {
     painted.pending.replaceChildren();
   }
   const notice = status?.notice ?? '';
-  if (painted.notice.title === notice) return;
-  painted.notice.title = notice;
+  if (painted.notice.textContent === (notice === '' ? '' : `· ${notice}`)) return;
   painted.notice.replaceChildren(...(notice === '' ? [] : [separator(), notice]));
 }
 
@@ -128,8 +140,8 @@ export class TableStatusHost implements TableToolbarSlot {
 
   constructor(private readonly changed: () => void) {}
 
-  attach(slot: HTMLElement): () => void {
-    const painted = build(slot);
+  attach(slot: HTMLElement, lead?: HTMLElement): () => void {
+    const painted = build(slot, lead);
     this.slots.set(slot, painted);
     this.newest = slot;
     paint(painted, this.status);
@@ -138,7 +150,10 @@ export class TableStatusHost implements TableToolbarSlot {
   }
 
   private detach(slot: HTMLElement): void {
-    if (!this.slots.delete(slot)) return;
+    const painted = this.slots.get(slot);
+    if (painted === undefined) return;
+    this.slots.delete(slot);
+    painted.lead?.replaceChildren();
     if (this.newest === slot) this.newest = null;
     slot.replaceChildren();
     queueMicrotask(this.changed);

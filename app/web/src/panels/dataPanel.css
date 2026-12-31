@@ -61,7 +61,8 @@
   color: var(--text);
 }
 
-.data-panel-toolbar-status .state-glyph {
+.data-panel-toolbar-status .state-glyph,
+.records-lead .state-glyph {
   display: inline-block;
   margin-right: 6px;
   vertical-align: -1px;

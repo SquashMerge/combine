@@ -240,7 +240,7 @@ export function drawChart(drawing: Drawing): HTMLElement {
   let colours: ReadonlyMap<string, number> = new Map();
   let size: Size | null = null;
   let entries = '';
-  let frame = 0;
+  let waits = false;
 
   /** The legend and the note, which stay as they are while they say the same, with a text selected in them. */
   function drawAround(shown: readonly Coloured[], count: number): void {
@@ -289,34 +289,36 @@ export function drawChart(drawing: Drawing): HTMLElement {
   }
 
   function rest(): void {
-    cancelAnimationFrame(frame);
-    frame = 0;
-    document.removeEventListener('visibilitychange', nextFrame);
+    waits = false;
+    document.removeEventListener('visibilitychange', look);
   }
 
-  /** Draws in the next frame. In a hidden window, once it shows again. */
-  function nextFrame(): void {
-    if (document.hidden) {
-      document.addEventListener('visibilitychange', nextFrame);
-      return;
-    }
-    if (frame === 0) frame = requestAnimationFrame(fit);
+  /** The window shows again: the observer answers after the frame's callbacks, so after newer records. */
+  function look(): void {
+    if (document.hidden) return;
+    document.removeEventListener('visibilitychange', look);
+    observer?.unobserve(root);
+    observer?.observe(root);
   }
 
-  /** Draws the newest records at the newest size, in place of a drawing that waits for its frame. */
+  /** Draws the newest records at the newest size. In a hidden window, once it shows again. */
   function fit(): void {
     rest();
     if (measured() === null) size = null;
-    else if (document.hidden) nextFrame();
-    else draw();
+    else if (document.hidden) {
+      waits = true;
+      document.addEventListener('visibilitychange', look);
+    } else draw();
   }
 
+  /**
+   * A browser calls this once a frame at most, before it paints and after every frame callback. So what
+   * newer records drew in this frame has the new size already, and isn't drawn again.
+   */
   function resized(): void {
     const next = measured();
     if (next === null) size = null;
-    // The first drawing comes before the first paint.
-    else if (size === null) fit();
-    else if (size.width !== next.width || size.height !== next.height) nextFrame();
+    else if (waits || size === null || size.width !== next.width || size.height !== next.height) fit();
   }
 
   root.append(plot);

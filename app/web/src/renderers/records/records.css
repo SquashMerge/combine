@@ -60,6 +60,20 @@
   text-overflow: ellipsis;
 }
 
+/* A status that must be seen stands before the count, whole: the filter box gives way to it. */
+.records-lead {
+  flex: none;
+  white-space: nowrap;
+}
+
+.records-lead:empty {
+  display: none;
+}
+
+.records-toolbar:has(> .records-lead:not(:empty)) > .records-filter {
+  min-width: 0;
+}
+
 /* Empty, it takes no room. */
 .records-status:not(:empty) {
   margin-left: 8px;

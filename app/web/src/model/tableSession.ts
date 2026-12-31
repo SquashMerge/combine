@@ -44,7 +44,8 @@ export interface TableSort {
  * returned function, when it is disposed.
  */
 export interface TableToolbarSlot {
-  attach(slot: HTMLElement): () => void;
+  /** `lead` stands before the row count and is never cut. A list of diffs has none: no stream updates it. */
+  attach(slot: HTMLElement, lead?: HTMLElement): () => void;
 }
 
 interface Drawn {

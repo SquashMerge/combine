@@ -184,6 +184,12 @@ function textsOf(draw: TableDraw): string[][] {
   return draw.rows.map((row) => row.cells.map((cell) => shownText(cell, draw.nowMs)));
 }
 
+/** The text of what isn't hidden, its parts apart. */
+function visibleText(node: Node): string {
+  if (node instanceof HTMLElement && node.hidden) return '';
+  return node.childNodes.length === 0 ? node.textContent ?? '' : [...node.childNodes].map(visibleText).join(' ');
+}
+
 /** A sortable, filterable, keyboard-navigable grid that draws only the rows in view. */
 export function drawTable(
   columns: readonly Column[],
@@ -224,8 +230,12 @@ export function drawTable(
   let detachStatus: (() => void) | undefined;
   if (status !== undefined) {
     const slot = el('span', 'records-status');
+    const lead = el('span', 'records-lead');
+    tally.before(lead);
     tally.append(slot);
-    detachStatus = status.attach(slot);
+    // What the line says where it is cut. Only when pointed at, since an update can change it every second.
+    tally.addEventListener('pointerenter', () => { tally.title = visibleText(tally).replace(/\s+/gu, ' ').trim(); });
+    detachStatus = status.attach(slot, lead);
   }
 
   const scroller = el('div', 'records-scroller');
@@ -1012,8 +1022,9 @@ export function drawTable(
     if (order.length === 0) return;
     active = Math.min(order.length - 1, Math.max(0, position));
     activeKey = draw.keys[order[active] as number] ?? null;
-    if (collection === undefined) ensureVisible();
-    else {
+    if (collection === undefined) {
+      if (source !== 'focus') ensureVisible();
+    } else {
       if (source !== 'focus') revealPosition(active);
       keyboardReveal = source === 'key' ? { top: scroller.scrollTop } : null;
     }
@@ -1443,6 +1454,15 @@ export function drawTable(
         collection.typeAhead.reset();
         setActive(site.position, false, 'focus');
       }
+    });
+  }
+
+  if (collection === undefined) {
+    // A press gives a row the focus before its click, or without one when it becomes a drag. The keys
+    // act on the row with the focus.
+    body.addEventListener('focusin', (event) => {
+      const position = Number(eventRow(event.target)?.dataset.position ?? active);
+      if (!inactive() && position !== active) setActive(position, false, 'focus');
     });
   }
 
