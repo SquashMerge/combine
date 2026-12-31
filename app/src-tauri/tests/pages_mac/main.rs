@@ -31,6 +31,8 @@ mod net;
 #[cfg(target_os = "macos")]
 mod own;
 #[cfg(target_os = "macos")]
+mod own_view;
+#[cfg(target_os = "macos")]
 #[path = "../support/pages/mod.rs"]
 mod pages;
 #[cfg(target_os = "macos")]
@@ -64,7 +66,8 @@ mod harness {
     use super::app::App;
     use super::pages::program::{asked, print_result, run};
     use super::{
-        apps, cases, drives, hidden_apps, own, plugin, reach, steps, through, whole_way, window,
+        apps, cases, drives, hidden_apps, own, own_view, plugin, reach, steps, through, whole_way,
+        window,
     };
 
     /// What makes this program an app of its own to macOS, and one without a Dock icon.
@@ -75,7 +78,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 58] = [
+    const CASES: [(&str, Case); 60] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -193,6 +196,14 @@ mod harness {
         (
             "an_agents_keys_reach_that_page_alone",
             steps::an_agents_keys_reach_that_page_alone,
+        ),
+        (
+            "no_page_gets_a_command_key",
+            own_view::no_page_gets_a_command_key,
+        ),
+        (
+            "combines_own_view_takes_its_shortcuts",
+            own_view::combines_own_view_takes_its_shortcuts,
         ),
         (
             "a_page_that_cant_be_guarded_gets_no_step",

@@ -15,6 +15,8 @@ mod files;
 mod input;
 mod keyboard;
 mod messages;
+#[doc(hidden)]
+pub mod own_view;
 mod picture;
 mod scripts;
 mod scroll;
@@ -53,6 +55,7 @@ use self::border::{answer, caught, text};
 use self::copy::Cover;
 use self::delegates::{Navigation, Permissions};
 use self::files::Files;
+pub(super) use self::keyboard::shortcut;
 #[cfg(test)]
 pub use self::keyboard::shortcuts;
 use self::messages::Messages;

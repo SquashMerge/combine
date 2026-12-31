@@ -18,6 +18,8 @@ use super::engine::{Input, Key, NotMade, Script, ViewId};
 use super::hold::{Hold, HoldEnd};
 #[cfg(target_os = "linux")]
 use super::linux::input::refused;
+#[cfg(target_os = "macos")]
+use super::mac::shortcut;
 use super::needs::PagesHandle;
 
 /// The script that finds things in a page, and the one that keeps the page from the clipboard and
@@ -161,6 +163,29 @@ fn step(why: &str) -> Trouble {
     Trouble::Step(why.to_owned())
 }
 
+/// What a view does with a key held with Command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommandKeys {
+    /// None is made. So it is in every page.
+    #[default]
+    Refused,
+    /// Combine's own shortcuts are made, and no other. Only for Combine's own view, in a test
+    /// program (`mac/own_view.rs`): arch-guard keeps the name from the rest.
+    OfCombine,
+}
+
+/// Reads a key for a view.
+fn key_for(text: &str, commands: CommandKeys) -> Result<Key, String> {
+    #[cfg(target_os = "macos")]
+    if commands == CommandKeys::OfCombine && text.contains("Meta+") {
+        return shortcut(text)
+            .ok_or_else(|| format!("{text:?} is no shortcut of Combine's own window"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = commands;
+    parse_key(text)
+}
+
 /// A page an agent uses.
 pub struct Held {
     pub pages: PagesHandle,
@@ -171,6 +196,7 @@ pub struct Held {
     pub until: Instant,
     /// How long the page has been asked in vain. The next question waits that much less.
     pub in_vain: Cell<Duration>,
+    pub commands: CommandKeys,
 }
 
 impl Held {
@@ -414,7 +440,7 @@ impl Held {
                 }
             }
             PageStep::Key { key } => {
-                let key = parse_key(key).map_err(Trouble::Step)?;
+                let key = key_for(key, self.commands).map_err(Trouble::Step)?;
                 if let Some(why) = refused(&key) {
                     return Err(Trouble::Step(why));
                 }
@@ -691,6 +717,100 @@ mod tests {
         }
     }
 
+    /// Combine's shortcuts, by the names a step gives them.
+    const OURS: [&str; 4] = ["Meta+k", "Meta+,", "Shift+Meta+[", "Shift+Meta+]"];
+
+    /// Presses `key` in a view with these `commands`, and gives what the engine was asked to make.
+    fn pressed(key: &str, commands: CommandKeys) -> (Vec<Input>, Result<bool, Trouble>) {
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&made);
+        let held = Held {
+            pages: PagesHandle::new(move |need| match need {
+                Need::Script(_, _, _, answer) => answer(Some(r#"{"ok":{}}"#.to_owned())),
+                Need::Input(_, input, _, made) => {
+                    told.lock().unwrap().push(input);
+                    made(Ok(()));
+                }
+                _ => {}
+            }),
+            page: super::super::testing::page("p"),
+            view: ViewId(1),
+            hold: Arc::new(Hold::default()),
+            until: Instant::now() + Duration::from_secs(60),
+            in_vain: Cell::default(),
+            commands,
+        };
+        let step = PageStep::Key {
+            key: key.to_owned(),
+        };
+        let done = held.act(&step, &mut Duration::default());
+        let made = made.lock().unwrap().clone();
+        (made, done)
+    }
+
+    #[test]
+    fn a_view_gets_no_command_key_unless_it_says_so() {
+        assert_eq!(CommandKeys::default(), CommandKeys::Refused);
+        for key in OURS.into_iter().chain(["Meta+c", "Meta+q", "Meta+Enter"]) {
+            let (made, done) = pressed(key, CommandKeys::default());
+            assert_eq!(made, [], "{key}");
+            assert!(
+                matches!(&done, Err(Trouble::Step(why)) if why.contains("Command")),
+                "{key}: {done:?}"
+            );
+        }
+        let (made, done) = pressed("k", CommandKeys::default());
+        assert_eq!((made.len(), done), (2, Ok(false)));
+    }
+
+    /// Every key there is, with every other modifier: what is made is Combine's list, and no more.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn combines_own_view_takes_its_shortcuts_and_no_other_command_key() {
+        let written = WRITTEN.iter().map(|(plain, _, _)| plain.to_string());
+        let named = NAMED.iter().map(|(name, _, _)| (*name).to_owned());
+        let mut taken = Vec::new();
+        for key in written.chain(named) {
+            for others in 0..8 {
+                let with = |bit: usize, name| if others & bit == 0 { "" } else { name };
+                let (control, alt) = (with(1, "Control+"), with(2, "Alt+"));
+                let name = format!("{control}{alt}{}Meta+{key}", with(4, "Shift+"));
+                if let Ok(read) = key_for(&name, CommandKeys::OfCombine) {
+                    assert!(read.command, "{name}");
+                    taken.push(name);
+                }
+            }
+        }
+        taken.sort_unstable();
+        let mut ours = OURS;
+        ours.sort_unstable();
+        assert_eq!(taken, ours);
+        assert_eq!(taken.len(), super::super::mac::shortcuts().len());
+
+        for odd in ["Meta+", "Meta+Meta+k", "xMeta+k", "Meta+K", "Hyper+Meta+k"] {
+            assert!(key_for(odd, CommandKeys::OfCombine).is_err(), "{odd}");
+        }
+        assert_eq!(
+            key_for("Meta+Shift+[", CommandKeys::OfCombine),
+            key_for("Shift+Meta+[", CommandKeys::OfCombine)
+        );
+        assert_eq!(key_for("k", CommandKeys::OfCombine), parse_key("k"));
+
+        let (made, done) = pressed("Meta+k", CommandKeys::OfCombine);
+        let key = Key {
+            characters: "k".to_owned(),
+            plain: "k".to_owned(),
+            code: 40,
+            command: true,
+            ..Key::default()
+        };
+        assert_eq!(made, [Input::KeyDown(key.clone()), Input::KeyUp(key)]);
+        assert_eq!(done, Ok(false));
+        let (made, done) = pressed("Meta+c", CommandKeys::OfCombine);
+        assert_eq!(made, []);
+        assert!(matches!(done, Err(Trouble::Step(why)) if why.contains("no shortcut")));
+    }
+
     /// Does `steps` in a page whose engine makes everything it is asked for, and notes it. The user
     /// presses Stop while the engine is at the `stop`th.
     fn stopped_at(stop: usize, steps: &[PageStep]) -> (Vec<String>, Result<(), Trouble>) {
@@ -734,6 +854,7 @@ mod tests {
             hold,
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
+            commands: CommandKeys::default(),
         };
         let mut waited = Duration::ZERO;
         let mut steps = steps.iter();
@@ -808,6 +929,7 @@ mod tests {
                     hold: Arc::new(Hold::default()),
                     until: Instant::now() + Duration::from_secs(60),
                     in_vain: Cell::default(),
+                    commands: CommandKeys::default(),
                 };
                 let done = held.act(step, &mut Duration::default());
                 assert_eq!(done, Err(Trouble::Step(UNGUARDED.to_owned())), "{step:?}");
@@ -837,6 +959,7 @@ mod tests {
             hold: Arc::new(Hold::default()),
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
+            commands: CommandKeys::default(),
         };
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let before = now() + CHOOSES_WITHIN;
@@ -892,6 +1015,7 @@ mod tests {
                 hold: Arc::new(Hold::default()),
                 until: Instant::now() + Duration::from_secs(60),
                 in_vain: Cell::default(),
+                commands: CommandKeys::default(),
             };
             let step = PageStep::Type {
                 text: "a".to_owned(),
@@ -942,6 +1066,7 @@ mod tests {
             hold: Arc::new(Hold::default()),
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
+            commands: CommandKeys::default(),
         };
         let click = PageStep::Click {
             at: PageAt::Control { control: 1 },
@@ -977,6 +1102,7 @@ mod tests {
             hold: Arc::clone(&hold),
             until: Instant::now() + Duration::from_millis(100),
             in_vain: Cell::default(),
+            commands: CommandKeys::default(),
         };
         let path = "/slow".to_owned();
         let step = held.act(&PageStep::Go { path }, &mut Duration::default());

@@ -34,7 +34,7 @@ use super::super::support::app_urls::{check_out, Client, Ports};
 use super::super::support::{PanelDaemon, ScratchDir};
 use super::apps::{self, url, Dev, Here, Sink, Views, BIG};
 use super::host::host;
-use super::runs::{read_all, Copies};
+use super::runs::{hit, read_all, Copies};
 
 /// Makes an engine that keeps its files in a folder.
 pub type Draws<'a> = dyn Fn(&Path, EngineReports) -> Box<dyn AppEngine> + 'a;
@@ -554,6 +554,16 @@ pub fn a_hidden_page_of_an_app<A: Views, S: PartialEq + Debug>(
     assert_eq!((report.steps_done, report.ended), (Some(0), None));
     assert!(says(&report, "no page"), "{report:?}");
     assert!(began.elapsed() < Duration::from_secs(10));
+    // Nor does it get Combine's shortcuts, or any other key with Command.
+    let keys = ["Meta+k", "Meta+,", "Shift+Meta+[", "Shift+Meta+]", "Meta+c"];
+    for (at, key) in (20..).zip(keys) {
+        let steps = vec![hit(key)];
+        let target = PageTarget::Test;
+        run(at, None, PageTask::Act { target, steps });
+        let (report, _) = copies.report(app, at);
+        assert_eq!((report.steps_done, report.ended), (Some(0), None), "{key}");
+        assert!(says(&report, "Command"), "{key}: {report:?}");
+    }
     run(10, None, go(PageTarget::Test, &["/tasks"]));
     let (report, _) = copies.report(app, 10);
     assert_eq!(report.steps_done, Some(1), "{report:?}");

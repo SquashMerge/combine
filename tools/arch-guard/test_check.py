@@ -239,6 +239,26 @@ class GuardTest(unittest.TestCase):
             ("web-engine-classes-only-in-pages", "app/src-tauri/src/commands/app.rs"),
         )
 
+    def test_steps_in_any_view_are_for_tests_alone(self):
+        uses = "use crate::pages::mac::own_view::use_this_view as open;\nfn f() { open(); }\n"
+        allows = "fn f() { g(super::steps::CommandKeys::OfCombine); }\n"
+        rule = "steps-in-any-view-only-in-tests"
+        self.assertFlags(
+            {
+                "app/src-tauri/src/pages/mac/own_view.rs": "pub fn use_this_view() {}\n",
+                "app/src-tauri/src/pages/steps.rs": "pub enum CommandKeys { Refused, OfCombine }\n",
+                "app/src-tauri/src/pages/mac.rs": "pub mod own_view;\n",
+                "app/src-tauri/tests/app_copy/main.rs": uses + allows,
+                "app/src-tauri/src/pages/live_tests.rs": "#[cfg(test)]\nmod tests { " + allows + "}\n",
+                "app/src-tauri/src/commands/pages.rs": uses,
+                "app/src-tauri/src/pages/drive/work.rs": allows,
+                "crates/combined/src/rpc.rs": uses,
+            },
+            (rule, "app/src-tauri/src/commands/pages.rs"),
+            (rule, "app/src-tauri/src/pages/drive/work.rs"),
+            (rule, "crates/combined/src/rpc.rs"),
+        )
+
     def test_listener_and_pty_anywhere(self):
         self.assertFlags(
             {

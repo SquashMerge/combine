@@ -135,6 +135,7 @@ fn key(web: &WKWebView, kind: NSEventType, key: &Key, gestures: Option<&Gestures
         (key.shift, NSEventModifierFlags::Shift),
         (key.control, NSEventModifierFlags::Control),
         (key.option, NSEventModifierFlags::Option),
+        (key.command, NSEventModifierFlags::Command),
         // As the keys have it that write nothing.
         (
             key.plain.as_str() >= "\u{f700}",

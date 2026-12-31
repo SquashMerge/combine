@@ -154,6 +154,16 @@ in = ["app/src-tauri/src/pages.rs", "app/src-tauri/src/pages/**"]
 forbid = ["tauri"]
 reason = "Page code gets no way into the app: its view has no Tauri object, handler or scheme."
 
+# Steps in a view that is no page (#563), such as Combine's own, and Command keys with them. They are
+# for the test program that shows a Combine of its own. The two files only define them; every view an
+# agent gets from the app has the default, which refuses such keys.
+[[rust_ident]]
+id = "steps-in-any-view-only-in-tests"
+in = ["**"]
+except = ["app/src-tauri/src/pages/mac/own_view.rs", "app/src-tauri/src/pages/steps.rs"]
+forbid = ["use_this_view", "OfCombine"]
+reason = "No agent gets into Combine's own window, or its shortcuts, through the app."
+
 # Listeners and PTYs. A conservative list of prohibited spellings, not proof that none
 # exists: other ways to open a socket or a PTY need review (SPEC.md, architecture table).
 # Identifier rules reserve names, so a local type called TcpListener is flagged too.

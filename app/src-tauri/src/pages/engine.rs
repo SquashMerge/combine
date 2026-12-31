@@ -271,7 +271,7 @@ pub enum Input {
     },
 }
 
-/// A key of the keyboard. Never one with Command.
+/// A key of the keyboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Key {
     /// What it writes with the keys held beside it, and without them, Shift apart.
@@ -282,6 +282,8 @@ pub struct Key {
     pub shift: bool,
     pub control: bool,
     pub option: bool,
+    /// Only of a shortcut of Combine's own, in its own view: no page gets one.
+    pub command: bool,
 }
 
 /// A script of ours (`steps/`) to be run in a page, with what it is told, as JSON.
