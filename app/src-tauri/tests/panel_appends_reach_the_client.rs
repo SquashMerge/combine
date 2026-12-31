@@ -18,13 +18,14 @@ use combine_app::hosts::config::Transport;
 use combine_app::hosts::local::{LocalSocketConnector, SocketGuardEnv};
 use combine_app::hosts::model::{ConnectionState, HostsSnapshot};
 use combine_app::hosts::outbound::RequestKind;
-use combine_app::hosts::panels::PanelReply;
+use combine_app::hosts::panels::{PanelReply, SessionPanels};
 use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
 use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
     ApprovePanel, ClientMessage, ErrorCode, GetExecutionManifest, HostId, LayoutSnapshot,
-    PanelResultAppend, Panels, RequestId, SpacePlugins, WatchLayout,
+    PanelResultAppend, PanelResultReplace, PanelStreamState, Panels, RequestId, SpacePlugins,
+    WatchLayout,
 };
 use combined::adapters::fs::data_dir::DataDir;
 use combined::core::{LayoutTiming, StreamLimits};
@@ -51,6 +52,13 @@ const POLL: Duration = Duration::from_millis(20);
 const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "capabilities":{"cli":["jira-search"]},
 "panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#;
+const TABLE: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"capabilities":{"cli":["jira-search"]},
+"panels":{"log":{"title":"Table","produces":"combine/row@1","loader":"l.js",
+"columns":[{"id":"cpu","label":"CPU","type":"number"}]}}}"#;
+const CHART: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"capabilities":{"cli":["jira-search"]},
+"panels":{"log":{"title":"Chart","produces":"combine/series@1","x_axis":"time","loader":"l.js"}}}"#;
 const LOADER: &str = "export default function load(ctx) { return []; }";
 const ENTRY: &str =
     r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","mode":"stream"}]}"#;
@@ -73,6 +81,8 @@ impl SnapshotSink for IgnoreSnapshots {
 enum Seen {
     Reply(PanelReply),
     Append(HostId, PanelResultAppend),
+    Replace(HostId, PanelResultReplace),
+    State(PanelStreamState),
 }
 
 /// A layout sink that records panel lists, panel replies and appends.
@@ -100,6 +110,17 @@ impl LayoutSink for Sink {
     fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
         self.send(Seen::Append(host_id.clone(), append.clone()));
     }
+    fn session_panels(&self, host_id: &HostId, _: u64, event: SessionPanels) {
+        match event {
+            SessionPanels::Reply(reply) => self.panel_reply(host_id, reply),
+            SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
+            SessionPanels::Replace(replace) => {
+                self.send(Seen::Replace(host_id.clone(), replace));
+            }
+            SessionPanels::StreamState(state) => self.send(Seen::State(state)),
+            _ => {}
+        }
+    }
 }
 
 fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -118,6 +139,90 @@ fn next(events: &Receiver<Seen>, what: &str) -> Seen {
 
 #[test]
 fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
+    streamed(
+        PLUGIN,
+        StreamMode::Log,
+        log_result(0),
+        "hello",
+        |host, events| {
+            let (from, append) = loop {
+                if let Seen::Append(from, append) = next(events, "the append") {
+                    break (from, append);
+                }
+            };
+            assert_eq!(from, *host);
+            assert_eq!(append.panel, "p");
+            assert_eq!(append.from_seq, 0);
+            assert_eq!((append.kept, append.updated_ms), (None, None));
+            let records: serde_json::Value =
+                serde_json::from_str(append.records.as_str()).expect("JSON");
+            assert_eq!(records[0]["text"], "hello");
+        },
+    );
+}
+
+#[test]
+fn a_table_and_a_charts_points_that_a_stream_updates_reach_the_client() {
+    let rows = r#"[{"key":"a","cells":{"cpu":1.5}}]"#;
+    streamed(
+        TABLE,
+        StreamMode::Replace,
+        "[]".into(),
+        rows,
+        |host, events| {
+            let (from, replace) = loop {
+                if let Seen::Replace(from, replace) = next(events, "the rows") {
+                    break (from, replace);
+                }
+            };
+            assert_eq!(from, *host);
+            assert_eq!((replace.panel.as_str(), replace.seq), ("p", 1));
+            assert_eq!(replace.records.as_str(), rows);
+            assert!(replace.updated_ms > 0);
+        },
+    );
+    let points = r#"[{"series":"cpu","x":"2026-12-30T10:00:00Z","y":1.5}]"#;
+    streamed(
+        CHART,
+        StreamMode::Points,
+        "[]".into(),
+        points,
+        |_, events| {
+            let append = loop {
+                if let Seen::Append(_, append) = next(events, "the points") {
+                    break append;
+                }
+            };
+            assert_eq!((append.from_seq, append.kept), (0, Some(1)));
+            assert!(append.updated_ms.is_some());
+        },
+    );
+    // One that breaks a rule changes nothing and is counted.
+    streamed(
+        TABLE,
+        StreamMode::Replace,
+        "[]".into(),
+        "{}",
+        |_, events| loop {
+            if let Seen::State(state) = next(events, "the count") {
+                if state.lines_dropped == 1 {
+                    assert!(state.live);
+                    break;
+                }
+            }
+        },
+    );
+}
+
+/// Starts a panel of `plugin` on `base`, feeds its stream one line, which `onLines` of a chart or a
+/// table answers with, and gives `check` what the client hears from then on.
+fn streamed(
+    plugin: &str,
+    mode: StreamMode,
+    base: String,
+    line: &str,
+    check: impl FnOnce(&HostId, &Receiver<Seen>),
+) {
     let scratch = ScratchDir::new();
     let root = scratch.path.join("plugin");
     let data_path = root.join("data");
@@ -148,11 +253,12 @@ fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
             .to_vec(),
     );
     let trust = Arc::new(FixedHostTrust::new());
-    trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
+    trust.install(Scope::Host, &[("plugin.json", plugin), ("l.js", LOADER)]);
     let engine = HeldLoaderEngine::new();
     let settings = Arc::new(FixedSettings::loaded(&approve_all(ENTRY)));
     let runner = Arc::new(FakeStreamRunner::new());
     let lane = ScriptedLinesEngine::new();
+    lane.echo();
 
     let data_dir = DataDir::open(&data_path).expect("open the data dir");
     let (ids, id_base) = IdReservation::start(&data_dir.ids_json()).expect("reserve IDs");
@@ -289,7 +395,7 @@ fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
     engine.finish(
         0,
         Ok(LoaderRun {
-            output: LoaderOutput::Returned(log_result(0)),
+            output: LoaderOutput::Returned(base),
             trace: Trace::new(),
             finished_ms: START_WALL_MS + 1_000,
             stream: Some(StreamRequest {
@@ -300,8 +406,8 @@ fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
                     args: Vec::new(),
                     env: BTreeMap::new(),
                 },
-                on_lines: false,
-                mode: StreamMode::Log,
+                on_lines: mode != StreamMode::Log,
+                mode,
                 window_secs: None,
             }),
         }),
@@ -310,22 +416,12 @@ fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
     runner.feed(
         0,
         StreamLine {
-            bytes: b"hello".to_vec(),
+            bytes: line.as_bytes().to_vec(),
             cut: false,
         },
     );
 
-    let (from, append) = loop {
-        if let Seen::Append(from, append) = next(&events, "the append") {
-            break (from, append);
-        }
-    };
-    assert_eq!(from, host);
-    assert_eq!(append.space, space.0);
-    assert_eq!(append.panel, "p");
-    assert_eq!(append.from_seq, 0);
-    let records: serde_json::Value = serde_json::from_str(append.records.as_str()).expect("JSON");
-    assert_eq!(records[0]["text"], "hello");
+    check(&host, &events);
 
     service.stop();
     assert!(

@@ -673,5 +673,96 @@
     ],
     "recordBytes": [16, 17],
     "linesDropped": "2"
+  },
+  "chartResult": {
+    "kind": "result",
+    "nativeSession": "1",
+    "hostId": "host-1",
+    "request": "24",
+    "result": {
+      "space": "/work",
+      "panel": "cpu",
+      "resultId": "8",
+      "descriptorHash": "abababababababababababababababababababababababababababababababab",
+      "kindHash": null,
+      "descriptor": {
+        "record_type": "combine/series@1",
+        "columns": null,
+        "x_axis": "time",
+        "y_axis": {
+          "min": 0,
+          "max": 100
+        }
+      },
+      "result": [
+        {
+          "series": "user",
+          "x": "2026-12-30T10:00:00Z",
+          "y": 1.5
+        }
+      ],
+      "recordBytes": [
+        52
+      ],
+      "envelopeBytes": 37,
+      "appended": "42",
+      "linesDropped": "2",
+      "stream": {
+        "live": true,
+        "pointsSkipped": "12",
+        "updatedMs": 1798621200123
+      }
+    }
+  },
+  "chartAppend": {
+    "kind": "append",
+    "nativeSession": "1",
+    "hostId": "host-1",
+    "space": "/work",
+    "panel": "cpu",
+    "resultId": "8",
+    "fromSeq": "42",
+    "records": [
+      {
+        "series": "user",
+        "x": "2026-12-30T10:00:01Z",
+        "y": 2
+      }
+    ],
+    "recordBytes": [
+      50
+    ],
+    "linesDropped": "2",
+    "kept": "1",
+    "updatedMs": 1798621201123
+  },
+  "replace": {
+    "kind": "replace",
+    "nativeSession": "1",
+    "hostId": "host-1",
+    "space": "/work",
+    "panel": "procs",
+    "resultId": "9007199254740993",
+    "seq": "9007199254740995",
+    "records": [
+      {
+        "key": "a",
+        "cells": {
+          "cpu": 1.5
+        }
+      }
+    ],
+    "updatedMs": 1798621200123
+  },
+  "streamState": {
+    "kind": "stream_state",
+    "nativeSession": "1",
+    "hostId": "host-1",
+    "space": "/work",
+    "panel": "cpu",
+    "resultId": "8",
+    "live": false,
+    "linesDropped": "3",
+    "pointsSkipped": "12"
   }
 }

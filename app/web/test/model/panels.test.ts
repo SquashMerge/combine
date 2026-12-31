@@ -393,6 +393,24 @@ describe('parsePanelsChanged', () => {
     expect(() => parsePanelsChanged({ ...fixture.fileBase, commit: 3 })).toThrow('panels event.commit');
   });
 
+  it('parses what a stream sends for a chart and a table', () => {
+    const where = { hostId: 'host-1', nativeSession: '1', space: '/work' };
+    expect(parsePanelsChanged(fixture.chartAppend)).toMatchObject({ kept: '1', updatedMs: 1_798_621_201_123 });
+    expect(parsePanelsChanged(fixture.replace)).toEqual({
+      kind: 'replace', ...where, panel: 'procs', resultId: '9007199254740993', seq: '9007199254740995',
+      records: [{ key: 'a', cells: { cpu: 1.5 } }], updatedMs: 1_798_621_200_123,
+    });
+    expect(parsePanelsChanged(fixture.streamState)).toEqual({
+      kind: 'stream_state', ...where, panel: 'cpu', resultId: '8', live: false, linesDropped: '3', pointsSkipped: '12',
+    });
+    expect(parsePanelsChanged(fixture.chartResult)).toMatchObject({
+      result: {
+        appended: '42', linesDropped: '2', descriptor: { yAxis: { min: 0, max: 100 } },
+        stream: { live: true, pointsSkipped: '12', updatedMs: 1_798_621_200_123 },
+      },
+    });
+  });
+
   it('parses_every_kind_of_the_shared_fixture', () => {
     expect(Object.keys(fixture)).toEqual([
       'selectionApplied',
@@ -429,6 +447,10 @@ describe('parsePanelsChanged', () => {
       'spacePlugins',
       'disconnected',
       'append',
+      'chartResult',
+      'chartAppend',
+      'replace',
+      'streamState',
     ]);
     expect(parsePanelsChanged(fixture.snippet)).toEqual({
       kind: 'snippet', hostId: 'host-1', request: '23', result: { type: 'lines', first: 2, last: 3, from: 'project', lines: ['two', 'three'] },

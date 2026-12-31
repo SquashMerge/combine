@@ -18,6 +18,10 @@ pub enum SessionPanels {
     /// A panel's request thread as it is now.
     Thread(combine_protocol::PanelThreadPush),
     Append(combine_protocol::PanelResultAppend),
+    /// The records a stream put in place of all records of a table or a category chart.
+    Replace(combine_protocol::PanelResultReplace),
+    /// Where the stream behind a chart or a table stands.
+    StreamState(combine_protocol::PanelStreamState),
     SelectionReply {
         pending: PendingSelection,
         outcome: SelectionOutcome,

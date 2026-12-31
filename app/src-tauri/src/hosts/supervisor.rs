@@ -150,6 +150,8 @@ pub trait HostEvents: Send + Sync {
             | SessionPanels::Reviews(_)
             | SessionPanels::DetailSelection { .. }
             | SessionPanels::Detail(_)
+            | SessionPanels::Replace(_)
+            | SessionPanels::StreamState(_)
             | SessionPanels::Thread(_) => {}
         }
     }
