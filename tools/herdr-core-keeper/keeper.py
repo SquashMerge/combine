@@ -1,6 +1,6 @@
 """Starts, pins and stops one private herdr-core for a lane, and outlives the lane.
 
-    python3 -I -B keeper.py LIB LANE_PID ROOT SESSION SOCKET HC DEFAULT_IDS
+    python3 -I -B keeper.py LIB LANE_PID ROOT SESSION SOCKET HC DEFAULT_IDS [COPY]
 
 lane_keeper_start (tools/herdr-core-lane.sh) runs this as the lane script's own child, before any
 core exists. It moves into a session of its own, so a signal to the lane's process group, the
@@ -13,20 +13,31 @@ SIGKILL the heavy-run lease sends on an interrupt included, doesn't reach it. Th
 - stops the core, only when it pinned one and a fresh status reply carries that pin, and removes
   ROOT once the core's socket is gone.
 
+It asks the core over its socket, status and stop on one connection. `hc` would start a core when none
+answers, and between two of its calls another core could come. So `hc` only starts the core, in the
+lane's one environment (lane_hc's, read from LIB) and under a deadline.
+
 It exits 0 only when the core is stopped and the root removed. Anything it can't verify is left
-alone: it keeps the root, says why on stderr (which is ROOT/keeper.log), and exits 1. Every `hc` call
-runs in the lane's one environment (lane_hc's, read from LIB) against the lane's session, under a
-deadline. The checks are LIB's own. It signals nothing but its own `hc` child, when that outlives
-its deadline.
+alone: it keeps the root, says why on stderr (which is ROOT/keeper.log), and exits 1. That holds for a
+root that isn't the folder it began with, too. The checks are LIB's own. It signals nothing but its own
+`hc` child, when that outlives its deadline.
+
+A private copy of the app (tools/app-copy) is a lane too: its supervisor is the script, and its programs
+stand for the test binary. COPY is then a JSON object: `slot`, the copy's reservation, and `copy`, its
+ID. The keeper notes the core there and clears it last of all. `client` and `back` stand for ORPHANS and
+SOCKET_BACK. A core whose copy has a program that never ended is not stopped, and `app_copy.py recover`
+does the rest later.
 """
 
 import errno
 import fcntl
+import importlib.util
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -35,8 +46,8 @@ import time
 POLL = 0.1
 START = 20  # `hc server start`
 PIN = 10  # reading the pin after a start
-STATUS = 5  # one `hc server status`
-STOP = 10  # `hc server stop`
+STATUS = 5  # one `server.status`
+STOP = 10  # `server.stop`
 SOCKET_BACK = 30  # a restarting core's socket
 SOCKET_GONE = 10  # a stopped core's socket
 INSTALLER = 10  # install.lock (run-with-core.sh)
@@ -48,20 +59,60 @@ class Unverified(Exception):
     """A step that can't be proved: the root stays, and so may the core."""
 
 
+def ask(line, method, limit):
+    """The core's answer to one call on an open connection. OSError or ValueError when it gives none."""
+    deadline = time.monotonic() + limit
+    call = {"jsonrpc": "2.0", "id": method, "method": method, "params": {}}
+    line.settimeout(limit)
+    line.sendall(json.dumps(call).encode() + b"\n")
+    got = b""
+    while True:
+        while b"\n" in got:
+            first, got = got.split(b"\n", 1)
+            answer = json.loads(first)
+            if isinstance(answer, dict) and answer.get("id") == method:
+                if not isinstance(answer.get("result"), dict):
+                    raise ValueError("no result")
+                return answer["result"]
+        line.settimeout(max(deadline - time.monotonic(), 0.001))
+        more = line.recv(65536)
+        if not more:
+            raise ValueError("it closed the connection")
+        got += more
+
+
+def status(line, limit=STATUS):
+    """The id and the process of the core at the other end."""
+    said = ask(line, "server.status", limit)
+    try:
+        core, pid = said["core"]["id"], said["pid"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("no status") from error
+    if not isinstance(core, str) or not re.fullmatch(r"[0-9a-f]{32}", core):
+        raise ValueError("no core id")
+    return core, pid
+
+
 class Keeper:
-    def __init__(self, lib, lane, root, session, socket, hc, default_ids):
+    def __init__(self, lib, lane, root, session, at, hc, default_ids, copy=None):
         # Read now: a cleanup must not depend on the checkout still being there.
         with open(lib, encoding="utf-8") as file:
             self.lib = file.read()
         self.lane = int(lane)
         self.root = root
         self.session = session
-        self.socket = socket
+        self.socket = at
         self.hc = hc
         self.default_ids = default_ids
         self.pin = None
         self.started = False
         self.keep = []
+        self.copy = json.loads(copy) if copy else {}
+        self.orphans = self.copy.get("client", ORPHANS)
+        self.back = self.copy.get("back", SOCKET_BACK)
+        self.slots = None
+        if self.copy:
+            self.slots = beside("app-copy/slots.py")
 
     def path(self, name):
         return os.path.join(self.root, name)
@@ -95,20 +146,27 @@ class Keeper:
             self.root, self.socket, self.session,
         ):
             sys.exit("herdr-core-keeper: %s is not a lane of its own" % self.root)
-        self.env = {}
-        for call in ("lane_hc", "lane_hc_socket"):
-            printed = self.sh(call)
-            if printed.returncode != 0:
-                sys.exit("herdr-core-keeper: can't read the lane's environment")
-            lines = printed.stdout.decode().splitlines()
-            self.env[call] = dict(line.split("=", 1) for line in lines)
+        facts = os.lstat(self.root)
+        self.identity = (facts.st_dev, facts.st_ino)
+        if self.copy:
+            entry = self.slots.find(os.path.dirname(self.copy["slot"]), self.copy["copy"])
+            if entry is None or self.identity != (entry[1]["device"], entry[1]["inode"]):
+                sys.exit("herdr-core-keeper: %s isn't the root its slot was taken for" % self.root)
+        printed = self.sh("lane_hc")
+        if printed.returncode != 0:
+            sys.exit("herdr-core-keeper: can't read the lane's environment")
+        self.env = dict(line.split("=", 1) for line in printed.stdout.decode().splitlines())
 
-    def run_hc(self, limit, call, *args):
+    def note_core(self, core):
+        if self.copy:
+            self.slots.set_core(self.copy["slot"], self.copy["copy"], core)
+
+    def run_hc(self, limit, *args):
         """One `hc` call; its standard output, or None when it fails or gives no answer in time."""
         try:
             done = subprocess.run(
                 [self.hc, *args],
-                env=self.env[call], cwd="/", timeout=limit,
+                env=self.env, cwd="/", timeout=limit,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             )
         except subprocess.TimeoutExpired:
@@ -119,29 +177,40 @@ class Keeper:
             return None
         return done.stdout if done.returncode == 0 else None
 
-    def socket_up(self):
+    def same_root(self):
         try:
-            return stat.S_ISSOCK(os.lstat(self.socket).st_mode)
+            facts = os.lstat(self.root)
+        except OSError:
+            return False
+        return (facts.st_dev, facts.st_ino) == self.identity
+
+    def socket_up(self):
+        """Whether the core's socket is there, in the lane's own root and by no link."""
+        try:
+            at = self.root
+            for name in os.path.relpath(os.path.dirname(self.socket), self.root).split("/"):
+                at = os.path.join(at, name)
+                if not stat.S_ISDIR(os.lstat(at).st_mode):
+                    return False
+            return self.same_root() and stat.S_ISSOCK(os.lstat(self.socket).st_mode)
         except OSError:
             return False
 
-    def core_id(self, limit):
-        """The id in a fresh status reply, asked again until `limit` seconds have passed.
-
-        Never asked without the socket: `hc` starts a core when none runs.
-        """
+    def reach(self, limit):
+        """An open connection to the core and the id it gave there, tried again until `limit` seconds
+        have passed. (None, None) without one."""
         deadline = time.monotonic() + limit
         while True:
             if self.socket_up():
-                reply = self.run_hc(STATUS, "lane_hc_socket", "server", "status", "--json")
+                line = socket.socket(socket.AF_UNIX)
                 try:
-                    core = json.loads(reply or b"")["core"]["id"]
-                    if re.fullmatch(r"[0-9a-f]{32}", core):
-                        return core
-                except (ValueError, KeyError, TypeError):
-                    pass
+                    line.settimeout(STATUS)
+                    line.connect(self.socket)
+                    return line, status(line)[0]
+                except (OSError, ValueError):
+                    line.close()
             if time.monotonic() >= deadline:
-                return None
+                return None, None
             time.sleep(POLL)
 
     def not_default(self, core):
@@ -160,15 +229,18 @@ class Keeper:
             return False
 
     def start_and_pin(self):
+        self.note_core("starting")
         self.started = True
-        if self.run_hc(START, "lane_hc", "server", "start", "--json") is None:
+        if self.run_hc(START, "server", "start", "--json") is None:
             raise Unverified("the core did not start")
-        core = self.core_id(PIN)
+        line, core = self.reach(PIN)
         if core is None:
             raise Unverified("the core did not answer its status")
+        line.close()
         if not self.not_default(core):
             raise Unverified("the core's id is a default core's")
         self.pin = core
+        self.note_core(core)
         with open(self.path("pin.new"), "w", encoding="utf-8") as file:
             file.write(core + "\n")
         os.rename(self.path("pin.new"), self.path("pin"))
@@ -178,7 +250,7 @@ class Keeper:
         while not self.ended(alive):
             if deadline is None and self.lane_gone():
                 self.say("the lane is gone; waiting for its test binary")
-                deadline = time.monotonic() + ORPHANS
+                deadline = time.monotonic() + self.orphans
             if deadline is not None and time.monotonic() >= deadline:
                 self.keep.append("a process of the lane's may still run")
                 return
@@ -207,20 +279,22 @@ class Keeper:
             raise Unverified("its core may still run: it was never pinned")
         if not os.path.isdir(self.root):
             raise Unverified("its core may still run: the root is gone, and its socket with it")
+        if not self.same_root():
+            raise Unverified("its core may still run: another folder is in the root's place")
         # A core that was restarting when the run ended is still coming back.
-        core = self.core_id(SOCKET_BACK)
+        line, core = self.reach(self.back)
         if core is None:
             raise Unverified("its core may still run: it does not answer")
-        if not self.not_default(core) or not self.check('lane_check_core_id "$1" "$2"', core, self.pin):
-            raise Unverified("refusing to stop a core that is not the lane's own")
-        reply = self.run_hc(STOP, "lane_hc_socket", "server", "stop", "--json")
-        try:
-            stopped = json.loads(reply or b"")["stopped"] is True
-        except (ValueError, KeyError, TypeError):
-            stopped = False
+        with line:
+            if not self.not_default(core) or not self.check('lane_check_core_id "$1" "$2"', core, self.pin):
+                raise Unverified("refusing to stop a core that is not the lane's own")
+            # On the connection that gave the id, so it is that core which stops.
+            try:
+                stopped = ask(line, "server.stop", STOP).get("stopped") is True
+            except (OSError, ValueError):
+                stopped = False
         if not stopped:
             raise Unverified("its core may still run: the stop was not confirmed")
-        # Not another status: with no core running, hc would start one.
         deadline = time.monotonic() + SOCKET_GONE
         while os.path.lexists(self.socket):
             if time.monotonic() >= deadline:
@@ -230,14 +304,15 @@ class Keeper:
     def clean_up(self):
         if not self.installer_gone():
             self.keep.append("the installer helper or its installer may still run")
-        if self.started:
+        # A copy's core stays under a program that may still use it: `recover` can stop it later.
+        if self.started and not (self.copy and self.keep):
             try:
                 self.stop_core()
                 self.say("checked the core pin and stopped the private core")
             except Unverified as why:
                 self.keep.append(str(why))
         if not self.keep:
-            if self.check('lane_check_root "$1" && lane_check_kind "$1" dir', self.root):
+            if self.same_root() and self.check('lane_check_root "$1" && lane_check_kind "$1" dir', self.root):
                 # Again if a file landed in the root meanwhile.
                 for _ in range(5):
                     shutil.rmtree(self.root, ignore_errors=True)
@@ -245,10 +320,21 @@ class Keeper:
                         break
                     time.sleep(POLL)
             if not os.path.lexists(self.root):
+                if self.copy:
+                    self.slots.clear(self.copy["slot"], self.copy["copy"])
                 return 0
             self.keep.append("it could not be removed")
         self.say("did not clean up %s (session %s): %s" % (self.root, self.session, "; ".join(self.keep)))
         return 1
+
+
+def beside(name):
+    """A module of another tool. Read now, as the library is: a cleanup must not depend on the checkout."""
+    tools = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location("slots", os.path.join(tools, name))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main(args):
@@ -265,7 +351,7 @@ def main(args):
         try:
             keeper.start_and_pin()
             keeper.wait_for_end(alive)
-        except (Unverified, OSError) as why:
+        except (Unverified, OSError, LookupError) as why:
             keeper.say(str(why))
     return keeper.clean_up()
 

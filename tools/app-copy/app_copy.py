@@ -1,0 +1,244 @@
+"""Private copies of Combine's app, for agents that try it.
+
+    python3 -I -B tools/app-copy/app_copy.py list
+    python3 -I -B tools/app-copy/app_copy.py stop COPY
+    python3 -I -B tools/app-copy/app_copy.py recover COPY
+
+COPY is the name `start` gave, new for each run. `list` shows the slots that are taken. `stop` ends a
+copy and waits until nothing of it is left. `recover` is for the owner: it frees a slot whose copy ended
+in an unclear way, but only after it has proved what the keeper would have.
+
+`start` is for programs so far: it takes a plan with the programs to run (see supervisor.py).
+
+Each prints one JSON object. The exit code is 0 when what was asked is so, and 1 otherwise.
+"""
+
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.dirname(HERE)
+sys.path[:0] = [HERE, os.path.join(TOOLS, "herdr-core-keeper")]
+
+import keeper  # noqa: E402
+import slots  # noqa: E402
+
+# Longer than the limits of an end add up to, a call under way included.
+ENDS = 300
+POLL = 0.05
+
+
+def ask(copy, operation, limit=None, **more):
+    """What the supervisor of a copy says, or None when none answers."""
+    with socket.socket(socket.AF_UNIX) as line:
+        try:
+            line.settimeout(limit)
+            line.connect(os.path.join(slots.root_of(copy), "control.sock"))
+            line.sendall(json.dumps({"copy": copy, "op": operation, **more}).encode() + b"\n")
+            return json.loads(line.makefile("r", encoding="utf-8").readline())
+        except (OSError, ValueError):
+            return None
+
+
+def is_looked_after(root):
+    """Whether a `start`, a supervisor or a keeper still has the copy in `root`."""
+    with contextlib.suppress(OSError):
+        held = slots.hold(root)
+        if held is None:
+            return True
+        os.close(held)
+    return False
+
+
+def is_its_root(entry):
+    try:
+        found = slots.identity(entry["root"])
+    except OSError:
+        return False
+    return found == {name: entry[name] for name in found}
+
+
+def by_hand(copy):
+    return "python3 -I -B %s recover %s" % (os.path.join(HERE, "app_copy.py"), copy)
+
+
+def about(number, entry, state):
+    """One taken slot."""
+    if not entry:
+        return {"slot": number, "state": "unreadable", "file": slots.path(state, number)}
+    said = {name: entry[name] for name in ("copy", "root", "started_at")}
+    said["slot"] = number
+    if is_its_root(entry) and is_looked_after(entry["root"]):
+        answer = ask(entry["copy"], "about", 5) or {}
+        said["state"] = answer.get("state", "ending")
+        if "why" in answer:
+            said["why"] = answer["why"]
+    else:
+        said.update(state="left behind", why=why_kept(entry), by_hand=by_hand(entry["copy"]))
+    return said
+
+
+def why_kept(entry):
+    if not os.path.lexists(entry["root"]):
+        return "its folder is gone, and nobody saw its end"
+    if not is_its_root(entry):
+        return "another folder is in its place"
+    with contextlib.suppress(OSError, IndexError):
+        with open(os.path.join(entry["root"], "keeper.log"), encoding="utf-8") as file:
+            return file.read().splitlines()[-1]
+    return "nobody saw its end"
+
+
+def listed(state):
+    return {"slots": [about(number, entry, state) for number, entry in slots.read(state).items()]}
+
+
+def start(plan, state):
+    """Starts a copy and waits until it can be used, or says `busy` when no slot is free. `plan` gives
+    the plan for the root it is called with."""
+    try:
+        number, entry, held = slots.reserve(state)
+    except slots.Busy as busy:
+        return {"state": "busy", "slots": [about(number, it, state) for number, it in busy.taken.items()]}
+    copy, root = entry["copy"], entry["root"]
+    try:
+        with open(os.path.join(root, "plan.json"), "x", encoding="utf-8") as file:
+            json.dump(plan(root), file)
+        with open(os.path.join(root, "supervisor.log"), "xb") as log:
+            supervisor = subprocess.Popen(
+                [
+                    sys.executable, "-I", "-B", os.path.join(HERE, "supervisor.py"),
+                    root, slots.path(state, number), str(held),
+                ],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(held,), start_new_session=True,
+            )
+    except BaseException:
+        os.close(held)
+        recover(copy, state)
+        raise
+    os.close(held)
+    while True:
+        is_gone = supervisor.poll() is not None
+        said = ask(copy, "ready")
+        if said is not None and said.get("state") == "ready":
+            return {"state": "ready", "copy": copy, "root": root}
+        if said is not None or is_gone:
+            break
+        time.sleep(POLL)
+    why = (said or {}).get("why", "its supervisor ended by itself")
+    ended = wait_for_end(copy, state)
+    if ended["state"] == "kept" and slots.find(state, copy)[1]["core"] is slots.NO_CORE:
+        # It went before there was a keeper, and nothing but this knows of the root.
+        ended = recover(copy, state)
+    if "why" in ended:
+        why += "; " + ended["why"]
+    return {**ended, "why": why}
+
+
+def wait_for_end(copy, state):
+    """Waits until the keeper is done with a copy. `kept` when it couldn't prove the end."""
+    end = time.monotonic() + ENDS
+    while True:
+        found = slots.find(state, copy)
+        if found is None:
+            return {"state": "ended", "copy": copy}
+        entry = found[1]
+        if not is_its_root(entry) or not is_looked_after(entry["root"]):
+            # The keeper clears the slot last, after the root.
+            time.sleep(1)
+            if slots.find(state, copy) is None:
+                return {"state": "ended", "copy": copy}
+            said = {"state": "kept", "copy": copy, "root": entry["root"]}
+            return {**said, "why": why_kept(entry), "by_hand": by_hand(copy)}
+        if time.monotonic() >= end:
+            return {"state": "ending", "copy": copy, "root": entry["root"]}
+        time.sleep(POLL)
+
+
+def stop(copy, state):
+    """Ends a copy, and waits until it has. One that isn't there has ended."""
+    found = slots.find(state, copy)
+    if found is None:
+        return {"state": "ended", "copy": copy}
+    if is_its_root(found[1]):
+        ask(copy, "stop", 10)
+    return wait_for_end(copy, state)
+
+
+def recover(copy, state):
+    """Frees the slot of a copy nobody looks after any more, if its end can be proved."""
+    found = slots.find(state, copy)
+    if found is None:
+        return {"state": "ended", "copy": copy}
+    number, entry = found
+    slot, root, core = slots.path(state, number), entry["root"], entry["core"]
+
+    def kept(why):
+        return {"state": "kept", "copy": copy, "root": root, "why": why}
+
+    if not os.path.lexists(root):
+        if uses(root):
+            return kept("its folder is gone, but a process still uses it")
+        slots.clear(slot, copy)
+        return {"state": "ended", "copy": copy}
+    if not is_its_root(entry):
+        return kept("another folder is in its place")
+    held = slots.hold(root)
+    if held is None:
+        return kept("somebody still looks after it")
+    try:
+        if core == slots.STARTING:
+            return kept("its herdr-core may run, and nobody knows its ID; SPEC.md has the steps by hand")
+        session = "c" + copy
+        at = os.path.join(root, "run", "herdr-core", session + ".sock")
+        library = os.path.join(TOOLS, "herdr-core-lane.sh")
+        # Nothing restarts the core by now, so it needn't be given long to answer.
+        own = json.dumps({"slot": slot, "copy": copy, "back": 5})
+        last = keeper.Keeper(library, os.getppid(), root, session, at, "", "", own)
+        last.prepare()
+        try:
+            alive = os.open(os.path.join(root, "alive"), os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            # It is made before anything is started.
+            if core is not slots.NO_CORE:
+                return kept("nobody can tell whether its programs still run")
+        else:
+            try:
+                if not last.ended(alive):
+                    return kept("a program of its still runs")
+            finally:
+                os.close(alive)
+        last.pin, last.started = core, core is not slots.NO_CORE
+        if last.clean_up() == 0:
+            return {"state": "ended", "copy": copy}
+        return kept("; ".join(last.keep))
+    finally:
+        os.close(held)
+
+
+def uses(root):
+    """Whether a process of this account has `root` in its command or its environment, as all of a
+    copy's have."""
+    seen = subprocess.run(["/bin/ps", "-axEww", "-o", "command="], stdout=subprocess.PIPE, check=True)
+    return root.encode() in seen.stdout
+
+
+def main(args):
+    state = slots.folder()
+    if args == ["list"]:
+        said = listed(state)
+    elif len(args) == 2 and args[0] in ("stop", "recover") and slots.is_copy(args[1]):
+        said = {"stop": stop, "recover": recover}[args[0]](args[1], state)
+    else:
+        sys.exit(__doc__)
+    print(json.dumps(said, indent=2))
+    return 0 if said.get("state", "ended") == "ended" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

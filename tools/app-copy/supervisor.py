@@ -1,0 +1,333 @@
+"""Runs one private copy of the app from its start to its end.
+
+    python3 -I -B supervisor.py ROOT SLOT-FILE HELD
+
+`app_copy.start` runs this in a session of its own, with the plan in ROOT/plan.json. It outlives that
+call and answers on ROOT/control.sock. It starts, in this order, the keeper with the copy's herdr-core
+(tools/herdr-core-keeper), the daemon on its leash, and the app. When it is asked to, when one of them
+ends or when a limit is reached, it ends them: calls under way first, then the app, then the daemon.
+Closing ROOT/alive then lets the keeper stop the core, remove ROOT and clear the slot.
+
+If this one is killed, the app and the leash see the end of their input and the keeper that of the pipe,
+which the app and the leash hold too. So the keeper still comes last.
+
+It signals only its own children that it hasn't reaped, and saves no process ID.
+"""
+
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.dirname(HERE)
+sys.path[:0] = [HERE, os.path.join(TOOLS, "herdr-core-keeper")]
+
+import keeper  # noqa: E402
+import slots  # noqa: E402
+
+POLL = 0.05
+LIMITS = {
+    "ready": 60,  # each of core, daemon and app, to be there
+    "step": 120,  # one call to the app
+    "idle": 600,  # without a call
+    "total": 3600,
+    "quit": 5,  # the app, before it is killed
+    "client": 60,  # the app and the leash, once this one is gone
+    "back": 30,  # a core that doesn't answer at the end
+}
+LOGS_KEPT = 5
+
+
+class Ends(Exception):
+    """The copy can't go on."""
+
+
+class Supervisor:
+    def __init__(self, root, slot, held):
+        self.root, self.slot, self.held = root, slot, int(held)
+        self.copy = root.rsplit(".", 1)[1]
+        with open(self.path("plan.json"), encoding="utf-8") as file:
+            self.plan = json.load(file)
+        self.limits = {**LIMITS, **self.plan.get("limits", {})}
+        self.began = self.used = time.monotonic()
+        self.state = "starting"
+        # Why it ends. `asked`: somebody wanted it to. `now`: calls under way don't hold it.
+        self.why, self.asked, self.now = None, False, False
+        self.told = False
+        self.calls = 0
+        self.changed = threading.Condition()
+        self.one_call = threading.Lock()
+        self.keeper = self.daemon = self.app = self.core = None
+
+    def path(self, *names):
+        return os.path.join(self.root, *names)
+
+    def end(self, why, asked=False, now=False):
+        """Asks for the end. The first reason stays."""
+        with self.changed:
+            if self.why is None:
+                self.why, self.asked = why, asked
+            self.now = self.now or now
+            self.changed.notify_all()
+
+    # What it starts.
+
+    def log(self, name):
+        return open(self.path("logs", name), "ab")
+
+    def start_keeper(self):
+        session = "c" + self.copy
+        self.core_socket = self.path("run", "herdr-core", session + ".sock")
+        copy = {"slot": self.slot, "copy": self.copy, "client": self.limits["client"], "back": self.limits["back"]}
+        with open(self.path("keeper.log"), "ab") as log:
+            self.keeper = subprocess.Popen(
+                [
+                    sys.executable, "-I", "-B", os.path.join(TOOLS, "herdr-core-keeper", "keeper.py"),
+                    os.path.join(TOOLS, "herdr-core-lane.sh"), str(os.getpid()), self.root, session,
+                    self.core_socket, self.plan["hc"], self.plan.get("default_ids", ""), json.dumps(copy),
+                ],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(self.held,),
+            )
+        self.wait_for("pin", "its herdr-core")
+        with open(self.path("pin"), encoding="utf-8") as file:
+            self.pin = file.read().strip()
+        self.watch_core()
+
+    def watch_core(self):
+        """Opens a connection that ends when the core does."""
+        self.core = socket.socket(socket.AF_UNIX)
+        try:
+            self.core.settimeout(keeper.STATUS)
+            self.core.connect(self.core_socket)
+            same = keeper.status(self.core)[0] == self.pin
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise Ends("its herdr-core is gone")
+
+    def start_daemon(self):
+        with self.log("daemon.log") as log:
+            self.daemon = subprocess.Popen(
+                [sys.executable, "-I", "-B", os.path.join(HERE, "leash.py"), *self.plan["daemon"]["run"]],
+                env=self.plan["daemon"]["env"], cwd=self.root,
+                stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
+            )
+        self.wait_for(self.plan["daemon"]["ready"], "its daemon")
+
+    def start_app(self):
+        with self.log("app.log") as log:
+            self.app = subprocess.Popen(
+                self.plan["app"]["run"],
+                env={**self.plan["app"]["env"], "COPY_ALIVE": str(self.alive)}, cwd=self.root,
+                stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
+            )
+        self.wait_for("drive.sock", "the app")
+
+    def wait_for(self, name, what):
+        end = time.monotonic() + self.limits["ready"]
+        while not os.path.lexists(self.path(name)):
+            self.look()
+            if time.monotonic() >= end:
+                raise Ends("%s wasn't there in %d s" % (what, self.limits["ready"]))
+            time.sleep(POLL)
+
+    def look(self):
+        """Raises Ends when something ended, a limit is reached or somebody asked."""
+        if self.told:
+            self.end("it was told to end", asked=True)
+        with self.changed:
+            if self.why is not None:
+                raise Ends(self.why)
+            idle = self.state == "ready" and not self.calls and time.monotonic() - self.used
+        for child, what in ((self.app, "the app"), (self.daemon, "its daemon"), (self.keeper, "its keeper")):
+            if child is not None and child.poll() is not None:
+                raise Ends("%s ended by itself (%d)" % (what, child.returncode))
+        if self.core is not None and select.select([self.core], [], [], 0)[0]:
+            # The connection ended, or says what nobody asked. The core may still be there.
+            self.core.close()
+            self.watch_core()
+        if time.monotonic() - self.began >= self.limits["total"]:
+            self.end("it ran for %d s, the longest it may" % self.limits["total"], now=True)
+        elif idle and idle >= self.limits["idle"]:
+            self.end("nobody used it for %d s" % self.limits["idle"])
+
+    # What it is asked.
+
+    def listen(self):
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(self.path("control.sock"))
+        listener.listen(16)
+        threading.Thread(target=self.accept, args=(listener,), daemon=True).start()
+
+    def accept(self, listener):
+        while True:
+            client, _ = listener.accept()
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    def serve(self, client):
+        with client:
+            try:
+                client.settimeout(10)
+                asked = json.loads(client.makefile("r", encoding="utf-8").readline())
+                client.settimeout(None)
+                said = self.answer(asked)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                said = {"problem": "this is no call: %s" % error}
+            try:
+                client.sendall(json.dumps(said).encode() + b"\n")
+            except OSError:
+                pass  # It didn't wait.
+
+    def answer(self, asked):
+        if asked.get("copy") != self.copy:
+            return {"state": "ended", "why": "this is another copy"}
+        operation = asked["op"]
+        if operation == "stop":
+            self.end("it was asked to stop", asked=True)
+        elif operation == "ready":
+            with self.changed:
+                self.changed.wait_for(lambda: self.state != "starting" or self.why is not None)
+        elif operation == "call":
+            return self.call(asked["call"])
+        elif operation != "about":
+            return {"problem": "there is no %r" % operation}
+        return self.about()
+
+    def about(self):
+        with self.changed:
+            said = {"state": "ending", "why": self.why} if self.why is not None else {"state": self.state}
+        children = {"keeper": self.keeper, "leash": self.daemon, "app": self.app}
+        said["processes"] = {name: child.pid for name, child in children.items() if child is not None}
+        said["processes"]["supervisor"] = os.getpid()
+        return said
+
+    def call(self, call):
+        """Hands a call to the app, one at a time, and gives its answer."""
+        with self.changed:
+            if self.why is not None:
+                return self.about()
+            if self.state != "ready":
+                return {"problem": "it isn't ready yet"}
+            self.calls += 1
+        try:
+            with self.one_call:
+                return self.ask_app(call)
+        finally:
+            with self.changed:
+                self.calls -= 1
+                self.used = time.monotonic()
+                self.changed.notify_all()
+
+    def ask_app(self, call):
+        end = time.monotonic() + self.limits["step"]
+        got = b""
+        with socket.socket(socket.AF_UNIX) as line:
+            try:
+                line.connect(self.path("drive.sock"))
+                line.sendall(json.dumps(call).encode() + b"\n")
+                while not got.endswith(b"\n"):
+                    if self.now:
+                        return self.about()
+                    if time.monotonic() >= end:
+                        return {"problem": "the app gave no answer in %d s" % self.limits["step"]}
+                    if select.select([line], [], [], POLL)[0]:
+                        more = line.recv(65536)
+                        if not more:
+                            raise ConnectionError("it closed the connection")
+                        got += more
+                return {"answer": json.loads(got)}
+            except (OSError, ValueError) as error:
+                # Mostly since the app is gone, which `look` finds in a moment.
+                with self.changed:
+                    self.changed.wait_for(lambda: self.why is not None, 1)
+                if self.why is not None:
+                    return self.about()
+                return {"problem": "the app gave no answer: %s" % error}
+
+    # Its life.
+
+    def run(self):
+        # Handlers rather than SIG_IGN, which its programs would inherit.
+        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(number, self.on_signal)
+        os.mkdir(self.path("logs"), 0o700)
+        self.listen()
+        os.mkfifo(self.path("alive"), 0o600)
+        self.alive = os.open(self.path("alive"), os.O_RDWR | os.O_CLOEXEC)
+        try:
+            self.start_keeper()
+            self.start_daemon()
+            self.start_app()
+            with self.changed:
+                self.state, self.used = "ready", time.monotonic()
+                self.changed.notify_all()
+            while True:
+                self.look()
+                time.sleep(POLL)
+        except (Ends, OSError) as why:
+            # A call that waits for an app that is gone has nothing to wait for.
+            self.end(str(why), now=self.app is not None and self.app.poll() is not None)
+        self.finish()
+
+    def on_signal(self, *_):
+        self.told = True
+
+    def finish(self):
+        print("it ends: %s" % self.why, flush=True)
+        self.end_calls()
+        if self.app is not None:
+            self.let_go(self.app)
+            try:
+                self.app.wait(self.limits["quit"])
+            except subprocess.TimeoutExpired:
+                self.app.kill()
+            # As long as it takes: what isn't reaped may still use the core.
+            self.app.wait()
+        if self.daemon is not None:
+            self.let_go(self.daemon)
+            self.daemon.wait()
+        if self.core is not None:
+            self.core.close()
+        if not self.asked:
+            try:
+                self.keep_logs()
+            except OSError as error:
+                print("its logs aren't kept: %s" % error, flush=True)
+        # `alive` closes with this process, and the keeper goes on.
+
+    def end_calls(self):
+        """Lets the calls under way finish or reach their limits."""
+        end = self.began + self.limits["total"]
+        with self.changed:
+            while self.calls and not self.now:
+                self.changed.wait(POLL)
+                if self.app.poll() is not None or time.monotonic() >= end:
+                    self.now = True
+
+    @staticmethod
+    def let_go(child):
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
+
+    def keep_logs(self):
+        state = os.path.dirname(self.slot)
+        kept = os.path.join(state, self.copy)
+        shutil.copytree(self.path("logs"), kept)
+        with open(os.path.join(kept, "why"), "w", encoding="utf-8") as file:
+            file.write(self.why + "\n")
+        runs = [os.path.join(state, name) for name in os.listdir(state) if slots.is_copy(name)]
+        for old in sorted(runs, key=os.path.getmtime, reverse=True)[LOGS_KEPT:]:
+            shutil.rmtree(old, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    Supervisor(*sys.argv[1:]).run()
