@@ -189,15 +189,15 @@ fn folder() -> Result<(PathBuf, PathBuf), String> {
     if std::env::var_os("HERDR_APP_HOME").is_some() {
         return Err("HERDR_APP_HOME is set".to_owned());
     }
-    // A build with csp-probe reads and writes there.
-    for name in ["COMBINE_CSP_PROBE_DATA", "COMBINE_CSP_PROBE_OUT"] {
-        if let Ok(path) = path(name) {
-            is_own(&path, &root)?;
-        }
-    }
     let daemon = path(DAEMON)?;
-    for path in [&root.join("home"), &root.join("page"), &daemon] {
-        is_own(path, &root)?;
+    // All that the app reads and writes. Below home that is its data, its cache and the look of
+    // herdr's app in .config. A build with csp-probe has its data and its result in the last two.
+    let of_probe = ["COMBINE_CSP_PROBE_DATA", "COMBINE_CSP_PROBE_OUT"];
+    let of_probe = of_probe.iter().filter_map(|name| path(name).ok());
+    let own = [root.join("home"), root.join("page"), daemon.clone()];
+    for path in own.into_iter().chain(of_probe) {
+        is_own(&path, &root)?;
+        has_no_links(&path)?;
     }
     Ok((root, daemon))
 }
@@ -210,12 +210,42 @@ fn is_own(path: &Path, root: &Path) -> Result<(), String> {
     if !path.starts_with(root) || path.components().any(|part| part == ParentDir) {
         return not("isn't in the copy's folder");
     }
-    // A link to nothing is there too.
-    let there = path.ancestors().find(|at| at.symlink_metadata().is_ok());
-    match there.map(|at| (at, at.canonicalize())) {
+    let look = || {
+        // A link to nothing is there too.
+        let there = path.ancestors().find(|at| at.symlink_metadata().is_ok());
+        there.map(|at| (at, at.canonicalize()))
+    };
+    let seen = match look() {
+        // It went between the two looks, as a daemon's socket may, or it is a link to nothing.
+        Some((_, Err(error))) if error.kind() == io::ErrorKind::NotFound => look(),
+        seen => seen,
+    };
+    match seen {
         Some((at, Ok(real))) if at.starts_with(root) && real == at => Ok(()),
         _ => not("is behind a link"),
     }
+}
+
+/// Whether nothing in a folder is a link. One that isn't there has none, and neither has a file.
+fn has_no_links(folder: &Path) -> Result<(), String> {
+    let mut left = vec![folder.to_owned()];
+    while let Some(folder) = left.pop() {
+        if !folder.is_dir() {
+            continue;
+        }
+        let failed = |error: io::Error| format!("{}: {error}", folder.display());
+        for entry in fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let kind = entry.file_type().map_err(failed)?;
+            if kind.is_symlink() {
+                return Err(format!("{} is a link", entry.path().display()));
+            }
+            if kind.is_dir() {
+                left.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the bundle has anything but the program, such as the daemon it could install.
@@ -228,17 +258,22 @@ fn has_resources() -> bool {
 /// Where the app keeps its data, once it is sure that this and its cache are in the copy's folder.
 fn folders(app: &AppHandle, root: &Path, for_test: bool) -> Result<PathBuf, String> {
     let paths = app.path();
-    let data = if cfg!(feature = "csp-probe") {
+    let (data, cache) = if cfg!(feature = "csp-probe") {
         // That build takes its data from elsewhere, and is no copy of what users have.
         if !for_test {
             return Err("it was built with csp-probe".to_owned());
         }
         let data = std::env::var_os("COMBINE_CSP_PROBE_DATA").map(PathBuf::from);
-        data.ok_or("COMBINE_CSP_PROBE_DATA isn't set")?
+        let data = data.ok_or("COMBINE_CSP_PROBE_DATA isn't set")?;
+        let cache = data.join("cache");
+        (data, cache)
     } else {
-        paths.app_data_dir().map_err(|error| error.to_string())?
+        let failed = |error: tauri::Error| error.to_string();
+        (
+            paths.app_data_dir().map_err(failed)?,
+            paths.app_cache_dir().map_err(failed)?,
+        )
     };
-    let cache = paths.app_cache_dir().map_err(|error| error.to_string())?;
     for folder in [&data, &cache] {
         is_own(folder, root)?;
     }

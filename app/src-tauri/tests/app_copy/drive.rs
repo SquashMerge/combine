@@ -120,10 +120,23 @@ impl Copy {
                 Ok(json!({}))
             }
             "cover" if self.given.for_test => {
-                let title = asked["title"].as_str().unwrap_or_default().to_owned();
+                let which = place::COVERS.iter().position(|it| asked["title"] == *it);
+                let which = which.ok_or("the test has no such page")?;
                 let place = serde_json::from_value(asked["place"].clone());
                 let place = place.map_err(|error| error.to_string())?;
-                self.on_main(move |_, mtm| place::cover(&title, place, mtm))?;
+                let Some(after) = asked["after_ms"].as_u64() else {
+                    self.on_main(move |_, mtm| place::cover(which, place, mtm))?;
+                    return Ok(json!({}));
+                };
+                // In the middle of the next call.
+                let app = self.app.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(after));
+                    let _ = app.run_on_main_thread(move || {
+                        let mtm = MainThreadMarker::new().expect("the main thread");
+                        place::cover(which, place, mtm);
+                    });
+                });
                 Ok(json!({}))
             }
             // The main thread does nothing for longer than the copy waits for it.
@@ -171,9 +184,15 @@ impl Copy {
 
     fn act(&self, page: Option<String>, steps: Vec<PageStep>) -> Result<Value, String> {
         let until = Instant::now() + STEPS;
-        // The views this call has used, first the one it is for. A view has one run at a time.
-        let (first, of_page) = (self.view_at(&page, None, until, Vec::new())?, page);
-        let mut used = vec![(first.view, first.held.expect("a view that is new"))];
+        // The views this call has used, first the one it is for, which is looked for once. A view has
+        // one run at a time, and stays the same one as long as that run holds it.
+        let is_named = page.is_some();
+        let first = self.on_main(move |app, mtm| {
+            let web = place::view_of(page.as_deref())?;
+            let view = Retained::as_ptr(&web) as usize;
+            Ok::<_, String>((view, held(app, &web, until, mtm)))
+        })??;
+        let mut used = vec![first];
         let (mut cursor, mut waited) = (0, Duration::ZERO);
         let (mut done, mut by_page) = (0, Vec::new());
         let mut said = json!({});
@@ -182,7 +201,7 @@ impl Copy {
             let at = match place_of(&mut step) {
                 Some(PageAt::Point { x, y }) => {
                     let known = used.iter().map(|(view, _)| *view).collect();
-                    match self.view_at(&of_page, Some((*x, *y)), until, known) {
+                    match self.view_at(known, is_named, (*x, *y), until) {
                         Ok(found) => {
                             (*x, *y) = found.point;
                             used.extend(found.held.map(|held| (found.view, held)));
@@ -224,28 +243,25 @@ impl Copy {
         Ok(said)
     }
 
-    /// The view a call is for, or the topmost one at a point of that. With a page named, another one
-    /// over it there is refused.
+    /// The topmost view at a point of the first of `known`, the views of this call. If the call named
+    /// that one, another one over it there is refused.
     fn view_at(
         &self,
-        page: &Option<String>,
-        point: Option<(u32, u32)>,
-        until: Instant,
         known: Vec<usize>,
+        is_named: bool,
+        point: (u32, u32),
+        until: Instant,
     ) -> Result<Found, String> {
-        let page = page.clone();
         self.on_main(move |app, mtm| {
-            let web = place::view_of(page.as_deref())?;
-            let (web, point) = match point {
-                None => (web, (0, 0)),
-                Some(point) => match place::at_point(&web, point) {
-                    Some((top, _)) if page.is_some() && top != web => {
-                        return Err("another page lies over that point".to_owned());
-                    }
-                    Some(found) => found,
-                    // Outside of it, which the step says itself.
-                    None => (web, point),
-                },
+            // Not by its title again, which another one may have by now.
+            let web = place::still(known[0]).ok_or("the page is gone")?;
+            let (web, point) = match place::at_point(&web, point) {
+                Some((top, _)) if is_named && top != web => {
+                    return Err("another page lies over that point".to_owned());
+                }
+                Some(found) => found,
+                // Outside of it, which the step says itself.
+                None => (web, point),
             };
             let view = Retained::as_ptr(&web) as usize;
             let is_new = !known.contains(&view);

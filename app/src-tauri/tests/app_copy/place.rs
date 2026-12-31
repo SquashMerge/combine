@@ -191,6 +191,13 @@ pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
     Ok(pages.swap_remove(at))
 }
 
+/// A view that a call took before, if it is still in sight.
+pub fn still(view: usize) -> Option<Retained<WKWebView>> {
+    let is = |web: &Retained<WKWebView>| Retained::as_ptr(web) as usize == view;
+    let web = views().into_iter().find(is)?;
+    (!web.isHiddenOrHasHiddenAncestor()).then_some(web)
+}
+
 /// Which view gets a click at a point of `from`, and where that is in it: the topmost one there.
 /// None where no view is.
 pub fn at_point(from: &WKWebView, (x, y): (u32, u32)) -> Option<(Retained<WKWebView>, (u32, u32))> {
@@ -222,9 +229,17 @@ pub fn is_own(web: &WKWebView) -> bool {
     shown(|shown| std::ptr::eq(&*shown.main, web)).unwrap_or(false)
 }
 
-/// Lays a page over what is there, for the test: one with a button and a field, called `title`. Its
-/// place is in points of the window's content. The button says at which of its points it was pressed.
-pub fn cover(title: &str, [x, y, width, height]: [f64; 4], mtm: MainThreadMarker) {
+/// The pages that the test lays over Combine's.
+pub const COVERS: [&str; 2] = ["Lower", "Upper"];
+
+/// Lays one of [`COVERS`] over what is there, in place of the one it laid before. It has a button and
+/// a field. Its place is in points of the window's content, and the button says at which of its own
+/// points it was pressed.
+pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarker) {
+    let title = COVERS[which];
+    if let Ok(before) = view_of(Some(title)) {
+        before.removeFromSuperview();
+    }
     let content = shown(|shown| shown.window.contentView()).flatten();
     let content = content.expect("the window's content");
     let y = if content.isFlipped() {
