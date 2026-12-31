@@ -3,8 +3,9 @@
 
 A test copies it into a folder of its own. `hc server start` is all it knows as `hc`. The core is a
 detached process that holds the session's socket, as launchd's is: no signal to its starter reaches it.
-It answers `server.status` and `server.stop`, one JSON object a line. Files beside the script steer it:
-start-delay (seconds before the core is up), next-id (the id it gives), mute (it answers nothing).
+It answers `server.status` and `server.stop`, one JSON object a line, and stops only on a connection that
+asked for its status before. Files beside the script steer it:
+start-delay (seconds before the core is up), next-id (the id it gives), mute (it answers nothing), all-end (it ends).
 calls.log has a line for each start and stop, with the socket, and each core's process.
 """
 import json
@@ -33,12 +34,18 @@ def log(text):
 
 
 def serve(client):
+    # A keeper that asked on another connection may have asked another core.
+    said_who = False
     with client, client.makefile("rw") as both:
         for line in both:
             call = json.loads(line)
             if os.path.exists(os.path.join(here, "mute")):
                 continue
             stops = call["method"] == "server.stop"
+            if stops and not said_who:
+                log("other stop-without-status")
+                continue
+            said_who = True
             if stops:
                 log("stop " + path)
                 os.unlink(path)
@@ -51,7 +58,24 @@ def serve(client):
                 os._exit(0)
 
 
+def is_over():
+    """Whether the test said so, or its folder is gone. Any other error says nothing."""
+    try:
+        return "all-end" in os.listdir(here)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def until_all_end():
+    while not is_over():
+        time.sleep(0.1)
+    os._exit(0)
+
+
 def core():
+    threading.Thread(target=until_all_end, daemon=True).start()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     listener = socket.socket(socket.AF_UNIX)
     if os.path.lexists(path):
@@ -72,6 +96,8 @@ def start():
     log("core %d" % child.pid)
     time.sleep(float(read("start-delay", "0")))
     while not os.path.exists(path):
+        if is_over():
+            sys.exit("the test is over")
         time.sleep(0.02)
     print("{}")
 

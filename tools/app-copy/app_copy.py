@@ -16,7 +16,6 @@ Each prints one JSON object. The exit code is 0 when what was asked is so, and 1
 import contextlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -33,26 +32,17 @@ ENDS = 300
 POLL = 0.05
 
 
-def ask(copy, operation, limit=None, **more):
-    """What the supervisor of a copy says, or None when none answers."""
-    with socket.socket(socket.AF_UNIX) as line:
-        try:
-            line.settimeout(limit)
-            line.connect(os.path.join(slots.root_of(copy), "control.sock"))
-            line.sendall(json.dumps({"copy": copy, "op": operation, **more}).encode() + b"\n")
+def ask(entry, operation, limit=None, **more):
+    """What the supervisor of the copy with this reservation says, or None when none answers."""
+    if entry["control"] is None:
+        return None
+    try:
+        path = os.path.join(entry["root"], "control.sock")
+        with keeper.connect(path, entry["root"], (entry["device"], entry["inode"]), limit, entry["control"]) as line:
+            line.sendall(json.dumps({"copy": entry["copy"], "op": operation, **more}).encode() + b"\n")
             return json.loads(line.makefile("r", encoding="utf-8").readline())
-        except (OSError, ValueError):
-            return None
-
-
-def is_looked_after(root):
-    """Whether a `start`, a supervisor or a keeper still has the copy in `root`."""
-    with contextlib.suppress(OSError):
-        held = slots.hold(root)
-        if held is None:
-            return True
-        os.close(held)
-    return False
+    except (OSError, ValueError):
+        return None
 
 
 def is_its_root(entry):
@@ -73,11 +63,13 @@ def about(number, entry, state):
         return {"slot": number, "state": "unreadable", "file": slots.path(state, number)}
     said = {name: entry[name] for name in ("copy", "root", "started_at")}
     said["slot"] = number
-    if is_its_root(entry) and is_looked_after(entry["root"]):
-        answer = ask(entry["copy"], "about", 5) or {}
+    if slots.is_held(state, entry["copy"]):
+        answer = ask(entry, "about", 5) or {}
         said["state"] = answer.get("state", "ending")
         if "why" in answer:
             said["why"] = answer["why"]
+    elif slots.find(state, entry["copy"]) is None:
+        said["state"] = "ended"  # Just now.
     else:
         said.update(state="left behind", why=why_kept(entry), by_hand=by_hand(entry["copy"]))
     return said
@@ -124,7 +116,8 @@ def start(plan, state):
     os.close(held)
     while True:
         is_gone = supervisor.poll() is not None
-        said = ask(copy, "ready")
+        found = slots.find(state, copy)
+        said = ask(found[1], "ready") if found is not None else None
         if said is not None and said.get("state") == "ready":
             return {"state": "ready", "copy": copy, "root": root}
         if said is not None or is_gone:
@@ -132,7 +125,8 @@ def start(plan, state):
         time.sleep(POLL)
     why = (said or {}).get("why", "its supervisor ended by itself")
     ended = wait_for_end(copy, state)
-    if ended["state"] == "kept" and slots.find(state, copy)[1]["core"] is slots.NO_CORE:
+    found = slots.find(state, copy)
+    if ended["state"] == "kept" and found is not None and found[1]["core"] is slots.NO_CORE:
         # It went before there was a keeper, and nothing but this knows of the root.
         ended = recover(copy, state)
     if "why" in ended:
@@ -148,9 +142,8 @@ def wait_for_end(copy, state):
         if found is None:
             return {"state": "ended", "copy": copy}
         entry = found[1]
-        if not is_its_root(entry) or not is_looked_after(entry["root"]):
-            # The keeper clears the slot last, after the root.
-            time.sleep(1)
+        if not slots.is_held(state, copy):
+            # The keeper lets go only after it has cleared the slot, if it could.
             if slots.find(state, copy) is None:
                 return {"state": "ended", "copy": copy}
             said = {"state": "kept", "copy": copy, "root": entry["root"]}
@@ -166,7 +159,7 @@ def stop(copy, state):
     if found is None:
         return {"state": "ended", "copy": copy}
     if is_its_root(found[1]):
-        ask(copy, "stop", 10)
+        ask(found[1], "stop", 10)
     return wait_for_end(copy, state)
 
 
@@ -181,17 +174,20 @@ def recover(copy, state):
     def kept(why):
         return {"state": "kept", "copy": copy, "root": root, "why": why}
 
-    if not os.path.lexists(root):
-        if uses(root):
-            return kept("its folder is gone, but a process still uses it")
-        slots.clear(slot, copy)
+    try:
+        held = slots.hold(state, copy)
+    except LookupError:
         return {"state": "ended", "copy": copy}
-    if not is_its_root(entry):
-        return kept("another folder is in its place")
-    held = slots.hold(root)
     if held is None:
         return kept("somebody still looks after it")
     try:
+        if not os.path.lexists(root):
+            if uses(root):
+                return kept("its folder is gone, but a process still uses it")
+            slots.clear(slot, copy)
+            return {"state": "ended", "copy": copy}
+        if not is_its_root(entry):
+            return kept("another folder is in its place")
         if core == slots.STARTING:
             return kept("its herdr-core may run, and nobody knows its ID; SPEC.md has the steps by hand")
         session = "c" + copy

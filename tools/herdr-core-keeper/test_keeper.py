@@ -10,17 +10,27 @@ every signal goes to a process or group these tests started.
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import keeper  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 HC = (REPO / "tools/herdr-core-keeper/standin_hc.py").read_text()
 VERIFY = REPO / "tools" / "verify-herdr-core"
 LAUNCHER = REPO / "crates/combined/tests/m4_plugin_kind/run-with-core.sh"
+# How long a test waits for what must happen: long, since it only ends a wait that is lost. The limits under
+# test are the lane's own.
+PATIENCE = 120
 DEFAULT = "4bcff4a58f4d97d505396e5a43a807e6"
 
 # `cargo` names the stand-in test binary for whichever test is built.
@@ -57,7 +67,7 @@ class LaneTest(unittest.TestCase):
             path = self.dir / name
             path.write_text(text.replace("@PYTHON@", sys.executable))
             path.chmod(0o755)
-        (self.dir / "binary-sleep").write_text("60")
+        (self.dir / "binary-sleep").write_text("600")
         combine = self.dir / "target" / "debug" / "combine"
         combine.parent.mkdir(parents=True)
         combine.write_text("")
@@ -96,11 +106,29 @@ class LaneTest(unittest.TestCase):
         (root,) = self.roots()
         return (root / "keeper.log").read_text()
 
-    def until(self, what, seconds=20):
-        deadline = time.monotonic() + seconds
+    def until(self, what):
+        deadline = time.monotonic() + PATIENCE
         while not what():
-            self.assertLess(time.monotonic(), deadline, "gave up waiting\n" + self.output())
+            self.assertLess(time.monotonic(), deadline, "gave up waiting\n" + self.story())
             time.sleep(0.02)
+
+    def ended(self):
+        """The lane script's exit code."""
+        try:
+            return self.lane.wait(PATIENCE)
+        except subprocess.TimeoutExpired:
+            self.fail("the lane doesn't end\n" + self.story())
+
+    def story(self):
+        """All there is to see when something didn't happen: the output, the calls and the keeper's words."""
+        texts = [self.output()]
+        for path in (self.dir / "calls.log", *(root / "keeper.log" for root in self.roots())):
+            try:
+                texts.append("%s:\n%s" % (path, path.read_text()))
+            except OSError as error:
+                texts.append(str(error))
+        texts += ["core %s runs: %s" % (pid, alive(pid)) for pid in self.calls("core")]
+        return "\n".join(texts)
 
     def roots(self):
         """The lane roots this test's cores ran in, from the sockets `hc` was given."""
@@ -147,7 +175,7 @@ class InterruptTest(LaneTest):
     def test_a_finished_run_stops_its_core(self):
         (self.dir / "binary-sleep").write_text("0")
         self.start(self.script, *self.args)
-        self.lane.wait(timeout=30)
+        self.ended()
         self.assert_clean()
         if self.script == VERIFY:
             self.assertEqual(self.lane.returncode, 0, self.output())
@@ -168,7 +196,7 @@ class InterruptTest(LaneTest):
                 self.start(self.script, *self.args)
                 self.until(lambda: self.calls("core"))
                 os.killpg(self.lane.pid, number)
-                self.lane.wait(timeout=30)
+                self.ended()
                 self.assertNotEqual(self.lane.returncode, 0)
                 self.assert_clean()
                 self.assertIsNone(self.binary_pid())
@@ -177,7 +205,7 @@ class InterruptTest(LaneTest):
         self.start(self.script, *self.args)
         self.until(self.binary_pid)
         os.killpg(self.lane.pid, signal.SIGTERM)
-        self.assertEqual(self.lane.wait(timeout=30), 143, self.output())
+        self.assertEqual(self.ended(), 143, self.output())
         self.assert_clean()
 
     def test_a_core_with_another_id_is_never_stopped(self):
@@ -196,7 +224,7 @@ class InterruptTest(LaneTest):
         os.kill(int(core), signal.SIGKILL)
         os.killpg(self.lane.pid, signal.SIGKILL)
         self.lane.wait()
-        self.until(lambda: "it does not answer" in self.keeper_log(), 45)
+        self.until(lambda: "it does not answer" in self.keeper_log())
         self.assertEqual(len(self.calls("start")), 1)
         self.assertEqual(self.calls("stop") + self.calls("other"), [])
 
@@ -219,7 +247,7 @@ class InterruptTest(LaneTest):
     def test_a_default_core_is_never_pinned_or_stopped(self):
         (self.dir / "next-id").write_text(DEFAULT)
         self.start(self.script, *self.args)
-        self.assertNotEqual(self.lane.wait(timeout=30), 0)
+        self.assertNotEqual(self.ended(), 0)
         self.assert_kept()
         self.assertIsNone(self.binary_pid())
 
@@ -240,7 +268,7 @@ class InterruptTest(LaneTest):
         (root,) = self.roots()
         break_root(root)
         os.kill(self.binary_pid(), signal.SIGTERM)  # The run ends by itself, with the lane alive.
-        self.assertNotEqual(self.lane.wait(timeout=15), 0, self.output())
+        self.assertNotEqual(self.ended(), 0, self.output())
         self.assertIn(str(root), self.output())
         return root
 
@@ -281,6 +309,78 @@ class LauncherInterruptTest(InterruptTest):
     script, args = LAUNCHER, ()
 
 
+class SafetyTest(unittest.TestCase):
+    """What the keeper and tools/app-copy delete and reach."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="keeper-test.", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_delete_looks_again_before_each_try(self):
+        folder, aside = self.dir / "root", self.dir / "aside"
+        folder.mkdir()
+
+        def fails_and_is_replaced(path, **_):
+            os.rename(path, aside)
+            folder.mkdir()
+            (folder / "kept").write_text("somebody else's")
+
+        with mock.patch.object(shutil, "rmtree", side_effect=fails_and_is_replaced) as rmtree:
+            self.assertFalse(keeper.remove(str(folder), keeper.identity(folder)))
+        self.assertEqual(rmtree.call_count, 1)
+        self.assertTrue((folder / "kept").exists())
+        self.assertTrue(keeper.remove(str(folder), keeper.identity(folder)))
+        self.assertFalse(folder.exists())
+
+    def test_only_its_own_socket_is_reached(self):
+        root, other = self.dir / "root", self.dir / "other"
+        for folder in (root, other):
+            folder.mkdir()
+        noted = keeper.identity(root)
+        with socket.socket(socket.AF_UNIX) as own, socket.socket(socket.AF_UNIX) as foreign:
+            own.bind(str(root / "own"))
+            foreign.bind(str(other / "foreign"))
+            for listener in (own, foreign):
+                listener.listen()
+            foreign.setblocking(False)
+            keeper.connect(str(root / "own"), str(root), noted, 5, keeper.identity(root / "own")).close()
+            os.symlink(other, root / "folder")
+            os.symlink(other / "foreign", root / "link")
+            os.link(other / "foreign", root / "second-name")
+            for name in ("folder/foreign", "link", "second-name", "../other/foreign", "nothing", "folder"):
+                with self.subTest(name), self.assertRaises(ConnectionError):
+                    keeper.connect(str(root / name), str(root), noted, 5)
+            with self.assertRaises(ConnectionError):
+                keeper.connect(str(root / "own"), str(root), noted, 5, keeper.identity(other / "foreign"))
+            with self.assertRaises(ConnectionError):
+                keeper.connect(str(root / "own"), str(root), keeper.identity(other), 5)
+            self.assertRaises(BlockingIOError, foreign.accept)
+
+    def test_a_peer_that_never_stops_talking_holds_nobody(self):
+        for text, limit, error in ((b"{}\n", 0.3, TimeoutError), (b"x" * 65536, 20, ValueError)):
+            ours, theirs = socket.socketpair()
+            with ours, theirs:
+                stop = threading.Event()
+
+                def talk(theirs=theirs, text=text, stop=stop):
+                    try:
+                        while not stop.is_set():
+                            theirs.sendall(text)
+                            time.sleep(0.001)
+                    except OSError:
+                        pass
+
+                talks = threading.Thread(target=talk)
+                talks.start()
+                began = time.monotonic()
+                with self.assertRaises(error):
+                    keeper.ask(ours, "server.status", limit)
+                self.assertLess(time.monotonic() - began, 15)
+                stop.set()
+                ours.close()
+                talks.join()
+
+
 class StopLimitTest(LaneTest):
     def test_the_wait_for_the_keeper_has_a_limit(self):
         script = self.dir / "lane.sh"
@@ -297,12 +397,12 @@ LANE_SOCKET=$(lane_expected_socket "$LANE_ROOT" "$LANE_SESSION")
 mkdir -m 700 "$LANE_ROOT/run"
 lane_keeper_start "$1" "$2" ""
 [ -n "$lane_pin" ]
-/bin/sleep 60 &
+/bin/sleep 600 &
 echo $! >"$3/binary.pid"
 if lane_keeper_stop 2; then exit 0; else exit 7; fi
 """)
         self.start(script, str(REPO), sys.executable, str(self.dir))
-        self.assertEqual(self.lane.wait(timeout=15), 7, self.output())
+        self.assertEqual(self.ended(), 7, self.output())
         self.assertIn("has not finished", self.output())
         (root,) = self.roots()
         self.assertTrue(root.is_dir())
