@@ -36,7 +36,7 @@ import json, sys
 sys.path.insert(0, sys.argv[1])
 import app_copy
 plan = json.loads(sys.argv[3])
-print(json.dumps(app_copy.start(lambda root: json.loads(json.dumps(plan).replace("ROOT", root)), sys.argv[2])), flush=True)
+print(json.dumps(app_copy.start(lambda root, _: json.loads(json.dumps(plan).replace("ROOT", root)), sys.argv[2], walled=False)), flush=True)
 sys.stdin.read()
 """
 
@@ -101,7 +101,7 @@ class CopyTest(unittest.TestCase):
             self.assertLess(time.monotonic(), end, "gave up waiting\n" + "\n".join(self.lines()))
             time.sleep(0.02)
 
-    def plan(self, root="ROOT"):
+    def plan(self, root="ROOT", _=0):
         program = [sys.executable, "-I", "-B", str(HERE / "standin.py")]
         env = {"PATH": "/usr/bin:/bin"}
         return {
@@ -112,7 +112,7 @@ class CopyTest(unittest.TestCase):
         }
 
     def start(self):
-        return app_copy.start(self.plan, self.state)
+        return app_copy.start(self.plan, self.state, walled=False)
 
     def ready(self):
         said = self.start()
@@ -542,7 +542,7 @@ class CopyTest(unittest.TestCase):
 
     def test_a_supervisor_that_never_got_to_its_keeper(self):
         plan = self.plan
-        self.plan = lambda root: (os.mkdir(root + "/logs"), plan(root))[1]
+        self.plan = lambda root, _: (os.mkdir(root + "/logs"), plan(root))[1]
         said = self.start()
         self.assertEqual(said["state"], "ended", said)
         self.gone(said["copy"], stops=0)
@@ -622,9 +622,9 @@ class CopyTest(unittest.TestCase):
             with self.subTest(name):
                 put = []
 
-                def with_it(root, name=name, put=put):
+                def with_it(root, number, name=name, put=put):
                     put.append(taken(root) if name == "its socket" else linked(root, name))
-                    return plan(root)
+                    return plan(root, number)
 
                 self.plan = with_it
                 said = self.start()

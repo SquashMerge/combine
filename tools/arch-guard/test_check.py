@@ -272,6 +272,16 @@ class GuardTest(unittest.TestCase):
             ("command-keys-only-by-the-shortcuts-list", "app/src-tauri/src/pages/mac.rs"),
         )
 
+    def test_private_responsibility_calls_are_for_a_tool_only(self):
+        calls = (
+            'extern "C" { fn responsibility_spawnattrs_setdisclaim(a: *mut u8, b: i32) -> i32; }\n',
+            "fn f() { unsafe { sys::responsibility_get_pid_responsible_for_pid(1) }; }\n",
+        )
+        for text in calls:
+            for path in ("app/src-tauri/src/more.rs", "crates/combined/src/more.rs", "crates/combine/src/more.rs"):
+                self.assertIn(("no-private-responsibility-calls", path), self.guard({path: text}))
+            self.assertEqual(self.guard({"tools/other/src/lib.rs": text}), set())
+
     def test_listener_and_pty_anywhere(self):
         self.assertFlags(
             {

@@ -1,0 +1,53 @@
+(version 1)
+; What one part of a private copy of the app may do. walls.py fills it in; SPEC.md says what for.
+; It guards against accidents, not against a program that looks for a way out.
+(allow default)
+
+; Programs that lead out of the copy.
+(deny process-exec
+@OUT@
+  @NO_HC@)
+; setuid, so macOS runs it under no wall. `combine mcp` asks it who its caller is.
+(allow process-exec (literal "/bin/ps") (with no-sandbox))
+(deny lsopen)
+(deny appleevent-send)
+
+; Signals only to what is behind the same wall.
+(deny signal)
+(allow signal (target self) (target children) (target same-sandbox))
+
+; Nothing of the owner's home, of another copy's or test's folder, or of anything else temporary.
+(deny file-read-data (subpath "@HOME@") (subpath "/private/tmp") (subpath "@TEMPORARY@"))
+@READ_HC@
+; Writing only in this copy's folder and in WebKit's folders of its name.
+(deny file-write*)
+(allow file-read-data file-write*
+  (subpath "@ROOT@")
+  (regex #"^@TEMPORARY@/[CT]/(com\.apple\.WebKit\.[A-Za-z]+\+)?@IDENTIFIER@(/|$)"))
+; WebKit writes a page's rules to a file of a random name first, and then moves it.
+(allow file-write* (regex #"^@TEMPORARY@/T/SerializedNFA[A-Za-z0-9]+$"))
+
+; Devices: these alone, so no terminal that another program made.
+(deny file-read-data (subpath "/dev"))
+(allow file-read-data (literal "/dev"))
+(allow file-read-data file-write-data
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")
+  (literal "/dev/dtracehelper") (subpath "/dev/fd"))
+@TERMINALS@
+
+; Sockets: those in this copy's folder, and the system's log.
+(deny network-outbound (remote unix-socket))
+(allow network-outbound (remote unix-socket (subpath "@ROOT@")))
+(allow network-outbound (literal "/private/var/run/syslog"))
+; No network, this Mac's own addresses included. WebKit's helper for that stands behind no wall of ours:
+; what holds it back is that the app can't ask for names either.
+(deny network-outbound (remote ip))
+(deny network-inbound network-bind (local ip))
+
+; The clipboard, the keychain and notifications.
+(deny mach-lookup
+  (global-name-regex #"^com\.apple\.pasteboard")
+  (global-name "com.apple.pbs.fetch_services")
+  (global-name "com.apple.SecurityServer")
+  (global-name-regex #"^com\.apple\.securityd\.")
+  (global-name-regex #"^com\.apple\.(usernoted|usernotifications)\."))

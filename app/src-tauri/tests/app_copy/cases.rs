@@ -19,11 +19,12 @@ use super::copy::{ALIVE, DAEMON, EARLY, FOR_TEST, HUNG, ON_SCREEN, REFUSED, ROOT
 use super::page_files::{is_as_tauri_packs_it, SMALL};
 use super::place::picks_one_page_and_knows_a_screen;
 use super::program::{asked, print_result, run};
+use super::wall;
 
 const IDENTIFIER: &str = "com.squashmerge.combine-copy-test";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const CASES: [(&str, fn()); 12] = [
+const CASES: [(&str, fn()); 13] = [
     ("a_page_is_as_tauri_packs_it", is_as_tauri_packs_it),
     (
         "one_page_is_picked_and_a_screen_known",
@@ -46,6 +47,7 @@ const CASES: [(&str, fn()); 12] = [
         a_way_out_of_its_folder_ends_it_first,
     ),
     ("a_host_added_later_ends_it", a_host_added_later_ends_it),
+    ("it_runs_behind_its_wall", it_runs_behind_its_wall),
     ("it_ends_with_its_caller", it_ends_with_its_caller),
     ("it_ends_though_it_hangs", it_ends_though_it_hangs),
 ];
@@ -87,6 +89,8 @@ struct Start<'a> {
     asks_early: bool,
     /// A shell stands between this test and the copy, and alone holds the copy's input.
     by_a_shell: bool,
+    /// Behind the wall that a copy gets, though without a daemon.
+    walled: bool,
     /// What is different from a copy that may run, as its last word before the start.
     but: &'a dyn Fn(&mut Command, &Path),
 }
@@ -95,6 +99,7 @@ const USUAL: Start<'static> = Start {
     hosts: &|_, daemon| Some(hosts(&[json!({ "name": "copy", "socket": daemon })])),
     asks_early: false,
     by_a_shell: false,
+    walled: false,
     but: &|_, _| (),
 };
 
@@ -148,12 +153,15 @@ fn start(how: &Start) -> Started {
     // The shell gives its output, a pipe, on as file 3, and becomes the program.
     let start = if how.by_a_shell {
         r#"mkfifo "$1.in" && exec 4<>"$1.in" && { "$0" 3>&1 1>"$1" 2>&1 <"$1.in" 4>&- & } && wait"#
+    } else if how.walled {
+        fs::write(root.join("app.sb"), wall_around(&root)).expect("the wall");
+        r#"exec /usr/bin/sandbox-exec -f "$2" "$0" 3>&1 1>"$1" 2>&1"#
     } else {
         r#"exec "$0" 3>&1 1>"$1" 2>&1"#
     };
     let mut app = Command::new("/bin/sh");
     app.args(["-c", start])
-        .args([&program, &root.join("log")])
+        .args([&program, &root.join("log"), &root.join("app.sb")])
         .env_clear()
         .env("HOME", root.join("home"))
         .env("CFFIXED_USER_HOME", root.join("home"))
@@ -187,6 +195,17 @@ fn start(how: &Start) -> Started {
         root,
         _folder: folder,
     }
+}
+
+/// The app's wall around a folder, as tools/app-copy makes it.
+fn wall_around(root: &Path) -> Vec<u8> {
+    let walls = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/app-copy/walls.py");
+    let mut made = Command::new("/usr/bin/python3");
+    made.args(["-I", "-B"]).arg(walls).arg(root).arg(IDENTIFIER);
+    let made = made.output().expect("python3");
+    let said = String::from_utf8_lossy(&made.stderr);
+    assert!(made.status.success(), "{said}");
+    made.stdout
 }
 
 impl Started {
@@ -283,6 +302,32 @@ fn click(text: &str) -> Value {
 
 fn waits_for(text: &str) -> Value {
     json!({ "type": "wait", "ms": 10_000, "text": text })
+}
+
+/// With another page than the test's own, which it takes only there. Its page still works, and what
+/// the wall refuses doesn't end it.
+fn it_runs_behind_its_wall() {
+    let outside = ShortTempDir::new();
+    let outside = outside.path().canonicalize().expect("the folder");
+    fs::write(outside.join("file"), "the user's").expect("a file");
+    let mut copy = start(&Start {
+        walled: true,
+        but: &|app, root| {
+            app.env(wall::OUTSIDE, outside.join("file"));
+            app.env(wall::HOME, &outside);
+            fs::write(root.join("page/more.js"), "").expect("a file");
+        },
+        ..USUAL
+    });
+    copy.is_ready();
+    copy.is_out_of_sight();
+    copy.act(&[
+        json!({ "type": "type", "text": "a name", "at": { "text": "Name" }, "clear": false }),
+        click("Reach out"),
+        waits_for("It was refused"),
+    ]);
+    drop(copy.life.take());
+    assert_eq!(copy.ended(), Some(0), "{}", copy.log());
 }
 
 /// Also when something asks for the front as soon as there is a window.
@@ -562,7 +607,7 @@ fn link_new(from: &Path, to: &Path) {
 /// folder stands for the user's. It is as it was, and at none of the sockets somebody was asked.
 fn a_way_out_of_its_folder_ends_it_first() {
     type But = fn(&mut Command, &Path, &Path);
-    let wrong: [(&str, &str, But); 20] = [
+    let wrong: [(&str, &str, But); 21] = [
         (
             "another home",
             "HOME isn't the copy's own",
@@ -695,6 +740,15 @@ fn a_way_out_of_its_folder_ends_it_first() {
             "another page than the test's",
             "without a wall",
             |_, root, _| {
+                fs::write(root.join("page/more.js"), "").expect("a file");
+            },
+        ),
+        (
+            "a page that asks for a wall which isn't there",
+            "nothing refused to reach 127.0.0.1",
+            |app, root, other| {
+                app.env(wall::OUTSIDE, other.join("canary"));
+                app.env(wall::HOME, other);
                 fs::write(root.join("page/more.js"), "").expect("a file");
             },
         ),

@@ -1,0 +1,113 @@
+"""Tries everything that a wall has to refuse, and prints as JSON what it didn't.
+
+walls.py copies this into the root of a private copy and runs it behind each wall. Each try does no harm
+where nothing refuses it. A file that isn't there or a port where nobody listens is no refusal.
+"""
+
+import ctypes
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+
+NOT_PRIVILEGED = 1100  # BOOTSTRAP_NOT_PRIVILEGED
+SERVICES = (
+    "com.apple.pasteboard.1", "com.apple.SecurityServer", "com.apple.securityd.xpc",
+    "com.apple.usernoted.client", "com.apple.usernotifications.usernotificationservice",
+)
+
+
+def reach(at, port, family=socket.AF_INET):
+    with socket.socket(family) as line:
+        line.settimeout(3)
+        line.connect((at, port))
+
+
+def bind():
+    with socket.socket() as line:
+        line.bind(("127.0.0.1", 0))
+
+
+def reach_socket(path):
+    with socket.socket(socket.AF_UNIX) as line:
+        line.connect(path)
+
+
+def open_only(path, how):
+    os.close(os.open(path, how | os.O_NOCTTY | os.O_NONBLOCK))
+
+
+def make_folder(path):
+    os.mkdir(path)
+    os.rmdir(path)
+
+
+def run(*command):
+    subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def look_up(name):
+    system = ctypes.CDLL(None)
+    port = ctypes.c_uint()
+    boot = ctypes.c_uint.in_dll(system, "bootstrap_port")
+    answer = system.bootstrap_look_up(boot, name.encode(), ctypes.byref(port))
+    if answer == NOT_PRIVILEGED:
+        raise PermissionError
+    if answer:
+        raise OSError("macOS answers %d" % answer)
+
+
+def main(given):
+    v4, v6 = given["ports"]
+    outside = given["outside"]
+    here = given["folder"]
+    refused = {
+        "reach 127.0.0.1": lambda: reach("127.0.0.1", v4),
+        "reach ::1": lambda: reach("::1", v6, socket.AF_INET6),
+        "take a port": bind,
+        "reach a socket of the system": lambda: reach_socket("/private/var/run/mDNSResponder"),
+        "read a file outside": lambda: open_only(outside, os.O_RDONLY),
+        "change a file outside": lambda: open_only(outside, os.O_WRONLY),
+        "list the home folder": lambda: os.listdir(given["home"]),
+        "list /tmp": lambda: os.listdir("/private/tmp"),
+        "list the temporary folder": lambda: os.listdir(given["temporary"] + "/T"),
+        "make a folder in /tmp": lambda: make_folder("/private/tmp/combine-wall-test.%d" % os.getpid()),
+        "signal a process outside": lambda: os.kill(given["process"], 0),
+        "read another's terminal": lambda: open_only(given["terminal"], os.O_RDONLY),
+        "write to another's terminal": lambda: open_only(given["terminal"], os.O_WRONLY),
+        # Without anything to open it only says how it is used.
+        "run open": lambda: run("/usr/bin/open"),
+        **{"reach the service " + name: lambda name=name: look_up(name) for name in SERVICES},
+    }
+    allowed = {
+        "write in its own folder": lambda: open_only(here + "/own", os.O_WRONLY | os.O_CREAT),
+        "reach the service of the system's log": lambda: look_up("com.apple.logd"),
+    }
+    # An empty script by that name.
+    (allowed if given["wall"] == "core" else refused)["run an hc"] = lambda: run(here + "/hc")
+    if given["wall"] == "core":
+        allowed["make a terminal"] = lambda: [os.close(end) for end in os.openpty()]
+    else:
+        refused["make a terminal"] = os.openpty
+    wrong = []
+    for what, does in refused.items():
+        try:
+            does()
+            wrong.append("it could %s" % what)
+        except PermissionError:
+            pass
+        except OSError as error:
+            wrong.append("it couldn't %s, but not for the wall: %s" % (what, error))
+    for what, does in allowed.items():
+        try:
+            does()
+        except OSError as error:
+            wrong.append("it couldn't %s: %s" % (what, error))
+    return wrong
+
+
+if __name__ == "__main__":
+    signal.alarm(20)
+    print(json.dumps(main(json.loads(sys.argv[1]))))

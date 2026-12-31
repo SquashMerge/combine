@@ -4,7 +4,9 @@
 //! - `COPY_DAEMON`, the one daemon socket it may know, in that folder;
 //! - its standard input: once that ends, so does the copy;
 //! - `COPY_ALIVE`, the number of an open file that it holds until it has ended, for whoever waits
-//!   for that.
+//!   for that;
+//! - `COPY_OUTSIDE` and `COPY_OUTSIDE_HOME`, a file and a folder it must not be able to read, to test
+//!   its wall with.
 //!
 //! It ends by itself, and says why, sooner than it would run with anything but this. Every path it
 //! relies on is in its folder, with no link on the way.
@@ -24,7 +26,7 @@ use tauri::plugin::TauriPlugin;
 use tauri::{ActivationPolicy, AppHandle, Manager, RunEvent, WindowEvent, Wry};
 
 use super::page_files::PageFiles;
-use super::{console, drive, guards, place};
+use super::{console, drive, guards, place, wall};
 
 pub const ROOT: &str = "COPY_ROOT";
 pub const DAEMON: &str = "COPY_DAEMON";
@@ -42,9 +44,6 @@ pub const ON_SCREEN: i32 = 3;
 /// It was to end, and didn't within [`ENDS_WITHIN`].
 pub const HUNG: i32 = 4;
 const ENDS_WITHIN: Duration = Duration::from_secs(5);
-/// Whether something keeps a copy from the network and from the user's own services. Until then only
-/// the test's small page may run in one, and no bundle that could set up this Mac.
-const WALLED: bool = false;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// Closed by the system when the program has ended, however that comes.
@@ -88,11 +87,12 @@ pub fn main() -> ! {
     // The page is read here and not packed in by the compiler, which has the development server's
     // address and so packs none.
     let page = PageFiles::read(&root.join("page")).unwrap_or_else(|why| end(REFUSED, &why));
-    if !WALLED && (!page.is_the_tests() || has_resources()) {
-        end(
-            REFUSED,
-            "only the test's page and bundle run without a wall",
-        );
+    // The test's small page asks for nothing outside, and its bundle can't set up this Mac.
+    if !(for_test && page.is_the_tests()) || has_resources() {
+        if let Some(why) = wall::missing() {
+            let only = "only the test's page and bundle run without a wall";
+            end(REFUSED, &format!("{only}: {why}"));
+        }
     }
     let mut context = tauri::generate_context!("tauri.conf.json", test = true);
     context.set_assets(Box::new(page));

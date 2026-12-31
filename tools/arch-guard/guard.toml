@@ -176,6 +176,14 @@ except = [
 forbid = ["with_command"]
 reason = "A key with Command is one of Combine's own shortcuts, read by mac/keyboard.rs."
 
+# Apple's private calls for whom macOS holds responsible for a program (#563). A private copy of the app
+# needs them (tools/app-copy/own.py); nothing that ships may.
+[[rust_ident]]
+id = "no-private-responsibility-calls"
+in = ["**"]
+forbid = ["responsibility_spawnattrs_setdisclaim", "responsibility_get_pid_responsible_for_pid"]
+reason = "These calls are Apple's own and may go with any macOS; only the tool for private copies uses them."
+
 # Listeners and PTYs. A conservative list of prohibited spellings, not proof that none
 # exists: other ways to open a socket or a PTY need review (SPEC.md, architecture table).
 # Identifier rules reserve names, so a local type called TcpListener is flagged too.
