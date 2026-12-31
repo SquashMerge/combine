@@ -436,7 +436,9 @@ impl Run<'_> {
         let mut asked: Option<Result<(), String>> = None;
         let (mut why, mut came) = ("it wasn't started".to_owned(), false);
         let host = loop {
-            match service::job(mac) {
+            let job = service::job(mac);
+            let unread = job.as_ref().err().cloned();
+            match job {
                 Ok(None) => {
                     return Err(Failed::with(Step::Restart, vec![update::not_loaded(mac)]));
                 }
@@ -469,7 +471,12 @@ impl Run<'_> {
             let stuck = ended.is_none() && told.elapsed() >= mac.stop_limit;
             let silent = ended.is_some_and(|ended: Instant| ended.elapsed() >= mac.answer_limit);
             if stuck || silent {
-                let text = if stuck {
+                let text = if let Some(why) = unread {
+                    format!(
+                        "The new programs are in place, but it isn't known whether the new daemon \
+                         runs: {why}. Look again, or restart this Mac"
+                    )
+                } else if stuck {
                     format!(
                         "The new programs are in place, but the old daemon didn't end within {} s. \
                          Look again, or restart this Mac",
@@ -478,7 +485,8 @@ impl Run<'_> {
                 } else {
                     let then = match asked {
                         // `KeepAlive` is in the service's file, so it hasn't been idle for long.
-                        None => ". launchd tries again by itself".to_owned(),
+                        None if idle.is_some() => ". launchd tries again by itself".to_owned(),
+                        None => String::new(),
                         Some(Err(why)) => format!(". launchd was asked to start it: {why}"),
                         Some(Ok(())) if idle.is_some() => {
                             let then = if came {

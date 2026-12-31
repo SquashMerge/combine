@@ -244,6 +244,21 @@ fn launchctls_descriptions_are_read() {
         for pid in ["\tpid = \n", "\tpid = 1x\n", "\tpid = 1\n\tpid = 2\n"] {
             assert_eq!(read_job(&format!("{text}{pid}")), None);
         }
+        // Without a number only a state that says so is no process.
+        let without: String = text
+            .lines()
+            .filter(|line| !line.starts_with("\tpid = ") && !line.starts_with("\tstate = "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        for (state, idle) in [
+            ("not running", true),
+            ("running", false),
+            ("waiting", false),
+        ] {
+            let read = read_job(&format!("{without}\tstate = {state}\n"));
+            assert_eq!(read.is_some_and(|job| job.pid.is_none()), idle, "{state}");
+        }
+        assert_eq!(read_job(&without), None);
     }
     // A description that can't be read is no answer.
     let mac = Mac::new();
