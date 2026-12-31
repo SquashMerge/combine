@@ -18,6 +18,8 @@ interface Panel {
   kind: string | null;
   /** A change to what is stored has not been serialized yet. */
   unsent: boolean;
+  /** An update alone moved a place since the last entry. */
+  later: boolean;
   sites: Map<string, Written>;
 }
 
@@ -38,10 +40,12 @@ const inRow = (path: string): boolean => path.includes('/items/');
 const spaceKey = (hostId: HostId, space: string): string => JSON.stringify([hostId, space]);
 const siteId = (kind: string | null, path: string): string => JSON.stringify([kind, path]);
 
-/** Whether two places are the same as stored; `order` is not stored. */
+/** Whether two places are the same as stored; `order` is not stored. The top is the top, whichever row is there. */
 function samePlace(a: RowPlace | null, b: RowPlace | null): boolean {
   if (a === null || b === null) return a === b;
-  return a.key === b.key && a.index === b.index && a.offset === b.offset && a.left === b.left && a.top === b.top
+  const row = a.top === true && b.top === true
+    || (a.key === b.key && a.index === b.index && a.offset === b.offset && a.top === b.top);
+  return row && a.left === b.left
     && JSON.stringify(a.line) === JSON.stringify(b.line);
 }
 
@@ -90,7 +94,7 @@ export class PanelSites {
     if (drawn !== undefined) return drawn.access;
     const access: SiteAccess = {
       read: () => this.read(kind, path),
-      write: (next, columns) => this.write(kind, path, next, columns),
+      write: (next, columns, place) => this.write(kind, path, next, columns, place),
       returning: () => this.returningSites.has(id),
       returned: () => this.wasReturning.has(id) && !this.returningSites.has(id),
       back: () => void this.returningSites.delete(id),
@@ -142,12 +146,14 @@ export class PanelSites {
 
   /**
    * The entry to store, null to remove it, or undefined when there is nothing to send: no change
-   * since the last one, nothing kept for the panel, or the client state still unknown.
+   * since the last one, nothing kept for the panel, or the client state still unknown. A place that
+   * an update alone moved is a change only when the panel is `leaving`.
    */
-  serialize(): JsonObject | null | undefined {
+  serialize(leaving = false): JsonObject | null | undefined {
     const panel = this.panel();
-    if (!this.known || panel === undefined || !panel.unsent) return undefined;
+    if (!this.known || panel === undefined || !(panel.unsent || (leaving && panel.later))) return undefined;
     panel.unsent = false;
+    panel.later = false;
     this.keepStored(panel);
     const sites = new Map<string, { site: SiteView; table: JsonObject | null }>();
     for (const [path, { layout }] of panel.sites) {
@@ -204,7 +210,15 @@ export class PanelSites {
     };
   }
 
-  private write(kind: string | null, path: string, next: SiteView, columns: readonly Column[] | null): void {
+  private write(
+    kind: string | null, path: string, next: SiteView, columns: readonly Column[] | null, place?: 'now' | 'later',
+  ): void {
+    const waiting = this.panel();
+    if (place === 'now' && waiting?.kind === kind && waiting.later) {
+      waiting.later = false;
+      waiting.unsent = true;
+      this.onChange();
+    }
     const now = this.read(kind, path) ?? emptySite();
     const layout = layoutText(next, columns) !== layoutText(now, columns);
     // A drawing the user never moved doesn't replace a place the user did, in another drawing.
@@ -220,7 +234,7 @@ export class PanelSites {
     }
     let panel = panels.get(this.panelId);
     if (panel?.kind !== kind) {
-      panel = { kind, unsent: false, sites: new Map() };
+      panel = { kind, unsent: false, later: false, sites: new Map() };
       panels.set(this.panelId, panel);
     }
     const written: Written = { ...panel.sites.get(path) };
@@ -243,6 +257,10 @@ export class PanelSites {
     const changed = layout || (position && !samePlace(next.moved ? next.place : null, now.moved ? now.place : null));
     // A site inside a list item is never stored.
     if (!changed || inRow(path)) return;
+    if (place === 'later' && !layout) {
+      panel.later = true;
+      return;
+    }
     panel.unsent = true;
     this.onChange();
   }
@@ -291,13 +309,13 @@ export class PopupSites {
         const diff: DiffView = { ...own?.diff, ...popupDiffs };
         return Object.keys(diff).length === 0 ? own : { ...own ?? emptySite(), diff };
       },
-      write: ({ diff = {}, ...next }, columns) => {
+      write: ({ diff = {}, ...next }, columns, place) => {
         const { wrap, tree, viewed, ...own } = diff;
         popupDiffs = {
           ...(wrap === undefined ? {} : { wrap }), ...(tree === undefined ? {} : { tree }),
           ...(viewed === undefined ? {} : { viewed }),
         };
-        site.write(Object.keys(own).length === 0 ? next : { ...next, diff: own }, columns);
+        site.write(Object.keys(own).length === 0 ? next : { ...next, diff: own }, columns, place);
       },
     };
   }

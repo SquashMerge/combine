@@ -16,6 +16,8 @@ export interface ToolbarStatus {
   retrying?: boolean;
   /** The records loaded when more exist than are drawn: the count reads `first N loaded`. */
   loaded: number | null;
+  /** What a stream left out or lost. */
+  notice?: string | null;
 }
 
 interface Painted {
@@ -27,6 +29,7 @@ interface Painted {
   word: HTMLElement;
   detail: HTMLElement;
   pending: HTMLElement;
+  notice: HTMLElement;
 }
 
 function span(className: string, text?: string): HTMLSpanElement {
@@ -74,9 +77,11 @@ function build(slot: HTMLElement): Painted {
   const pending = span('data-panel-pending');
   pending.setAttribute('role', 'status');
   pending.setAttribute('aria-live', 'polite');
-  summary.append(separator(), word, detail, pending);
+  const notice = span('data-panel-notice');
+  notice.dataset.testid = 'stream-notice';
+  summary.append(separator(), word, detail, pending, notice);
   slot.replaceChildren(loaded, summary);
-  return { loaded, loadedText, summary, glyph: null, shape: null, word, detail, pending };
+  return { loaded, loadedText, summary, glyph: null, shape: null, word, detail, pending, notice };
 }
 
 function setText(node: Node, text: string): void {
@@ -104,6 +109,10 @@ function paint(painted: Painted, status: ToolbarStatus | null): void {
   } else if (painted.pending.firstChild !== null) {
     painted.pending.replaceChildren();
   }
+  const notice = status?.notice ?? '';
+  if (painted.notice.title === notice) return;
+  painted.notice.title = notice;
+  painted.notice.replaceChildren(...(notice === '' ? [] : [separator(), notice]));
 }
 
 /**

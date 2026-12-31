@@ -27,11 +27,12 @@ const records = Array.from({ length: 40 }, (_, i) => issue(i + 1));
 class Port extends MemoryPanelPort {
   answer: 'rows' | 'gone' | 'held' = 'rows';
   hash = KIND_HASH;
+  rows = records;
 
   override fetchResult(_host: HostId, _space: string, _panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
     if (this.answer === 'held') return new Promise(() => {});
     if (this.answer === 'gone') return Promise.reject(new PanelRequestError('result_gone', 'gone'));
-    return Promise.resolve({ ...pageContent(resultId, records, null), kindHash: this.hash });
+    return Promise.resolve({ ...pageContent(resultId, this.rows, null), kindHash: this.hash });
   }
 
   override fetchKind(): Promise<JsonObject> {
@@ -190,6 +191,42 @@ describe('what a panel saves of how it was left', () => {
     await tick(100);
     expect(panel.saved.mock.calls).toEqual([[at(11)]]);
     await tick(SAVE_MS * 2);
+    panel.unmount();
+    expect(panel.saved).toHaveBeenCalledTimes(1);
+  });
+
+  it('a_place_that_only_updates_change_is_stored_with_the_users_next_act_or_when_the_panel_goes', async () => {
+    const panel = await mount();
+    scroll(5 * ROW + 10);
+    await tick(SAVE_MS);
+    expect(panel.saved.mock.calls).toEqual([[at(6)]]);
+    // Rows come and go above, as in a table that follows a process list.
+    const update = async (n: number) => {
+      panel.port.rows = [...Array.from({ length: n }, (_, i) => issue(100 + i)), ...records.slice(n % 2)];
+      await panel.show({ resultId: String(20 + n) });
+      await tick(SAVE_MS * 2);
+    };
+    for (let n = 1; n <= 5; n += 1) await update(n);
+    expect(panel.saved).toHaveBeenCalledTimes(1);
+    scroll(scroller().scrollTop + ROW);
+    await tick(SAVE_MS);
+    expect(panel.saved).toHaveBeenCalledTimes(2);
+    await update(6);
+    expect(panel.saved).toHaveBeenCalledTimes(2);
+    panel.unmount();
+    expect(panel.saved).toHaveBeenCalledTimes(3);
+  });
+
+  it('the_top_is_one_place_whichever_row_is_there', async () => {
+    const panel = await mount();
+    fireEvent.click(document.querySelector('.records-header button, .records-header')!);
+    await tick(SAVE_MS);
+    expect(panel.saved).toHaveBeenCalledTimes(1);
+    for (let n = 1; n <= 5; n += 1) {
+      panel.port.rows = records.slice(n);
+      await panel.show({ resultId: String(20 + n) });
+      await tick(SAVE_MS * 2);
+    }
     panel.unmount();
     expect(panel.saved).toHaveBeenCalledTimes(1);
   });

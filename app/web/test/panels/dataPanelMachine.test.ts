@@ -783,6 +783,39 @@ describe('a chart that a stream adds to', () => {
     expect(ys(ended.state)).toEqual([0, 1, 2]);
   });
 
+  it('never asks again for a result that the daemon has dropped, whatever came for it since', () => {
+    const gap = run(drawn(), add(7, 1, 8));
+    const gone = run(
+      gap.state, add(8, 1, 9), { kind: 'fetchFailed', token: pullOf(gap.effects), message: 'gone', code: 'result_gone' },
+    );
+    expect(gone.effects).toEqual([]);
+    const due = run(gone.state, { kind: 'repairDue', token: waitOf(gap.effects) });
+    expect(due.effects).toEqual([]);
+    expect(due.state.plugin.drawn?.repair).toBeUndefined();
+    expect(run(due.state, add(12, 1, 13)).effects).toEqual([]);
+  });
+
+  it('never asks again for a result that a newer one has replaced, though that one can\'t be had', () => {
+    const gap = run(drawn(), add(7, 1, 8));
+    const newer = run(gap.state, sync(entry('6')));
+    const pulled = run(newer.state, { kind: 'fetchFailed', token: pullOf(gap.effects), message: 'busy', code: 'busy' });
+    const failed = run(pulled.state, { kind: 'fetchFailed', token: pullOf([...newer.effects, ...pulled.effects]), message: 'busy', code: 'busy' });
+    expect(failed.state.plugin).toMatchObject({ drawn: { resultId: '5' }, failed: { resultId: '6' } });
+    const due = run(failed.state, { kind: 'repairDue', token: waitOf(gap.effects) });
+    expect(due.effects).toEqual([]);
+    expect(due.state.plugin.drawn?.repair).toBeUndefined();
+  });
+
+  it('asks again when the answer was dropped for another offer of the same result', () => {
+    const gap = run(drawn(), add(7, 1, 8));
+    // The wait ends while the pull is still under way.
+    const waited = run(gap.state, { kind: 'repairDue', token: waitOf(gap.effects) });
+    expect(waited.effects).toEqual([]);
+    const offered = run(waited.state, sync(pluginEntry('5', { announce: { recordType: SERIES, targetGeneration: '99' as DecimalU64 } })));
+    const { effects } = run(offered.state, { kind: 'fetched', token: pullOf(gap.effects), content: content(8, 8) });
+    expect(kinds(effects)).toEqual(['fetchResult', 'repairIn']);
+  });
+
   it('forgets the wait with a new result or a new connection', () => {
     const gap = run(drawn(), add(7, 1, 8));
     for (const input of [sync(entry('6')), sync(entry('5'), 2)]) {
@@ -801,6 +834,11 @@ describe('a chart that a stream adds to', () => {
     expect(kinds(shown.effects)).toEqual(['redraw']);
     expect(ys(shown.state)).toEqual([9, 10]);
     expect(run(shown.state, replace(9, 1)).effects).toEqual([]);
+  });
+
+  it('knows a table that a stream had replaced before it was pulled from its base result', () => {
+    expect(drawn(3, ROW).plugin.drawn?.live?.replaced).toBe(true);
+    expect(drawn(3).plugin.drawn?.live?.replaced).toBe(false);
   });
 
   it('takes from a replaced table the errors of the result it began with', () => {

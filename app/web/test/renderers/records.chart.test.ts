@@ -34,6 +34,8 @@ afterEach(() => {
 const TIME = { record_type: 'combine/series@1', x_axis: 'time' };
 const CATEGORY = { record_type: 'combine/series@1', x_axis: 'category' };
 
+const nextFrame = () => new Promise((resolve) => { requestAnimationFrame(resolve); });
+
 const labels = (root: Element) =>
   [...root.querySelectorAll('.records-axis-label')].map((label) => label.textContent);
 
@@ -223,6 +225,23 @@ describe('the chart', () => {
     expect(colours(root)).toEqual([['d', '0']]);
   });
 
+  it('keeps its legend, and a name selected in it, until a name changes', async () => {
+    const at = (second: number, series = 'cpu') => ({ series, x: `2026-12-01T00:00:0${second}Z`, y: second });
+    const root = await draw(TIME, [at(1)]);
+    const name = root.querySelector('.records-legend-name') as Element;
+    const moved = vi.fn();
+    const observer = new MutationObserver(moved);
+    getSelection()?.selectAllChildren(name);
+    observer.observe(root.querySelector('.records-chart') as Element, { childList: true });
+    adoptInPlace(root, await draw(TIME, [at(1), at(2)]));
+    expect(root.querySelector('.records-legend-name')).toBe(name);
+    expect(getSelection()?.toString()).toBe('cpu');
+    expect(observer.takeRecords()).toEqual([]);
+    observer.disconnect();
+    adoptInPlace(root, await draw(TIME, [at(1), at(2, 'mem')]));
+    expect([...root.querySelectorAll('.records-legend-name')].map((item) => item.textContent)).toEqual(['cpu', 'mem']);
+  });
+
   describe('at the size of its tile', () => {
     const day = [
       { series: 'a', x: '2026-11-29T21:00:00Z', y: 48_200 }, { series: 'a', x: '2026-12-01T01:00:00Z', y: 10 },
@@ -261,6 +280,7 @@ describe('the chart', () => {
       const [first, last] = spans(root).slice(-2);
       expect(first?.y).toBeLessThan(last?.y ?? 0);
       resizeCharts(640, 180);
+      await nextFrame();
       const [wideFirst, wideLast] = spans(root).slice(-2);
       expect(wideFirst?.y).toBe(wideLast?.y);
     });
@@ -282,6 +302,66 @@ describe('the chart', () => {
       expect(drawn[0]).toBe('process 0');
       expect(drawn.length).toBeLessThan(5);
       expect(root.querySelectorAll('rect')).toHaveLength(10);
+    });
+
+    it('cuts a name of thousands of letters with a few measurements', async () => {
+      const measureText = vi.fn((text: string) => ({ width: Array.from(text).length * 6 }));
+      const context = { measureText, font: '' } as unknown as CanvasRenderingContext2D;
+      const mocked = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => context) as never);
+      try {
+        resizeCharts(160, 180);
+        const names = Array.from({ length: 15 }, (_, i) => ({ series: 'a', x: `${i} ${'x'.repeat(4_094)}`, y: i }));
+        const root = await draw(CATEGORY, names);
+        expect(measureText.mock.calls.length).toBeLessThan(60);
+        const [name] = labels(root).slice(-1);
+        // As much as has room: 152 px less the ellipsis, at 6 px a letter.
+        expect(name).toMatch(/^0 x{22}…/u);
+        expect(name).toHaveLength(25 + (names[0]?.x.length ?? 0));
+      } finally {
+        mocked.mockRestore();
+      }
+    });
+
+    it('draws once for a new size and newer records that came in a hidden window, when it shows again', async () => {
+      const point = (y: number) => ({ series: 'a', x: 'one', y });
+      const root = await draw(CATEGORY, [point(1)]);
+      const next = await draw(CATEGORY, [point(1), { ...point(2), x: 'two' }]);
+      const drawings = vi.fn();
+      const observer = new MutationObserver((all) => all.forEach(({ addedNodes }) => {
+        for (const node of addedNodes) if (node instanceof SVGSVGElement) drawings(node.getAttribute('width'));
+      }));
+      observer.observe(root, { childList: true, subtree: true });
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try {
+        resizeCharts(250, 180);
+        adoptInPlace(root, next);
+        await new Promise((resolve) => { setTimeout(resolve, 40); });
+        expect(drawings).not.toHaveBeenCalled();
+        hidden.mockReturnValue(false);
+        document.dispatchEvent(new Event('visibilitychange'));
+        await nextFrame();
+        await nextFrame();
+        expect(drawings.mock.calls).toEqual([['250']]);
+        expect(root.querySelectorAll('rect')).toHaveLength(2);
+      } finally {
+        hidden.mockRestore();
+        observer.disconnect();
+      }
+    });
+
+    it('draws once for sizes and records that come in one frame', async () => {
+      const root = await draw(CATEGORY, [{ series: 'a', x: 'one', y: 1 }]);
+      const next = await draw(CATEGORY, [{ series: 'a', x: 'one', y: 2 }, { series: 'b', x: 'one', y: 2 }]);
+      const before = root.querySelector('svg');
+      resizeCharts(300, 180);
+      resizeCharts(250, 180);
+      expect(root.querySelector('svg')).toBe(before);
+      adoptInPlace(root, next);
+      const drawn = root.querySelector('svg');
+      expect(drawn?.getAttribute('width')).toBe('250');
+      await nextFrame();
+      await nextFrame();
+      expect(root.querySelector('svg')).toBe(drawn);
     });
 
     it('draws nothing while it has no size', async () => {

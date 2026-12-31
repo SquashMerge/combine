@@ -255,7 +255,7 @@ describe('a table that a stream replaces', () => {
   const stream = { live: true, pointsSkipped: n(0), updatedMs: null };
   const replace = (seq: number, records: JsonObject[]): PanelsEvent =>
     ({ ...where, kind: 'replace', seq: n(seq), records, updatedMs: NOW });
-  const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.textContent ?? null;
+  const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.getAttribute('title') || null;
 
   it('changes the cells that differ where they stand, and keeps the filter, the focus and the row', async () => {
     const mounted = await shownPlugin({ ...resultContent('5', many(4)), stream });
@@ -288,6 +288,9 @@ describe('a table that a stream replaces', () => {
       ...where, kind: 'stream_state', live: true, linesDropped: n(4), pointsSkipped: n(0),
     }));
     expect(notice(mounted.section())).toBe('4 lines from the source couldn\'t be used.');
+    const line = mounted.section().querySelector('[data-testid="stream-notice"]');
+    expect(line?.closest('.data-panel-toolbar-status')).not.toBeNull();
+    expect(line?.closest('[role="status"], [aria-live]')).toBeNull();
     expect(names(table(mounted.section()))).toHaveLength(2);
   });
 });
@@ -572,7 +575,7 @@ describe('a table panel refreshing on its interval', () => {
     const summary = toolbarStatus(section) as HTMLElement;
     expect(summary.querySelector('svg')?.getAttribute('data-glyph')).toBe('check');
     expect(classes(summary)).toEqual([
-      'data-panel-separator', 'state-glyph', 'data-panel-word', 'data-panel-detail', 'data-panel-pending',
+      'data-panel-separator', 'state-glyph', 'data-panel-word', 'data-panel-detail', 'data-panel-pending', 'data-panel-notice',
     ]);
     expect(summary.textContent).toBe('· Current· updated just now');
     const note = pendingNote(section) as HTMLElement;
@@ -584,7 +587,7 @@ describe('a table panel refreshing on its interval', () => {
     expect(note.matches(':empty')).toBe(false);
     expect(note.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
     expect(classes(summary)).toEqual([
-      'data-panel-separator', 'state-glyph', 'data-panel-word', 'data-panel-detail', 'data-panel-pending',
+      'data-panel-separator', 'state-glyph', 'data-panel-word', 'data-panel-detail', 'data-panel-pending', 'data-panel-notice',
     ]);
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(3))));
     await waitFor(() => expect(note.matches(':empty')).toBe(true));

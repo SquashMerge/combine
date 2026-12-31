@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import {
-  type Append, type LiveRecords, hasGap, heardOf, liveRecords, pulledAgain, taken, withoutGap,
+  type Append, type LiveRecords, hasGap, heardOf, liveRecords, pulledAgain, taken, withoutResult,
 } from '../../src/model/liveRecords';
 
 const n = (value: number) => String(value) as DecimalU64;
@@ -110,7 +110,15 @@ describe('where a stream stands', () => {
     const gap = taken(liveRecords(pulled(2, 2, {})), append(6, 1));
     expect(hasGap(gap)).toBe(true);
     expect(hasGap(taken(gap, told(false, 0, 0)))).toBe(false);
-    expect(hasGap(withoutGap(gap))).toBe(false);
+    expect(hasGap(withoutResult(gap))).toBe(false);
+    expect(hasGap(taken(withoutResult(gap), append(9, 1)))).toBe(false);
+  });
+
+  it('has nothing left of a table\'s base once an update came, also when a pull brought it', () => {
+    expect(liveRecords(pulled(2, 0, {}), true).replaced).toBe(false);
+    expect(liveRecords(pulled(2, 2, {}), true).replaced).toBe(true);
+    expect(pulledAgain(liveRecords(pulled(2, 0, {}), true), pulled(2, 2, {}), true).replaced).toBe(true);
+    expect(liveRecords(pulled(2, 2, {})).replaced).toBe(false);
   });
 
   it('is unknown for a result that no stream feeds', () => {

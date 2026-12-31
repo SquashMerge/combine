@@ -36,6 +36,17 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+/**
+ * Lets go of a press on `pressed` over `under`. With the two apart, the click goes to what holds both, as
+ * UI Events says and WebKit does with a real mouse, and there is none when what was pressed has gone.
+ */
+function release(pressed: Element, under: Element): void {
+  fireEvent.mouseUp(under);
+  let target: Element | null = under;
+  while (target !== null && !(pressed.isConnected && target.contains(pressed))) target = target.parentElement;
+  if (target !== null) fireEvent.click(target);
+}
+
 const names = (root: Element) =>
   [...root.querySelectorAll('[role="row"][data-position]')].map(
     (row) => row.querySelector('[role="gridcell"]')?.textContent,
@@ -107,18 +118,18 @@ describe('updating a live table in place', () => {
     const draw = build([linked(0, 'old-0'), linked(1, 'old-1')]);
     const table = drawTable(draw.columns, draw.rows, { onOpen: (url) => opened.push(url), nowMs: NOW, keys: draw.keys });
     document.body.append(table.root);
-    const body = table.root.querySelector('.records-body') as HTMLElement;
     const pressed = table.root.querySelector('[data-position="0"]') as HTMLElement;
     fireEvent.mouseDown(pressed);
     table.update(build([linked(1, 'new-1'), linked(0, 'new-0')]));
     const under = table.root.querySelector('[data-position="0"]') as HTMLElement;
     expect(under).not.toBe(pressed);
-    fireEvent.mouseUp(under);
-    // What a browser sends a click to when the press and the release were on two rows.
-    fireEvent.click(body);
+    release(pressed, under);
     expect(opened).toEqual([]);
-    fireEvent.click(under);
-    expect(opened).toEqual(['https://example.com/new-1']);
+    // Pressed again, and changed where it stands before the release: the record it shows then.
+    fireEvent.mouseDown(under);
+    table.update(build([linked(1, 'newer-1'), linked(0, 'new-0')]));
+    release(under, table.root.querySelector('[data-position="0"]') as HTMLElement);
+    expect(opened).toEqual(['https://example.com/newer-1']);
   });
 
   it('a_row_moved_by_an_update_keeps_its_node_in_its_new_place', () => {
@@ -135,6 +146,35 @@ describe('updating a live table in place', () => {
       ['2', '4', '56px'],
       ['3', '5', '84px'],
     ]);
+  });
+
+  it('an_update_during_a_press_keeps_the_focus_and_the_selected_text_of_a_row_that_is_not_the_active_one', () => {
+    const table = mount(build(many(4)));
+    const row = table.root.querySelector('[data-position="2"]') as HTMLElement;
+    const name = row.children[0] as HTMLElement;
+    // A drag over a text: the press gives its row the focus, and no click has made it the active one.
+    row.focus();
+    getSelection()?.selectAllChildren(name);
+    table.update(build(many(4, 'Done')));
+    expect(document.activeElement).toBe(row);
+    expect(getSelection()?.toString()).toBe('item 2');
+    expect(row.textContent).toBe('item 2Done');
+  });
+
+  it('the_row_count_is_written_when_it_changes_and_announced_only_after_the_users_own_filter', () => {
+    const table = mount(build(many(5)));
+    const count = table.root.querySelector('.records-count') as HTMLElement;
+    const observer = new MutationObserver(() => undefined);
+    observer.observe(count, { childList: true, characterData: true, subtree: true, attributes: true });
+    table.update(build(many(5, 'Done')));
+    expect(observer.takeRecords()).toEqual([]);
+    observer.disconnect();
+    table.update(build(many(6)));
+    expect([count.textContent, count.getAttribute('aria-live')]).toEqual(['6 rows', 'off']);
+    fireEvent.input(table.root.querySelector('.records-filter') as HTMLElement, { target: { value: 'item 1' } });
+    expect([count.textContent, count.getAttribute('aria-live')]).toEqual(['1 of 6 rows', null]);
+    table.update(build(many(12)));
+    expect([count.textContent, count.getAttribute('aria-live')]).toEqual(['3 of 12 rows', 'off']);
   });
 
   it('a_focused_row_kept_by_an_update_keeps_the_focus', () => {

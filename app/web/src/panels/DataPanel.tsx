@@ -348,7 +348,7 @@ function DataPanelInstance({
   // panel unmounts.
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSave = useRef<{ value: JsonObject | null } | null>(null);
-  const flushSave = useRef<() => void>(() => undefined);
+  const flushSave = useRef<(leaving?: boolean) => void>(() => undefined);
   const onTableViewRef = useRef(onTableView);
   onTableViewRef.current = onTableView;
   const onPanelViewRef = useRef(onPanelView);
@@ -357,13 +357,13 @@ function DataPanelInstance({
     if (saveTimer.current !== null) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
   }, []);
-  flushSave.current = () => {
+  flushSave.current = (leaving = false) => {
     if (saveTimer.current !== null) clearTimeout(saveTimer.current);
     saveTimer.current = null;
     const pending = pendingSave.current;
     pendingSave.current = null;
     if (pending !== null) onTableViewRef.current?.(pending.value);
-    const left = sites.current?.serialize();
+    const left = sites.current?.serialize(leaving);
     if (left !== undefined) onPanelViewRef.current?.(left);
   };
   const tables = useRef<TableSession<DocumentFragment> | null>(null);
@@ -509,22 +509,27 @@ function DataPanelInstance({
       }
     }
 
-    /** Draws the newest records in the next frame. In a hidden window, once it shows again. */
+    /** Draws the newest records in the next frame. In a hidden window or with no connection, once there is one again. */
     function nextFrame(): void {
       const waiting = redraw.current;
-      if (!waiting.due || waiting.drawing || waiting.frame !== 0 || document.hidden) return;
+      const rests = (): boolean => document.hidden || !current.current.connected;
+      if (!waiting.due || waiting.drawing || waiting.frame !== 0 || rests()) return;
       waiting.frame = requestAnimationFrame(() => {
         waiting.frame = 0;
-        if (document.hidden) return;
+        if (rests()) return;
         waiting.due = false;
-        const { drawn, rendering } = current.current.plugin;
-        if (rendering !== null || drawn?.live === undefined || drawn.descriptor === undefined) return;
+        const { plugin: { drawn, rendering }, session } = current.current;
+        // Of an earlier connection only what was on screen stays, until the new one's result is drawn.
+        if (drawn?.session !== session) return;
+        if (rendering !== null || drawn.live === undefined || drawn.descriptor === undefined) return;
         const { live: { records }, descriptor } = drawn;
         waiting.drawing = true;
         void live.current.draw(descriptor, { records: [...records], errors: [], asOf: null }, drawOptions(null)).then((outcome) => {
           waiting.drawing = false;
           const now = current.current;
-          const same = now.plugin.drawn?.resultId === drawn.resultId && now.plugin.drawn.session === drawn.session;
+          if (!now.connected) waiting.due = true;
+          const same = now.connected && now.session === drawn.session
+            && now.plugin.drawn?.resultId === drawn.resultId && now.plugin.drawn.session === drawn.session;
           if (outcome.ok) {
             if (now.closed || !same) {
               tables.current?.discard(outcome.fragment);
@@ -953,6 +958,7 @@ function DataPanelInstance({
     document.addEventListener('visibilitychange', shown);
     return () => document.removeEventListener('visibilitychange', shown);
   }, []);
+  useEffect(() => onShown.current(), [state.connected]);
 
   useLayoutEffect(
     () => () => {
@@ -964,7 +970,7 @@ function DataPanelInstance({
       // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
       tables.current?.clear();
       disposeInPlace(content.current);
-      flushSave.current();
+      flushSave.current(true);
     },
     [dispatch],
   );
@@ -1110,6 +1116,7 @@ function DataPanelInstance({
     glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending,
     loaded: firstFiles === null ? view.showing?.count ?? null : null,
     retrying,
+    notice: view.streamNotice,
   };
   // The routine paging notes fold into the table's count or the bar; every other notice stays a line.
   const showing = onTable || firstFiles !== null ? view.showing : null;
@@ -1490,6 +1497,13 @@ function DataPanelInstance({
                 </>
               )}
             </span>
+            {/* No live region: a stream can change it every second. */}
+            {view.streamNotice !== null && (
+              <span className="data-panel-notice" data-testid="stream-notice" title={view.streamNotice}>
+                <span aria-hidden="true">· </span>
+                {view.streamNotice}
+              </span>
+            )}
           </span>
           {view.reviewable && (
             <button
@@ -1543,7 +1557,6 @@ function DataPanelInstance({
           {notice}
         </p>
       ))}
-      {view.streamNotice !== null && <p className="data-panel-status" data-testid="stream-notice">{view.streamNotice}</p>}
       {noEvents && (
         <p className="data-panel-status">{waitingFor(entry.kind === 'listed' ? entry.summary.plugin?.topics : undefined)}</p>
       )}

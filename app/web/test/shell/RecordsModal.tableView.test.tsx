@@ -139,6 +139,9 @@ const flush = async () => {
   for (let i = 0; i < 4; i += 1) await tick();
 };
 
+/** The test is over and its app is being taken down. */
+let ended = false;
+
 /** A tile and the records modal over one panel, sharing its stored state as the app does. */
 async function both(drawing: Drawing) {
   const port = new Daemon(drawing);
@@ -172,7 +175,8 @@ async function both(drawing: Drawing) {
   );
   const rendered = render(tree());
   function rerender() {
-    rendered.rerender(tree());
+    // A panel that goes with the whole app stores its place then.
+    if (!ended) rendered.rerender(tree());
   }
   await flush();
   return {
@@ -204,6 +208,7 @@ const readFrom = async (where: 'tile' | 'modal', position: number) => {
 describe('the records modal and a tile of one panel', () => {
   let box: ReturnType<typeof geometry>;
   beforeEach(() => {
+    ended = false;
     vi.useFakeTimers();
     box = geometry();
     const height = vi.mocked(Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')!.get!);
@@ -214,6 +219,7 @@ describe('the records modal and a tile of one panel', () => {
     });
   });
   afterEach(() => {
+    ended = true;
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();

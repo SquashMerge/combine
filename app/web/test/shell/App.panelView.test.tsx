@@ -777,7 +777,7 @@ describe('a panel at the very top through a refresh in place', () => {
     next.unmount();
   });
 
-  it.each(['view', 'paged'] as const)('a_%s_refresh_is_written_once', async (drawing) => {
+  it.each(['view', 'paged'] as const)('a_%s_refresh_alone_writes_nothing', async (drawing) => {
     const app = await mount({ drawing });
     await scroll(3 * ROW);
     await scroll(0);
@@ -785,8 +785,7 @@ describe('a panel at the very top through a refresh in place', () => {
     const before = spaceWrites(app).length;
     await app.refresh(rowsFrom(101, 102));
     await save();
-    await save();
-    expect(spaceWrites(app).length - before).toBe(1);
+    expect(spaceWrites(app).length - before).toBe(0);
     app.unmount();
   });
 });

@@ -52,7 +52,10 @@ export interface DataView {
   content: boolean;
   /** The partial-result and "showing first" lines, as status lines. */
   notices: string[];
-  /** What a stream behind a chart or a table left out or lost. No live region: it can change every second. */
+  /**
+   * What a stream behind a chart or a table left out or lost. The status says it after the age, so the
+   * content never moves for it, and in no live region: it can change every second.
+   */
   streamNotice: string | null;
   /**
    * The routine paging notes among `notices` ("Showing the first N records." and, for a table, the

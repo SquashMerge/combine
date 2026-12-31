@@ -925,7 +925,9 @@ export function drawTable(
       for (const [id, { node }] of next) collection.rowPainted(id, node, shownAt);
     }
     if (!restoreFocus || !hadFocus || inactive()) return;
-    if (collection !== undefined && (body.contains(focused) || document.activeElement !== document.body)) return;
+    // The focus may be on a row that isn't the active one: a press gives it before the click is done, and
+    // a text selected by dragging is lost with it.
+    if (body.contains(focused) || (collection !== undefined && document.activeElement !== document.body)) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();
     else filter.focus(NO_SCROLL);
@@ -1118,9 +1120,9 @@ export function drawTable(
   /**
    * Writes what this table changed. What it didn't stays as the memory holds it, which the records
    * modal may have written since: the layout, and the position unless it was just read (`read`).
-   * A detached table writes nothing.
+   * A detached table writes nothing. `place` says when a position that was just read is stored.
    */
-  function remember(read = false): void {
+  function remember(read = false, place?: 'now' | 'later'): void {
     if (memory === undefined || inactive() || !root.isConnected) return;
     const columns = presentation === undefined ? null : draw.columns;
     const now = memory.read();
@@ -1131,13 +1133,14 @@ export function drawTable(
     memory.write(
       { view: layout.view, sort: layout.sort, query: layout.query, place: position.place, moved: position.moved },
       columns,
+      place,
     );
   }
 
-  function record(next: RowPlace | null): void {
+  function record(next: RowPlace | null, place?: 'now' | 'later'): void {
     spot = next;
     dirty = false;
-    remember(true);
+    remember(true, place);
   }
 
   /**
@@ -1149,7 +1152,7 @@ export function drawTable(
     moved = true;
     placed = true;
     if (memory.returning() && !(memory.pending() === 'arriving' && order.length > 0)) memory.back();
-    record(onScreen());
+    record(onScreen(), 'now');
   }
 
   /** Compares the scroll with where this table left it: a scroll of the user's is an act. */
@@ -1199,7 +1202,7 @@ export function drawTable(
     // and so does the very top its `left`. A newer draw records what it shows.
     record(withKeptTop(!returning ? onScreen()
       : found.by === 'top' ? { ...onScreen()!, left: target.left }
-        : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys }, memory.read()));
+        : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys }, memory.read()), 'later');
   }
 
   /** Lays the position out: returns to it, applies it to a new drawing, or records what is shown. */
@@ -1215,7 +1218,7 @@ export function drawTable(
     const first = !placed;
     placed = true;
     if (spot !== null && (returning || first)) restore(spot, returning);
-    else if (dirty) record(withKeptTop(onScreen(), memory.read()));
+    else if (dirty) record(withKeptTop(onScreen(), memory.read()), 'later');
   }
 
   function settle(): void {
@@ -1280,8 +1283,14 @@ export function drawTable(
     body.style.height = `${order.length * ROW_HEIGHT}px`;
     grid.setAttribute('aria-rowcount', String(order.length + 1));
     const counted = (n: number) => n.toLocaleString('en-US');
-    count.textContent =
+    const tallied =
       order.length === all.length ? `${counted(all.length)} rows` : `${counted(order.length)} of ${counted(all.length)} rows`;
+    if (count.textContent !== tallied) {
+      // The count is news after the user's own filter, not with every update.
+      if (cause === 'user') count.removeAttribute('aria-live');
+      else count.setAttribute('aria-live', 'off');
+      count.textContent = tallied;
+    }
     empty.textContent = order.length > 0 ? '' : all.length === 0 ? 'No records' : 'No matching rows';
     empty.hidden = order.length > 0;
     clear.hidden = !anyFiltered(v, cols) && filter.value.trim() === '';
