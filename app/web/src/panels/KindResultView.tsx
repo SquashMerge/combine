@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
+import { isSingleRecord } from '../model/changedValues';
 import { localZone } from '../model/localZone';
 import { type DiffComments, DiffCommentsContext } from '../renderers/view/diffComments';
 import { fillsPanel } from '../renderers/view/diffList';
@@ -141,6 +142,7 @@ export function KindResultView({
           paging={paging}
           sites={sites}
           marks={marks}
+          single={isSingleRecord(draw.content.descriptor.recordType)}
         />
       </ViewTextsContext.Provider>
       </DiffCommentsContext.Provider>

@@ -2,6 +2,7 @@ import { Fragment, useContext, useLayoutEffect, useMemo, useState } from 'react'
 import type { ReactElement, ReactNode } from 'react';
 import { loadRecordsTable } from '../lazy';
 import type { RecordsTableFactory } from '../lazy';
+import { asksForMarks } from '../../model/changedValues';
 import type { ChangedMarks } from '../changedMarks';
 import { viewPlace } from '../valuePlace';
 import { bindView, errorText } from './binder';
@@ -43,7 +44,9 @@ export interface ViewProps {
   /** What the panel keeps for the View's tables and lists across its draws. */
   sites?: ViewSites;
   /** Told what is drawn, to mark the values that changed. */
-  marks?: Pick<ChangedMarks, 'view'> | undefined;
+  marks?: Pick<ChangedMarks, 'view' | 'nothing'> | undefined;
+  /** The records are one at most, which the panel itself tells from others. */
+  single?: boolean;
 }
 
 function inputsOf(tree: BoundNode | null) {
@@ -217,7 +220,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, join, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites, marks,
+  view, join, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites, marks, single,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -292,10 +295,13 @@ export function View({
     return { sites, root: root?.path ?? null };
   }, [sites, errors, view]);
   useLayoutEffect(() => { visibility?.recheck(); });
+  const marking = useMemo(() => marks !== undefined && asksForMarks(view), [marks, view]);
   // After its tables and lists have drawn: their effects run first.
   useLayoutEffect(() => {
-    if (drawsTree) marks?.view(tree, records, sites?.keyAt);
-  }, [marks, drawsTree, tree, records, sites]);
+    if (!drawsTree) return;
+    if (marking) marks?.view(tree, records, sites?.keyAt, single);
+    else marks?.nothing();
+  }, [marks, marking, drawsTree, tree, records, sites, single]);
 
   if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;

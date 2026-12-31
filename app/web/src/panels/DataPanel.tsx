@@ -412,9 +412,10 @@ function DataPanelInstance({
       const { drawn, listed } = current.current.plugin;
       return {
         id: JSON.stringify([
-          drawn?.session, drawn?.kind?.hash, drawn?.announcement.subject?.id,
+          drawn?.kind?.hash, drawn?.announcement.subject?.id,
           listed?.summary.revision, listed?.summary.plugin?.manifestHash,
         ]),
+        session: drawn?.session,
         result: drawn?.resultId,
       };
     });
@@ -533,6 +534,7 @@ function DataPanelInstance({
       if (tables.current?.present(fragment) !== true) replaceContent(fragment);
       const draw = tables.current?.shown;
       if (draw != null) marks.table(draw);
+      else marks.nothing();
     }
 
     /** Draws the newest records in the next frame. In a hidden window or with no connection, once there is one again. */

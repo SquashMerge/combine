@@ -172,6 +172,8 @@ interface PaintedRow {
   shows: string;
   /** What each shown cell shows. */
   cells: readonly unknown[];
+  /** The shown columns whose cells have a place. */
+  places: string;
 }
 
 interface Header {
@@ -288,6 +290,8 @@ export function drawTable(
   /** The columns drawn, in display order, and where each is in the draw's columns. */
   let shown: Column[] = [];
   let shownAt: number[] = [];
+  /** The shown columns with `highlight`, by their order; empty without one. A View's cells have their own places. */
+  let places = '';
   let templateText = '';
   let disposed = false;
   const collection = presentation?.collection;
@@ -443,6 +447,8 @@ export function drawTable(
     if (presentation !== undefined) pruneLocalView(invalidations);
     shown = shownColumns(draw.columns, view());
     shownAt = shown.map((column) => draw.columns.indexOf(column));
+    places = presentation === undefined && shown.some(({ highlight }) => highlight === true)
+      ? JSON.stringify(shown.map(({ id, highlight }) => (highlight === true ? id : null))) : '';
     const removed = invalidations?.removed;
     const rebuild = headers.length !== shown.length || !headers.every(
       (header, i) => header.column.id === shown[i]?.id && !removed?.has(header.column.id),
@@ -848,8 +854,7 @@ export function drawTable(
       const node2 = el('div', '');
       node2.setAttribute('role', 'gridcell');
       const custom = descriptors?.[i];
-      const place = custom?.place ?? (presentation === undefined && shown[i]?.highlight === true ? shown[i].id : undefined);
-      if (place !== undefined) node2.setAttribute(PLACE_ATTRIBUTE, place);
+      if (custom?.place !== undefined) node2.setAttribute(PLACE_ATTRIBUTE, custom.place);
       fillCell(node2, cell, custom === undefined ? texts[index]?.[c] ?? '' : '');
       if (custom !== undefined) {
         node2.replaceChildren();
@@ -882,6 +887,14 @@ export function drawTable(
     const last = rowNodes.get(identity);
     const node = last !== undefined && (last.shows === shows || patchRow(last, index, cells))
       ? last.node : buildRow(index, descriptors);
+    // A reused cell can be another column's now, also when it shows the same text.
+    if ((node === last?.node ? last.places : '') !== places) {
+      const drawn = shown.filter((_, i) => row.cells[shownAt[i]!] !== undefined);
+      for (const [i, { id, highlight }] of drawn.entries()) {
+        if (highlight === true) node.children[i]?.setAttribute(PLACE_ATTRIBUTE, id);
+        else node.children[i]?.removeAttribute(PLACE_ATTRIBUTE);
+      }
+    }
     if (collection !== undefined) {
       if (node === last?.node) {
         descriptors?.forEach((descriptor, i) => {
@@ -892,7 +905,7 @@ export function drawTable(
       const isSelected = String(position === selected?.position);
       if (node.getAttribute('aria-selected') !== isSelected) node.setAttribute('aria-selected', isSelected);
     }
-    painted.set(identity, { node, shows, cells });
+    painted.set(identity, { node, shows, cells, places });
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
     if (node.dataset.position !== String(position)) node.dataset.position = String(position);
