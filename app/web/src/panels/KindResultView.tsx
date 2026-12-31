@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
+import { localZone } from '../model/localZone';
 import { type DiffComments, DiffCommentsContext } from '../renderers/view/diffComments';
 import { fillsPanel } from '../renderers/view/diffList';
 import type { ViewPaging } from '../renderers/view/LoadMore';
@@ -12,8 +13,6 @@ import { attachRenderedLinks } from './renderedLinks';
 import { createViewActionDispatcher } from './viewActionDispatcher';
 import type { ViewActionContext } from './viewActionDispatcher';
 import { subscribeViewClock } from './viewClock';
-
-const localZone = (instantMs: number): number => -new Date(instantMs).getTimezoneOffset();
 
 export interface KindViewActions {
   isShown(): boolean;

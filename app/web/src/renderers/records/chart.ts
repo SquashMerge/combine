@@ -1,29 +1,39 @@
+import { shareOf, timeLabels, valueAxis } from '../../model/chartAxis';
 import { chartData } from '../../model/records';
 import type { JsonObject, Series, XAxis } from '../../model/records';
 import { el, svgEl } from './dom';
 
 const MAX_SERIES = 6;
-const TICKS = 4;
 const WIDTH = 640;
 const HEIGHT = 260;
 const PAD = { left: 56, right: 16, top: 12, bottom: 32 };
 const MAX_LABELS = 10;
-
-function tickLabel(value: number): string {
-  return String(Number(value.toPrecision(4)));
-}
-
-function timeLabel(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
-}
+/** The space left of the axis for its labels, and how many characters fit there. */
+const GUTTER = PAD.left - 6;
+const GUTTER_CHARS = 8;
 
 function seriesLabel(series: Series): string {
   const name = series.name === '' ? 'Series' : series.name;
   return series.unit === '' ? name : `${name} (${series.unit})`;
 }
 
+/** What the drawing shows, for a reader who can't see it. The legend has the names and units. */
+function chartName(series: number, times: readonly string[], values: readonly number[]): string {
+  const [first, last] = times;
+  const when = first === undefined ? '' : last === undefined ? `, at ${first}` : `, from ${first} to ${last}`;
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  return `Chart of ${series} series${when}, ${low === high ? `value ${low}` : `values from ${low} to ${high}`}`;
+}
+
+interface ChartOptions {
+  nowMs: number;
+  /** The reader's zone: minutes east of UTC at an instant. */
+  zone: (ms: number) => number;
+}
+
 /** A line chart for a `time` axis and a grouped bar chart for a `category` axis. */
-export function drawChart(xAxis: XAxis | null, records: readonly JsonObject[]): HTMLElement {
+export function drawChart(xAxis: XAxis | null, records: readonly JsonObject[], { nowMs, zone }: ChartOptions): HTMLElement {
   const root = el('div', 'records-chart');
   root.dataset.scrollId = 'chart';
   const data = chartData(xAxis, records);
@@ -36,26 +46,27 @@ export function drawChart(xAxis: XAxis | null, records: readonly JsonObject[]): 
     root.append(el('p', 'records-note', `Showing ${MAX_SERIES} of ${data.series.length} series`));
   }
 
-  const ys = shown.flatMap((series) => series.points.map((point) => point.y));
-  const lo = Math.min(0, ...ys);
-  const hi = Math.max(...ys) > lo ? Math.max(...ys) : lo + 1;
+  const values = shown.flatMap((series) => series.points.map((point) => point.y));
+  const axis = valueAxis(values);
+  const ends = xAxis === 'time' ? timeLabels(shown.flatMap((series) => series.points), nowMs, zone) : [];
   const plotW = WIDTH - PAD.left - PAD.right;
   const plotH = HEIGHT - PAD.top - PAD.bottom;
-  const yAt = (value: number): number => PAD.top + plotH - ((value - lo) / (hi - lo)) * plotH;
+  const yAt = (value: number): number => PAD.top + plotH - shareOf(value, axis) * plotH;
 
   const svg = svgEl('svg', {
     class: 'records-chart-svg',
     viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
     role: 'img',
-    'aria-label': `Chart of ${shown.length} series`,
+    'aria-label': chartName(shown.length, ends.map(({ text }) => text), values),
   });
-  for (let i = 0; i < TICKS; i += 1) {
-    const value = lo + ((hi - lo) * i) / (TICKS - 1);
+  for (const { value, label } of axis.ticks) {
     const y = yAt(value);
-    svg.append(
-      svgEl('line', { class: 'records-grid-line', x1: PAD.left, x2: WIDTH - PAD.right, y1: y, y2: y }),
-      svgEl('text', { class: 'records-axis-label', x: PAD.left - 6, y: y + 4, 'text-anchor': 'end' }, tickLabel(value)),
-    );
+    const text = svgEl('text', { class: 'records-axis-label', x: GUTTER, y: y + 4, 'text-anchor': 'end' }, label);
+    if (label.length > GUTTER_CHARS) {
+      text.setAttribute('textLength', String(GUTTER));
+      text.setAttribute('lengthAdjust', 'spacingAndGlyphs');
+    }
+    svg.append(svgEl('line', { class: 'records-grid-line', x1: PAD.left, x2: WIDTH - PAD.right, y1: y, y2: y }), text);
   }
 
   if (xAxis === 'time') {
@@ -78,10 +89,19 @@ export function drawChart(xAxis: XAxis | null, records: readonly JsonObject[]): 
       }
     });
     const base = HEIGHT - PAD.bottom + 18;
-    svg.append(svgEl('text', { class: 'records-axis-label', x: PAD.left, y: base, 'text-anchor': 'start' }, timeLabel(first)));
-    if (last !== first) {
-      svg.append(svgEl('text', { class: 'records-axis-label', x: WIDTH - PAD.right, y: base, 'text-anchor': 'end' }, timeLabel(last)));
-    }
+    ends.forEach(({ text, title }, index) => {
+      const end = svgEl('g', {});
+      end.append(
+        svgEl('title', {}, title),
+        svgEl('text', {
+          class: 'records-axis-label',
+          x: index === 0 ? PAD.left : WIDTH - PAD.right,
+          y: base,
+          'text-anchor': index === 0 ? 'start' : 'end',
+        }, text),
+      );
+      svg.append(end);
+    });
   } else {
     const groupW = plotW / data.categories.length;
     const barW = (groupW * 0.8) / shown.length;
