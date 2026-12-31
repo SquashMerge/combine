@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pty
+import random
 import select
 import signal
 import subprocess
@@ -26,12 +27,18 @@ export function onLines(ctx, lines) {
 """
 KINDS = ("chart", "table", "full-chart", "full-table")
 SPACES = {
-    "usual": ["chart", "table", "chart", "table"],
+    "usual": ["chart"] * 8 + ["table"] * 2,
     "full": ["full-chart", "full-table"] * 8,
 }
 MAX_CPU = 5.0
 MAX_BYTES_S = 40_000
 ONE_FRAME = 65_536
+# The daemon flushes a connection at most this often (SPEC.md, Limits).
+FLUSH_MS = 16
+# What must arrive while it is measured, or the panels weren't loaded as they should be: the usual ones
+# send 10 updates a second, and the full ones are held to 512 KiB a second by the daemon.
+MIN_USUAL_UPDATES_S = 9
+MIN_FULL_BYTES_S = 470_000
 # A stream runs on this long after its panel's last client is gone.
 GRACE_S = 12
 
@@ -105,8 +112,21 @@ class Bridge(wire.Bridge):
     """Counts the frames that carry a panel's data, for each echo that waits behind them."""
     updates = 0
     large = 0
+    began = 0.0
+    heard = frozenset()
     spaces = ()
     panels = ()
+
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.large_ms = []
+        feed = self.decoder.feed
+
+        def timed(chunk):
+            if not self.decoder.pending():
+                self.began = time.perf_counter()
+            feed(chunk)
+        self.decoder.feed = timed
 
     def read_message(self, deadline):
         message = super().read_message(deadline)
@@ -116,8 +136,10 @@ class Bridge(wire.Bridge):
             self.panels = message["panels"]
         if message["type"] in ("panel_result_append", "panel_result_replace"):
             self.updates += 1
+            self.heard |= {message["panel"]}
             if len(json.dumps(message, separators=(",", ":"))) > ONE_FRAME // 2:
                 self.large += 1
+                self.large_ms.append(1000 * (time.perf_counter() - self.began))
         return message
 
 
@@ -179,6 +201,13 @@ class Client:
         self.session.idle(seconds)
         self.session.ack()
 
+    def pause(self, seconds):
+        """Reads on in short steps. One long wait ends late on macOS, often with the next update, and then
+        every keystroke would come right after an update."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            self.session.idle(0.0005)
+
     def echoes(self, samples):
         """The times of single keystrokes, and how many large updates each waited behind."""
         times, behind = [], []
@@ -191,7 +220,7 @@ class Client:
                 times.append(took / 1e6)
                 behind.append(self.bridge.large - before)
             self.session.ack()
-            self.session.idle(0.05)
+            self.pause(random.uniform(0.03, 0.1))
         return sorted(times), sorted(behind)
 
     def close(self):
@@ -211,6 +240,25 @@ def cpu_seconds(pid):
 
 def p(values, share):
     return values[min(len(values) - 1, int(len(values) * share))]
+
+
+def judged(results):
+    """What must hold, by name. An echo may find one large update ahead of it: then it goes in the next
+    flush, FLUSH_MS later, once that update is through."""
+    idle, usual, full = results["idle"], results["usual"], results["full"]
+    allowed = FLUSH_MS + full["large_update_ms"]["p50"]
+    later = {share: full["echo_ms"][share] - idle["echo_ms"][share] for share in ("p50", "p95")}
+    return {
+        "usual: every panel was updated, %g times a second in all" % MIN_USUAL_UPDATES_S:
+            usual["panels_updated"] == usual["panels"] and usual["updates_s"] >= MIN_USUAL_UPDATES_S,
+        "usual: the daemon takes under %g %% of a core" % MAX_CPU: usual["cpu_percent"] < MAX_CPU,
+        "usual: under %d bytes/s" % MAX_BYTES_S: usual["bytes_s"] < MAX_BYTES_S,
+        "full: every panel was updated, %d bytes/s in all" % MIN_FULL_BYTES_S:
+            full["panels_updated"] == full["panels"] and full["bytes_s"] >= MIN_FULL_BYTES_S,
+        "full: no echo waited behind more than one large update": full["large_updates_before_an_echo"]["max"] <= 1,
+        "full: an echo comes at most %.1f ms later than when idle, by one flush and one large update (p50 %+.1f, p95 %+.1f)" % (
+            allowed, later["p50"], later["p95"]): max(later.values()) <= allowed,
+    }
 
 
 def main():
@@ -241,16 +289,19 @@ def main():
                 client.open_panels(panels)
                 client.settle_streams(len(panels))
                 client.read_for(5)
+            client.bridge.heard = frozenset()
             cpu, seen, updates, began = cpu_seconds(daemon.pid), client.bridge.bytes_in, client.bridge.updates, time.monotonic()
             client.read_for(args.seconds)
             took = time.monotonic() - began
             result = {
-                "panels": len(panels), "updates_s": (client.bridge.updates - updates) / took,
+                "panels": len(panels), "panels_updated": len(client.bridge.heard), "updates_s": (client.bridge.updates - updates) / took,
                 "cpu_percent": 100 * (cpu_seconds(daemon.pid) - cpu) / took, "bytes_s": (client.bridge.bytes_in - seen) / took,
             }
             times, behind = client.echoes(args.samples)
             result.update({"echo_ms": {"p50": p(times, 0.5), "p95": p(times, 0.95), "max": times[-1]},
                            "large_updates_before_an_echo": {"p95": p(behind, 0.95), "max": behind[-1]}})
+            if client.bridge.large_ms:
+                result["large_update_ms"] = {"p50": p(sorted(client.bridge.large_ms), 0.5), "p95": p(sorted(client.bridge.large_ms), 0.95)}
             results[space] = result
             client.close()
             print(space, json.dumps(result), flush=True)
@@ -266,13 +317,9 @@ def main():
         except subprocess.TimeoutExpired:
             daemon.kill()
             daemon.wait()
-    checks = {
-        "4 usual panels: the daemon takes under %g %% of a core" % MAX_CPU: results["usual"]["cpu_percent"] < MAX_CPU,
-        "4 usual panels: under %d bytes/s" % MAX_BYTES_S: results["usual"]["bytes_s"] < MAX_BYTES_S,
-        "16 full panels: 95 %% of echoes wait behind one large update at most": results["full"]["large_updates_before_an_echo"]["p95"] <= 1,
-    }
+    checks = judged(results)
     for name, passed in checks.items():
-        print("%s: %s" % ("pass" if passed else "FAIL", name.replace("%%", "%")))
+        print("%s: %s" % ("pass" if passed else "FAIL", name))
     return 0 if all(checks.values()) else 1
 
 
