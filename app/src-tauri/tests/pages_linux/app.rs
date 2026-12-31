@@ -202,10 +202,36 @@ impl App {
     #[track_caller]
     pub fn js(&self, view: &WebView, body: &str) -> Value {
         let script = format!("return JSON.stringify((await (async () => {{ {body} }})()) ?? null)");
+        let ended = Rc::<Cell<bool>>::default();
+        let hears = Rc::clone(&ended);
+        let hears = view.connect_web_process_terminated(move |_, _| hears.set(true));
+        let answer = self.asks(view, &script, PATIENCE);
+        let text = match answer {
+            Some(Ok(text)) => text,
+            Some(Err(error)) => {
+                // "Unsupported result type" is what WebKitGTK says where the page has no process any
+                // more. The next script has no answer then either; after a new document it has.
+                let next = self.asks(view, "return document.readyState", PATIENCE / 9);
+                panic!(
+                    "the script failed: {error}\n{body}\nthe next one: {next:?}, web process ended: \
+                     {}, loading: {}, at {:?}",
+                    ended.get(),
+                    view.is_loading(),
+                    view.uri()
+                );
+            }
+            None => panic!("the page didn't answer: {body}"),
+        };
+        view.disconnect(hears);
+        serde_json::from_str(&text).expect("JSON")
+    }
+
+    /// What WebKit says to `script`, or nothing if it says nothing in this time.
+    fn asks(&self, view: &WebView, script: &str, time: Duration) -> Option<Result<String, String>> {
         let answer: Rc<RefCell<Option<Result<String, String>>>> = Rc::default();
         let given = Rc::clone(&answer);
         view.call_async_javascript_function(
-            &script,
+            script,
             None,
             None,
             None,
@@ -215,13 +241,9 @@ impl App {
                 *given.borrow_mut() = Some(said.map_err(|error| error.to_string()));
             },
         );
-        assert!(
-            self.until(|| answer.borrow().is_some()),
-            "the page didn't answer: {body}"
-        );
-        let answer = answer.borrow_mut().take().expect("an answer");
-        let text = answer.unwrap_or_else(|error| panic!("the script failed: {error}\n{body}"));
-        serde_json::from_str(&text).expect("JSON")
+        self.within(time, || answer.borrow().is_some());
+        let said = answer.borrow_mut().take();
+        said
     }
 }
 
