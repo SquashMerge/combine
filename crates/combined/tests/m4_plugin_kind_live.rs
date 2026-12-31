@@ -15,11 +15,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, GetKind, GetPanelResult, HostId,
-    PageRequestedOutcome, PanelState, Panels, PluginAvailability, PluginPanel, PluginScope,
-    RequestId, RequestPage, ResultAnnouncement, ResultMark, SelectionJson, SelectionReason,
-    SelectionSetOutcome, SetSelection, SettingsState, SpacePlugins, TermId, TerminalState,
-    WatchLayout, WatchTerminals,
+    ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, ErrorCode, GetKind, GetPanelResult,
+    HostId, PageRequestedOutcome, PanelResult, PanelState, Panels, PluginAvailability, PluginPanel,
+    PluginScope, RequestId, RequestPage, ResultAnnouncement, ResultMark, SelectionJson,
+    SelectionReason, SelectionSetOutcome, SetSelection, SettingsState, SpacePlugins, TermId,
+    TerminalState, WatchLayout, WatchTerminals,
 };
 use combined::adapters::fs::{
     data_dir::DataDir, file_store::FsFileStore, host_id, host_trust::FsHostTrust,
@@ -405,21 +405,7 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
     );
 
     assert_eq!(followed.record_type, FOLLOWER_RECORD);
-    let request = RequestId(11);
-    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
-        request,
-        space: space.into(),
-        panel: follower.clone(),
-        result_id: followed.result_id,
-    }));
-    let draw = until(
-        &client,
-        "the follower's pulled draw",
-        |message| match message {
-            DaemonMessage::PanelResult(draw) if draw.request == request => Some(draw),
-            _ => None,
-        },
-    );
+    let draw = pull_newest(&mut client, space, &follower, followed);
     assert_eq!(draw.panel, follower);
     assert_eq!(draw.kind_hash.as_deref(), Some(follower_kind.hash.as_str()));
     let result: Value = serde_json::from_str(draw.result.as_str()).unwrap();
@@ -687,6 +673,63 @@ impl Draw<'_> {
         assert_eq!(draw.descriptor.record_type, RECORD_TYPE);
         serde_json::from_str(draw.result.as_str()).unwrap()
     }
+}
+
+/// Pulls the panel's draw as the app does. The panel may be drawn again between an announcement
+/// and the pull that names it: the daemon then answers `result_gone` and announces the new draw,
+/// before or after that answer, and the pull is made again for the newest one. A newer draw may
+/// keep its result ID (SPEC.md, "Selected result pulls").
+fn pull_newest(
+    client: &mut WireClient,
+    space: &str,
+    panel: &str,
+    first: ResultAnnouncement,
+) -> PanelResult {
+    const PULLS: u64 = 5;
+    let mut offered = first;
+    for pull in 0..PULLS {
+        let request = RequestId(20 + pull);
+        client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+            request,
+            space: space.into(),
+            panel: panel.into(),
+            result_id: offered.result_id,
+        }));
+        let mut newer = None;
+        let mut refused = false;
+        let deadline = Instant::now() + ANSWER_WAIT;
+        while !(refused && newer.is_some()) {
+            let message = client
+                .recv_within(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| {
+                    panic!("waiting for the follower's draw {offered:?}, refused: {refused}")
+                });
+            match message {
+                DaemonMessage::PanelResult(draw) if draw.request == request => {
+                    assert_eq!(draw.result_id, offered.result_id);
+                    return draw;
+                }
+                DaemonMessage::Error(error)
+                    if error.request == Some(request) && error.code == ErrorCode::ResultGone =>
+                {
+                    refused = true;
+                }
+                DaemonMessage::Error(error) => panic!("pulling the follower's draw: {error:?}"),
+                DaemonMessage::Panels(panels) if panels.space == space => {
+                    if let Some(draw) = announcement(&panels, panel) {
+                        if (draw.result_id, draw.target_generation)
+                            != (offered.result_id, offered.target_generation)
+                        {
+                            newer = Some(draw.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        offered = newer.unwrap();
+    }
+    panic!("the follower was drawn again before each of {PULLS} pulls");
 }
 
 fn announcement<'a>(panels: &'a Panels, id: &str) -> Option<&'a ResultAnnouncement> {
