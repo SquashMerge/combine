@@ -146,6 +146,20 @@ pub struct StreamInbox {
     data_bytes: Option<usize>,
 }
 
+/// Which lines a table's base has overtaken: those read before `as_of_ms` by the wall clock. The
+/// base landed at `landed`, and no line read after that is overtaken, whatever the wall clock says.
+#[derive(Debug, Clone, Copy)]
+struct Stale {
+    as_of_ms: u64,
+    landed: Millis,
+}
+
+impl Stale {
+    fn covers(self, line: &Line) -> bool {
+        line.at_wall_ms < self.as_of_ms && line.read_ms <= self.landed
+    }
+}
+
 #[derive(Debug)]
 struct InboxState {
     /// The process generation whose lines are kept; 0 is none.
@@ -157,6 +171,8 @@ struct InboxState {
     since: Option<Millis>,
     bucket: TokenBucket,
     dropped: u64,
+    /// A table's only.
+    stale: Option<Stale>,
 }
 
 impl StreamInbox {
@@ -198,6 +214,7 @@ impl StreamInbox {
                 since: None,
                 bucket,
                 dropped: 0,
+                stale: None,
             }),
             inbox_lines,
             batch_lines,
@@ -218,9 +235,11 @@ impl StreamInbox {
     }
 
     /// A new process generation starts: only its lines are kept from now on. Lines already
-    /// waiting stay.
+    /// waiting stay. All it reads is newer than the base it started after.
     pub fn begin(&self, gen: u64) {
-        self.lock().gen = gen;
+        let mut state = self.lock();
+        state.gen = gen;
+        state.stale = None;
     }
 
     /// Whether `gen` is the process generation the inbox keeps lines of: false once a stop
@@ -238,6 +257,10 @@ impl StreamInbox {
             return false;
         }
         if let Some(most) = self.data_bytes {
+            // The base has overtaken it: out of date, not lost.
+            if state.stale.is_some_and(|stale| stale.covers(&line)) {
+                return false;
+            }
             return self.push_data(&mut state, line, most);
         }
         if state.lines.len() >= self.inbox_lines || !state.bucket.take(line.read_ms) {
@@ -279,11 +302,12 @@ impl StreamInbox {
         }
     }
 
-    /// Throws away the lines read before `wall_ms`, which a newer base has overtaken. They aren't
-    /// counted: they are out of date, not lost.
-    fn forget_before(&self, wall_ms: u64) {
+    /// Throws away the lines a newer base has overtaken, also those the reader has read and not
+    /// yet pushed. They aren't counted: they are out of date, not lost.
+    fn forget(&self, stale: Stale) {
         let mut state = self.lock();
-        state.lines.retain(|line| line.at_wall_ms >= wall_ms);
+        state.stale = Some(stale);
+        state.lines.retain(|line| !stale.covers(line));
         state.bytes = state.lines.iter().map(line_bytes).sum();
         if state.lines.is_empty() {
             state.since = None;
@@ -313,15 +337,15 @@ impl StreamInbox {
         (state.lines.len(), since)
     }
 
-    /// Discards every waiting line and the drop count, and ignores the stopped process's
-    /// generation from now on.
-    pub fn clear(&self) {
+    /// Discards every waiting line and ignores the stopped process's generation from now on.
+    /// Gives how many lines were dropped since the last take.
+    pub fn clear(&self) -> u64 {
         let mut state = self.lock();
         state.gen = 0;
         state.lines.clear();
         state.bytes = 0;
         state.since = None;
-        state.dropped = 0;
+        std::mem::take(&mut state.dropped)
     }
 }
 
@@ -399,6 +423,8 @@ pub struct StreamStatus {
     pub appended: u64,
     /// Lines that became no record since the base result began.
     pub lines_dropped: u64,
+    /// Points of a chart left out since the base result began; 0 for a log and a table.
+    pub points_skipped: u64,
 }
 
 /// Records appended to a base result, for every client watching the space.
@@ -668,9 +694,12 @@ struct Entry {
     reported_dropped: u64,
     /// Since when a due batch has waited for the lane.
     lane_since: Option<Millis>,
-    /// The batch of a chart or a table whose run a new base overtook: mapped again, alone and
-    /// before anything else.
-    replay: Vec<Line>,
+    /// The batches a new base has to take over, oldest first: each is mapped again, alone and
+    /// before anything else. At most two: a table's last applied one, and the one whose run the
+    /// base overtook.
+    replay: VecDeque<Vec<Line>>,
+    /// The batch behind a table's records. A newer base may be as of a time before it was read.
+    applied: Vec<Line>,
     /// When the last batch of a chart or a table was cut.
     last_cut: Option<Millis>,
     /// Points left out: older than the chart's newest, or in another unit.
@@ -780,12 +809,22 @@ impl Streams {
                 // The run under way was for the old base: its answer is ignored, and a chart's or
                 // a table's lines are mapped again.
                 if let Some(flight) = entry.in_flight.take() {
-                    entry.replay = flight.lines;
+                    entry.replay.push_front(flight.lines);
                 }
                 if entry.mode == StreamMode::Replace {
-                    entry.replay.retain(|line| line.at_wall_ms >= as_of_ms);
-                    entry.inbox.forget_before(as_of_ms);
+                    // What was read before `as_of` never takes the base's place; what was read
+                    // from then on is newer than the base, applied or not.
+                    let stale = Stale {
+                        as_of_ms,
+                        landed: now,
+                    };
+                    entry.replay.push_front(std::mem::take(&mut entry.applied));
+                    for lines in &mut entry.replay {
+                        lines.retain(|line| !stale.covers(line));
+                    }
+                    entry.inbox.forget(stale);
                 }
+                entry.replay.retain(|lines| !lines.is_empty());
                 entry.on_lines = request.on_lines;
                 entry.window_secs = request.window_secs;
                 entry.inputs = inputs;
@@ -828,7 +867,8 @@ impl Streams {
                     lines_dropped: 0,
                     reported_dropped: 0,
                     lane_since: None,
-                    replay: Vec::new(),
+                    replay: VecDeque::new(),
+                    applied: Vec::new(),
                     last_cut: None,
                     points_skipped: 0,
                     updated_ms: None,
@@ -980,7 +1020,7 @@ impl Streams {
             if let Some(flight) = entry.in_flight.take_if(|flight| flight.batch == batch) {
                 let run = run.ok();
                 if entry.is_data() {
-                    apply(key, entry, run.as_ref(), &flight, &mut self.effects);
+                    apply(key, entry, run.as_ref(), flight, &mut self.effects);
                 } else {
                     let records =
                         run.and_then(|run| mapped_records(&entry.inputs.descriptor, &run));
@@ -1072,14 +1112,20 @@ impl Streams {
     }
 
     /// The same, and for a chart or a table whose stream holds no place, `base` with the word
-    /// that it isn't live.
+    /// that it isn't live. A stream whose entry `approved` refuses gives none of its records: its
+    /// stop may still be on the way.
     pub fn result_or_base(
         &self,
         key: &StreamKey,
         result_id: u64,
         base: &str,
+        approved: impl Fn(&StreamSpec) -> bool,
     ) -> Option<StreamResult> {
-        self.result(key, result_id).or_else(|| {
+        let held = self
+            .live(key, result_id)
+            .filter(|spec| approved(spec))
+            .and_then(|_| self.result(key, result_id));
+        held.or_else(|| {
             let entry = self
                 .entries
                 .get(key)
@@ -1181,6 +1227,7 @@ impl Streams {
             retry_in_ms,
             appended: entry.held.as_ref().map_or(0, Held::appended),
             lines_dropped: entry.lines_dropped,
+            points_skipped: entry.points_skipped,
         })
     }
 
@@ -1221,6 +1268,19 @@ impl Streams {
             });
         }
         entry.inbox.clear();
+        self.unsent(key);
+    }
+
+    /// Takes back a lines run that was asked for and not yet started, as of a stream that stops.
+    fn unsent(&mut self, key: &StreamKey) {
+        let runs = &mut self.runs;
+        self.effects.retain(|effect| match effect {
+            StreamEffect::Map { key: of, batch, .. } if of == key => {
+                runs.remove(batch);
+                false
+            }
+            _ => true,
+        });
     }
 
     fn forget(&mut self, key: &StreamKey) {
@@ -1231,6 +1291,7 @@ impl Streams {
 
     /// Stops the process and discards the appends and the inbox; the stream stays, down.
     fn discard(&mut self, key: &StreamKey, now: Millis) {
+        self.unsent(key);
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
@@ -1240,12 +1301,14 @@ impl Streams {
                 gen: entry.gen,
             });
         }
-        entry.inbox.clear();
+        let dropped = entry.inbox.clear();
+        entry.lines_dropped = entry.lines_dropped.saturating_add(dropped);
         entry.run = Run::Down;
         entry.held = None;
         entry.in_flight = None;
         entry.lane_since = None;
         entry.replay.clear();
+        entry.applied.clear();
         entry.last_cut = None;
         entry.updated_ms = None;
         if entry.is_data() {
@@ -1401,14 +1464,12 @@ impl Streams {
                 entry.lane_since = lane_since.or(Some(now));
                 return;
             }
-            let lines = if entry.replay.is_empty() {
+            let lines = entry.replay.pop_front().unwrap_or_else(|| {
                 // Its drops were taken above, or are taken next time.
                 let (lines, dropped) = entry.inbox.take(usize::MAX);
                 entry.lines_dropped = entry.lines_dropped.saturating_add(dropped);
                 lines
-            } else {
-                std::mem::take(&mut entry.replay)
-            };
+            });
             entry.last_cut = Some(now);
             self.map(key, lines);
             return;
@@ -1525,7 +1586,7 @@ fn apply(
     key: &StreamKey,
     entry: &mut Entry,
     run: Option<&LoaderRun>,
-    flight: &InFlight,
+    flight: InFlight,
     effects: &mut Vec<StreamEffect>,
 ) {
     if matches!(run, Some(run) if run.output == LoaderOutput::NoValue) {
@@ -1539,6 +1600,7 @@ fn apply(
             result_id: entry.base_id,
             change,
             updated_ms: updated_ms.unwrap_or_default(),
+            lines_dropped: entry.lines_dropped,
         };
         update.frame_bytes().is_some().then_some(update)
     };
@@ -1576,6 +1638,9 @@ fn apply(
     if let Some((held, update)) = next {
         entry.held = Some(held);
         entry.updated_ms = updated_ms;
+        if entry.mode == StreamMode::Replace {
+            entry.applied = flight.lines;
+        }
         effects.push(StreamEffect::Update(Arc::new(update)));
     }
 }

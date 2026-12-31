@@ -471,6 +471,34 @@ fn points_are_added_and_told_with_how_many_are_kept() {
     );
 }
 
+/// 40 lines of 8 series.
+#[test]
+fn a_batch_of_320_points_is_taken_whole() {
+    let (mut rig, key, started) = started(StreamMode::Points);
+    let batch = rig.batch(&started, "x", 0, 100);
+    let points: Vec<Value> = (0..320)
+        .map(|n| {
+            let mut point = point(n / 8, n);
+            point["series"] = json!(format!("core {}", n % 8));
+            point
+        })
+        .collect();
+    rig.mapped(&key, batch, json!(points), 110);
+    assert_eq!(rig.result(&key, 7).appended, 320);
+}
+
+#[test]
+fn points_say_how_many_lines_were_dropped_so_far() {
+    let (mut rig, key, started) = started(StreamMode::Points);
+    started.inbox.too_long(started.gen);
+    let batch = rig.batch(&started, "x", 0, 100);
+    let effects = rig.mapped(&key, batch, json!([point(1, 1)]), 110);
+    let Some(DaemonMessage::PanelResultAppend(append)) = updates(&effects)[0].message() else {
+        panic!("expected points");
+    };
+    assert_eq!(append.lines_dropped, 1);
+}
+
 #[test]
 fn a_batch_of_older_points_changes_nothing_but_the_count() {
     let (mut rig, key, started) = started(StreamMode::Points);
@@ -619,9 +647,58 @@ fn a_revoked_stream_is_told_as_not_live_and_keeps_its_counts() {
         .mapped(&key, batch, json!([bar("a", 1)]), 1_120)
         .is_empty());
     let base = r#"[{"series":"disk","x":"a","y":1}]"#;
-    let result = rig.streams.result_or_base(&key, 7, base).unwrap();
+    let result = rig.streams.result_or_base(&key, 7, base, |_| true).unwrap();
     assert_eq!((result.text.as_str(), result.appended), (base, 0));
     assert!(!result.stream.unwrap().live);
+}
+
+/// The reader counts a line it can't keep without waking the loop, so a stop may come before the
+/// count was taken.
+#[test]
+fn a_line_dropped_right_before_the_stop_is_told_with_it() {
+    let (mut rig, key, started) = started(StreamMode::Replace);
+    started.inbox.too_long(started.gen);
+    rig.world.revoked.set(true);
+    let told = &reports(&rig.tick(10))[0];
+    assert_eq!((told.live, told.lines_dropped), (false, 1));
+    let pulled = rig.streams.result_or_base(&key, 7, "[]", |_| true).unwrap();
+    assert_eq!(pulled.lines_dropped, 1);
+}
+
+/// The approval can go before the stop is seen. A pull in between gets nothing the stream made.
+#[test]
+fn a_pull_of_an_entry_no_longer_approved_gets_the_base() {
+    let (mut rig, key, started) = started(StreamMode::Replace);
+    let batch = rig.batch(&started, "x", 0, 100);
+    rig.mapped(&key, batch, json!([bar("a", 1)]), 110);
+    let pull = |approved: bool| {
+        let result = rig.streams.result_or_base(&key, 7, "[]", |_| approved);
+        let result = result.unwrap();
+        let stream = result.stream.unwrap();
+        (
+            result.appended,
+            result.text != "[]",
+            stream.live,
+            stream.updated_ms.is_some(),
+        )
+    };
+    assert_eq!(pull(true), (1, true, true, true));
+    assert_eq!(pull(false), (0, false, false, false));
+}
+
+#[test]
+fn a_run_asked_for_as_its_stream_stops_never_starts() {
+    let (mut rig, key, started) = started(StreamMode::Replace);
+    started.inbox.push(started.gen, line(0, "x"));
+    rig.streams.lines_waiting(&key, started.gen, Millis(100));
+    rig.world.revoked.set(true);
+    let effects = rig.tick(100);
+    assert!(maps(&effects).is_empty(), "{effects:?}");
+    // It takes no place on the lane either.
+    rig.world.revoked.set(false);
+    rig.land(&key, 8, landing(StreamMode::Replace), 200);
+    let again = starts(rig.effects()).remove(0);
+    rig.batch(&again, "y", 200, 300);
 }
 
 // a new base
@@ -673,6 +750,103 @@ fn a_new_base_of_a_table_forgets_the_lines_read_before_it() {
     assert!(effects.is_empty(), "nothing to map again");
     assert_eq!(texts(&maps(&rig.tick(600))[0].1), ["c"]);
     assert_eq!(rig.result(&key, 8).lines_dropped, 0);
+}
+
+/// The reader can pause between reading a line and handing it over, while the base lands.
+#[test]
+fn a_line_read_before_a_tables_base_and_handed_over_after_it_is_forgotten() {
+    let (mut rig, key, started) = started(StreamMode::Replace);
+    let base = Landing {
+        as_of: 150,
+        ..landing(StreamMode::Replace)
+    };
+    rig.land(&key, 8, base, 200);
+    assert!(!started.inbox.push(started.gen, line(110, "old")));
+    assert!(rig.tick(400).is_empty(), "neither mapped nor counted");
+    // Read after the base landed: newer, also when the wall clock was set back meanwhile.
+    let behind = Line {
+        at_wall_ms: WALL - 3_600_000,
+        ..line(410, "new")
+    };
+    assert!(started.inbox.push(started.gen, behind));
+    assert_eq!(texts(&maps(&rig.tick(510))[0].1), ["new"]);
+    assert_eq!(rig.result(&key, 8).lines_dropped, 0);
+}
+
+/// A `load` can take longer than a line: what was applied meanwhile is newer than its base.
+#[test]
+fn a_new_base_of_a_table_takes_over_what_was_applied_since_its_as_of() {
+    let (mut rig, key, started) = started(StreamMode::Replace);
+    let as_of = |as_of| Landing {
+        as_of,
+        ..landing(StreamMode::Replace)
+    };
+    let one = rig.batch(&started, "one", 300, 400);
+    rig.mapped(&key, one, json!([bar("a", 1)]), 410);
+    let two = rig.batch(&started, "two", 800, 900);
+
+    // Both were read after 200: the applied one first, then the one under way.
+    rig.land(&key, 8, as_of(200), 1_000);
+    rig.effects();
+    let replay = maps(&rig.mapped(&key, two, json!([bar("a", 2)]), 1_010));
+    assert_eq!(texts(&replay[0].1), ["one"]);
+    // A second base before the replay is through changes neither.
+    rig.land(&key, 9, as_of(250), 1_020);
+    rig.effects();
+    let replay = maps(&rig.mapped(&key, replay[0].0, json!([bar("a", 1)]), 1_030));
+    assert_eq!(texts(&replay[0].1), ["one"]);
+    let replay = maps(&rig.mapped(&key, replay[0].0, json!([bar("a", 1)]), 1_040));
+    assert_eq!(texts(&replay[0].1), ["two"]);
+    rig.mapped(&key, replay[0].0, json!([bar("a", 2)]), 1_050);
+    let result = rig.result(&key, 9);
+    assert_eq!(records(&result.text)["records"], json!([bar("a", 2)]));
+    assert_eq!(result.lines_dropped, 0);
+
+    // A base as of a later time is newer than both.
+    rig.land(&key, 10, as_of(900), 2_000);
+    assert!(maps(&rig.tick(3_000)).is_empty());
+    assert_eq!(rig.result(&key, 10).appended, 0);
+}
+
+/// Promise: with a full inbox and a run of the largest batch under way, a refresh loses nothing.
+#[test]
+fn a_new_base_with_a_full_inbox_and_a_large_run_drops_nothing() {
+    let (mut rig, key, started) = started(StreamMode::Points);
+    let wide = "x".repeat(65_000);
+    for n in 0..8 {
+        started.inbox.push(started.gen, line(n, &wide));
+    }
+    let old = maps(&rig.tick(107)).remove(0);
+    assert_eq!(texts(&old.1).len(), 8, "half a MiB in one run");
+    for n in 0..8 {
+        started.inbox.push(started.gen, line(2_000 + n, &wide));
+    }
+    rig.land(&key, 8, landing(StreamMode::Points), 2_100);
+    rig.effects();
+    let replay = maps(&rig.mapped(&key, old.0, json!([]), 2_110));
+    assert_eq!(replay[0].1, old.1);
+    rig.mapped(&key, replay[0].0, json!([]), 2_120);
+    assert_eq!(texts(&maps(&rig.tick(2_610))[0].1).len(), 8);
+    assert_eq!(rig.result(&key, 8).lines_dropped, 0);
+}
+
+#[test]
+fn a_plugin_update_to_another_mode_starts_anew_without_the_old_lines() {
+    let (mut rig, key, started) = started(StreamMode::Points);
+    let old = rig.batch(&started, "a", 0, 100);
+    started.inbox.push(started.gen, line(110, "b"));
+    rig.land(&key, 8, landing(StreamMode::Replace), 120);
+    let effects = rig.effects();
+    assert!(matches!(effects[0], StreamEffect::Stop { gen, .. } if gen == started.gen));
+    let new = starts(effects).remove(0);
+    assert_ne!(new.gen, started.gen);
+    assert!(rig.mapped(&key, old, json!([bar("a", 1)]), 130).is_empty());
+    let batch = rig.batch(&new, "c", 200, 300);
+    let effects = rig.mapped(&key, batch, json!([bar("a", 2)]), 310);
+    assert!(matches!(
+        updates(&effects)[0].change,
+        Change::Replace { seq: 1, .. }
+    ));
 }
 
 #[test]
@@ -793,6 +967,7 @@ fn points(key: &StreamKey, from_seq: u64, count: usize, pad: usize) -> Arc<Updat
             kept: 500,
         },
         updated_ms: WALL + from_seq,
+        lines_dropped: 0,
     })
 }
 
@@ -806,6 +981,7 @@ fn table(key: &StreamKey, seq: u64, pad: usize) -> Arc<Update> {
             records: vec![Arc::from(record)],
         },
         updated_ms: WALL,
+        lines_dropped: 0,
     })
 }
 

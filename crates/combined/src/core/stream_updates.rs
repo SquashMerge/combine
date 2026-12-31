@@ -49,6 +49,8 @@ pub struct Update {
     pub change: Change,
     /// When the newest line behind it was read, by the wall clock.
     pub updated_ms: u64,
+    /// The stream's running count of dropped lines, as of this update.
+    pub lines_dropped: u64,
 }
 
 fn array(records: &[Arc<str>]) -> Option<RecordsJson> {
@@ -71,7 +73,7 @@ impl Update {
                 result_id: self.result_id,
                 from_seq: *from_seq,
                 records: array(records)?,
-                lines_dropped: 0,
+                lines_dropped: self.lines_dropped,
                 kept: Some(*kept),
                 updated_ms: Some(self.updated_ms),
             }),

@@ -27,4 +27,4 @@ The type produces `combine/series@1` or `combine/row@1`, with no `paging`, `kind
 
 ## Its state
 
-`panel_status` shows the stream in `run.stream`: its state (running, restarting, waiting for a place, stopped, or a reload asked for or backing off), its label, when the command started, records appended and lines dropped.
+`panel_status` shows the stream in `run.stream`: its state (running, restarting, waiting for a place, stopped, or a reload asked for or backing off), its label, when the command started, records appended (for a table or a category chart: how often it was replaced), lines dropped, and in `points_skipped` a time chart's points left out as older than its newest one or in another unit. A single point in the future leaves out all that follow it.

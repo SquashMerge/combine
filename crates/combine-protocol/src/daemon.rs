@@ -369,7 +369,9 @@ pub struct Kind {
 
 /// Records streamed onto a plugin panel's result `result_id`, a push with no request. The
 /// records are the exact JSON text of an array, and `from_seq` is the count of records appended
-/// to that result before them. `lines_dropped` is the stream's running count of dropped lines.
+/// to that result before them. `lines_dropped` is the stream's running count of dropped lines, as
+/// of these records: one that waited can come after a [`PanelStreamState`] with a higher count, so
+/// a client keeps the highest it has heard for the result.
 ///
 /// Both optional fields are there for a chart's points and absent for a log (version 34).
 /// `kept` is how many records the result holds after this append: a client drops the oldest

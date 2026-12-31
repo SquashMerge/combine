@@ -273,14 +273,17 @@ impl StreamHost {
         self.streams.next_deadline()
     }
 
-    /// The result as its stream has it; `base` is its text as the loader returned it.
+    /// The result as its stream has it; `base` is its text as the loader returned it. The settings
+    /// watcher may have revoked the entry since the last settle, so this asks it again.
     pub(super) fn result(
         &self,
         key: &StreamKey,
         result_id: u64,
         base: &str,
     ) -> Option<StreamResult> {
-        self.streams.result_or_base(key, result_id, base)
+        let settings = self.parts.settings.current();
+        self.streams
+            .result_or_base(key, result_id, base, |spec| approves(&settings, spec))
     }
 
     /// Whether this update may still go: its stream extends the same result, holds its place and
@@ -428,9 +431,12 @@ impl StreamSink for InboxSink {
             LineReading::Data if line.cut => return self.inbox.too_long(self.gen),
             LineReading::Data => String::from_utf8_lossy(&line.bytes).into_owned(),
         };
+        // In this order: a line of before a base's `as_of` then also has a `read_ms` of before the
+        // base landed, however long this thread pauses in between.
+        let read_ms = self.monotonic.now();
         let line = Line {
             at_wall_ms: self.wall.now_unix_ms(),
-            read_ms: self.monotonic.now(),
+            read_ms,
             text,
         };
         if self.inbox.push(self.gen, line) {
@@ -750,7 +756,118 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Change;
+    use crate::core::{Change, Descriptor, DescriptorSpec};
+    use crate::ports::StreamMode;
+    use crate::testing::{
+        approve_all, FakeMonotonic, FakeStreamRunner, FakeWallClock, FixedSettings,
+        ScriptedLinesEngine,
+    };
+
+    const ENTRY: &str = r#"{"version":1,"cli":[{"label":"top","program":"/top","mode":"stream"}]}"#;
+
+    struct Watched(SettingsSnapshot);
+
+    impl StreamWorld for Watched {
+        fn watched(&self, _: &StreamKey) -> bool {
+            true
+        }
+        fn last_good(&self, _: &StreamKey) -> Option<u64> {
+            Some(1)
+        }
+        fn approves(&self, spec: &StreamSpec) -> bool {
+            approves(&self.0, spec)
+        }
+        fn approves_label(&self, spec: &StreamSpec) -> bool {
+            approves_label(&self.0, spec)
+        }
+    }
+
+    /// The settings watcher can revoke the entry after the loop last looked and before a flush: an
+    /// update that two clients wait for then goes to neither, and a pull gets the base.
+    #[tokio::test]
+    async fn an_entry_revoked_right_before_the_flush_sends_nothing() {
+        let settings = Arc::new(FixedSettings::loaded(&approve_all(ENTRY)));
+        let runner = Arc::new(FakeStreamRunner::new());
+        let lane = ScriptedLinesEngine::new();
+        lane.echo();
+        let (wake, mut woken) = mpsc::unbounded_channel();
+        let mut host = StreamHost::new(
+            StreamParts {
+                runner: runner.clone(),
+                lane: Arc::new(lane),
+                settings: settings.clone(),
+                limits: StreamLimits::production(),
+            },
+            wake,
+            Arc::new(FakeMonotonic::new(0)),
+            Arc::new(FakeWallClock::new(1_700_000_000_000)),
+        );
+        let world = Watched(settings.current());
+        let entry = world.0.settings.entry("top").unwrap();
+        let key = StreamKey {
+            space: SpaceId("/work/a".to_owned()),
+            panel: PanelId::new("disk").unwrap(),
+        };
+        let spec = StreamSpec {
+            label: "top".to_owned(),
+            definition_hash: entry.definition_hash.clone(),
+            program: entry.program.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let descriptor = Descriptor::check(&DescriptorSpec {
+            record_type: "combine/series@1",
+            paging: None,
+            columns: None,
+            x_axis: Some("category"),
+            y_axis: None,
+            plugin: None,
+        });
+        host.result_landed(
+            key.clone(),
+            1,
+            Arc::from("[]"),
+            0,
+            Some(StreamRequest {
+                spec,
+                on_lines: true,
+                mode: StreamMode::Replace,
+                window_secs: None,
+            }),
+            RunInputs {
+                source: Arc::from(""),
+                params: Arc::from("{}"),
+                descriptor: descriptor.unwrap(),
+            },
+            Millis(0),
+            &world,
+        );
+        host.run_effects(Millis(0), &world);
+        let bytes = br#"[{"series":"disk","x":"a","y":1}]"#.to_vec();
+        runner.feed(0, StreamLine { bytes, cut: false });
+        host.on_wake(woken.recv().await.unwrap(), Millis(0), &world);
+        host.tick(Millis(60_000), &world);
+        host.run_effects(Millis(60_000), &world);
+        host.on_wake(woken.recv().await.unwrap(), Millis(60_000), &world);
+        let made = host.run_effects(Millis(60_000), &world).data;
+        let mut clients = [DataQueue::default(), DataQueue::default()];
+        for queue in &mut clients {
+            made.iter().for_each(|out| queue.push(out));
+            assert!(queue.due(Millis(60_000)));
+        }
+        assert_eq!(host.result(&key, 1, "[]").unwrap().appended, 1);
+
+        settings.set_text(ENTRY).unwrap();
+        for queue in &mut clients {
+            let now = host.settings();
+            let sent = queue.take_updates(Millis(60_000), 1, |update| host.sends(update, &now));
+            assert!(sent.is_empty(), "{sent:?}");
+            assert!(!queue.due(Millis(120_000)), "it is thrown away");
+        }
+        let pulled = host.result(&key, 1, "[]").unwrap();
+        assert_eq!((pulled.appended, pulled.text.as_str()), (0, "[]"));
+        assert!(!pulled.stream.unwrap().live);
+    }
 
     fn update(panel: &str, bytes: usize) -> DataOut {
         let of = |pad: usize| Update {
@@ -764,6 +881,7 @@ mod tests {
                 records: vec![Arc::from("{}".to_owned() + &" ".repeat(pad))],
             },
             updated_ms: 1,
+            lines_dropped: 0,
         };
         DataOut::Update(Arc::new(of(bytes - of(0).frame_bytes().unwrap())))
     }
