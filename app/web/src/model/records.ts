@@ -23,6 +23,13 @@ export interface RecordsDescriptor {
   recordType: string;
   columns: Column[] | null;
   xAxis: XAxis | null;
+  /** The least a chart's value axis shows; left out when none is declared. */
+  yAxis?: ValueRange;
+}
+
+export interface ValueRange {
+  min: number;
+  max: number;
 }
 
 export interface ResultError {
@@ -139,7 +146,12 @@ export function parseDescriptor(value: unknown): RecordsDescriptor | null {
     }
   }
   const xAxis = value.x_axis === 'time' || value.x_axis === 'category' ? value.x_axis : null;
-  return { recordType: value.record_type, columns, xAxis };
+  const range = isObject(value.y_axis) ? value.y_axis : {};
+  const { min, max } = range;
+  return {
+    recordType: value.record_type, columns, xAxis,
+    ...(typeof min === 'number' && typeof max === 'number' && min < max ? { yAxis: { min, max } } : {}),
+  };
 }
 
 function parseErrors(value: unknown): ResultError[] {
@@ -540,7 +552,8 @@ export function chartData(xAxis: XAxis | null, records: readonly JsonObject[]): 
     const y = record.y;
     const x = field(record, 'x');
     if (typeof y !== 'number' || !Number.isFinite(y)) continue;
-    const t = xAxis === 'time' ? Date.parse(x) : 0;
+    // `Date` knows no leap second: it is drawn with the second before it.
+    const t = xAxis === 'time' ? Date.parse(x.replace(/^(.{17})60/u, (_, before: string) => `${before}59`)) : 0;
     if (Number.isNaN(t)) continue;
     let series = byName.get(name);
     if (series === undefined) {

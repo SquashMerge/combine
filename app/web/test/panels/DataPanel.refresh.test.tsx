@@ -16,8 +16,11 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../../src/model/panels';
+import { timeLabels } from '../../src/model/chartAxis';
+import { localZone } from '../../src/model/localZone';
 import { PanelRequestError } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
+import { resizeCharts, sizeCharts } from '../support/chartSize';
 import * as lazy from '../../src/renderers/lazy';
 
 vi.mock(import('../../src/renderers/lazy'), { spy: true });
@@ -869,6 +872,7 @@ describe('a data panel refreshing', () => {
   });
 
   it('a_static_log_and_chart_revision_never_renders_empty_or_loading', async () => {
+    sizeCharts();
     for (const [first, rows] of [
       [staticContent('3'), '.records-log-line'],
       [staticChart('3'), '.records-chart-svg'],
@@ -888,20 +892,168 @@ describe('a data panel refreshing', () => {
   });
 
   it('a_plugin_chart_refresh_never_renders_empty_or_loading_and_keeps_its_scroll', async () => {
+    sizeCharts();
     const mounted = await shownPlugin(chartResult('5', [1, 2, 3]));
     const chart = mounted.section().querySelector<HTMLElement>('[data-scroll-id="chart"]');
     expect(chart).not.toBeNull();
     if (chart === null) return;
+    await waitFor(() => expect(chart.querySelectorAll('rect')).toHaveLength(3));
     chart.scrollTop = 40;
     chart.scrollLeft = 12;
     const seen = watch(mounted.section());
     mounted.rerender(pluginEntry('6'));
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
-    act(() => mounted.port.resultSends[1]?.resolve(chartResult('6', [4, 5, 6])));
-    await waitFor(() => expect(mounted.section().querySelector('[data-scroll-id="chart"]')).not.toBe(chart));
+    act(() => mounted.port.resultSends[1]?.resolve(chartResult('6', [4, 5, 6, 7])));
+    await waitFor(() => expect(chart.querySelectorAll('rect')).toHaveLength(4));
     expectKept(seen, mounted.section(), '.records-chart-svg');
     const next = mounted.section().querySelector<HTMLElement>('[data-scroll-id="chart"]');
+    expect(next).toBe(chart);
     expect([next?.scrollTop, next?.scrollLeft]).toEqual([40, 12]);
+  });
+
+  describe('of a chart that a stream adds to', () => {
+    const n = (value: number) => String(value) as DecimalU64;
+    const time = (second: number) => new Date(NOW + second * 1_000).toISOString();
+    const points = (from: number, count: number): JsonObject[] =>
+      Array.from({ length: count }, (_, i) => ({ series: 'cpu', x: time(from + i), y: from + i }));
+    const stream = (more: Partial<NonNullable<PanelResultContent['stream']>> = {}) =>
+      ({ live: true, pointsSkipped: n(0), updatedMs: null, ...more });
+    function content(count: number, told = stream()): PanelResultContent {
+      const descriptor = parseDescriptor({ record_type: SERIES, x_axis: 'time' });
+      if (descriptor === null) throw new Error('bad fixture');
+      return {
+        ...resultContent('5'), descriptor, result: { records: points(0, count), errors: [], asOf: null },
+        appended: n(count), stream: told,
+      };
+    }
+    const where = { hostId: HOST, nativeSession: n(1), space: '/work', panel: 'p', resultId: n(5) };
+    const append = (from: number, count: number, kept: number): PanelsEvent => ({
+      ...where, kind: 'append', fromSeq: n(from), records: points(from, count), linesDropped: n(0), kept: n(kept), updatedMs: NOW,
+    });
+    const told = (live: boolean, linesDropped: number, pointsSkipped: number): PanelsEvent =>
+      ({ ...where, kind: 'stream_state', live, linesDropped: n(linesDropped), pointsSkipped: n(pointsSkipped) });
+    const drawnPoints = (section: HTMLElement) =>
+      section.querySelector('polyline')?.getAttribute('points')?.split(' ').length ?? 0;
+    const notice = (section: HTMLElement) => section.querySelector('[data-testid="stream-notice"]')?.textContent ?? null;
+
+    /** Frames that the test runs itself. */
+    function frames() {
+      const waiting = new Map<number, FrameRequestCallback>();
+      let id = 0;
+      vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { waiting.set(id += 1, callback); return id; });
+      vi.stubGlobal('cancelAnimationFrame', (gone: number) => { waiting.delete(gone); });
+      return {
+        waiting,
+        run: () => act(async () => {
+          const all = [...waiting.values()];
+          waiting.clear();
+          all.forEach((callback) => callback(0));
+          await Promise.resolve();
+        }),
+      };
+    }
+
+    async function shown(first = content(3)) {
+      sizeCharts();
+      const draw = vi.fn(lazy.renderRecords);
+      const mounted = mount(pluginEntry('5', { announce: { recordType: SERIES } }), undefined, { draw });
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      await act(async () => mounted.port.resultSends[0]?.resolve(first));
+      await waitFor(() => expect(drawnPoints(mounted.section())).toBe(3));
+      return { ...mounted, draw, chart: mounted.section().querySelector('.records-chart') };
+    }
+
+    it('draws all that came once in the next frame, where the chart stands, with no word of loading', async () => {
+      const clock = frames();
+      const { port, section, draw, chart } = await shown();
+      clock.waiting.clear();
+      const outside = document.body.appendChild(document.createElement('button'));
+      outside.focus();
+      const seen = watch(section());
+      act(() => {
+        for (let i = 0; i < 10; i += 1) port.emit(append(3 + i, 1, 4 + i));
+      });
+      expect(drawnPoints(section())).toBe(3);
+      expect(clock.waiting.size).toBe(1);
+      expect(pending(section())).toBe('');
+      await clock.run();
+      await waitFor(() => expect(drawnPoints(section())).toBe(13));
+      expect(draw).toHaveBeenCalledTimes(2);
+      expect(section().querySelector('.records-chart')).toBe(chart);
+      expect(document.activeElement).toBe(outside);
+      expect(section().querySelector('.data-panel-detail')?.textContent).toBe('· updated just now');
+      expectKept(seen, section(), 'polyline');
+    });
+
+    it('draws nothing in a hidden window, and once when it shows again', async () => {
+      const clock = frames();
+      const { port, section, draw } = await shown();
+      clock.waiting.clear();
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      act(() => {
+        port.emit(append(3, 1, 4));
+        port.emit(append(4, 1, 5));
+      });
+      expect(clock.waiting.size).toBe(0);
+      hidden.mockReturnValue(false);
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      expect(clock.waiting.size).toBe(1);
+      await clock.run();
+      await waitFor(() => expect(drawnPoints(section())).toBe(5));
+      expect(draw).toHaveBeenCalledTimes(2);
+    });
+
+    it('says in one line, which is not announced, what a stream left out, the first that applies', async () => {
+      const { port, section } = await shown(content(3, stream({ pointsSkipped: n(1) })));
+      const newest = timeLabels([{ x: time(2), t: NOW + 2_000 }], NOW, localZone)[0]?.text;
+      expect(notice(section())).toBe(`1 point left out: older than the newest point, ${newest}, or in another unit.`);
+      expect(section().querySelector('[data-testid="stream-notice"]')?.closest('[role], [aria-live]')).toBeNull();
+      act(() => port.emit(told(true, 3, 12)));
+      expect(notice(section())).toMatch(/^12 points left out: /u);
+      act(() => port.emit(told(false, 3, 12)));
+      expect(notice(section())).toBe('Not live. Showing the last data.');
+    });
+
+    it('says how many lines it couldn\'t use, and nothing while all is well', async () => {
+      const { port, section } = await shown();
+      expect(notice(section())).toBeNull();
+      act(() => port.emit(told(true, 1, 0)));
+      expect(notice(section())).toBe('1 line from the source couldn\'t be used.');
+      act(() => port.emit(told(true, 3, 0)));
+      expect(notice(section())).toBe('3 lines from the source couldn\'t be used.');
+    });
+
+    it('asks again for missing points 5 s after an answer that lacks them, with nothing else coming', async () => {
+      const { port, section } = await shown();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        act(() => port.emit(append(6, 1, 7)));
+        expect(port.resultSends).toHaveLength(2);
+        expect(notice(section())).toBeNull();
+        await act(async () => port.resultSends[1]?.resolve(content(4)));
+        expect(notice(section())).toBe('Some points are missing. Trying again.');
+        act(() => { vi.advanceTimersByTime(4_999); });
+        expect(port.resultSends).toHaveLength(2);
+        act(() => { vi.advanceTimersByTime(1); });
+        expect(port.resultSends).toHaveLength(3);
+        await act(async () => {
+          port.resultSends[2]?.resolve(content(7));
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        expect(notice(section())).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+      await waitFor(() => expect(drawnPoints(section())).toBe(7));
+    });
+
+    it('is drawn again at another width without a pull', async () => {
+      const { port, section, draw } = await shown();
+      act(() => resizeCharts(250, 180));
+      expect(section().querySelector('.records-chart-svg')?.getAttribute('width')).toBe('250');
+      expect(port.resultSends).toHaveLength(1);
+      expect(draw).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('a_reconnect_repull_never_renders_empty_or_loading', async () => {

@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDescriptor, parseResult } from '../../src/model/records';
+import { adoptInPlace } from '../../src/renderers/inPlace';
 import { renderRecords } from '../../src/renderers/records/render';
+import { drawCharts, resizeCharts, sizeCharts } from '../support/chartSize';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -18,10 +20,14 @@ async function draw(
   const mount = document.createElement('div');
   mount.append(outcome.fragment);
   document.body.append(mount);
+  drawCharts();
   return mount;
 }
 
+beforeEach(() => sizeCharts());
+
 afterEach(() => {
+  vi.unstubAllGlobals();
   document.body.replaceChildren();
 });
 
@@ -105,10 +111,11 @@ describe('the chart', () => {
   });
 
   it('squeezes a label that is too long for the space at the left', async () => {
+    resizeCharts(135, 200);
     const root = await draw(CATEGORY, [{ series: 'a', x: 'one', y: -2.4e-200 }]);
     const [longest, next] = root.querySelectorAll('.records-axis-label');
     expect(longest?.textContent).toBe('-2.5e-200');
-    expect(longest?.getAttribute('textLength')).toBe(longest?.getAttribute('x'));
+    expect(longest?.getAttribute('textLength')).toBe(String(Number(longest?.getAttribute('x')) - 4));
     expect(next?.textContent).toBe('-2e-200');
     expect(next?.hasAttribute('textLength')).toBe(false);
   });
@@ -176,6 +183,114 @@ describe('the chart', () => {
     expect(root.querySelectorAll('svg polyline')).toHaveLength(6);
     const colours = [...root.querySelectorAll('.records-swatch')].map((s) => s.getAttribute('class'));
     expect(colours.map((c) => c?.match(/records-series-(\d)/)?.[1])).toEqual(['0', '1', '2', '3', '4', '5']);
+  });
+
+  it('shows the declared range on a time axis, and zero too under bars', async () => {
+    const range = { y_axis: { min: 40, max: 64 } };
+    const line = await draw({ ...TIME, ...range }, [{ series: 'a', x: '2026-12-01T00:00:00Z', y: 50 }]);
+    expect(labels(line).slice(0, -1)).toEqual(['40', '45', '50', '55', '60']);
+    const bars = await draw({ ...CATEGORY, ...range }, [{ series: 'a', x: 'one', y: 50 }]);
+    expect(labels(bars).slice(0, 4)).toEqual(['0', '20', '40', '60']);
+  });
+
+  it('breaks a line where nothing came for a while, and draws a point alone as a dot', async () => {
+    const at = (second: number) => ({ series: 'a', x: new Date(NOW + second * 1000).toISOString(), y: 1 });
+    const root = await draw(TIME, [at(0), at(1), at(2), at(3), at(60)]);
+    expect([...root.querySelectorAll('polyline')].map((line) => line.getAttribute('points')?.split(' ').length)).toEqual([4, 1]);
+    expect(root.querySelectorAll('circle')).toHaveLength(1);
+  });
+
+  it('draws a leap second with the second before it', async () => {
+    const root = await draw(TIME, [
+      { series: 'a', x: '2016-12-31T23:59:58Z', y: 1 }, { series: 'a', x: '2016-12-31T23:59:60Z', y: 2 },
+    ]);
+    expect(root.querySelector('polyline')?.getAttribute('points')?.split(' ')).toHaveLength(2);
+  });
+
+  it('shows newer records where it stands, each series in its colour', async () => {
+    const point = (series: string, y: number) => ({ series, x: '2026-12-01T00:00:00Z', y });
+    const colours = (root: Element) => [...root.querySelectorAll('.records-legend-item')].map((item) =>
+      [item.textContent, item.querySelector('.records-swatch')?.getAttribute('class')?.match(/series-(\d)/)?.[1]]);
+    const root = await draw(TIME, [point('a', 1), point('b', 2)]);
+    const chart = root.querySelector('.records-chart');
+    const next = await draw(TIME, [point('c', 3), point('b', 2)]);
+    expect(adoptInPlace(root, next)).toBe(true);
+    expect(root.querySelector('.records-chart')).toBe(chart);
+    expect(colours(root)).toEqual([['c', '0'], ['b', '1']]);
+    adoptInPlace(root, await draw(TIME, []));
+    expect(root.textContent).toBe('No data');
+    adoptInPlace(root, await draw(TIME, [point('d', 3)]));
+    expect(colours(root)).toEqual([['d', '0']]);
+  });
+
+  describe('at the size of its tile', () => {
+    const day = [
+      { series: 'a', x: '2026-11-29T21:00:00Z', y: 48_200 }, { series: 'a', x: '2026-12-01T01:00:00Z', y: 10 },
+    ];
+    /** From where to where each label goes, by its line, as the chart measured it. */
+    const spans = (root: Element) => [...root.querySelectorAll('.records-axis-label')].map((label) => {
+      const wide = Number(label.getAttribute('textLength') ?? (label.childNodes[0]?.textContent ?? '').length * 11 * 0.55);
+      const x = Number(label.getAttribute('x'));
+      const from = { start: x, middle: x - wide / 2, end: x - wide }[label.getAttribute('text-anchor') ?? ''] ?? NaN;
+      return { y: Number(label.getAttribute('y')), from, to: from + wide };
+    });
+
+    it.each([[160, 120], [250, 180], [640, 260], [1200, 480], [640, 120]])(
+      'keeps every label in the drawing and off the others at %i × %i', async (width, height) => {
+        resizeCharts(width, height);
+        const names = Array.from({ length: 12 }, (_, i) => ({ series: 'a', x: `name ${i} ${'x'.repeat(i)}`, y: i * 9_000 }));
+        for (const root of [await draw(TIME, day), await draw(CATEGORY, names)]) {
+          expect(root.querySelector('svg')?.getAttribute('viewBox')).toBe(`0 0 ${width} ${height}`);
+          const all = spans(root);
+          for (const [i, one] of all.entries()) {
+            expect(one.from).toBeGreaterThanOrEqual(0);
+            expect(one.to).toBeLessThanOrEqual(width);
+            expect(one.y).toBeLessThanOrEqual(height);
+            for (const other of all.slice(i + 1)) {
+              expect(Math.abs(one.y - other.y) >= 11 || one.to <= other.from || other.to <= one.from).toBe(true);
+            }
+          }
+        }
+      },
+    );
+
+    it('puts the two times on two lines where they don\'t fit side by side, and drops neither', async () => {
+      resizeCharts(160, 180);
+      const root = await draw(TIME, day);
+      expect(labels(root).slice(-2)).toEqual(['2026-11-29 21:00', '2026-12-01 01:00']);
+      const [first, last] = spans(root).slice(-2);
+      expect(first?.y).toBeLessThan(last?.y ?? 0);
+      resizeCharts(640, 180);
+      const [wideFirst, wideLast] = spans(root).slice(-2);
+      expect(wideFirst?.y).toBe(wideLast?.y);
+    });
+
+    it('drops value labels in a low tile, the ends last, and keeps every line', async () => {
+      resizeCharts(640, 90);
+      const root = await draw(CATEGORY, [{ series: 'a', x: 'one', y: 100 }]);
+      expect(root.querySelectorAll('.records-grid-line')).toHaveLength(6);
+      const shown = labels(root).slice(0, -1);
+      expect(shown.length).toBeLessThan(6);
+      expect([shown[0], shown.at(-1)]).toEqual(['0', '100']);
+    });
+
+    it('drops the names that have no room, by the width each takes', async () => {
+      resizeCharts(200, 180);
+      const names = Array.from({ length: 10 }, (_, i) => ({ series: 'a', x: `process ${i}`, y: i }));
+      const root = await draw(CATEGORY, names);
+      const drawn = labels(root).filter((label) => label?.startsWith('process'));
+      expect(drawn[0]).toBe('process 0');
+      expect(drawn.length).toBeLessThan(5);
+      expect(root.querySelectorAll('rect')).toHaveLength(10);
+    });
+
+    it('draws nothing while it has no size', async () => {
+      resizeCharts(0, 0);
+      const root = await draw(TIME, day);
+      expect(root.querySelector('svg')).toBeNull();
+      resizeCharts(300, 200);
+      expect(root.querySelector('svg')?.getAttribute('width')).toBe('300');
+    });
   });
 
   it('says No data for an empty result and for points that fit no axis', async () => {

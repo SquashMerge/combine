@@ -164,6 +164,13 @@ export interface LiveTable extends TableHandle {
   focusCollectionControl(): boolean;
 }
 
+interface PaintedRow {
+  node: HTMLElement;
+  shows: string;
+  /** What each shown cell shows. */
+  cells: readonly unknown[];
+}
+
 interface Header {
   /** The current draw's column for this id. */
   column: Column;
@@ -278,7 +285,7 @@ export function drawTable(
   let searchColumn: string | undefined;
   let keyboardReveal: { top: number } | null = null;
   /** The rows last painted, by row identity, each with what its cells show. */
-  let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
+  let rowNodes = new Map<string, PaintedRow>();
   let pendingClick: (CollectionSite & { node: HTMLElement }) | undefined;
   let selectionReveals = 0;
 
@@ -767,10 +774,10 @@ export function drawTable(
     return event instanceof KeyboardEvent && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c';
   }
 
-  /** Everything a row's node shows apart from its place: equal for two rows that draw the same. */
-  function rowShows(index: number, descriptors: readonly CellPresentation[] | undefined): string {
+  /** What each cell of a row shows; null for one that isn't there. */
+  function cellsShow(index: number, descriptors: readonly CellPresentation[] | undefined): unknown[] {
     const row = draw.rows[index] as TableRow;
-    const cells = shownAt.map((c, i) => {
+    return shownAt.map((c, i) => {
       const cell = row.cells[c];
       if (cell === undefined) return null;
       const title = cell.kind === 'time' && cell.time !== null ? cell.text : null;
@@ -781,9 +788,39 @@ export function drawTable(
         : [cell.kind, texts[index]?.[c] ?? '', title];
       return descriptors === undefined ? native : ['default', native];
     });
+  }
+
+  /** Everything a row's node shows apart from its place: equal for two rows that draw the same. */
+  function rowShows(index: number, cells: readonly unknown[], descriptors: readonly CellPresentation[] | undefined): string {
+    const row = draw.rows[index] as TableRow;
     return JSON.stringify(
       descriptors === undefined ? [row.url !== null, cells] : [row.url !== null, shown.map((column) => column.id), cells],
     );
+  }
+
+  /** Fills a cell without a presentation of its own; `node` may show an older value. */
+  function fillCell(node: HTMLElement, cell: Cell, text: string): void {
+    node.className = `records-cell records-cell-${cell.kind}`;
+    if (cell.state !== null) node.replaceChildren(stateNode(cell.state, cell.detail));
+    else node.textContent = text;
+    if (cell.kind === 'time' && cell.time !== null) node.title = cell.text;
+    else node.removeAttribute('title');
+  }
+
+  /**
+   * Changes only the cells of `last` that show something else now. The row and its cells stay, so
+   * a press on one and a selection in another survive. False when the row has other cells.
+   */
+  function patchRow(last: PaintedRow, index: number, cells: readonly unknown[]): boolean {
+    const row = draw.rows[index] as TableRow;
+    if (presentation !== undefined || last.cells.length !== cells.length
+      || cells.some((cell, i) => cell === null || last.cells[i] === null)) return false;
+    last.node.classList.toggle('records-row-link', row.url !== null);
+    for (const [i, c] of shownAt.entries()) {
+      if (JSON.stringify(cells[i]) === JSON.stringify(last.cells[i])) continue;
+      fillCell(last.node.children[i] as HTMLElement, row.cells[c] as Cell, texts[index]?.[c] ?? '');
+    }
+    return true;
   }
 
   function buildRow(index: number, descriptors: readonly CellPresentation[] | undefined): HTMLElement {
@@ -794,19 +831,19 @@ export function drawTable(
     for (const [i, c] of shownAt.entries()) {
       const cell = row.cells[c];
       if (cell === undefined) continue;
-      const node2 = el('div', `records-cell records-cell-${cell.kind}`);
+      const node2 = el('div', '');
       node2.setAttribute('role', 'gridcell');
       const custom = descriptors?.[i];
+      fillCell(node2, cell, custom === undefined ? texts[index]?.[c] ?? '' : '');
       if (custom !== undefined) {
+        node2.replaceChildren();
         const owner = node2.ownerDocument;
         const content = collection === undefined ? custom.draw(owner) : custom.draw(owner, (event) =>
           isCopy(event) || node2.parentElement !== node || event.currentTarget !== node2.firstElementChild
           || currentSite(node) === undefined,
         );
         if (content !== null) node2.append(content);
-      } else if (cell.state !== null) node2.append(stateNode(cell.state, cell.detail));
-      else node2.textContent = texts[index]?.[c] ?? '';
-      if (cell.kind === 'time' && cell.time !== null) node2.title = cell.text;
+      }
       node.append(node2);
     }
     return node;
@@ -814,9 +851,9 @@ export function drawTable(
 
   /**
    * The node for the row at `position`: the one last painted for the same row when it still shows
-   * the same, else a new one. Either way it is placed and marked for `position`.
+   * the same or its cells can be changed, else a new one. Either way it is placed and marked for `position`.
    */
-  function rowElement(position: number, painted: Map<string, { node: HTMLElement; shows: string }>): HTMLElement {
+  function rowElement(position: number, painted: Map<string, PaintedRow>): HTMLElement {
     const index = order[position] as number;
     const identity = draw.keys[index] ?? `#${index}`;
     const row = draw.rows[index] as TableRow;
@@ -824,9 +861,11 @@ export function drawTable(
       row.cells[columnIndex] === undefined ? undefined :
         presentation.cell({ row, rowId: identity, column: shown[i] as Column, columnIndex }),
     );
-    const shows = rowShows(index, descriptors);
+    const cells = cellsShow(index, descriptors);
+    const shows = rowShows(index, cells, descriptors);
     const last = rowNodes.get(identity);
-    const node = last !== undefined && last.shows === shows ? last.node : buildRow(index, descriptors);
+    const node = last !== undefined && (last.shows === shows || patchRow(last, index, cells))
+      ? last.node : buildRow(index, descriptors);
     if (collection !== undefined) {
       if (node === last?.node) {
         descriptors?.forEach((descriptor, i) => {
@@ -837,7 +876,7 @@ export function drawTable(
       const isSelected = String(position === selected?.position);
       if (node.getAttribute('aria-selected') !== isSelected) node.setAttribute('aria-selected', isSelected);
     }
-    painted.set(identity, { node, shows });
+    painted.set(identity, { node, shows, cells });
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
     if (node.dataset.position !== String(position)) node.dataset.position = String(position);
@@ -873,7 +912,7 @@ export function drawTable(
       positions.push(pinned);
       positions.sort((a, b) => a - b);
     }
-    const next = new Map<string, { node: HTMLElement; shows: string }>();
+    const next = new Map<string, PaintedRow>();
     const nodes = positions.map((position) => rowElement(position, next));
     const previous = rowNodes;
     rowNodes = next;

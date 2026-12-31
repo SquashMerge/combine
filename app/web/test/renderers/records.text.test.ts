@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { renderRecords } from '../../src/renderers/records/render';
+import { drawCharts, sizeCharts } from '../support/chartSize';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -76,9 +77,12 @@ describe('record text is drawn as text', () => {
     const log = await draw({ record_type: 'combine/log@1' }, [{ at: EVIL, level: EVIL, text: EVIL }]);
     expect(log.querySelector('img, script, a')).toBeNull();
     expect(log.querySelector('.records-log-text')?.textContent).toBe(EVIL);
+    sizeCharts();
     const chart = await draw({ record_type: 'combine/series@1', x_axis: 'category' }, [
       { series: EVIL, x: EVIL, y: 1, unit: EVIL },
     ]);
+    drawCharts();
+    vi.unstubAllGlobals();
     expect(chart.querySelector('img, script, a')).toBeNull();
     expect(chart.querySelector('foreignObject')).toBeNull();
     expect(chart.querySelector('.records-legend-name')?.textContent).toBe(`${EVIL} (${EVIL})`);

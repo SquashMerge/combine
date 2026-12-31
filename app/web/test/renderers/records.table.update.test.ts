@@ -81,7 +81,7 @@ describe('updating a live table in place', () => {
     expect(body.children.length).toBe(6);
   });
 
-  it('an_update_that_changes_nothing_touches_no_row_and_a_changed_row_is_redrawn_alone', () => {
+  it('an_update_that_changes_nothing_touches_no_row_and_a_changed_cell_alone_is_drawn_again', () => {
     const table = mount(build(many(5)));
     const body = table.root.querySelector('.records-body') as HTMLElement;
     const before = [...body.children];
@@ -93,11 +93,32 @@ describe('updating a live table in place', () => {
     expect([...body.children]).toEqual(before);
 
     table.update(build([rec(0, 'Open'), rec(1, 'Done'), rec(2, 'Open'), rec(3, 'Open'), rec(4, 'Open')]));
+    const touched = observer.takeRecords().filter((r) => !(r.target === body && r.type === 'attributes'));
     observer.disconnect();
     const after = [...body.children];
-    expect(after.filter((node, i) => node !== before[i])).toHaveLength(1);
-    expect(after[1]).not.toBe(before[1]);
+    expect(after).toEqual(before);
+    expect(new Set(touched.map((r) => r.target))).toEqual(new Set([before[1]?.children[1]]));
     expect(after[1]?.textContent).toBe('item 1Done');
+  });
+
+  it('a_press_on_a_row_that_an_update_moves_opens_nothing_and_a_click_opens_the_record_behind_the_row', () => {
+    const opened: string[] = [];
+    const linked = (i: number, url: string): JsonObject => ({ ...rec(i, 'Open'), url: `https://example.com/${url}` });
+    const draw = build([linked(0, 'old-0'), linked(1, 'old-1')]);
+    const table = drawTable(draw.columns, draw.rows, { onOpen: (url) => opened.push(url), nowMs: NOW, keys: draw.keys });
+    document.body.append(table.root);
+    const body = table.root.querySelector('.records-body') as HTMLElement;
+    const pressed = table.root.querySelector('[data-position="0"]') as HTMLElement;
+    fireEvent.mouseDown(pressed);
+    table.update(build([linked(1, 'new-1'), linked(0, 'new-0')]));
+    const under = table.root.querySelector('[data-position="0"]') as HTMLElement;
+    expect(under).not.toBe(pressed);
+    fireEvent.mouseUp(under);
+    // What a browser sends a click to when the press and the release were on two rows.
+    fireEvent.click(body);
+    expect(opened).toEqual([]);
+    fireEvent.click(under);
+    expect(opened).toEqual(['https://example.com/new-1']);
   });
 
   it('a_row_moved_by_an_update_keeps_its_node_in_its_new_place', () => {
@@ -181,7 +202,7 @@ describe('updating a live table in place', () => {
       expect((table.root.querySelector('[tabindex="0"][data-position]') as HTMLElement).textContent).toContain('item 45');
     });
 
-    it('an_offscreen_focused_row_whose_text_changes_gets_the_focus_back_without_scrolling', () => {
+    it('an_offscreen_focused_row_whose_text_changes_keeps_the_focus_without_scrolling', () => {
       const { table, scroller } = scrolledTable(many(100), 0);
       const row = table.root.querySelector('[data-position="5"]') as HTMLElement;
       fireEvent.click(row);
@@ -192,10 +213,10 @@ describe('updating a live table in place', () => {
       table.update(build(many(100).map((record, i) => (i === 5 ? rec(5, 'Done') : record))));
       watch.stop();
       const now = table.root.querySelector('[data-position="5"]') as HTMLElement;
-      expect(now).not.toBe(row);
+      expect(now).toBe(row);
       expect(now.textContent).toBe('item 5Done');
       expect(document.activeElement).toBe(now);
-      expect(watch.calls.length).toBeGreaterThan(0);
+      expect(watch.events).toEqual([]);
       expect(watch.calls.every((options) => options?.preventScroll === true)).toBe(true);
       expect(scroller.scrollTop).toBe(1200);
     });

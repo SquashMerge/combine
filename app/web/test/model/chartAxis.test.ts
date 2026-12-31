@@ -61,6 +61,27 @@ describe('the value axis', () => {
   });
 });
 
+describe('a declared range', () => {
+  const axis = (range: [number, number], values: number[], bars = false) => {
+    const { low, high, ticks } = valueAxis(values, { min: range[0], max: range[1] }, bars);
+    return [low, high, ticks.map(({ label }) => label)];
+  };
+  it('is shown exactly, with lines at the round numbers in it', () => {
+    expect(axis([0, 100], [3])).toEqual([0, 100, ['0', '20', '40', '60', '80', '100']]);
+    expect(axis([0, 64], [3])).toEqual([0, 64, ['0', '20', '40', '60']]);
+    expect(axis([30, 90], [50])).toEqual([30, 90, ['40', '60', '80']]);
+    expect(axis([0, 64], [])).toEqual([0, 64, ['0', '20', '40', '60']]);
+  });
+  it('gives way to a value outside it, at that end alone', () => {
+    expect(axis([0, 64], [70])).toEqual([0, 80, ['0', '20', '40', '60', '80']]);
+    expect(axis([0, 64], [-3])).toEqual([-20, 64, ['-20', '0', '20', '40', '60']]);
+  });
+  it('holds zero under bars', () => {
+    expect(axis([40, 60], [50], true)).toEqual([0, 60, ['0', '20', '40', '60']]);
+    expect(axis([-60, -40], [-50], true)).toEqual([-60, 0, ['-60', '-40', '-20', '0']]);
+  });
+});
+
 const NOW = Date.parse('2026-12-30T19:30:00Z');
 const NEW_YORK = () => -300;
 const INDIA = () => 330;

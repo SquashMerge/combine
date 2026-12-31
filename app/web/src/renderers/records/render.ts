@@ -92,7 +92,10 @@ export async function renderRecords(
         });
         break;
       case 'chart':
-        content = drawChart(descriptor.xAxis, result.records, { nowMs: options.nowMs, zone: options.zone ?? localZone });
+        content = drawChart({
+          xAxis: descriptor.xAxis, records: result.records, range: descriptor.yAxis,
+          nowMs: options.nowMs, zone: options.zone ?? localZone,
+        });
         break;
       case 'object':
         content = drawObjects(result.records, options.nowMs);
