@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,9 @@ impl Failed {
 
 /// `install-cli`'s lock. It is released when the run ends, unless something of it still runs.
 struct Lock {
-    path: PathBuf,
+    bin: PathBuf,
+    /// The device and the inode of that folder.
+    folder: (u64, u64),
     keep: bool,
 }
 
@@ -119,20 +121,45 @@ impl Lock {
     fn take(mac: &Places) -> io::Result<Option<Lock>> {
         // As `install-cli` creates it. The plan checked that it can.
         make_dir(&mac.bin(), 0o700)?;
-        let path = mac.bin().join(LOCK);
-        match fs::create_dir(&path) {
-            Ok(()) => Ok(Some(Lock { path, keep: false })),
+        let bin = mac.bin();
+        let folder = folder_id(&bin)?;
+        match fs::create_dir(bin.join(LOCK)) {
+            Ok(()) => Ok(Some(Lock {
+                bin,
+                folder,
+                keep: false,
+            })),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
             Err(error) => Err(error),
         }
     }
+
+    /// Releases it, unless another folder is in the place of its own by now: a lock in there is
+    /// somebody else's. Then it says where this one stays.
+    fn release(&mut self) -> Option<Finding> {
+        if std::mem::replace(&mut self.keep, true) {
+            return None;
+        }
+        if folder_id(&self.bin).ok() == Some(self.folder) {
+            let _ = fs::remove_dir(self.bin.join(LOCK));
+            return None;
+        }
+        let at = self.bin.display();
+        let text = format!(
+            "{at} was replaced meanwhile. The folder that was there before still has {LOCK} in it, \
+             which has to be removed before that folder is used again"
+        );
+        Some(Finding::new("lock", text))
+    }
+}
+
+fn folder_id(path: &Path) -> io::Result<(u64, u64)> {
+    fs::metadata(path).map(|now| (now.dev(), now.ino()))
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if !self.keep {
-            let _ = fs::remove_dir(&self.path);
-        }
+        self.release();
     }
 }
 
@@ -599,7 +626,9 @@ impl Run<'_> {
         // That may have taken long, and only the lock was held.
         let now = remove::look(mac, true);
         if now.id != plan.id {
-            let text = "This Mac changed since the plan, so nothing was deleted. Look again";
+            let text =
+                "This Mac isn't as in the plan any more, or can't be looked at just now, so \
+                        nothing was deleted. Look again";
             let mut failed = Failed::before_the_steps(text.to_owned());
             failed.found.extend(now.found);
             return Err(failed);
@@ -611,8 +640,7 @@ impl Run<'_> {
             })
         };
         let step = Step::RemoveService;
-        let has_service = plan.steps.contains(&step);
-        if has_service {
+        if plan.steps.contains(&step) {
             self.step(step, State::Running);
             stop(step, true)?;
             remove::delete_service_file(mac).map_err(|why| Failed::new(step, why))?;
@@ -621,9 +649,8 @@ impl Run<'_> {
         let step = Step::RemovePrograms;
         if plan.steps.contains(&step) {
             self.step(step, State::Running);
-            if !has_service {
-                stop(step, false)?;
-            }
+            // Also after the service's step: one may have been started since.
+            stop(step, false)?;
             remove::delete_programs(mac, removal).map_err(|why| Failed::new(step, why))?;
             self.step(step, State::Done);
         }
@@ -735,7 +762,7 @@ fn run_as(
     if plan.id != id || !does.contains(&plan.plan) {
         return another(plan, out);
     }
-    let lock = match Lock::take(&mac) {
+    let mut lock = match Lock::take(&mac) {
         Ok(Some(lock)) => lock,
         Ok(None) => return another(Plan::locked(&mac).identified(), out),
         Err(error) => {
@@ -744,9 +771,9 @@ fn run_as(
             return 1;
         }
     };
-    let (plan, on_path) = look(true);
+    let (mut plan, on_path) = look(true);
     if plan.id != id {
-        drop(lock);
+        plan.found.extend(lock.release());
         return another(plan, out);
     }
     let mut run = Run {
@@ -754,7 +781,7 @@ fn run_as(
         out,
         lock,
     };
-    let ended = match task {
+    let mut ended = match task {
         Task::SetUp => run.steps(&plan, &on_path).map(Done::Ready),
         Task::Update => run.update_steps(&plan).map(Done::Ready),
         Task::Remove => run.removal_steps(&plan, input).map(Done::Removed),
@@ -765,8 +792,13 @@ fn run_as(
     }
     let code = u8::from(ended.is_err());
     // Before the last line: whoever reads it may look again at once.
-    let Run { out, lock, .. } = run;
-    drop(lock);
+    let Run { out, mut lock, .. } = run;
+    let found = match &mut ended {
+        Ok(Done::Ready(ready)) => &mut ready.found,
+        Ok(Done::Removed(removed)) => &mut removed.found,
+        Err(failed) => &mut failed.found,
+    };
+    found.extend(lock.release());
     let _ = match ended {
         Ok(Done::Ready(ready)) => say(out, "ready", ready),
         Ok(Done::Removed(removed)) => say(out, "removed", removed),
