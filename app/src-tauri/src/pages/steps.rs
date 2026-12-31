@@ -2,6 +2,7 @@
 //! or key would be, and reads what is in sight. It waits for each part, so it runs on a thread of
 //! the run's own; before every event it asks whether the agent still may.
 
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -168,6 +169,8 @@ pub struct Held {
     pub hold: Arc<Hold>,
     /// When the run must be over.
     pub until: Instant,
+    /// How long the page has been asked in vain. The next question waits that much less.
+    pub in_vain: Cell<Duration>,
 }
 
 impl Held {
@@ -182,8 +185,8 @@ impl Held {
     }
 
     /// Waits for an answer of the main thread's or the page's, no longer than the hold lasts.
-    fn answer<T>(&self, answered: &mpsc::Receiver<T>) -> Result<T, Trouble> {
-        let until = Instant::now() + ANSWERS_WITHIN;
+    fn answer<T>(&self, answered: &mpsc::Receiver<T>, within: Duration) -> Result<T, Trouble> {
+        let until = Instant::now() + within;
         loop {
             match answered.recv_timeout(LOOK) {
                 Ok(answer) => return Ok(answer),
@@ -204,7 +207,7 @@ impl Held {
         }
     }
 
-    fn script(&self, script: Script) -> Result<Option<String>, Trouble> {
+    fn script(&self, script: Script, within: Duration) -> Result<Option<String>, Trouble> {
         self.may()?;
         let (tell, answered) = mpsc::channel();
         let told = Box::new(move |answer| {
@@ -212,7 +215,11 @@ impl Held {
         });
         let hold = Some(Arc::clone(&self.hold));
         self.pages.script(self.view, script, hold, told);
-        let answer = self.answer(&answered)?;
+        let in_vain = self.in_vain.get();
+        let within = within.min(ANSWERS_WITHIN.saturating_sub(in_vain));
+        self.in_vain.set(in_vain + within);
+        let answer = self.answer(&answered, within)?;
+        self.in_vain.set(Duration::ZERO);
         match self.hold.ended() {
             // It wasn't run, or found out what is the user's again.
             Some(why) => Err(why.into()),
@@ -221,18 +228,23 @@ impl Held {
     }
 
     /// Asks our script in the page. What it says of itself is no more to be trusted than the page.
-    pub fn ask(&self, what: &str, mut args: Value) -> Result<Value, Trouble> {
+    pub fn ask(&self, what: &str, args: Value) -> Result<Value, Trouble> {
+        self.ask_within(what, args, ANSWERS_WITHIN)
+    }
+
+    fn ask_within(&self, what: &str, mut args: Value, within: Duration) -> Result<Value, Trouble> {
         args["what"] = json!(what);
         if what == "read" {
             args["numbers"] = json!(numbers());
         }
         let looks = matches!(what, "read" | "says" | "landed");
         let args = args.to_string();
-        let answer = self.script(if looks {
+        let script = if looks {
             Script::Find(args)
         } else {
             Script::Change(args)
-        })?;
+        };
+        let answer = self.script(script, within)?;
         let answer = answer.and_then(|text| serde_json::from_str::<Value>(&text).ok());
         let mut answer = answer.ok_or_else(|| step("the page couldn't be looked into"))?;
         match answer["error"].as_str() {
@@ -244,7 +256,7 @@ impl Held {
     /// Keeps the page from what is the user's alone while the agent uses it. Nothing is done in one
     /// that doesn't say it is kept from that.
     fn guard(&self) -> Result<(), Trouble> {
-        let answer = self.script(Script::Guard(GUARD_ON.to_owned()))?;
+        let answer = self.script(Script::Guard(GUARD_ON.to_owned()), ANSWERS_WITHIN)?;
         let answer = answer.and_then(|text| serde_json::from_str::<Value>(&text).ok());
         let answer = answer.ok_or_else(|| step(UNGUARDED))?;
         match answer["error"].as_str() {
@@ -286,7 +298,7 @@ impl Held {
         });
         let hold = Arc::clone(&self.hold);
         self.pages.input(self.view, input, hold, made);
-        let made = self.answer(&answered)?;
+        let made = self.answer(&answered, ANSWERS_WITHIN)?;
         if made.is_err() {
             // It may have ended between the question above and the event.
             return match self.hold.ended() {
@@ -328,12 +340,13 @@ impl Held {
     }
 
     /// Waits until a click has come through the page, so that it can't get into the next step. One
-    /// that nobody hears of counts all the same: a page can keep it to itself.
+    /// that nobody hears of counts all the same: a page can keep it to itself, or be busy with it.
     fn landed(&self, press: u32) -> Result<(), Trouble> {
         let until = Instant::now() + LANDS_WITHIN;
         loop {
-            let last = Instant::now() >= until;
-            match self.ask("landed", json!({ "press": press, "last": last })) {
+            let left = until.saturating_duration_since(Instant::now());
+            let args = json!({ "press": press, "last": left.is_zero() });
+            match self.ask_within("landed", args, left.max(LOOK_AGAIN)) {
                 Ok(said) if said["yes"] != json!(true) => self.hold.wait(LOOK)?,
                 Err(ended @ Trouble::Ended(_)) => return Err(ended),
                 Ok(_) | Err(Trouble::Step(_)) => return Ok(()),
@@ -720,6 +733,7 @@ mod tests {
             view: ViewId(1),
             hold,
             until: Instant::now() + Duration::from_secs(60),
+            in_vain: Cell::default(),
         };
         let mut waited = Duration::ZERO;
         let mut steps = steps.iter();
@@ -793,6 +807,7 @@ mod tests {
                     view: ViewId(1),
                     hold: Arc::new(Hold::default()),
                     until: Instant::now() + Duration::from_secs(60),
+                    in_vain: Cell::default(),
                 };
                 let done = held.act(step, &mut Duration::default());
                 assert_eq!(done, Err(Trouble::Step(UNGUARDED.to_owned())), "{step:?}");
@@ -821,6 +836,7 @@ mod tests {
             view: ViewId(1),
             hold: Arc::new(Hold::default()),
             until: Instant::now() + Duration::from_secs(60),
+            in_vain: Cell::default(),
         };
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let before = now() + CHOOSES_WITHIN;
@@ -875,6 +891,7 @@ mod tests {
                 view: ViewId(1),
                 hold: Arc::new(Hold::default()),
                 until: Instant::now() + Duration::from_secs(60),
+                in_vain: Cell::default(),
             };
             let step = PageStep::Type {
                 text: "a".to_owned(),
@@ -900,6 +917,52 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_hangs_in_a_click_is_waited_for_once() {
+        let hangs = Arc::new(Mutex::new(false));
+        let is_hung = Arc::clone(&hangs);
+        // What it is asked is kept, as WebKit does.
+        let kept = Mutex::new(Vec::new());
+        let held = Held {
+            pages: PagesHandle::new(move |need| match need {
+                Need::Script(_, _, _, answer) if *is_hung.lock().unwrap() => {
+                    kept.lock().unwrap().push(answer);
+                }
+                Need::Script(_, Script::Guard(_), _, answer) => answer(Some("{}".to_owned())),
+                Need::Script(_, _, _, answer) => {
+                    answer(Some(r#"{"ok":{"x":1.0,"y":2.0,"yes":true}}"#.to_owned()));
+                }
+                Need::Input(_, input, _, made) => {
+                    *is_hung.lock().unwrap() |= matches!(input, Input::Click { .. });
+                    made(Ok(()));
+                }
+                _ => {}
+            }),
+            page: super::super::testing::page("p"),
+            view: ViewId(1),
+            hold: Arc::new(Hold::default()),
+            until: Instant::now() + Duration::from_secs(60),
+            in_vain: Cell::default(),
+        };
+        let click = PageStep::Click {
+            at: PageAt::Control { control: 1 },
+        };
+        let began = Instant::now();
+        assert_eq!(held.act(&click, &mut Duration::default()), Ok(false));
+        assert!(began.elapsed() < ANSWERS_WITHIN);
+        let next = held.act(&click, &mut Duration::default());
+        assert!(matches!(next, Err(Trouble::Step(why)) if why.contains("doesn't answer")));
+        let took = began.elapsed();
+        assert!(took >= ANSWERS_WITHIN, "{took:?}");
+        assert!(took < ANSWERS_WITHIN + LANDS_WITHIN, "{took:?}");
+
+        // Once it answers, it has the whole time again.
+        *hangs.lock().unwrap() = false;
+        held.in_vain.set(LANDS_WITHIN);
+        assert_eq!(held.guard(), Ok(()));
+        assert_eq!(held.in_vain.get(), Duration::ZERO);
+    }
+
+    #[test]
     fn a_page_that_is_never_there_is_given_up_with_the_step() {
         let hold = Arc::new(Hold::default());
         let waits = Mutex::new(Vec::new());
@@ -913,6 +976,7 @@ mod tests {
             view: ViewId(1),
             hold: Arc::clone(&hold),
             until: Instant::now() + Duration::from_millis(100),
+            in_vain: Cell::default(),
         };
         let path = "/slow".to_owned();
         let step = held.act(&PageStep::Go { path }, &mut Duration::default());
