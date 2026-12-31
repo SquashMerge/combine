@@ -1,7 +1,8 @@
 //! The command line: argument parsing and the `main` that runs it.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -541,7 +542,8 @@ fn home() -> Option<PathBuf> {
 }
 
 /// Runs the command line. `combine mcp` never returns: it ends the process itself.
-pub fn main() -> ExitCode {
+/// `peer_pid` says which process is at the other end of a connection.
+pub fn main(peer_pid: fn(&UnixStream) -> io::Result<u32>) -> ExitCode {
     let invocation = match parse(std::env::args_os().skip(1).collect()) {
         Ok(invocation) => invocation,
         Err(reason) => return usage_error(&reason),
@@ -555,7 +557,7 @@ pub fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Invocation::SetupPlan { update } => ExitCode::from(setup::run_plan(
-            setup::Places::of_this_mac(),
+            setup::Places::of_this_mac(peer_pid),
             update,
             &mut std::io::stdout().lock(),
         )),
@@ -570,7 +572,7 @@ pub fn main() -> ExitCode {
                 setup::run::run
             };
             ExitCode::from(run(
-                setup::Places::of_this_mac(),
+                setup::Places::of_this_mac(peer_pid),
                 &id,
                 delete_archive,
                 &mut std::io::stdout().lock(),

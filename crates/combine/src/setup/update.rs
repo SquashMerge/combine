@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::ask::ask;
 use super::core::{self, Core};
-use super::daemon::{self, Daemon};
+use super::daemon::{self, Daemon, More};
 use super::files::{compare, folder_problem, is_there, State, STARTERS};
 use super::{
     elsewhere, service, wrong_architecture, Finding, HerdrCore, Host, Kind, Places, Plan, Step,
@@ -198,16 +198,19 @@ fn note_path(mac: &Places) -> PathBuf {
     mac.home.join(APP_DATA).join(NOTE)
 }
 
-/// Whether an update began, of whichever version. The error is something else in the note's place.
-fn is_noted(mac: &Places) -> Result<bool, Finding> {
+/// The version of an update that began. The error is something else in the note's place.
+fn noted(mac: &Places) -> Result<Option<String>, Finding> {
     let path = note_path(mac);
     if !is_there(&path) {
-        return Ok(false);
+        return Ok(None);
     }
     let is_file = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
     let bytes = fs::read(&path).unwrap_or_default();
-    if is_file && serde_json::from_slice::<Note>(&bytes).is_ok() {
-        return Ok(true);
+    if let Some(note) = serde_json::from_slice::<Note>(&bytes)
+        .ok()
+        .filter(|note| is_file && numbers(&note.version).is_some())
+    {
+        return Ok(Some(note.version));
     }
     let text = format!(
         "{} isn't Combine's note that an update began",
@@ -278,6 +281,23 @@ fn another_core(mac: &Places) -> Result<Option<Finding>, String> {
     Ok((socket != core::default_socket(mac)?).then(|| Finding::new("other_core", text)))
 }
 
+/// Why the archive's daemon wouldn't start with the `daemon.json` of this Mac, by its own rules.
+fn refused_config(mac: &Places) -> Result<Option<Finding>, String> {
+    let combined = mac.release.join("combined");
+    #[cfg(feature = "test-support")]
+    mac.refuse_outside(&combined);
+    let args = ["check-config"];
+    let answer = ask(&combined, None, &args, &mac.env, &mac.home, mac.limit)?;
+    match (answer.code, answer.out.trim()) {
+        (Some(0), "") => Ok(None),
+        (Some(2), why) if !why.is_empty() => {
+            let text = format!("the new daemon wouldn't start: {why}");
+            Ok(Some(Finding::new("daemon_config", text)))
+        }
+        _ => Err("the new daemon didn't say whether it can start with daemon.json".to_owned()),
+    }
+}
+
 /// The protocol of a daemon that refused ours, by its own words.
 fn protocol_in(text: &str) -> Option<u32> {
     text.rsplit_once(", daemon ")?.1.parse().ok()
@@ -320,10 +340,11 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         let text = format!("Combine isn't installed in {}", mac.bin().display());
         return stop(vec![Finding::new("not_installed", text)]);
     }
-    let noted = match is_noted(mac) {
-        Ok(noted) => noted,
+    let began = match noted(mac) {
+        Ok(began) => began,
         Err(finding) => return stop(vec![finding]),
     };
+    let noted = began.is_some();
 
     // Whose the files are, and how old.
     let mut found = Vec::new();
@@ -334,6 +355,7 @@ fn decide(mac: &Places, holding: bool) -> Plan {
             Err(why) => found.push(Finding::new("not_ours", why)),
         }
     }
+    let are_programs = found.is_empty();
     let installed = versions.iter().map(|version| version.numbers).min();
     let mut ages: Vec<Age> = versions.iter().map(|version| version.age(ours)).collect();
     let known = |tree: &String| {
@@ -354,27 +376,24 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     }
 
     // The daemon that answers. One that a loaded job starts over and over may be cured by this.
-    let daemon = daemon::look(mac);
+    let (daemon, more) = daemon::look_closer(mac);
     let mut unclear = Vec::new();
-    let mut answers = None;
     match &daemon {
         Daemon::Gone => {}
         Daemon::Unclear(why) => unclear.push(why.clone()),
-        Daemon::Answers { socket, .. } => {
-            answers = Some(socket.clone());
-            let version = daemon::version(mac, socket);
-            ages.extend(version.and_then(|text| {
-                let numbers = numbers(&text)?;
-                Some(Version { numbers, ..ours }.age(ours))
-            }));
-        }
-        Daemon::OtherProtocol { socket, text } => {
-            answers = Some(socket.clone());
-            match protocol_in(text) {
-                Some(protocol) => ages.push(Version { protocol, ..ours }.age(ours)),
-                None => unclear.push(text.clone()),
+        Daemon::Answers { .. } => {
+            let version = more.as_ref().and_then(|more| more.version.as_deref());
+            match version.and_then(numbers) {
+                Some(numbers) => ages.push(Version { numbers, ..ours }.age(ours)),
+                None => {
+                    unclear.push("the Combine daemon that answers didn't say its version".into());
+                }
             }
         }
+        Daemon::OtherProtocol { text, .. } => match protocol_in(text) {
+            Some(protocol) => ages.push(Version { protocol, ..ours }.age(ours)),
+            None => unclear.push(text.clone()),
+        },
     }
     let as_it_is = |kind| Plan {
         installed: installed.map(|[a, b, c]| format!("{a}.{b}.{c}")),
@@ -383,7 +402,8 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     if ages.contains(&Age::Newer) {
         return as_it_is(Kind::Newer);
     }
-    if found.is_empty() && !noted && !ages.contains(&Age::Older) {
+    // Whatever its starters are: only another version is an update.
+    if are_programs && unclear.is_empty() && !noted && !ages.contains(&Age::Older) {
         return as_it_is(Kind::UpToDate);
     }
 
@@ -396,10 +416,10 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         let problem = folder_problem(&mac.home, below, mac.uid);
         found.extend(problem.map(|text| Finding::new("folder", text)));
     }
-    service_problems(mac, answers.as_deref(), &mut found, &mut unclear);
+    service_problems(mac, more.as_ref(), &mut found, &mut unclear);
     let host = match (daemon::socket_of(&mac.home), host_id(&mac.home)) {
         (Ok(socket), Ok(Some(id))) => Some(Host { socket, id }),
-        (Ok(_), Ok(None)) if answers.is_none() => None,
+        (Ok(_), Ok(None)) if more.is_none() => None,
         (Ok(_), Ok(None)) => {
             let text = "a Combine daemon answers, but its data folder has no host ID";
             found.push(Finding::new("another_daemon", text));
@@ -433,7 +453,11 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         }
     };
     match wrong_architecture(mac) {
-        Ok(false) => {}
+        // Asked last: the archive's program must be one for this Mac.
+        Ok(false) => match refused_config(mac) {
+            Ok(finding) => found.extend(finding),
+            Err(why) => unclear.push(why),
+        },
         Ok(true) => found.push(Finding::new(
             "wrong_architecture",
             "this is Combine for Intel Macs, and this Mac has Apple silicon: download Combine \
@@ -444,6 +468,13 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     let unclear = unclear.into_iter().map(|why| Finding::new("unclear", why));
     found.extend(unclear);
     if !found.is_empty() {
+        if let Some(version) = began {
+            let text = format!(
+                "an update to Combine {version} began and isn't finished: some of its files may be \
+                 in place, and the old daemon may still run"
+            );
+            found.push(Finding::new("update_unfinished", text));
+        }
         return Plan {
             installed: as_it_is(Kind::Stop).installed,
             ..stop(found)
@@ -468,11 +499,11 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     }
 }
 
-/// What keeps the service from being ours, or from being started again. `answers` is the socket
-/// where a daemon answers.
+/// What keeps the service from being ours, or from being started again. `answers` is what the daemon
+/// says that answers.
 fn service_problems(
     mac: &Places,
-    answers: Option<&Path>,
+    answers: Option<&More>,
     found: &mut Vec<Finding>,
     unclear: &mut Vec<String>,
 ) {
@@ -496,20 +527,15 @@ fn service_problems(
             let text = "launchd has Combine's service loaded with other settings than its file's";
             found.push(Finding::new("service_loaded", text));
         }
-        Ok(Some(job)) => {
-            let theirs = answers.map(|socket| match job.pid {
-                Some(pid) => daemon::has_socket(mac, pid, socket),
-                None => Ok(false),
-            });
-            match theirs {
-                None | Some(Ok(true)) => {}
-                Some(Ok(false)) => {
-                    let text = "a Combine daemon answers that isn't the background service's";
-                    found.push(Finding::new("another_daemon", text));
-                }
-                Some(Err(why)) => unclear.push(why),
+        Ok(Some(job)) => match answers.map(|more| &more.pid) {
+            None => {}
+            Some(Ok(pid)) if Some(*pid) == job.pid => {}
+            Some(Ok(_)) => {
+                let text = "a Combine daemon answers that isn't the background service's";
+                found.push(Finding::new("another_daemon", text));
             }
-        }
+            Some(Err(why)) => unclear.push(why.clone()),
+        },
         Ok(None) => found.push(not_loaded(mac)),
         Err(why) => unclear.push(why),
     }
@@ -558,8 +584,8 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Puts the archive's files in the place of `old`, those the user saw in the plan, in the order of
-/// `install-cli`. Each is compared with `old` right before, and one that is the archive's already
-/// stays. The caller holds the lock.
+/// `install-cli`. Each is compared with `old`, the programs right before and the starters once they
+/// were moved aside, and one that is the archive's already stays. The caller holds the lock.
 pub(super) fn replace(mac: &Places, old: &Files) -> Result<(), String> {
     let bin = mac.bin();
     let stage = (0..100).find_map(|number| {
@@ -573,13 +599,42 @@ pub(super) fn replace(mac: &Places, old: &Files) -> Result<(), String> {
     let stage = stage
         .unwrap_or_else(|| Err(io::Error::other("too many are left there")))
         .map_err(|error| format!("no folder can be made in {}: {error}", bin.display()))?;
-    let done = exchange(mac, old, &stage);
-    // The old starters, unless they went back.
-    let _ = fs::remove_dir_all(&stage);
+    let aside = stage.join("previous");
+    let done = exchange(mac, old, &stage, &aside);
+    // Never with something that couldn't go back.
+    if done.is_ok() || !is_there(&aside) {
+        let _ = fs::remove_dir_all(&stage);
+    }
     done
 }
 
-fn exchange(mac: &Places, old: &Files, stage: &Path) -> Result<(), String> {
+/// Moves the starters that are at `place` to `aside`, if they are still those of the plan. If they
+/// can't go back otherwise, they stay there, and the error says so.
+fn take_away(place: &Path, aside: &Path, old: &str) -> Result<(), String> {
+    fs::rename(place, aside)
+        .map_err(|error| format!("{} can't be replaced: {error}", place.display()))?;
+    if tree_hash(aside).is_ok_and(|hash| hash == old) {
+        return Ok(());
+    }
+    Err(put_back(place, aside, &changed(place)))
+}
+
+/// Moves the starters back after `why`, which it gives with what became of them.
+fn put_back(place: &Path, aside: &Path, why: &str) -> String {
+    match fs::rename(aside, place) {
+        Ok(()) => why.to_owned(),
+        Err(error) => format!(
+            "{why}. What was there is in {} now, since it can't be put back: {error}",
+            aside.display()
+        ),
+    }
+}
+
+fn changed(path: &Path) -> String {
+    format!("{} changed meanwhile; look again", path.display())
+}
+
+fn exchange(mac: &Places, old: &Files, stage: &Path, aside: &Path) -> Result<(), String> {
     let (bin, release) = (mac.bin(), &mac.release);
     let failed = |error: io::Error| format!("The new files can't be written: {error}");
     let archive = files(release).map_err(|finding| finding.text)?;
@@ -591,23 +646,22 @@ fn exchange(mac: &Places, old: &Files, stage: &Path) -> Result<(), String> {
         return Err("The new files weren't written as they are in the app".to_owned());
     }
 
-    let changed = |path: &Path| format!("{} changed meanwhile; look again", path.display());
     let place = bin.join(STARTERS);
     if old.starters != archive.starters {
-        if starters_hash(&bin).ok().as_ref() != Some(&old.starters) {
-            return Err(changed(&place));
-        }
-        let aside = stage.join("previous");
-        let had = old.starters.is_some();
-        if had {
-            fs::rename(&place, &aside).map_err(failed)?;
+        match &old.starters {
+            Some(old) => take_away(&place, aside, old)?,
+            None if is_there(&place) => return Err(changed(&place)),
+            None => {}
         }
         if let Err(error) = fs::rename(stage.join(STARTERS), &place) {
-            if had {
-                let _ = fs::rename(&aside, &place);
-            }
-            return Err(failed(error));
+            let why = failed(error);
+            return Err(match old.starters {
+                Some(_) => put_back(&place, aside, &why),
+                None => why,
+            });
         }
+        // They are a release's, and the new ones are in place.
+        let _ = fs::remove_dir_all(aside);
     }
     let programs = [
         ("combined", &old.combined, &archive.combined),
@@ -664,6 +718,35 @@ mod tests {
         let text = "protocol version mismatch: client 34, daemon 33";
         assert_eq!(protocol_in(text), Some(33));
         assert_eq!(protocol_in("something else"), None);
+    }
+
+    #[test]
+    fn starters_that_cannot_go_back_are_kept_and_named() {
+        let dir = combined::testing::ShortTempDir::new();
+        let at = |name: &str| dir.path().join(name);
+        let make = |name: &str, text: &str| {
+            fs::create_dir_all(at(name)).unwrap();
+            fs::write(at(name).join("f"), text).unwrap();
+        };
+        let read = |name: &str| fs::read_to_string(at(name).join("f")).unwrap();
+        make("t", "old");
+        let old = tree_hash(&at("t")).unwrap();
+        take_away(&at("t"), &at("aside"), &old).unwrap();
+        assert_eq!((read("aside"), at("t").exists()), ("old".into(), false));
+
+        // Others are back in their place.
+        fs::remove_dir_all(at("aside")).unwrap();
+        make("t", "mine");
+        let why = take_away(&at("t"), &at("aside"), &old).unwrap_err();
+        assert!(why.ends_with("look again"), "{why}");
+        assert_eq!((read("t"), at("aside").exists()), ("mine".into(), false));
+
+        // Something came there meanwhile.
+        fs::rename(at("t"), at("aside")).unwrap();
+        make("t", "more");
+        let why = put_back(&at("t"), &at("aside"), "why");
+        assert!(why.contains(at("aside").to_str().unwrap()), "{why}");
+        assert_eq!((read("t"), read("aside")), ("more".into(), "mine".into()));
     }
 
     #[test]

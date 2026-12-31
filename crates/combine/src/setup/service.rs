@@ -74,6 +74,11 @@ pub fn read_job(text: &str) -> Option<Job> {
             .collect()
     };
     let sets = list("environment").into_iter();
+    // A process that can't be read isn't no process.
+    let pid = match text.lines().any(|line| line.starts_with("\tpid = ")) {
+        true => Some(value("pid")?.parse().ok()?),
+        false => None,
+    };
     Some(Job {
         path: value("path")?.into(),
         program: value("program")?.into(),
@@ -81,7 +86,7 @@ pub fn read_job(text: &str) -> Option<Job> {
         sets: sets
             .map(|line| line.split(" => ").next().unwrap_or_default().to_owned())
             .collect(),
-        pid: value("pid").and_then(|pid| pid.parse().ok()),
+        pid,
     })
 }
 

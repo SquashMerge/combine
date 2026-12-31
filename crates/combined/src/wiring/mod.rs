@@ -134,6 +134,7 @@ pub fn main(
             run_serve(config.as_deref(), limits, mcp_spawner).map(|()| ExitCode::SUCCESS)
         }
         Command::Connect { socket, config } => run_connect(socket, config.as_deref()),
+        Command::CheckConfig { config } => Ok(check_config(config.as_deref())),
         Command::Version => {
             println!(
                 "combined {} (protocol {})",
@@ -170,6 +171,20 @@ fn load_config(
         (None, None) => Ok(None),
     };
     loaded.map_err(|error| StartError::Config(error.to_string()))
+}
+
+/// Says on stdout why `serve` wouldn't start with this config, if it wouldn't. It only reads.
+fn check_config(flag: Option<&Path>) -> ExitCode {
+    let env = DaemonEnv::from_process();
+    let checked = load_config(flag, &env)
+        .and_then(|file| config::resolve(file, &env).map_err(StartError::from));
+    match checked {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            println!("{error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
 }
 
 fn run_connect(

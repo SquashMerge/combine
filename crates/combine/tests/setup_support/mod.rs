@@ -5,8 +5,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -57,7 +58,8 @@ impl Mac {
         write_executable(
             &release.join("combined"),
             &format!(
-                "#!/bin/sh\necho '{}'\n",
+                "#!/bin/sh\ncase $1 in\ncheck-config) if [ -f '{0}' ]; then cat '{0}'; exit 2; fi ;;\n*) echo '{1}' ;;\nesac\n",
+                at("a/refused-config").display(),
                 version.replace("combine", "combined")
             ),
         );
@@ -102,11 +104,6 @@ esac",
         );
         tool("osascript", "cat switch");
         tool("sw_vers", "cat macos");
-        // `-nP -a -p <pid> -U -Fn`: `serves` has the process with the daemon's socket, and that.
-        tool(
-            "lsof",
-            "read pid socket <serves 2>/dev/null && [ \"$4\" = \"$pid\" ] && echo \"n$socket\"",
-        );
         tool(
             "sysctl",
             "[ ! -f when-asked ] || . ./when-asked; cat arm64 2>/dev/null",
@@ -437,7 +434,7 @@ fn places(root: &Path, release: PathBuf) -> Places {
         osascript: at("t/osascript"),
         sw_vers: at("t/sw_vers"),
         sysctl: at("t/sysctl"),
-        lsof: at("t/lsof"),
+        peer_pid: serves,
         magic: vec![*b"#!/b"],
         starters: Vec::new(),
         env: vec![
@@ -451,6 +448,16 @@ fn places(root: &Path, release: PathBuf) -> Places {
         stop_limit: Duration::from_secs(20),
         idle_limit: Duration::from_millis(500),
     }
+}
+
+/// The process at the other end of a connection: the one that `a/serves` names, since every daemon
+/// here is a thread of the test. The scratch folder is above the socket.
+fn serves(stream: &UnixStream) -> io::Result<u32> {
+    let address = stream.peer_addr()?;
+    let mut above = address.as_pathname().expect("a path").ancestors();
+    let pid = above.find_map(|dir| fs::read_to_string(dir.join("a/serves")).ok());
+    let pid = pid.and_then(|pid| pid.trim().parse().ok());
+    pid.ok_or_else(|| io::Error::other("nobody knows"))
 }
 
 fn unpacked(root: &Path) -> PathBuf {

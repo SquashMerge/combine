@@ -55,7 +55,7 @@ pub struct Places {
     pub osascript: PathBuf,
     pub sw_vers: PathBuf,
     pub sysctl: PathBuf,
-    pub lsof: PathBuf,
+    pub peer_pid: daemon::PeerPid,
     /// How a program of Combine's begins, so that no script is taken for one.
     pub magic: Vec<[u8; 4]>,
     /// The starter trees of the releases, by [`update::tree_hash`].
@@ -76,7 +76,7 @@ pub struct Places {
 
 impl Places {
     /// This Mac's. A `test-support` build has none: it plans only for what a test gives it.
-    pub fn of_this_mac() -> Result<Places, String> {
+    pub fn of_this_mac(peer_pid: daemon::PeerPid) -> Result<Places, String> {
         if cfg!(feature = "test-support") {
             return Err("a test build doesn't look at this Mac".to_owned());
         }
@@ -120,7 +120,7 @@ impl Places {
             osascript: "/usr/bin/osascript".into(),
             sw_vers: "/usr/bin/sw_vers".into(),
             sysctl: "/usr/sbin/sysctl".into(),
-            lsof: "/usr/sbin/lsof".into(),
+            peer_pid,
             magic: update::MACH_O.into(),
             starters: update::STARTERS_OF_RELEASES.map(str::to_owned).into(),
             env,
@@ -194,7 +194,6 @@ impl Places {
             &self.osascript,
             &self.sysctl,
             &self.sw_vers,
-            &self.lsof,
         ];
         let system = programs.into_iter().chain(&self.shared_bins);
         let system = system.filter(|path| {
