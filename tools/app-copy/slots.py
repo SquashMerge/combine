@@ -5,6 +5,7 @@ its copy starts, and only whoever has proved the end of all of it takes it away 
 `app_copy.py recover`). So a slot whose copy ended in an unclear way stays taken: a missing process, a
 restart or the time never frees one. A reservation nobody can read counts as taken too.
 
+`<COPY>.held` beside them is locked for as long as somebody looks after that copy.
 `lock` in the same folder is held only while a reservation is read or changed. It says nothing about a
 slot.
 """
@@ -71,7 +72,7 @@ def _load(file):
         with open(file, encoding="utf-8") as text:
             entry = json.load(text)
         if entry["version"] == VERSION and is_copy(entry["copy"]) and entry["root"] == root_of(entry["copy"]):
-            if isinstance(entry["device"], int) and isinstance(entry["inode"], int) and "core" in entry:
+            if isinstance(entry["device"], int) and isinstance(entry["inode"], int) and "core" in entry and "control" in entry:
                 return entry
     except FileNotFoundError:
         return None
@@ -113,16 +114,43 @@ def find(state, copy):
     return None
 
 
-def hold(root):
-    """An open file that says the copy in `root` is still being looked after, for as long as anyone has
-    it. `start` takes it, and its supervisor and the keeper inherit it. None when somebody has it."""
-    held = os.open(os.path.join(root, "held"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def _held(state, copy):
+    return os.path.join(state, copy + ".held")
+
+
+def _hold(state, copy):
+    held = os.open(_held(state, copy), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return held
     except BlockingIOError:
         os.close(held)
         return None
+
+
+def hold(state, copy):
+    """An open file that says that somebody looks after the copy, for as long as anyone has it. `start`
+    takes it, and its supervisor and the keeper inherit it. None when somebody has it already, LookupError
+    when the copy has no slot. The file is beside the slots, not in the root, which goes first."""
+    with locked(state):
+        if not any((_load(path(state, number)) or {}).get("copy") == copy for number in range(1, COUNT + 1)):
+            raise LookupError("%s has no slot" % copy)
+        return _hold(state, copy)
+
+
+def is_held(state, copy):
+    """Whether somebody looks after the copy. Whoever does clears its slot before letting go."""
+    try:
+        held = os.open(_held(state, copy), os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(held)
 
 
 def reserve(state):
@@ -146,9 +174,11 @@ def reserve(state):
             "root": root_of(copy),
             **identity(root_of(copy)),
             "core": NO_CORE,
+            # The identity of the supervisor's socket, once it listens.
+            "control": None,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        held = hold(entry["root"])
+        held = _hold(state, copy)
         _store(path(state, free[0]), entry)
         return free[0], entry, held
 
@@ -165,9 +195,16 @@ def set_core(file, copy, core):
         _store(file, dict(_own(file, copy), core=core))
 
 
+def set_control(file, copy, control):
+    with locked(os.path.dirname(file)):
+        _store(file, dict(_own(file, copy), control=control))
+
+
 def clear(file, copy):
     """For whoever has proved that nothing of the copy is left."""
     with locked(os.path.dirname(file)):
         _own(file, copy)
         os.unlink(file)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_held(os.path.dirname(file), copy))
         _sync(os.path.dirname(file))

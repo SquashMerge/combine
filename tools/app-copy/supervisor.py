@@ -43,6 +43,7 @@ LIMITS = {
     "back": 30,  # a core that doesn't answer at the end
 }
 LOGS_KEPT = 5
+RECORD = "copy.json"  # in a folder with logs
 
 
 class Ends(Exception):
@@ -52,6 +53,7 @@ class Ends(Exception):
 class Supervisor:
     def __init__(self, root, slot, held):
         self.root, self.slot, self.held = root, slot, int(held)
+        self.identity = keeper.identity(root)
         self.copy = root.rsplit(".", 1)[1]
         with open(self.path("plan.json"), encoding="utf-8") as file:
             self.plan = json.load(file)
@@ -102,10 +104,8 @@ class Supervisor:
 
     def watch_core(self):
         """Opens a connection that ends when the core does."""
-        self.core = socket.socket(socket.AF_UNIX)
         try:
-            self.core.settimeout(keeper.STATUS)
-            self.core.connect(self.core_socket)
+            self.core = keeper.connect(self.core_socket, self.root, self.identity, keeper.STATUS)
             same = keeper.status(self.core)[0] == self.pin
         except (OSError, ValueError):
             same = False
@@ -115,7 +115,7 @@ class Supervisor:
     def start_daemon(self):
         with self.log("daemon.log") as log:
             self.daemon = subprocess.Popen(
-                [sys.executable, "-I", "-B", os.path.join(HERE, "leash.py"), *self.plan["daemon"]["run"]],
+                [sys.executable, "-I", "-B", os.path.join(HERE, "leash.py"), str(self.alive), *self.plan["daemon"]["run"]],
                 env=self.plan["daemon"]["env"], cwd=self.root,
                 stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
             )
@@ -129,6 +129,7 @@ class Supervisor:
                 stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
             )
         self.wait_for("drive.sock", "the app")
+        self.drive = keeper.identity(self.path("drive.sock"))
 
     def wait_for(self, name, what):
         end = time.monotonic() + self.limits["ready"]
@@ -164,6 +165,7 @@ class Supervisor:
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(self.path("control.sock"))
         listener.listen(16)
+        slots.set_control(self.slot, self.copy, keeper.identity(self.path("control.sock")))
         threading.Thread(target=self.accept, args=(listener,), daemon=True).start()
 
     def accept(self, listener):
@@ -218,6 +220,8 @@ class Supervisor:
             self.calls += 1
         try:
             with self.one_call:
+                if self.why is not None:
+                    return self.about()  # It waited for another, and the end came first.
                 return self.ask_app(call)
         finally:
             with self.changed:
@@ -228,28 +232,33 @@ class Supervisor:
     def ask_app(self, call):
         end = time.monotonic() + self.limits["step"]
         got = b""
-        with socket.socket(socket.AF_UNIX) as line:
-            try:
-                line.connect(self.path("drive.sock"))
-                line.sendall(json.dumps(call).encode() + b"\n")
+        try:
+            path, limit = self.path("drive.sock"), self.limits["step"]
+            with keeper.connect(path, self.root, self.identity, limit, self.drive) as line:
+                # Sent in pieces: an app that takes nothing holds this up no longer than one that says nothing.
+                line.setblocking(False)
+                left = json.dumps(call).encode() + b"\n"
                 while not got.endswith(b"\n"):
                     if self.now:
                         return self.about()
                     if time.monotonic() >= end:
-                        return {"problem": "the app gave no answer in %d s" % self.limits["step"]}
-                    if select.select([line], [], [], POLL)[0]:
+                        return {"problem": "the app gave no answer in %d s" % limit}
+                    has_more, takes_more, _ = select.select([line], [line] if left else [], [], POLL)
+                    if takes_more:
+                        left = left[line.send(left):]
+                    if has_more:
                         more = line.recv(65536)
                         if not more:
                             raise ConnectionError("it closed the connection")
                         got += more
-                return {"answer": json.loads(got)}
-            except (OSError, ValueError) as error:
-                # Mostly since the app is gone, which `look` finds in a moment.
-                with self.changed:
-                    self.changed.wait_for(lambda: self.why is not None, 1)
-                if self.why is not None:
-                    return self.about()
-                return {"problem": "the app gave no answer: %s" % error}
+            return {"answer": json.loads(got)}
+        except (OSError, ValueError) as error:
+            # Mostly since the app is gone, which `look` finds in a moment.
+            with self.changed:
+                self.changed.wait_for(lambda: self.why is not None, 1)
+            if self.why is not None:
+                return self.about()
+            return {"problem": "the app gave no answer: %s" % error}
 
     # Its life.
 
@@ -324,9 +333,24 @@ class Supervisor:
         shutil.copytree(self.path("logs"), kept)
         with open(os.path.join(kept, "why"), "w", encoding="utf-8") as file:
             file.write(self.why + "\n")
-        runs = [os.path.join(state, name) for name in os.listdir(state) if slots.is_copy(name)]
-        for old in sorted(runs, key=os.path.getmtime, reverse=True)[LOGS_KEPT:]:
-            shutil.rmtree(old, ignore_errors=True)
+        with open(os.path.join(kept, RECORD), "w", encoding="utf-8") as file:
+            json.dump({"logs_of_copy": self.copy, "folder": keeper.identity(kept)}, file)
+        runs = [(os.path.join(state, name), record) for name in os.listdir(state) if (record := log_record(state, name))]
+        runs.sort(key=lambda run: os.path.getmtime(run[0]), reverse=True)
+        for old, record in runs[LOGS_KEPT:]:
+            keeper.remove(old, record["folder"])
+
+
+def log_record(state, name):
+    """What a folder with the logs of a copy says of itself. None for any other, whatever its name."""
+    try:
+        with open(os.path.join(state, name, RECORD), encoding="utf-8") as file:
+            record = json.load(file)
+        if record["logs_of_copy"] == name and keeper.is_same(os.path.join(state, name), record["folder"]):
+            return record
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 if __name__ == "__main__":

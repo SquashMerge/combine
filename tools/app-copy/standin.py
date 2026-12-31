@@ -4,7 +4,8 @@
 
 It notes its start and its end in FOLDER/calls.log, where the stand-in core notes its own. Files there
 steer it: `<role>-dies` (it ends at once), `<role>-late` (it never makes its socket), `<role>-stays` (it
-doesn't end when it is asked to).
+doesn't end when it is asked to). `all-end` ends every one, whatever else is there: so a test needs to
+kill nothing that it holds no handle of.
 """
 
 import json
@@ -33,6 +34,22 @@ def end(*_):
         os._exit(0)
 
 
+def is_over():
+    """Whether the test said so, or its folder is gone. Any other error says nothing."""
+    try:
+        return "all-end" in os.listdir(folder)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def until_all_end():
+    while not is_over():
+        time.sleep(0.1)
+    os._exit(0)
+
+
 def until_input_ends():
     while sys.stdin.buffer.read(64):
         pass
@@ -51,6 +68,7 @@ def serve(client):
 
 
 log("%s %d" % (role, os.getpid()))
+threading.Thread(target=until_all_end, daemon=True).start()
 if has("dies"):
     sys.exit(3)
 if role == "app":

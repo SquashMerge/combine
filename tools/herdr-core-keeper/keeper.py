@@ -53,14 +53,72 @@ SOCKET_GONE = 10  # a stopped core's socket
 INSTALLER = 10  # install.lock (run-with-core.sh)
 # What a dead lane may leave running: the test binary ends itself after 22 minutes.
 ORPHANS = 1400
+REPLY = 1 << 20  # bytes; a status has a few hundred
 
 
 class Unverified(Exception):
     """A step that can't be proved: the root stays, and so may the core."""
 
 
+def identity(path):
+    """What tells this file or folder from another one put in its place. OSError when there is none."""
+    facts = os.lstat(path)
+    return facts.st_dev, facts.st_ino
+
+
+def is_same(path, noted):
+    try:
+        return identity(path) == tuple(noted)
+    except OSError:
+        return False
+
+
+def connect(path, root, noted_root, limit, noted=None):
+    """An open connection to a socket in a root, for every one that is made there. ConnectionError unless
+    the root is still that folder and what is at `path` is this account's own socket, with no link of
+    either kind on the way: a socket with a second name may be somebody else's. `noted` is the socket's
+    own identity, where whoever made it could note that; a herdr-core that restarts makes a new one."""
+    at = root
+    try:
+        for name in os.path.relpath(os.path.dirname(path), root).split("/"):
+            at = os.path.normpath(os.path.join(at, name))
+            if name == ".." or not stat.S_ISDIR(os.lstat(at).st_mode):
+                raise ConnectionError("%s is no folder of %s" % (at, root))
+        facts = os.lstat(path)
+        its_own = stat.S_ISSOCK(facts.st_mode) and facts.st_uid == os.getuid() and facts.st_nlink == 1
+        if not its_own or noted is not None and (facts.st_dev, facts.st_ino) != tuple(noted):
+            raise ConnectionError("%s isn't the socket that was made there" % path)
+    except FileNotFoundError as error:
+        raise ConnectionError("there is no %s" % error.filename) from error
+    if not is_same(root, noted_root):
+        raise ConnectionError("another folder is in the place of %s" % root)
+    line = socket.socket(socket.AF_UNIX)
+    try:
+        line.settimeout(limit)
+        line.connect(path)
+    except BaseException:
+        line.close()
+        raise
+    return line
+
+
+def remove(folder, noted):
+    """Deletes a folder with all in it, if it is the one that was noted: every recursive delete here and
+    in tools/app-copy. It tries again if a file landed there meanwhile, and looks again each time. Says
+    whether nothing is there any more."""
+    for _ in range(5):
+        if not is_same(folder, noted):
+            break
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.lexists(folder):
+            break
+        time.sleep(POLL)
+    return not os.path.lexists(folder)
+
+
 def ask(line, method, limit):
-    """The core's answer to one call on an open connection. OSError or ValueError when it gives none."""
+    """The core's answer to one call on an open connection. OSError or ValueError when it gives none in
+    `limit` seconds, whatever else it sends."""
     deadline = time.monotonic() + limit
     call = {"jsonrpc": "2.0", "id": method, "method": method, "params": {}}
     line.settimeout(limit)
@@ -74,7 +132,12 @@ def ask(line, method, limit):
                 if not isinstance(answer.get("result"), dict):
                     raise ValueError("no result")
                 return answer["result"]
-        line.settimeout(max(deadline - time.monotonic(), 0.001))
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("no answer in %s s" % limit)
+        if len(got) > REPLY:
+            raise ValueError("its answer has no end")
+        line.settimeout(left)
         more = line.recv(65536)
         if not more:
             raise ValueError("it closed the connection")
@@ -146,8 +209,7 @@ class Keeper:
             self.root, self.socket, self.session,
         ):
             sys.exit("herdr-core-keeper: %s is not a lane of its own" % self.root)
-        facts = os.lstat(self.root)
-        self.identity = (facts.st_dev, facts.st_ino)
+        self.identity = identity(self.root)
         if self.copy:
             entry = self.slots.find(os.path.dirname(self.copy["slot"]), self.copy["copy"])
             if entry is None or self.identity != (entry[1]["device"], entry[1]["inode"]):
@@ -178,39 +240,23 @@ class Keeper:
         return done.stdout if done.returncode == 0 else None
 
     def same_root(self):
-        try:
-            facts = os.lstat(self.root)
-        except OSError:
-            return False
-        return (facts.st_dev, facts.st_ino) == self.identity
-
-    def socket_up(self):
-        """Whether the core's socket is there, in the lane's own root and by no link."""
-        try:
-            at = self.root
-            for name in os.path.relpath(os.path.dirname(self.socket), self.root).split("/"):
-                at = os.path.join(at, name)
-                if not stat.S_ISDIR(os.lstat(at).st_mode):
-                    return False
-            return self.same_root() and stat.S_ISSOCK(os.lstat(self.socket).st_mode)
-        except OSError:
-            return False
+        return is_same(self.root, self.identity)
 
     def reach(self, limit):
         """An open connection to the core and the id it gave there, tried again until `limit` seconds
         have passed. (None, None) without one."""
         deadline = time.monotonic() + limit
         while True:
-            if self.socket_up():
-                line = socket.socket(socket.AF_UNIX)
-                try:
-                    line.settimeout(STATUS)
-                    line.connect(self.socket)
-                    return line, status(line)[0]
-                except (OSError, ValueError):
-                    line.close()
-            if time.monotonic() >= deadline:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 return None, None
+            line = None
+            try:
+                line = connect(self.socket, self.root, self.identity, min(STATUS, left))
+                return line, status(line, min(STATUS, left))[0]
+            except (OSError, ValueError):
+                if line is not None:
+                    line.close()
             time.sleep(POLL)
 
     def not_default(self, core):
@@ -229,6 +275,8 @@ class Keeper:
             return False
 
     def start_and_pin(self):
+        if os.path.lexists(self.socket):
+            raise Unverified("something is in the place of its socket already")
         self.note_core("starting")
         self.started = True
         if self.run_hc(START, "server", "start", "--json") is None:
@@ -313,12 +361,7 @@ class Keeper:
                 self.keep.append(str(why))
         if not self.keep:
             if self.same_root() and self.check('lane_check_root "$1" && lane_check_kind "$1" dir', self.root):
-                # Again if a file landed in the root meanwhile.
-                for _ in range(5):
-                    shutil.rmtree(self.root, ignore_errors=True)
-                    if not os.path.lexists(self.root):
-                        break
-                    time.sleep(POLL)
+                remove(self.root, self.identity)
             if not os.path.lexists(self.root):
                 if self.copy:
                     self.slots.clear(self.copy["slot"], self.copy["copy"])
