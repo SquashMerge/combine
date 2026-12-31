@@ -385,6 +385,8 @@ function expect(number, { el: hit }, named) {
   let isDown = false, before, given, led;
   // Whether only what the page does as it draws counts, and whether it is drawing.
   let isLate = false, draws = false;
+  // When the page was done with the click.
+  let done = Infinity;
   const controls = () => path.map((one) => one.localName === 'label' ? one.control : null).filter(Boolean);
   // What lets the pointer through to what is around it is still under the point.
   const isUnder = ({ clientX: x, clientY: y }) => {
@@ -456,7 +458,8 @@ function expect(number, { el: hit }, named) {
       before = focused();
       given = undefined;
     } else if (event.type === 'focusin') {
-      if (isLate && !draws) return ends();
+      // By its own time: on a busy machine the timer below comes late.
+      if (!draws && (isLate ||= event.timeStamp > done + 50)) return ends();
       [given] = event.composedPath();
     } else if (isDown) {
       click.landed = true;
@@ -465,10 +468,17 @@ function expect(number, { el: hit }, named) {
       // more after that. A busy machine draws late, and a hidden page may not draw. So after 50 ms,
       // from when the page is done with the click, only what it does in these two counts.
       drawn(() => drawn(goesOn, ends), () => { if (isLate && given) ends(); });
-      setTimeout(() => {
+      // Whichever comes first: on a busy machine either may be late.
+      const after = () => {
+        if (done < Infinity) return;
+        done = page.performance.now();
         setTimeout(document.visibilityState === 'hidden' ? ends : goesOn, 50);
         setTimeout(ends, 400);
-      });
+      };
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = after;
+      port2.postMessage(null);
+      setTimeout(after);
     }
   };
   for (const type of ['pointerdown', 'pointerup', 'focusin']) page.addEventListener(type, hears, true);
