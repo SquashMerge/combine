@@ -44,19 +44,6 @@ describe('a value that changed', () => {
 });
 
 describe('marks', () => {
-  const ids = (n: number) => new Set(Array.from({ length: n }, (_, i) => `v${i}`));
-
-  it('are drawn for 20 at once, and for none of 21', () => {
-    const marked = (n: number) => {
-      const values = new ChangedValues();
-      values.see([...ids(n)].map((id) => ({ id, value: 'x' })), 0);
-      values.mark(ids(n), 0);
-      return [...ids(n)].filter((id) => values.isMarked(id)).length;
-    };
-    expect(marked(20)).toBe(20);
-    expect(marked(21)).toBe(0);
-  });
-
   it('end two seconds after they began, each at its own time, and with their value', () => {
     const values = new ChangedValues();
     const both = [...one('1', 'a'), ...one('1', 'b')];

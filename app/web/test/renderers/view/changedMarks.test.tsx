@@ -21,14 +21,14 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-async function mount(view: unknown, first: readonly unknown[]) {
+async function mount(view: unknown, first: readonly unknown[], single = false) {
   rowBoxes(500);
   const root = document.createElement('div');
   document.body.append(root);
-  const marks = new ChangedMarks(() => root, Date.now, () => ({ id: 'panel', result: '1' }));
+  const marks = new ChangedMarks(() => root, Date.now, () => ({ id: 'panel', session: 1, result: '1' }));
   const interaction = { enabled: () => true, send: () => undefined };
   const drawn = (records: readonly unknown[]) => (
-    <View view={view} records={records} nowMs={Date.now()} zone={0} interaction={interaction} marks={marks} />
+    <View view={view} records={records} nowMs={Date.now()} zone={0} interaction={interaction} marks={marks} single={single} />
   );
   const shown = render(drawn(first), { container: root });
   await act(async () => vi.advanceTimersByTimeAsync(0));
@@ -83,6 +83,30 @@ describe('marks in a View', () => {
     await wait(MINUTE);
     await update([{ key: 'b', name: 'api' }]);
     expect(marked()).toEqual([]);
+  });
+
+  it('are never made for a record without a key, unless the result has only one by its type', async () => {
+    const several = await mount(piece('text', '/name'), [{ name: 'web' }]);
+    await wait(MINUTE);
+    await several.update([{ name: 'api' }]);
+    expect(several.root.textContent).toBe('api');
+    expect(marked()).toEqual([]);
+
+    const detail = await mount(piece('text', '/name'), [{ name: 'web' }], true);
+    await wait(MINUTE);
+    await detail.update([{ name: 'api' }]);
+    expect(marked()).toEqual(['api']);
+  });
+
+  it('cost nothing in a View that asks for none', async () => {
+    let reads = 0;
+    const record = (name: string) => ({ get key() { reads += 1; return 'a'; }, name });
+    const { root, update } = await mount({ node: 'text', value: '/name' }, [record('web')]);
+    const query = vi.spyOn(root, 'querySelectorAll');
+    await wait(MINUTE);
+    await update([record('api')]);
+    expect(root.textContent).toBe('api');
+    expect([reads, query.mock.calls.length, vi.getTimerCount()]).toEqual([0, 0, 0]);
   });
 
   const list = { node: 'list', item: { node: 'row', children: [{ node: 'text', value: '/name' }, piece('badge', '/state')] } };

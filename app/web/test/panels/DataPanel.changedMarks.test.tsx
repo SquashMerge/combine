@@ -23,6 +23,8 @@ const DEFINITION: JsonObject = {
     { label: 'State', cell: { node: 'text', value: '/cells/state', animate: { change: 'highlight' } } },
   ] },
 };
+/** A value of the panel's only record. */
+const DETAIL: JsonObject = { view: { node: 'text', value: '/body_markdown', animate: { change: 'highlight' } } };
 const web = (state: string): JsonObject[] => [{ key: 'web', cells: { name: 'web', state } }];
 
 interface Drawn {
@@ -52,7 +54,9 @@ afterEach(() => {
 const wait = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
 
 /** A panel drawn as a records table, or with `kind` as a View. */
-async function mount(kind: boolean, state: string) {
+async function mount(kind: boolean, state: string, detail?: string) {
+  const descriptor = detail === undefined ? DESCRIPTOR : parseDescriptor({ record_type: detail })!;
+  const definition = detail === undefined ? DEFINITION : DETAIL;
   const port = new MemoryPanelPort();
   let at: Required<Drawn> = { result: 5, revision: 1, subject: '', session: 1, connected: true };
   const announced = (): ResultAnnouncement => ({
@@ -79,7 +83,7 @@ async function mount(kind: boolean, state: string) {
   };
   const content = (value: string): PanelResultContent => ({
     space: '/work', panel: 'p', resultId: n(at.result), descriptorHash: 'h', kindHash: kind ? KIND : null,
-    descriptor: DESCRIPTOR, result: parseResult(web(value))!, appended: n(0), linesDropped: n(0),
+    descriptor, result: parseResult(detail === undefined ? web(value) : value === '' ? [] : [{ body_markdown: value }])!, appended: n(0), linesDropped: n(0),
     ...(kind ? {} : { stream: { live: true, pointsSkipped: n(0), updatedMs: null } }),
   });
   const view = render(panel());
@@ -92,7 +96,7 @@ async function mount(kind: boolean, state: string) {
     if (value !== undefined) await act(async () => port.resultSends.at(-1)!.resolve(content(value)));
     await wait(20);
     // The first draw of a connection asks for the kind.
-    while (kinds < port.kindSends.length) await act(async () => port.kindSends[kinds++]!.resolve(DEFINITION));
+    while (kinds < port.kindSends.length) await act(async () => port.kindSends[kinds++]!.resolve(definition));
     await wait(20);
   };
   await next({}, state);
@@ -151,6 +155,21 @@ describe.each([['a records table', false], ['a View', true]])('marks in %s', (_,
     expect(marked()).toEqual([]);
   });
 
+  it.each([
+    ['', {}, ['down']],
+    [' and other parameters', { revision: 2 }, []],
+  ])('come with the first change after another connection with the same result%s: %j', async (_, change, marks) => {
+    const panel = await mount(kind, 'up');
+    await wait(MINUTE);
+    await panel.next({ connected: false });
+    await panel.next({ connected: true, session: 2, ...change }, 'up');
+    expect(shown()).toBe('webup');
+    await wait(MINUTE);
+    await panel.next({ result: 6 }, 'down');
+    expect(shown()).toBe('webdown');
+    expect(marked()).toEqual(marks);
+  });
+
   it('leave no timer behind when the panel closes, and start anew in the next one', async () => {
     const panel = await mount(kind, 'up');
     await wait(MINUTE);
@@ -164,6 +183,33 @@ describe.each([['a records table', false], ['a View', true]])('marks in %s', (_,
     await wait(5_000);
     expect(vi.getTimerCount()).toBe(0);
     await mount(kind, 'up');
+    expect(marked()).toEqual([]);
+  });
+});
+
+describe('marks on a value beside the rows, of a record without a key', () => {
+  it.each([
+    ['combine/issue_detail@1', ['down']],
+    ['combine/pull_request_detail@1', ['down']],
+    ['combine/diff@1', []],
+  ])('in a panel of %s: %j', async (type, marks) => {
+    const panel = await mount(true, 'up', type);
+    await wait(MINUTE);
+    await panel.next({ result: 6 }, 'down');
+    expect(document.querySelector('[data-testid="kind-result-view"]')?.textContent).toContain('down');
+    expect(marked()).toEqual(marks);
+  });
+});
+
+describe('marks in a panel of one record', () => {
+  it("don't come with the next record after there was none", async () => {
+    const panel = await mount(true, 'up', 'combine/issue_detail@1');
+    await wait(MINUTE);
+    await panel.next({ result: 6 }, '');
+    expect([marked(), document.querySelector('[data-value-place]')?.textContent ?? '']).toEqual([[], '']);
+    await wait(MINUTE);
+    await panel.next({ result: 7 }, 'down');
+    expect(document.querySelector('[data-value-place]')?.textContent).toBe('down');
     expect(marked()).toEqual([]);
   });
 });

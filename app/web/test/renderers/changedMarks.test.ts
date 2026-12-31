@@ -48,7 +48,7 @@ function mount(records: JsonObject[], room = 30) {
     onOpen: () => undefined, nowMs: START, keys: first.keys, source: first.source,
   });
   document.body.append(table.root);
-  const marks = new ChangedMarks(() => table.root, Date.now, () => ({ id: 'panel', result: '1' }));
+  const marks = new ChangedMarks(() => table.root, Date.now, () => ({ id: 'panel', session: 1, result: '1' }));
   marks.table(first);
   return {
     table, marks,
@@ -163,6 +163,117 @@ describe('marks in a records table', () => {
     scroll(0);
     await vi.advanceTimersByTimeAsync(0);
     expect(marked()).toEqual([]);
+  });
+
+  it('count what was marked before with what changes now, and none comes back later', async () => {
+    const { update } = mount(rows(25, () => 'up'));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    update(rows(25, (i) => (i < 11 ? 'down' : 'up')));
+    expect(marked()).toHaveLength(11);
+    await vi.advanceTimersByTimeAsync(40);
+    update(rows(25, (i) => (i < 20 ? 'down' : 'up')));
+    expect(marked()).toHaveLength(20);
+    await vi.advanceTimersByTimeAsync(40);
+    update(rows(25, (i) => (i < 21 ? 'down' : 'up')));
+    expect(marked()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(MARK_MS);
+    expect(marked()).toEqual([]);
+  });
+
+  /** 11 marks in the first rows and, `after` ms later, 11 on others, which are in sight only then. */
+  async function two(after: number) {
+    const all = mount(rows(100, () => 'up'), 24);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    all.update(rows(100, (i) => (i < 11 ? 'down' : 'up')));
+    all.scroll(40);
+    await vi.advanceTimersByTimeAsync(after);
+    all.update(rows(100, (i) => (i < 11 || (i >= 41 && i < 52) ? 'down' : 'up')));
+    expect(marked().filter((cell) => cell !== 'item 0: down')).toHaveLength(11);
+    return all;
+  }
+
+  it('out of sight keep their own end, whatever is marked in sight', async () => {
+    const { scroll } = await two(500);
+    scroll(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(marked()).toHaveLength(11);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(marked()).toEqual([]);
+    scroll(40);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(marked()).toHaveLength(11);
+  });
+
+  it.each(['a filter', 'a sort', 'a scroll'])('are none when %s brings more than 20 in sight together', async (by) => {
+    if (by === 'a scroll') {
+      const { update, scroll } = mount(rows(60, () => 'up'), 24);
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      const above = (i: number) => i >= 3 && i < 13;
+      update(rows(60, (i) => (above(i) ? 'down' : 'up')));
+      scroll(13);
+      await vi.advanceTimersByTimeAsync(0);
+      update(rows(60, (i) => (above(i) || (i >= 13 && i < 24) ? 'down' : 'up')));
+      // The ten above are drawn ahead, out of sight.
+      expect(marked()).toHaveLength(21);
+      scroll(3);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(marked()).toEqual([]);
+      return;
+    }
+    const { table } = await two(500);
+    if (by === 'a sort') {
+      const header = [...table.root.querySelectorAll<HTMLElement>('.records-header')][1]!;
+      header.click();
+      table.root.querySelector('.records-scroller')!.scrollTop = 0;
+      table.root.querySelector('.records-scroller')!.dispatchEvent(new Event('scroll'));
+    } else {
+      const filter = table.root.querySelector<HTMLInputElement>('.records-filter')!;
+      filter.value = 'down';
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    expect(document.querySelectorAll('[data-position]').length).toBeGreaterThanOrEqual(21);
+    expect(marked()).toEqual([]);
+  });
+
+  it('stay with their value when its column moves, also on the update after it', async () => {
+    const { table, update } = mount(rows(2, () => 'item 0'));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    update(rows(2, (i) => (i === 0 ? 'down' : 'item 0')));
+    const says = () => [...document.querySelectorAll('[data-changed]')].map(({ textContent }) => textContent);
+    const places = () => [...document.querySelectorAll('[data-position] > *')].map((cell) => [cell.textContent, cell.getAttribute('data-value-place')]);
+    table.root.querySelector<HTMLElement>('.records-columns-button')!.click();
+    const move = document.querySelectorAll<HTMLButtonElement>('.records-column')[1]!.querySelector<HTMLButtonElement>('.records-column-move')!;
+    move.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(places()).toEqual([['down', 'state'], ['item 0', null], ['item 0', 'state'], ['item 1', null]]);
+    expect(says()).toEqual(['down']);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    update(rows(2, () => 'up'));
+    expect(says()).toEqual(['up', 'up']);
+  });
+
+  it('cost nothing in a table that asks for none, but for one clean-up', async () => {
+    const { marks, update } = mount(rows(2, () => 'up'));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    update(rows(2, () => 'down'));
+    expect(marked()).toHaveLength(2);
+    let reads = 0;
+    const records = [{ get key() { reads += 1; return 'k0'; }, cells: { name: 'item 0', state: 'up' } }] as unknown as JsonObject[];
+    const draw = drawOf(records);
+    const plain = { ...draw, columns: draw.columns.map(({ highlight: _, ...column }) => column) };
+    reads = 0;
+    const query = vi.spyOn(Element.prototype, 'querySelectorAll');
+    marks.table(plain);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(marked()).toEqual([]);
+    query.mockClear();
+    for (let i = 0; i < 5; i += 1) marks.table(plain);
+    expect([reads, query.mock.calls.length, vi.getTimerCount()]).toEqual([0, 0, 0]);
+    // The same source with a marked column is read, so the count above says something.
+    marks.table(draw);
+    expect(reads).toBeGreaterThan(0);
   });
 
   it('come with a column that is shown again before they end', async () => {

@@ -5,7 +5,7 @@ import type { TableDraw } from './tableSession';
 export const STOOD_MS = 30_000;
 /** How long a mark stays. */
 export const MARK_MS = 2_000;
-/** With more changed values than this in sight at once, none is marked. */
+/** With more marks than this in sight together, there is none. */
 export const MARKS_MAX = 20;
 
 /** A value whose author asked for a mark: where it stands, and what the record says there. */
@@ -18,13 +18,23 @@ export interface MarkableValue {
 /** Names a value's place in the row with this key, so that it is found again wherever the row is drawn. */
 export const inRow = (key: string, place: string): string => JSON.stringify(['row', key, place]);
 
-/** Names a place outside the rows. `key` is that of the record the View is drawn from. */
+/** Names a place outside the rows. `key` is that of the record the View is drawn from; null in a panel of a single record. */
 export const besideRows = (key: string | null, place: string): string => JSON.stringify(['view', key, place]);
 
 /** A record's own key; null when it has none. */
 export function recordKey(record: unknown): string | null {
   const key = record !== null && typeof record === 'object' ? (record as JsonObject).key : undefined;
   return typeof key === 'string' && key !== '' ? key : null;
+}
+
+/** Whether a result of this type has at most one record, which the panel itself then tells from others. */
+export const isSingleRecord = (recordType: string): boolean =>
+  recordType === 'combine/issue_detail@1' || recordType === 'combine/pull_request_detail@1';
+
+/** Whether anything in this View asks for a mark. */
+export function asksForMarks(view: unknown): boolean {
+  if (view === null || typeof view !== 'object') return false;
+  return Object.hasOwn(view, 'animate') || Object.values(view).some(asksForMarks);
 }
 
 /** The values of a records table's columns with `highlight`, in rows that have a key. */
@@ -77,10 +87,19 @@ export class ChangedValues {
     return changed;
   }
 
-  /** Marks the changed values in sight, unless they are too many. */
-  mark(inSight: ReadonlySet<string>, now: number): void {
-    if (inSight.size > MARKS_MAX) return;
-    for (const id of inSight) this.ends.set(id, now + MARK_MS);
+  /** Marks these values. */
+  mark(ids: Iterable<string>, now: number): void {
+    for (const id of ids) this.ends.set(id, now + MARK_MS);
+  }
+
+  /** Ends the marks of these values. */
+  unmark(ids: Iterable<string>): void {
+    for (const id of ids) this.ends.delete(id);
+  }
+
+  /** How many marks run, in sight or not. */
+  get running(): number {
+    return this.ends.size;
   }
 
   isMarked(id: string): boolean {
