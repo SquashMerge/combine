@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod files;
 pub mod run;
 pub mod service;
+pub mod update;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -54,6 +55,11 @@ pub struct Places {
     pub osascript: PathBuf,
     pub sw_vers: PathBuf,
     pub sysctl: PathBuf,
+    pub lsof: PathBuf,
+    /// How a program of Combine's begins, so that no script is taken for one.
+    pub magic: Vec<[u8; 4]>,
+    /// The starter trees of the releases, by [`update::tree_hash`].
+    pub starters: Vec<String>,
     /// The whole environment of every program asked.
     pub env: Vec<(OsString, OsString)>,
     /// The longest a program may take to answer.
@@ -62,6 +68,10 @@ pub struct Places {
     pub install_limit: Duration,
     pub start_limit: Duration,
     pub answer_limit: Duration,
+    /// The longest an old daemon may take to end, and how long launchd may leave a job without a
+    /// process before it is asked to start it.
+    pub stop_limit: Duration,
+    pub idle_limit: Duration,
 }
 
 impl Places {
@@ -110,12 +120,17 @@ impl Places {
             osascript: "/usr/bin/osascript".into(),
             sw_vers: "/usr/bin/sw_vers".into(),
             sysctl: "/usr/sbin/sysctl".into(),
+            lsof: "/usr/sbin/lsof".into(),
+            magic: update::MACH_O.into(),
+            starters: update::STARTERS_OF_RELEASES.map(str::to_owned).into(),
             env,
             limit: LIMIT,
             install_limit: Duration::from_secs(300),
             start_limit: Duration::from_secs(30),
             // The daemon's own limit for starting herdr-core is 60 s.
             answer_limit: Duration::from_secs(75),
+            stop_limit: Duration::from_secs(30),
+            idle_limit: Duration::from_secs(5),
         })
     }
 
@@ -179,6 +194,7 @@ impl Places {
             &self.osascript,
             &self.sysctl,
             &self.sw_vers,
+            &self.lsof,
         ];
         let system = programs.into_iter().chain(&self.shared_bins);
         let system = system.filter(|path| {
@@ -208,6 +224,14 @@ pub enum Kind {
     SetUp,
     /// Anything else: nothing is done.
     Stop,
+    /// Only of an update: the installed Combine is older than this one.
+    Update,
+    /// An update began and can be finished.
+    FinishUpdate,
+    /// The installed Combine is this version.
+    UpToDate,
+    /// The installed Combine is newer than this one, which never goes back.
+    Newer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -221,6 +245,10 @@ pub enum Step {
     Start,
     /// The app adds this Mac to its hosts.
     Host,
+    /// The installed programs and starters make way for the archive's.
+    Replace,
+    /// The service starts again, with the new program.
+    Restart,
 }
 
 /// Something that was found and stops the plan, or explains it.
@@ -300,6 +328,12 @@ pub struct Plan {
     /// The daemon's last log lines.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<String>,
+    /// The version an update found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    /// The files an update found, which it replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<update::Files>,
 }
 
 impl Plan {
@@ -315,6 +349,8 @@ impl Plan {
             host: None,
             combine: None,
             log: Vec::new(),
+            installed: None,
+            files: None,
         }
     }
 
@@ -390,6 +426,18 @@ struct Ours {
     there: Vec<(PathBuf, bool)>,
 }
 
+/// What of Combine is in the folders for all users and in `also`.
+fn elsewhere(mac: &Places, also: Vec<PathBuf>) -> Vec<PathBuf> {
+    let own = [mac.bin()].into_iter();
+    let dirs = distinct(own.chain(mac.shared_bins.clone()).chain(also));
+    let names = || PROGRAMS.into_iter().chain([STARTERS]);
+    let paths = dirs
+        .iter()
+        .skip(1)
+        .flat_map(|dir| names().map(|name| dir.join(name)));
+    paths.filter(|path| is_there(path)).collect()
+}
+
 fn ours(mac: &Places, also: Vec<PathBuf>) -> io::Result<Ours> {
     let bin = mac.bin();
     let mut there = Vec::new();
@@ -415,14 +463,8 @@ fn ours(mac: &Places, also: Vec<PathBuf>) -> io::Result<Ours> {
     let state = compare(&file, wanted.as_bytes(), false);
     let service_file = note(file, state);
 
-    let others = distinct([bin].into_iter().chain(mac.shared_bins.clone()).chain(also));
-    for dir in others.into_iter().skip(1) {
-        for name in PROGRAMS.into_iter().chain([STARTERS]) {
-            let path = dir.join(name);
-            if is_there(&path) {
-                note(path, State::Other);
-            }
-        }
+    for path in elsewhere(mac, also) {
+        note(path, State::Other);
     }
     Ok(Ours {
         programs,
@@ -689,8 +731,9 @@ fn say(out: &mut dyn Write, kind: &str, value: impl Serialize) -> io::Result<()>
 }
 
 /// `combine setup plan` for `mac`. It returns the exit code: 0 whenever there is a plan, also one
-/// that stops.
-pub fn run_plan(mac: Result<Places, String>, out: &mut dyn Write) -> u8 {
+/// that stops. With `update`, `combine setup plan --update`.
+pub fn run_plan(mac: Result<Places, String>, update: bool, out: &mut dyn Write) -> u8 {
+    let plan = if update { update::plan } else { plan };
     let said = match mac {
         Ok(mac) => say(out, "plan", plan(&mac)).map(|()| 0),
         Err(text) => say(out, "error", Finding::new("unclear", text)).map(|()| 1),

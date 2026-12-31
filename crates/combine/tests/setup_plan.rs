@@ -522,7 +522,7 @@ fn a_damaged_archive_stops() {
 fn the_answer_is_one_line_of_json() {
     let mac = Mac::new();
     let mut out = Vec::new();
-    assert_eq!(setup::run_plan(Ok(mac.places.clone()), &mut out), 0);
+    assert_eq!(setup::run_plan(Ok(mac.places.clone()), false, &mut out), 0);
     assert_eq!(out.iter().filter(|byte| **byte == b'\n').count(), 1);
     let line: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(
