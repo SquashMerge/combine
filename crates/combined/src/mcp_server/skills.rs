@@ -53,7 +53,7 @@ static PANELS: [SkillFile; 1] = [SkillFile {
     text: include_str!("skills/panels/SKILL.md"),
 }];
 
-static LOADERS: [SkillFile; 13] = [
+static LOADERS: [SkillFile; 14] = [
     SkillFile {
         path: "SKILL.md",
         mime_type: MARKDOWN,
@@ -83,6 +83,11 @@ static LOADERS: [SkillFile; 13] = [
         "references/envelope.json",
         RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT,
     ),
+    SkillFile {
+        path: "references/streaming.md",
+        mime_type: MARKDOWN,
+        text: include_str!("skills/loaders/references/streaming.md"),
+    },
 ];
 
 static SPACE_EVENTS: [SkillFile; 1] = [SkillFile {

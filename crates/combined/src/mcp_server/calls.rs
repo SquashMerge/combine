@@ -25,27 +25,28 @@ use super::pages::{act_args, answer_text, ask_page, check_args, name_of, read_ar
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
-    followed_path, records_file, topics_dts_typed, unknown_session_refusal, AgentItem, CallSource,
-    CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
-    EmitRefusal, EventLimits, ItemFields, LastGoodStatus, LastRun, ListedAvailability, ListedKind,
-    PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem,
-    RecordTypeRegistry, RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase,
-    ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
+    finish_update_run, followed_path, records_file, stream_mode_of, topics_dts_typed,
+    unknown_session_refusal, AgentItem, CallSource, CallerMatch, ClientRender, ColumnSpec,
+    Descriptor, DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits, ItemFields,
+    LastGoodStatus, LastRun, ListedAvailability, ListedKind, PanelApiError, PanelCreate,
+    PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
+    RefreshRefusal, ResolvedCaller, ResolvedParam, ResponsePhase, ResultOutcome, RunFailure,
+    RunOutcome, RunReport, RunStatus, SelectedStatusRefusal, SelectionContext,
+    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, StreamLimits, SubscribeNote,
     SubscribeRefusal, ThreadRefusal, TopicInfo, TopicRefusal, TrackerCall, TrackerRefusal,
     TrustStatus, ValidResult, BUILT_IN_TOPICS, PANELS_DIR, PANEL_ID_MAX_BYTES,
     SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
-    base64, valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink, ItemStatus,
-    KindRef, LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef, RefreshPolicy,
-    RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX, TIME_LIMIT_DEFAULT_SECS,
-    TIME_LIMIT_MAX_SECS, TRACKER_TAB, WEB_TAB,
+    base64, json_len, valid_param_name, AgentSession, ArgWord, DoneBy, EventCursor, ItemLink,
+    ItemStatus, KindRef, LayoutTab, Lifetime, PanelBody, PanelId, PluginPanelFile, PluginRef,
+    RefreshPolicy, RequestPhase, Slot, SourceMode, SplitDir, SplitNode, Tile, PARAMS_MAX,
+    TIME_LIMIT_DEFAULT_SECS, TIME_LIMIT_MAX_SECS, TRACKER_TAB, WEB_TAB,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
-    PageContext, RunErrorCode, SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES,
-    LOADER_SOURCE_MAX_BYTES, PAGE_DIR,
+    PageContext, RunErrorCode, SettingsState, SourceCatalog, StreamMode, LOADER_PARAMS_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES, PAGE_DIR, STREAM_DATA_LINE_MAX_BYTES,
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
@@ -3029,6 +3030,12 @@ impl McpServer {
                 format!("the record types failed to load: {error}"),
             )
         })?;
+        let mode = stream_mode_of(&descriptor);
+        if lines.is_some() && mode == StreamMode::Off {
+            return Err(ToolError::invalid(
+                "lines can't go with paging: a paged table doesn't stream",
+            ));
+        }
         let request = LoaderRequest {
             checkout: None,
             page: descriptor.paging.as_ref().map(|_| PageContext::default()),
@@ -3045,9 +3052,16 @@ impl McpServer {
         let (run, report) = match &lines {
             Some(lines) => {
                 let run = api
-                    .run_lines(request, lines)
+                    .run_lines(request, lines, mode)
                     .map_err(|error| loader_engine_error(&error))?;
-                let report = finish_lines_run(registry, &descriptor, &run);
+                let report = match mode {
+                    StreamMode::Log | StreamMode::Off => {
+                        finish_lines_run(registry, &descriptor, &run)
+                    }
+                    StreamMode::Points | StreamMode::Replace => {
+                        finish_update_run(registry, &descriptor, &run)
+                    }
+                };
                 (run, report)
             }
             None => {
@@ -3799,18 +3813,43 @@ enum LoaderEnd {
 }
 
 /// `run_loader`'s sample lines: 1 to [`RUN_LOADER_LINES_MAX`] of them, none holding a line end,
-/// and only for a log loader, whose `onLines` they test.
+/// and only for a log, a chart or a table, whose `onLines` they test. A chart's or a table's are as
+/// many and as long as its stream takes at once.
 fn check_sample_lines(lines: &[String], record_type: &str) -> Result<(), ToolError> {
-    if record_type != "combine/log@1" {
-        return Err(ToolError::invalid(
-            "lines goes only with type combine/log@1: it tests a streaming log loader's onLines",
-        ));
-    }
-    if lines.is_empty() || lines.len() > RUN_LOADER_LINES_MAX {
+    let limits = StreamLimits::production();
+    let most =
+        match record_type {
+            "combine/log@1" => RUN_LOADER_LINES_MAX,
+            "combine/series@1" | "combine/row@1" => limits.data_inbox_lines,
+            _ => return Err(ToolError::invalid(
+                "lines goes only with type combine/log@1, combine/series@1 or combine/row@1: it \
+                 tests a streaming loader's onLines",
+            )),
+        };
+    if lines.is_empty() || lines.len() > most {
         return Err(ToolError::invalid(format!(
-            "lines holds {} lines; onLines maps 1 to {RUN_LOADER_LINES_MAX} at a time",
+            "lines holds {} lines; onLines maps 1 to {most} at a time",
             lines.len()
         )));
+    }
+    if record_type != "combine/log@1" {
+        if let Some(index) = lines
+            .iter()
+            .position(|line| line.len() > STREAM_DATA_LINE_MAX_BYTES)
+        {
+            return Err(ToolError::invalid(format!(
+                "lines[{index}] is {} bytes; a stream drops a line over \
+                 {STREAM_DATA_LINE_MAX_BYTES}",
+                lines[index].len()
+            )));
+        }
+        let bytes: usize = lines.iter().map(|line| json_len(line)).sum();
+        if bytes > limits.data_inbox_bytes {
+            return Err(ToolError::invalid(format!(
+                "lines are {bytes} bytes of JSON together; onLines maps at most {} at a time",
+                limits.data_inbox_bytes
+            )));
+        }
     }
     if let Some(index) = lines.iter().position(|line| line.contains(['\r', '\n'])) {
         return Err(ToolError::invalid(format!(

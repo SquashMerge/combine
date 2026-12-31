@@ -1,23 +1,26 @@
 //! Streaming loaders in the server loop (SPEC.md, Streaming loaders). `core::Streams` decides
 //! which stream runs, when its lines become records and what clients are told; this file does
 //! what it asks: starts and cancels the processes, runs the lines runs on the stream lane,
-//! hands the appends to each watching connection's queue and re-runs a panel's `load`.
+//! hands the appends and the updates to each watching connection's queue and re-runs a panel's
+//! `load`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use combine_protocol::DaemonMessage;
 use tokio::sync::mpsc;
 
 use super::Server;
 use crate::core::{
-    line_text, Append, Layouts, Line, PluginPanelStatus, RunInputs, Scheduler, StreamEffect,
-    StreamInbox, StreamKey, StreamLimits, StreamResult, StreamWorld, Streams,
+    line_text, Append, Layouts, Line, PendingUpdates, PluginPanelStatus, RunInputs, Scheduler,
+    StreamEffect, StreamInbox, StreamKey, StreamLimits, StreamReport, StreamResult, StreamWorld,
+    Streams, Update,
 };
 use crate::model::{EntryState, Millis, PanelId, SourceMode, SpaceId};
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderRun, Monotonic, RunningCommand, SettingsSnapshot,
-    SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamRunner, StreamSink, StreamSpec,
-    WallClock,
+    LineReading, LoaderEngine, LoaderEngineError, LoaderRun, Monotonic, RunningCommand,
+    SettingsSnapshot, SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamRunner,
+    StreamSink, StreamSpec, WallClock,
 };
 
 /// What a server needs to run streams. Without it no stream starts.
@@ -60,7 +63,100 @@ pub(super) enum StreamWake {
 /// What a pass over the stream effects leaves for the server.
 pub(super) struct StreamOutputs {
     pub appends: Vec<Arc<Append>>,
+    /// The charts' and tables' updates and reports, in the order they were made.
+    pub data: Vec<DataOut>,
     pub reloads: Vec<StreamKey>,
+}
+
+/// What a chart's or a table's stream has for its clients.
+pub(super) enum DataOut {
+    Update(Arc<Update>),
+    Report(StreamReport),
+}
+
+/// What the charts' and tables' streams owe one connection. Cleared when its watch changes space
+/// or ends.
+#[derive(Default)]
+pub(super) struct DataQueue {
+    /// Where each stream stands, the newest word only.
+    reports: BTreeMap<StreamKey, StreamReport>,
+    updates: PendingUpdates,
+    /// When the next updates may go: the ones before took their share of the rate until then.
+    after: Millis,
+}
+
+impl DataQueue {
+    pub(super) fn clear(&mut self) {
+        self.reports.clear();
+        self.updates.clear();
+    }
+
+    fn push(&mut self, out: &DataOut) {
+        match out {
+            DataOut::Update(update) => self.updates.push(update),
+            DataOut::Report(report) => {
+                if !report.live {
+                    self.updates.purge(&report.key);
+                }
+                self.reports.insert(report.key.clone(), report.clone());
+            }
+        }
+    }
+
+    /// Whether something may go at `now`.
+    pub(super) fn due(&self, now: Millis) -> bool {
+        !self.reports.is_empty() || (!self.updates.is_empty() && now >= self.after)
+    }
+
+    /// When the updates that wait may go, if that isn't yet.
+    fn next(&self, now: Millis) -> Option<Millis> {
+        (!self.updates.is_empty() && now < self.after).then_some(self.after)
+    }
+
+    pub(super) fn take_reports(&mut self) -> impl Iterator<Item = StreamReport> {
+        std::mem::take(&mut self.reports).into_values()
+    }
+
+    /// The updates for one turn of the writer slot, at most one frame's bytes together.
+    pub(super) fn take_updates(
+        &mut self,
+        now: Millis,
+        bytes_per_sec: u64,
+        sendable: impl Fn(&Update) -> bool,
+    ) -> Vec<DaemonMessage> {
+        if self.updates.is_empty() || now < self.after {
+            return Vec::new();
+        }
+        let (messages, bytes) = self.updates.take(sendable);
+        let wait = (bytes as u64)
+            .saturating_mul(1_000)
+            .div_ceil(bytes_per_sec.max(1));
+        self.after = now.saturating_add(Millis(wait));
+        messages
+    }
+}
+
+/// Whose turn the one large answer of a flush is. Each kind that has something goes in turn, so
+/// none keeps the others waiting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SlotTurn {
+    #[default]
+    Results,
+    Updates,
+    /// The parts of pages and what they saved, and the app URLs' bytes.
+    Rest,
+}
+
+impl SlotTurn {
+    pub(super) const ALL: usize = 3;
+
+    pub(super) fn next(self) -> SlotTurn {
+        match self {
+            SlotTurn::Results => SlotTurn::Updates,
+            SlotTurn::Updates => SlotTurn::Rest,
+            SlotTurn::Rest => SlotTurn::Results,
+        }
+    }
 }
 
 /// The streams of one server and the processes they started.
@@ -110,13 +206,15 @@ impl StreamHost {
         key: StreamKey,
         base_id: u64,
         base_text: Arc<str>,
+        as_of_ms: u64,
         request: Option<StreamRequest>,
         inputs: RunInputs,
         now: Millis,
         world: &dyn StreamWorld,
     ) {
-        self.streams
-            .result_landed(key, base_id, base_text, request, inputs, now, world);
+        self.streams.result_landed(
+            key, base_id, base_text, as_of_ms, request, inputs, now, world,
+        );
     }
 
     pub(super) fn sync(&mut self, now: Millis, world: &dyn StreamWorld) {
@@ -158,8 +256,22 @@ impl StreamHost {
         self.streams.next_deadline()
     }
 
-    pub(super) fn result(&self, key: &StreamKey, result_id: u64) -> Option<StreamResult> {
-        self.streams.result(key, result_id)
+    /// The result as its stream has it; `base` is its text as the loader returned it.
+    pub(super) fn result(
+        &self,
+        key: &StreamKey,
+        result_id: u64,
+        base: &str,
+    ) -> Option<StreamResult> {
+        self.streams.result_or_base(key, result_id, base)
+    }
+
+    /// Whether this update may still go: its stream extends the same result, holds its place and
+    /// is approved under `settings`.
+    pub(super) fn sends(&self, update: &Update, settings: &SettingsSnapshot) -> bool {
+        self.streams
+            .live(&update.key, update.result_id)
+            .is_some_and(|spec| approves(settings, spec))
     }
 
     /// Does what the streams asked for: starts and cancels processes and spawns lines runs. The
@@ -167,6 +279,7 @@ impl StreamHost {
     pub(super) fn run_effects(&mut self, now: Millis, world: &dyn StreamWorld) -> StreamOutputs {
         let mut outputs = StreamOutputs {
             appends: Vec::new(),
+            data: Vec::new(),
             reloads: Vec::new(),
         };
         loop {
@@ -238,6 +351,8 @@ impl StreamHost {
                         });
                     }
                     StreamEffect::Append(append) => outputs.appends.push(append),
+                    StreamEffect::Update(update) => outputs.data.push(DataOut::Update(update)),
+                    StreamEffect::Report(report) => outputs.data.push(DataOut::Report(report)),
                     StreamEffect::Reload { key } => outputs.reloads.push(key),
                 }
             }
@@ -291,10 +406,15 @@ struct InboxSink {
 
 impl StreamSink for InboxSink {
     fn line(&self, line: StreamLine) {
+        let text = match self.inbox.reading() {
+            LineReading::Log => line_text(&line.bytes, line.cut),
+            LineReading::Data if line.cut => return self.inbox.too_long(self.gen),
+            LineReading::Data => String::from_utf8_lossy(&line.bytes).into_owned(),
+        };
         let line = Line {
             at_wall_ms: self.wall.now_unix_ms(),
             read_ms: self.monotonic.now(),
-            text: line_text(&line.bytes, line.cut),
+            text,
         };
         if self.inbox.push(self.gen, line) {
             let _ = self.wake.send(StreamWake::Lines {
@@ -362,6 +482,11 @@ impl StreamWorld for ServerWorld<'_> {
     }
 }
 
+/// Whether the panel's current result is this one, and one a stream may extend.
+pub(super) fn streams_result(scheduler: &Scheduler, key: &StreamKey, result_id: u64) -> bool {
+    scheduler.streamable_id(&key.space, key.panel.as_str()) == Some(result_id)
+}
+
 impl Server {
     /// Brings the streams up to date with the layouts, the scheduler's results and the
     /// settings, and does what that asks. True when a panel's `load` was asked for again, so
@@ -380,6 +505,10 @@ impl Server {
                     .streamable_id(&key.space, key.panel.as_str())
                     .is_some()
             });
+            state
+                .data_queue
+                .updates
+                .retain(|update| streams_result(&self.scheduler, &update.key, update.result_id));
         }
         let mut asked = false;
         loop {
@@ -457,21 +586,41 @@ impl Server {
         else {
             return;
         };
-        let base_text = Arc::clone(&good.text);
+        let (base_text, as_of_ms) = (Arc::clone(&good.text), good.as_of_unix_ms);
         let now = self.clock.now();
         let world = ServerWorld {
             layouts: &self.layouts,
             scheduler: &self.scheduler,
             settings: host.settings(),
         };
-        host.result_landed(key, base_id, base_text, stream, inputs, now, &world);
+        host.result_landed(
+            key, base_id, base_text, as_of_ms, stream, inputs, now, &world,
+        );
     }
 
-    /// Queues each append for every connection watching its space, and asks the scheduler for
+    /// Queues each append and each update for every connection watching its space, and asks the scheduler for
     /// each reload as a refresh does. Gives whether a reload was asked for, and whether one was
     /// refused (its stream told so).
     fn deliver_streams(&mut self, outputs: StreamOutputs) -> (bool, bool) {
-        let StreamOutputs { appends, reloads } = outputs;
+        let StreamOutputs {
+            appends,
+            data,
+            reloads,
+        } = outputs;
+        for out in &data {
+            let (key, result_id) = match out {
+                DataOut::Update(update) => (&update.key, update.result_id),
+                DataOut::Report(report) => (&report.key, report.result_id),
+            };
+            if !streams_result(&self.scheduler, key, result_id) {
+                continue;
+            }
+            for conn in self.layouts.subscribers(&key.space) {
+                if let Some(state) = self.conns.get_mut(&conn).filter(|s| !s.closing) {
+                    state.data_queue.push(out);
+                }
+            }
+        }
         if !appends.is_empty() {
             if let Some(host) = &self.stream_host {
                 let limits = host.limits();
@@ -519,14 +668,21 @@ impl Server {
         (asked, refused)
     }
 
-    /// Arms the stream timer for the streams' earliest deadline.
+    /// Arms the stream timer for the streams' earliest deadline, or for the updates that wait for
+    /// their connection's rate.
     pub(super) fn arm_streams(&mut self) {
         use tokio::time::Instant;
-        match self
+        let now = self.clock.now();
+        let updates = self
+            .conns
+            .values()
+            .filter(|state| !state.closing)
+            .filter_map(|state| state.data_queue.next(now));
+        let streams = self
             .stream_host
             .as_ref()
-            .and_then(StreamHost::next_deadline)
-        {
+            .and_then(StreamHost::next_deadline);
+        match updates.chain(streams).min() {
             Some(at) => {
                 let deadline = Instant::from_std(self.clock.instant_at(at));
                 self.stream_timer.as_mut().reset(deadline);
@@ -571,5 +727,77 @@ impl Server {
         if let Some(host) = self.stream_host.as_mut() {
             host.stop_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Change;
+
+    fn update(panel: &str, bytes: usize) -> DataOut {
+        let of = |pad: usize| Update {
+            key: StreamKey {
+                space: SpaceId("/work/a".to_owned()),
+                panel: PanelId::new(panel).unwrap(),
+            },
+            result_id: 1,
+            change: Change::Replace {
+                seq: 1,
+                records: vec![Arc::from("{}".to_owned() + &" ".repeat(pad))],
+            },
+            updated_ms: 1,
+        };
+        DataOut::Update(Arc::new(of(bytes - of(0).frame_bytes().unwrap())))
+    }
+
+    #[test]
+    fn updates_go_at_most_at_their_rate_and_a_stop_throws_them_away() {
+        let mut queue = DataQueue::default();
+        let rate = 524_288;
+        queue.push(&update("a", 65_536));
+        queue.push(&update("b", 65_536));
+        assert!(queue.due(Millis(1_000)));
+        assert_eq!(queue.take_updates(Millis(1_000), rate, |_| true).len(), 1);
+        // 64 KiB are an eighth of a second.
+        assert!(!queue.due(Millis(1_124)));
+        assert!(queue.take_updates(Millis(1_124), rate, |_| true).is_empty());
+        assert_eq!(queue.next(Millis(1_124)), Some(Millis(1_125)));
+        assert_eq!(queue.next(Millis(1_125)), None, "due: no timer for it");
+        assert!(queue.due(Millis(1_125)));
+
+        let DataOut::Update(waiting) = update("b", 65_536) else {
+            unreachable!()
+        };
+        queue.push(&DataOut::Report(StreamReport {
+            key: waiting.key.clone(),
+            result_id: 1,
+            live: false,
+            lines_dropped: 0,
+            points_skipped: 0,
+        }));
+        assert_eq!(queue.take_reports().count(), 1);
+        assert!(!queue.due(Millis(2_000)), "nothing waits after a stop");
+    }
+
+    #[test]
+    fn each_kind_has_its_turn_in_the_slot() {
+        let mut turn = SlotTurn::default();
+        let turns: Vec<SlotTurn> = (0..SlotTurn::ALL + 1)
+            .map(|_| {
+                let now = turn;
+                turn = now.next();
+                now
+            })
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                SlotTurn::Results,
+                SlotTurn::Updates,
+                SlotTurn::Rest,
+                SlotTurn::Results
+            ]
+        );
     }
 }

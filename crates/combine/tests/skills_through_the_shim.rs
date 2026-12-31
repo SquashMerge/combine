@@ -79,6 +79,7 @@ fn skills_are_listed_got_read_and_verified_through_the_shim() {
                     .map(|rt| format!("skill://combine/loaders/references/{}.json", rt.short())),
             );
             expected.push("skill://combine/loaders/references/envelope.json".to_owned());
+            expected.push("skill://combine/loaders/references/streaming.md".to_owned());
         } else if name == "plugins" {
             expected.push(VIEW_GUIDE_URI.to_owned());
             expected.push("skill://combine/plugins/references/pages.md".to_owned());

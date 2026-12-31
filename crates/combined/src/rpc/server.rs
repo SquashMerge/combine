@@ -56,24 +56,24 @@ use crate::core::{
     execution_manifest_reply, finish_run, has_tile, layout_snapshot, loader_events, merge_listened,
     ops_from_wire, panel_error_code, panel_folder_refusal, panel_part, panel_reply, panel_result,
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
-    render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
-    ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
-    AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent, ClearReason,
-    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult,
-    Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams,
-    LastGood, LayoutEffect, LayoutOp, LayoutUnread, Layouts, ListChange, ListenedTopic, Listeners,
-    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
-    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
-    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, Responded,
-    ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport,
-    RunTicket, ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
-    SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
-    SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
-    TerminalActions, TerminalList, TopicList, TopicRefusal, UserApproval,
-    ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS, LAYOUT_FILE,
-    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
+    render, resolve_caller, select, space_plugins, status_push, stream_mode_of,
+    AcceptedSelectionTurn, ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime,
+    ApproveRefusal, Audience, AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent,
+    ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect,
+    DeliveryResult, Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery,
+    EventStreams, LastGood, LayoutEffect, LayoutOp, LayoutUnread, Layouts, ListChange,
+    ListenedTopic, Listeners, ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal,
+    PageRunState, PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent,
+    PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder,
+    ProjectionInput, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses,
+    Responded, ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome,
+    RunReport, RunTicket, ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect,
+    SelectedEvent, SelectionOperation, SelectionOutcome, SelectionReadRefusal,
+    SelectionRefreshRefusal, SelectionRefusal, SelectionStore, SendTicket, SpaceListing,
+    SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest,
+    Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList, TopicRefusal,
+    UserApproval, ValidatedScheduledCompletion, WatchError, WatchPause, BUILT_IN_TOPICS,
+    LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR, UPDATED_PANELS_BYTES_MAX,
 };
 use crate::core::{is_reviews, DetailApproval, DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::core::{PanelFolder, SaveEnd, WebPages, WindowShows};
@@ -111,7 +111,7 @@ use prompt::PromptCall;
 use questions::KeptQuestions;
 use reviews::{reviews_owed, reviews_target};
 use same_file::{FileLookedUp, TurnedCreate};
-use streams::{StreamHost, StreamWake};
+use streams::{streams_result, DataQueue, SlotTurn, StreamHost, StreamWake};
 use threads::{Look, ThreadKey, Threads};
 use tracker::KeptTracker;
 use web_pages::{PageDone, PageLane, PageRead, PageWritten};
@@ -269,6 +269,10 @@ struct ConnState {
     /// The appends each watched stream owes the connection, flushed after its `panels`. Cleared
     /// when its watch changes space or ends.
     stream_appends: BTreeMap<StreamKey, PendingAppends>,
+    /// The same for charts and tables.
+    data_queue: DataQueue,
+    /// What goes first in the next free writer slot.
+    slot_turn: SlotTurn,
     /// The `approve_panel` requests whose trust write is running, at most [`APPROVALS_MAX`].
     approvals: usize,
     /// The `send_prompt` requests whose send is running, at most [`PROMPT_REQUESTS_MAX`].
@@ -2352,8 +2356,11 @@ async fn run_order(
     let shared = s2.selection.is_none();
     let (stream_mode, inputs) = match &descriptor {
         RunDescriptor::Registry(descriptor) => (
-            match descriptor.record_type {
-                RecordType::Log => StreamMode::Log,
+            match stream_mode_of(descriptor) {
+                StreamMode::Log => StreamMode::Log,
+                // A chart or a table streams only for all its clients at once, in Combine's own
+                // record types.
+                mode if shared && kind.is_none() => mode,
                 _ => StreamMode::Off,
             },
             Some(Box::new(RunInputs {
@@ -3934,6 +3941,8 @@ impl Server {
                 app_urls: AppUrlConn::default(),
                 results_unwritten,
                 stream_appends: BTreeMap::new(),
+                data_queue: DataQueue::default(),
+                slot_turn: SlotTurn::default(),
                 approvals: 0,
                 prompts: 0,
                 image_paste: None,
@@ -3997,6 +4006,7 @@ impl Server {
                             }
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
+                            state.data_queue.clear();
                             state.result_offers.clear();
                             state.panels_sent = None;
                             state.view_emits.clear();
@@ -4185,6 +4195,7 @@ impl Server {
                 self.layouts.unwatch(conn, now);
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.stream_appends.clear();
+                    state.data_queue.clear();
                     state.result_offers.clear();
                     state.view_emits.clear();
                 }
@@ -4805,6 +4816,7 @@ impl Server {
         if let Some(state) = self.conns.get_mut(&conn) {
             state.watch_unanswered = Some(request);
             state.stream_appends.clear();
+            state.data_queue.clear();
             state.result_offers.clear();
         }
         self.offer_threads(conn, &space);
@@ -6790,6 +6802,7 @@ impl Server {
                 || state.app_urls.owes_streams(now)
                 || Self::events_list_changed(state, &self.scheduler).is_some()
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
+                || (state.data_queue.due(now) && state.watch_unanswered.is_none())
                 || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
         })
     }
@@ -9137,6 +9150,13 @@ impl Server {
                         }
                     }
                 }
+                for report in state.data_queue.take_reports() {
+                    if self.layouts.watched(conn) == Some(&report.key.space)
+                        && streams_result(&self.scheduler, &report.key, report.result_id)
+                    {
+                        batch.push(report.message());
+                    }
+                }
             }
             let mut detail_snapshot_invalid = false;
             if let Some((replacement, _, message)) = &opening {
@@ -9193,11 +9213,8 @@ impl Server {
             batch.extend(state.spawn_out.drain(..));
             batch.extend(state.terminal_out.drain(..));
             batch.extend(state.management.replies.drain(..));
-            let private = if opening.is_none() && !detail_snapshot_invalid {
-                state.detail.active.as_ref()
-            } else {
-                None
-            };
+            let detail_shown = opening.is_none() && !detail_snapshot_invalid;
+            let private = state.detail.active.as_ref().filter(|_| detail_shown);
             let reader = DetailReader {
                 terminals: &self.terminals,
                 layouts: &self.layouts,
@@ -9343,51 +9360,89 @@ impl Server {
             // writer has written the one before: a batch the writer has taken may still be
             // going out, so this is what keeps terminal output behind at most one result frame
             // of about 1 MiB. The answer counts as unanswered until the writer has written it.
+            // The updates of charts and tables, the pages' parts and the app URLs' bytes take
+            // turns with the results in that place.
             let mut results = 0;
-            if state.results_unwritten.load(Ordering::SeqCst) == 0 {
-                let answer = state
-                    .result_out
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, ask)| {
-                        let message = if ask.private.is_some() {
-                            private_result_answer(ask, ask.private_result(reader))?
-                        } else {
-                            result_answer(
-                                panel_world,
-                                &self.layouts,
-                                &self.terminals,
-                                self.stream_host.as_ref(),
-                                conn,
-                                state.selected_watch_generation,
-                                ask,
-                            )
+            let turns = match state.results_unwritten.load(Ordering::SeqCst) {
+                0 => SlotTurn::ALL,
+                _ => 0,
+            };
+            for _ in 0..turns {
+                let turn = state.slot_turn;
+                state.slot_turn = turn.next();
+                let parts = match turn {
+                    SlotTurn::Results => {
+                        let reader = DetailReader {
+                            terminals: &self.terminals,
+                            layouts: &self.layouts,
+                            scheduler: &self.scheduler,
+                            conn,
+                            epoch: state.detail.epoch,
+                            watch_generation: state.watch_generation,
+                            active: state.detail.active.as_ref().filter(|_| detail_shown),
                         };
-                        Some((index, message))
-                    });
-                if let Some((index, answer)) = answer {
-                    state.result_out.remove(index);
-                    results = 1;
-                    state.results_unwritten.fetch_add(1, Ordering::SeqCst);
-                    batch.push(answer);
-                } else if let Some(part) = self
-                    .page_lane
-                    .next_part(state, &page_trust)
-                    .or_else(|| state.page_data.next())
-                {
-                    // A part of a page's file, or what a page saved, is as large as a result, so
-                    // it takes its place.
-                    results = 1;
-                    state.results_unwritten.fetch_add(1, Ordering::SeqCst);
-                    batch.push(part);
-                } else {
-                    // The app URLs' bytes too, and fewer of them while a terminal is in use.
-                    let parts = Self::stream_parts(state, &batch, now);
-                    if !parts.is_empty() {
-                        results = 1;
-                        state.results_unwritten.fetch_add(1, Ordering::SeqCst);
-                        batch.extend(parts);
+                        let answer =
+                            state
+                                .result_out
+                                .iter()
+                                .enumerate()
+                                .find_map(|(index, ask)| {
+                                    let message = if ask.private.is_some() {
+                                        private_result_answer(ask, ask.private_result(reader))?
+                                    } else {
+                                        result_answer(
+                                            panel_world,
+                                            &self.layouts,
+                                            &self.terminals,
+                                            self.stream_host.as_ref(),
+                                            conn,
+                                            state.selected_watch_generation,
+                                            ask,
+                                        )
+                                    };
+                                    Some((index, message))
+                                });
+                        answer.map_or_else(Vec::new, |(index, answer)| {
+                            state.result_out.remove(index);
+                            vec![answer]
+                        })
                     }
+                    SlotTurn::Updates => match &self.stream_host {
+                        Some(host) if state.watch_unanswered.is_none() => {
+                            let settings = host.settings();
+                            let watched = self.layouts.watched(conn);
+                            state.data_queue.take_updates(
+                                now,
+                                host.limits().update_bytes_per_sec,
+                                |update| {
+                                    watched == Some(&update.key.space)
+                                        && streams_result(
+                                            &self.scheduler,
+                                            &update.key,
+                                            update.result_id,
+                                        )
+                                        && host.sends(update, &settings)
+                                },
+                            )
+                        }
+                        _ => Vec::new(),
+                    },
+                    // A part of a page's file, or what a page saved, is as large as a result. The
+                    // app URLs' bytes are fewer while a terminal is in use.
+                    SlotTurn::Rest => match self
+                        .page_lane
+                        .next_part(state, &page_trust)
+                        .or_else(|| state.page_data.next())
+                    {
+                        Some(part) => vec![part],
+                        None => Self::stream_parts(state, &batch, now),
+                    },
+                };
+                if !parts.is_empty() {
+                    results = 1;
+                    state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                    batch.extend(parts);
+                    break;
                 }
             }
             if batch.is_empty() {
@@ -9878,18 +9933,6 @@ fn result_answer(
             ),
         };
     }
-    let stream = (!dependent)
-        .then(|| PanelId::new(panel.as_str()).ok())
-        .flatten()
-        .and_then(|panel| {
-            streams?.result(
-                &StreamKey {
-                    space: space.clone(),
-                    panel,
-                },
-                result_id,
-            )
-        });
     let good = if dependent {
         scheduler
             .current_client_result(space, panel, conn, result_id)
@@ -9897,6 +9940,13 @@ fn result_answer(
     } else {
         scheduler.current_result(space, panel, result_id).ok()
     };
+    let stream = good
+        .filter(|_| !dependent)
+        .zip(PanelId::new(panel.as_str()).ok())
+        .and_then(|(good, panel)| {
+            let space = space.clone();
+            streams?.result(&StreamKey { space, panel }, result_id, &good.text)
+        });
     match good {
         Some(good) => match panel_result(request, space, panel, good, stream) {
             Ok(result) => DaemonMessage::PanelResult(result),
@@ -10322,6 +10372,7 @@ fn layout_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::RecordType;
 
     #[tokio::test]
     async fn management_directory_wait_can_end_before_its_worker_slot_is_free() {

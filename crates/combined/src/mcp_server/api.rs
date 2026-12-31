@@ -15,7 +15,7 @@ use crate::core::{
 };
 use crate::model::{EventCursor, KindRef, SpaceLayout};
 use crate::ports::{
-    BlockCheck, BlockReply, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog,
+    BlockCheck, BlockReply, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, StreamMode,
 };
 
 /// One `respond` call, as the panel API takes it.
@@ -252,11 +252,12 @@ pub trait PanelApi {
         ))
     }
     /// Maps sample lines through a loader's `onLines`, as a stream's batch would be, and waits
-    /// for it; `texts` are the lines' text, read now.
+    /// for it; `texts` are the lines' text, read now, for a stream of this `mode`.
     fn run_lines(
         &self,
         _request: LoaderRequest,
         _texts: &[String],
+        _mode: StreamMode,
     ) -> Result<LoaderRun, LoaderEngineError> {
         Err(LoaderEngineError::Unavailable(
             "this panel API runs no loader engine".to_owned(),

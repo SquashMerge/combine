@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use yaml_rust2::{Yaml, YamlLoader};
 
 const NAMES: [&str; 5] = ["panels", "loaders", "space-events", "plugins", "web-pages"];
+const STREAMING_URI: &str = "skill://combine/loaders/references/streaming.md";
 const VIEW_GUIDE_URI: &str = "skill://combine/plugins/references/view-language.md";
 const PAGES_URI: &str = "skill://combine/plugins/references/pages.md";
 const MAX_FILES: usize = 512;
@@ -318,6 +319,7 @@ fn skills_list_is_the_five_shipped_skills_in_one_page() {
                     .map(|rt| format!("skill://combine/loaders/references/{}.json", rt.short())),
             );
             expected.push("skill://combine/loaders/references/envelope.json".to_owned());
+            expected.push(STREAMING_URI.to_owned());
         } else if name == "plugins" {
             expected.extend([VIEW_GUIDE_URI, PAGES_URI].map(String::from));
         }
@@ -531,7 +533,7 @@ fn resources_list_and_read_serve_every_skill_file() {
                     .collect()
             );
             assert_eq!(resource["name"], uri.rsplit('/').next().unwrap());
-            let mime = if [VIEW_GUIDE_URI, PAGES_URI].contains(&uri) {
+            let mime = if [STREAMING_URI, VIEW_GUIDE_URI, PAGES_URI].contains(&uri) {
                 "text/markdown"
             } else {
                 "application/json"

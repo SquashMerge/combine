@@ -713,7 +713,7 @@ fn clipped(line: &str) -> String {
 
 /// The `panel_result` for the panel's last good result: its text exactly as the loader returned it,
 /// or, when a stream extends the result, the stream's text with its appended count and lines
-/// dropped. The reason is given when the text can't be framed as a result.
+/// dropped, and for a chart or a table where the stream stands. The reason is given when the text can't be framed as a result.
 pub fn panel_result(
     request: RequestId,
     space: &SpaceId,
@@ -721,9 +721,14 @@ pub fn panel_result(
     good: &LastGood,
     stream: Option<StreamResult>,
 ) -> Result<PanelResult, String> {
-    let (text, appended, lines_dropped) = match stream {
-        Some(stream) => (stream.text, stream.appended, stream.lines_dropped),
-        None => (good.text.to_string(), 0, 0),
+    let (text, appended, lines_dropped, stream) = match stream {
+        Some(stream) => (
+            stream.text,
+            stream.appended,
+            stream.lines_dropped,
+            stream.stream.map(Box::new),
+        ),
+        None => (good.text.to_string(), 0, 0, None),
     };
     let result = ResultJson::new(text).map_err(|error| error.to_string())?;
     Ok(PanelResult {
@@ -737,7 +742,7 @@ pub fn panel_result(
         result,
         appended,
         lines_dropped,
-        stream: None,
+        stream,
     })
 }
 
