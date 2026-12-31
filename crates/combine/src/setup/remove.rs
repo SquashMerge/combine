@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::ask::ask;
 use super::daemon::{self, Daemon};
-use super::files::{compare, folder_problem, is_there, State, STARTERS};
+use super::files::{compare, file_id, folder_problem, is_there, State, STARTERS};
 use super::run::{sync_dir, PAUSE};
 use super::update::{self, changed, file_hash, Age, Files, Version};
 use super::{
@@ -35,7 +35,7 @@ pub struct Removal {
     pub service_loaded: bool,
     pub service_file: bool,
     pub notes: Vec<Note>,
-    /// The process of a `combined` that isn't the loaded job's: one that still ends after launchd
+    /// The process of an installed `combined` that isn't the loaded job's: one that still ends after launchd
     /// forgot it, or that was started by hand. The run waits for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_runs: Option<u32>,
@@ -251,11 +251,15 @@ pub(super) fn left(mac: &Places) -> Vec<Finding> {
     found
 }
 
+/// Which file a process runs, `ESRCH` when it is gone. The program gives this, as it does
+/// [`daemon::PeerPid`].
+pub type ProgramOf = fn(u32) -> io::Result<PathBuf>;
+
 /// The user's processes that serve from the installed `combined`, whatever launchd knows of them: a
-/// daemon may go on for a while after its job and its socket are gone. `ps` has them as they were
-/// started, so one found through the `PATH` or by a relative path counts too, wherever it is from. A
-/// `combined connect` of another computer has no data to write, and doesn't count.
-fn running(mac: &Places) -> Result<Vec<u32>, String> {
+/// daemon may go on for a while after its job and its socket are gone. `ps` has only how each was
+/// started, so its file is asked for. A `combined connect` of another computer has no data to write,
+/// and doesn't count.
+pub fn running(mac: &Places) -> Result<Vec<u32>, String> {
     let args = ["-x", "-ww", "-o", "pid=,args="];
     let mut env = mac.env.clone();
     // Without it a path's letters beyond ASCII are written in another way.
@@ -266,24 +270,25 @@ fn running(mac: &Places) -> Result<Vec<u32>, String> {
     if answer.code != Some(0) || answer.out.trim().is_empty() {
         return Err(unclear.to_owned());
     }
-    let installed = mac.bin().join("combined");
-    let installed = installed.display().to_string();
-    // The first of the arguments behind the program, if it is a `combined` that may be ours.
-    let command = |args: &str| -> Option<String> {
-        let rest = args.strip_prefix(&installed).or_else(|| {
-            let (program, _) = args.split_once(' ')?;
-            let is_ours =
-                !program.starts_with('/') && program.rsplit('/').next() == Some("combined");
-            is_ours.then(|| &args[program.len()..])
-        })?;
-        let word = rest.strip_prefix(' ')?.split(' ').next()?;
-        Some(word.to_owned())
-    };
+    let installed = file_id(&mac.bin().join("combined")).ok();
     let mut found = Vec::new();
     for line in answer.out.lines() {
         let (pid, args) = line.trim_start().split_once(' ').ok_or(unclear)?;
-        if command(args.trim_start()).as_deref() == Some("serve") {
-            found.push(pid.parse().map_err(|_| unclear)?);
+        if !args.split(' ').any(|word| word == "serve") {
+            continue;
+        }
+        let pid = pid.parse().map_err(|_| unclear)?;
+        let program = (mac.program_of)(pid);
+        if matches!(&program, Err(error) if error.raw_os_error() == Some(libc::ESRCH)) {
+            continue;
+        }
+        let is_ours = match program.and_then(|path| file_id(&path)) {
+            Ok(id) => Some(id) == installed,
+            // Such as one that goes on after its file was deleted.
+            Err(_) => args.contains("combined"),
+        };
+        if is_ours {
+            found.push(pid);
         }
     }
     Ok(found)

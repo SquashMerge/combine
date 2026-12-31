@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use super::ask::{answer, begin, run_script, Ended};
 use super::daemon::{self, Daemon};
-use super::files::{compare, is_there, last_lines, State as There};
+use super::files::{compare, file_id, is_there, last_lines, State as There};
 use super::{
     core, look, marker, remove, say, service, update, Finding, HerdrCore, Host, Kind, Marker,
     Places, Plan, Step, Task, AGENTS, APP_DATA, LOCK, LOG, LOG_LINES, MARKER,
@@ -110,9 +110,9 @@ impl Failed {
 
 /// `install-cli`'s lock. It is released when the run ends, unless something of it still runs.
 struct Lock {
-    bin: PathBuf,
-    /// The device and the inode of that folder.
-    folder: (u64, u64),
+    path: PathBuf,
+    /// It is a folder, and another one may be put in its place.
+    id: (u64, u64),
     keep: bool,
 }
 
@@ -121,12 +121,11 @@ impl Lock {
     fn take(mac: &Places) -> io::Result<Option<Lock>> {
         // As `install-cli` creates it. The plan checked that it can.
         make_dir(&mac.bin(), 0o700)?;
-        let bin = mac.bin();
-        let folder = folder_id(&bin)?;
-        match fs::create_dir(bin.join(LOCK)) {
+        let path = mac.bin().join(LOCK);
+        match fs::create_dir(&path) {
             Ok(()) => Ok(Some(Lock {
-                bin,
-                folder,
+                id: file_id(&path)?,
+                path,
                 keep: false,
             })),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
@@ -134,27 +133,27 @@ impl Lock {
         }
     }
 
-    /// Releases it, unless another folder is in the place of its own by now: a lock in there is
-    /// somebody else's. Then it says where this one stays.
+    /// Whether it is still where it was taken. A lock that is there instead is somebody else's.
+    fn is_held(&self) -> bool {
+        file_id(&self.path).is_ok_and(|id| id == self.id)
+    }
+
+    /// Releases it if it is still there, and otherwise says so.
     fn release(&mut self) -> Option<Finding> {
         if std::mem::replace(&mut self.keep, true) {
             return None;
         }
-        if folder_id(&self.bin).ok() == Some(self.folder) {
-            let _ = fs::remove_dir(self.bin.join(LOCK));
+        if self.is_held() {
+            let _ = fs::remove_dir(&self.path);
             return None;
         }
-        let at = self.bin.display();
         let text = format!(
-            "{at} was replaced meanwhile. The folder that was there before still has {LOCK} in it, \
-             which has to be removed before that folder is used again"
+            "This run's lock isn't at {} any more, and what is there now was left alone. If the \
+             folder was moved, remove {LOCK} in it before it is used again",
+            self.path.display()
         );
         Some(Finding::new("lock", text))
     }
-}
-
-fn folder_id(path: &Path) -> io::Result<(u64, u64)> {
-    fs::metadata(path).map(|now| (now.dev(), now.ino()))
 }
 
 impl Drop for Lock {
@@ -632,6 +631,10 @@ impl Run<'_> {
             let mut failed = Failed::before_the_steps(text.to_owned());
             failed.found.extend(now.found);
             return Err(failed);
+        }
+        if !self.lock.is_held() {
+            let text = "Something took this run's lock away, so nothing was deleted. Look again";
+            return Err(Failed::before_the_steps(text.to_owned()));
         }
         let stop = |step, is_planned| {
             remove::stop_service(mac, is_planned).map_err(|(why, still_runs)| Failed {

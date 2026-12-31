@@ -590,7 +590,7 @@ fn a_test_build_follows_links_to_what_is_real() {
 /// The built command has a test build's features here, so it must not look at this Mac.
 #[test]
 fn a_test_build_refuses_this_mac() {
-    assert!(Places::of_this_mac(|_| Ok(1)).is_err());
+    assert!(Places::of_this_mac(|_| Ok(1), |_| Ok("/x".into())).is_err());
     let mac = Mac::new();
     let output = Command::new(env!("CARGO_BIN_EXE_combine"))
         .args(["setup", "plan"])

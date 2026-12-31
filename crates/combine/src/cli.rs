@@ -553,8 +553,12 @@ fn home() -> Option<PathBuf> {
 }
 
 /// Runs the command line. `combine mcp` never returns: it ends the process itself.
-/// `peer_pid` says which process is at the other end of a connection.
-pub fn main(peer_pid: fn(&UnixStream) -> io::Result<u32>) -> ExitCode {
+/// `peer_pid` says which process is at the other end of a connection, and `program_of` which file a
+/// process runs.
+pub fn main(
+    peer_pid: fn(&UnixStream) -> io::Result<u32>,
+    program_of: fn(u32) -> io::Result<PathBuf>,
+) -> ExitCode {
     let invocation = match parse(std::env::args_os().skip(1).collect()) {
         Ok(invocation) => invocation,
         Err(reason) => return usage_error(&reason),
@@ -568,7 +572,7 @@ pub fn main(peer_pid: fn(&UnixStream) -> io::Result<u32>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Invocation::SetupPlan { task } => ExitCode::from(setup::run_plan(
-            setup::Places::of_this_mac(peer_pid),
+            setup::Places::of_this_mac(peer_pid, program_of),
             task,
             &mut std::io::stdout().lock(),
         )),
@@ -577,7 +581,7 @@ pub fn main(peer_pid: fn(&UnixStream) -> io::Result<u32>) -> ExitCode {
             id,
             delete_archive: delete,
         } => {
-            let mac = setup::Places::of_this_mac(peer_pid);
+            let mac = setup::Places::of_this_mac(peer_pid, program_of);
             let out = &mut io::stdout().lock();
             ExitCode::from(match task {
                 Task::SetUp => setup::run::run(mac, &id, delete, out),
