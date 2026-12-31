@@ -3,12 +3,12 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use combine_protocol::HostId;
 use serde::{Deserialize, Serialize};
 
-use super::data_dir::DataDir;
+use super::data_dir::{DataDir, HOST_JSON};
 use super::safe_write::write_atomic;
 
 const VERSION: u32 = 1;
@@ -64,10 +64,22 @@ struct HostFile {
 /// Reads `host.json`, or writes a new ID if the file doesn't exist. Any other state of the file
 /// is an error, and the file is left as it is.
 pub fn load_or_create(dir: &DataDir) -> Result<HostId, HostIdError> {
-    let path = dir.host_json();
+    match read(dir.host_json())? {
+        Some(id) => Ok(id),
+        None => create(dir),
+    }
+}
+
+/// Whether [`load_or_create`] would take what is in the data folder `dir`. It only reads.
+pub fn check(dir: &Path) -> Result<(), HostIdError> {
+    read(dir.join(HOST_JSON)).map(|_| ())
+}
+
+/// The ID in the file at `path`, or `None` if it doesn't exist.
+fn read(path: PathBuf) -> Result<Option<HostId>, HostIdError> {
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return create(dir),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(HostIdError::Unreadable { path, source }),
     };
     let file: HostFile = serde_json::from_slice(&bytes).map_err(|error| HostIdError::BadJson {
@@ -83,7 +95,7 @@ pub fn load_or_create(dir: &DataDir) -> Result<HostId, HostIdError> {
     if !is_valid_host_id(&file.host_id) {
         return Err(HostIdError::InvalidId { path });
     }
-    Ok(HostId(file.host_id))
+    Ok(Some(HostId(file.host_id)))
 }
 
 fn create(dir: &DataDir) -> Result<HostId, HostIdError> {

@@ -173,13 +173,18 @@ fn load_config(
     loaded.map_err(|error| StartError::Config(error.to_string()))
 }
 
-/// Says on stdout why `serve` wouldn't start with this config, if it wouldn't. It only reads.
+/// Says on stdout why `serve` wouldn't start with this config, or with the host ID that is in its
+/// data folder. It only reads.
 fn check_config(flag: Option<&Path>) -> ExitCode {
     let env = DaemonEnv::from_process();
     let checked = load_config(flag, &env)
-        .and_then(|file| config::resolve(file, &env).map_err(StartError::from));
+        .and_then(|file| config::resolve(file, &env).map_err(StartError::from))
+        .and_then(|resolved| {
+            let checked = host_id::check(&resolved.data_dir);
+            checked.map_err(|error| StartError::Config(error.to_string()))
+        });
     match checked {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             println!("{error}");
             ExitCode::from(error.exit_code())

@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const LOCK_FILE: &str = "combined.lock";
+pub(super) const HOST_JSON: &str = "host.json";
 
 #[derive(Debug)]
 pub enum DataDirError {
@@ -88,7 +89,7 @@ impl DataDir {
     }
 
     pub fn host_json(&self) -> PathBuf {
-        self.path.join("host.json")
+        self.path.join(HOST_JSON)
     }
 
     pub fn ids_json(&self) -> PathBuf {

@@ -138,7 +138,10 @@ impl Old {
             .replace("/Users/runner", self.mac.places.home.to_str().unwrap());
         let line = pid.map_or(String::new(), |pid| format!("\tpid = {pid}\n"));
         assert!(text.contains("\tpid = 1445\n"));
+        // As launchctl says it of a job without a process.
+        let state = pid.map_or("\tstate = spawn scheduled\n", |_| "\tstate = running\n");
         text.replace("\tpid = 1445\n", &line)
+            .replace("\tstate = running\n", state)
     }
 
     fn job(&self, pid: Option<u32>) {
@@ -332,7 +335,10 @@ fn older_same_protocol() {
         ..NEW
     };
     old.listen(says.clone(), says);
-    assert!(failed(&old.run(), "restart").contains("it is version 0.0.0"));
+    let said = failed(&old.run(), "restart");
+    assert!(said.contains("it is version 0.0.0"), "{said}");
+    // It runs, so launchd does nothing more.
+    assert!(!said.contains("launchd"), "{said}");
 
     // Nor is one of another host, or a daemon that isn't the job's process.
     let mut old = Old::silent("0.0.0", PROTOCOL_VERSION);
@@ -625,10 +631,16 @@ fn only_an_idle_job_of_ours_is_started_once() {
         let told = old.told().into_iter();
         told.filter(|call| call.contains("kickstart")).count()
     };
-    // A process that can't be read isn't none.
-    let one = old("sed 's/pid = .*/pid = ?/' job >j; mv j job\n");
-    assert!(failed(&one.run(), "restart").contains("old daemon didn't end"));
-    assert_eq!(kicks(&one), 0);
+    // A process that can't be read, or isn't named, isn't none.
+    for change in ["s/pid = .*/pid = ?/", "/pid = /d"] {
+        let one = old(&format!("sed '{change}' job >j; mv j job\n"));
+        let said = failed(&one.run(), "restart");
+        assert!(
+            said.contains("description of the service can't be read"),
+            "{said}"
+        );
+        assert_eq!(kicks(&one), 0);
+    }
     // Another job under our label is left alone.
     let one = old("sed 's/^\t\tserve$/\t\tother/' job-none >job\n");
     assert!(failed(&one.run(), "restart").contains("service changed"));

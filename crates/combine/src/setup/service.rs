@@ -11,6 +11,9 @@ use super::Places;
 pub const LABEL: &str = "com.squashmerge.combined";
 /// `launchctl print`'s exit code for a service that isn't loaded.
 const NOT_LOADED: i32 = 113;
+/// The states in which macOS was seen to give a job without a process. In any other, one that isn't
+/// named isn't none.
+const IDLE: [&str; 2] = ["not running", "spawn scheduled"];
 
 /// The service file of the archive for `home`, with the guide's two replacements.
 pub fn service_file(template: &str, home: &Path) -> String {
@@ -74,10 +77,10 @@ pub fn read_job(text: &str) -> Option<Job> {
             .collect()
     };
     let sets = list("environment").into_iter();
-    // A process that can't be read isn't no process.
     let pid = match text.lines().any(|line| line.starts_with("\tpid = ")) {
-        true => Some(value("pid")?.parse().ok()?),
-        false => None,
+        true => Some(value("pid")?.parse().ok().filter(|pid| *pid > 0)?),
+        false if IDLE.contains(&value("state")?) => None,
+        false => return None,
     };
     Some(Job {
         path: value("path")?.into(),

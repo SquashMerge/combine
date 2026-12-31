@@ -238,6 +238,26 @@ fn check_config_says_what_serve_would_refuse_and_starts_nothing() {
         assert!(said.contains(why), "{said}");
     }
     assert!(!data.exists());
+
+    // The host ID that is there.
+    std::fs::create_dir(&data).unwrap();
+    let host = data.join("host.json");
+    let id = "3f2b8c1e-7a54-4d0b-9c3f-0123456789ab";
+    let file = |version: u32, id: &str| format!(r#"{{"version":{version},"host_id":"{id}"}}"#);
+    for (text, why) in [
+        (file(2, id), "has version 2, not 1"),
+        (file(1, &id.to_uppercase()), "not a lowercase UUID"),
+        ("{}".to_owned(), "not valid host JSON"),
+    ] {
+        std::fs::write(&host, &text).unwrap();
+        let (code, said) = check(with(""));
+        assert_eq!(code, Some(2), "{said}");
+        assert!(said.contains(why), "{said}");
+        assert_eq!(std::fs::read_to_string(&host).unwrap(), text);
+    }
+    std::fs::write(&host, file(1, id)).unwrap();
+    assert_eq!(check(with("")), (Some(0), String::new()));
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
 }
 
 #[test]
