@@ -49,6 +49,15 @@ impl<R: Runtime> HostsMac<R> {
     fn hosts(&self) -> State<'_, HostsService> {
         self.0.state()
     }
+
+    /// One that gave up tries again now that its daemon answers.
+    fn retry(&self, name: String) -> Result<Joined, String> {
+        self.hosts().retry(&name).map_err(|e| e.to_string())?;
+        Ok(Joined {
+            name,
+            already: true,
+        })
+    }
 }
 
 /// The error with its detail.
@@ -79,20 +88,15 @@ impl<R: Runtime> ThisMac for HostsMac<R> {
         self.hosts().name_of_this_mac(&host.socket, &id).is_some()
     }
 
+    fn connect_again(&self, host: &Host) -> Option<Result<Joined, String>> {
+        let id = HostId(host.id.clone());
+        let name = self.hosts().name_of_this_mac(&host.socket, &id)?;
+        Some(self.retry(name))
+    }
+
     fn add(&self, host: &Host) -> Result<Joined, String> {
         let hosts = self.hosts();
         let id = HostId(host.id.clone());
-        // One that gave up tries again now that its daemon answers.
-        let listed = |name: String| {
-            hosts.retry(&name).map_err(|e| e.to_string())?;
-            Ok(Joined {
-                name,
-                already: true,
-            })
-        };
-        if let Some(name) = hosts.name_of_this_mac(&host.socket, &id) {
-            return listed(name);
-        }
         let added = hosts
             .add_this_mac(&this_mac::computer_name(), &host.socket, &id)
             .map_err(why)?;
@@ -101,7 +105,7 @@ impl<R: Runtime> ThisMac for HostsMac<R> {
                 name: host.name,
                 already: false,
             }),
-            this_mac::ThisMac::Listed { name } => listed(name),
+            this_mac::ThisMac::Listed { name } => self.retry(name),
             this_mac::ThisMac::OtherId { name, recorded } => {
                 Err(StoreError::OtherId { name, recorded }.to_string())
             }
@@ -204,12 +208,19 @@ pub async fn run_setup<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
+    use combined::testing::wait_until;
     use serde_json::{json, Value};
 
     use super::*;
+    use crate::hosts::config::HostsStore;
+    use crate::hosts::identity::HostIdStore;
     use crate::setup::model::{During, Finding, Line, Now, Plan, Progress, Step, StepState, Task};
+    use crate::setup::service::tests::{place, places, removal, removes, ID};
 
     /// Tauri builds the menu before most of its own state is there, and asking for that ends the app.
     /// A real menu needs the main thread (tests/starts_mac), so this one stops once it has asked.
@@ -378,6 +389,130 @@ mod tests {
         }
         let look: Look = serde_json::from_value(json!("removal")).unwrap();
         assert_eq!(look, Look::Removal);
+    }
+
+    /// The hosts by the app's real list, and what happens between its write and the word to go on.
+    struct Listed {
+        store: HostsStore,
+        meanwhile: Box<dyn Fn(&HostsStore) + Send + Sync>,
+    }
+
+    impl ThisMac for Listed {
+        fn is_connected(&self, _: Option<&str>) -> bool {
+            false
+        }
+
+        fn may_add(&self) -> Result<(), String> {
+            self.store.may_write().map_err(|e| e.to_string())
+        }
+
+        fn is_host(&self, _: &Host) -> bool {
+            unreachable!("only an update asks")
+        }
+
+        fn connect_again(&self, _: &Host) -> Option<Result<Joined, String>> {
+            unreachable!("only an update asks")
+        }
+
+        fn add(&self, _: &Host) -> Result<Joined, String> {
+            unreachable!("nothing is set up")
+        }
+
+        fn entries(&self, socket: &str, id: Option<&str>) -> Result<Entries, String> {
+            let id = id.map(|id| HostId(id.to_owned()));
+            let found = self.store.this_macs_entries(socket, id.as_ref());
+            let found = found.map_err(|e| e.to_string())?;
+            Ok(Entries {
+                names: found.names,
+                unsure: found.unsure,
+            })
+        }
+
+        fn take_out(
+            &self,
+            socket: &str,
+            id: Option<&str>,
+            listed: &[String],
+        ) -> Result<(), String> {
+            let id = id.map(|id| HostId(id.to_owned()));
+            let taken = self.store.take_this_mac_out(socket, id.as_ref(), listed);
+            taken.map_err(|e| e.to_string())?;
+            (self.meanwhile)(&self.store);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_real_list_and_the_word_to_go_on() {
+        struct Ignore;
+        impl SetupSink for Ignore {
+            fn publish(&self, _: &SetupState) {}
+        }
+        let dir = place(&removal());
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("home/plan--remove"), removal().to_string()).unwrap();
+        fs::write(at("home/run"), removes()).unwrap();
+        let list = at("data/hosts.json");
+        let mine = json!({"name": "Studio", "socket": "/nowhere/combined.sock", "host_id": ID});
+        let alias = json!({"name": "alias", "ssh": "me@studio"});
+        let hosts = |entries: &[&Value]| json!({"version": 1, "hosts": entries}).to_string();
+        let before = hosts(&[&mine, &alias]);
+        fs::write(&list, &before).unwrap();
+        let (store, loaded) = HostsStore::load(list.clone());
+        loaded.unwrap();
+        // The alias connects, and is this Mac.
+        let gone = at("home/gone");
+        let (contact, contacted) = mpsc::channel();
+        let meanwhile = move |store: &HostsStore| {
+            let recorded = store.record_first_contact("alias", &HostId(ID.to_owned()));
+            contact.send((recorded, gone.exists())).unwrap();
+        };
+        let mac = Listed {
+            store,
+            meanwhile: Box::new(meanwhile),
+        };
+        let (_connected, connections) = mpsc::channel();
+        let service = SetupService::start(
+            places(dir.path()),
+            Box::new(mac),
+            Box::new(Ignore),
+            connections,
+        );
+        let ended = || {
+            let busy = || matches!(service.state().now, Now::Looking | Now::Running { .. });
+            assert!(wait_until(Duration::from_secs(30), || !busy()));
+            service.state().now
+        };
+        let run = || {
+            service.look(Look::Removal).unwrap();
+            let Now::Planned { plan, .. } = ended() else {
+                panic!("a plan");
+            };
+            assert_eq!(plan.entries, ["Studio"]);
+            move |service: &SetupService| service.run(&plan.id).unwrap()
+        };
+
+        // It changed since the plan: its bytes stay, and the helper gets no word.
+        let click = run();
+        let changed = hosts(&[&mine]);
+        fs::write(&list, &changed).unwrap();
+        click(&service);
+        let now = ended();
+        let Now::Failed { found, .. } = &now else {
+            panic!("{now:?}");
+        };
+        assert_eq!(found[0].code, "hosts_file");
+        assert_eq!(fs::read_to_string(&list).unwrap(), changed);
+        assert!(at("home/ended").exists() && !at("home/gone").exists());
+
+        fs::write(&list, &before).unwrap();
+        run()(&service);
+        assert!(matches!(ended(), Now::Removed { .. }));
+        let (recorded, was_gone) = contacted.try_recv().unwrap();
+        assert_eq!(recorded, Err(StoreError::TakenOut));
+        assert!(!was_gone && at("home/gone").exists());
+        let left: Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+        assert_eq!(left, json!({"version": 1, "hosts": [alias]}));
     }
 
     #[test]

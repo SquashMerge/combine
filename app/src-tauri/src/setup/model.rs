@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// What a plan is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -128,7 +129,11 @@ pub struct Removal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 pub struct Plan {
+    /// The helper's own, until the app gives the plan an ID with [`Plan::seal`].
     pub id: String,
+    /// The ID that the helper knows the plan by. Empty until then.
+    #[serde(skip)]
+    pub helper_id: String,
     pub plan: Kind,
     pub version: String,
     pub target: String,
@@ -152,6 +157,20 @@ pub struct Plan {
     /// The app's own: the hosts that a removal takes out of `hosts.json`, by their names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<String>,
+}
+
+impl Plan {
+    /// Gives the plan the ID that the page confirms: over all of it, with what the app added, such as
+    /// the hosts that go and those that stay. The helper's covers only what is on this Mac.
+    pub fn seal(&mut self) {
+        if self.helper_id.is_empty() {
+            self.helper_id = std::mem::take(&mut self.id);
+        }
+        self.id.clone_from(&self.helper_id);
+        let json = serde_json::to_vec(self).expect("a plan is plain JSON");
+        let hash = Sha256::digest(json);
+        self.id = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

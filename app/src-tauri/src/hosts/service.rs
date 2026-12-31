@@ -458,13 +458,18 @@ impl HostsService {
     /// stopped this does nothing.
     pub fn add(&self, host: HostConfig) {
         if let Some(running) = self.running().as_mut() {
-            self.admit(running, &host);
+            self.admit(running, &host, HostRegistry::add);
         }
     }
 
-    fn admit(&self, running: &mut Vec<Running>, host: &HostConfig) {
+    fn admit(
+        &self,
+        running: &mut Vec<Running>,
+        host: &HostConfig,
+        add: fn(&mut HostRegistry, HostView),
+    ) {
         self.inner.hosts().push(host.clone());
-        self.inner.mutate(|r| r.add(new_view(host)));
+        self.inner.mutate(|r| add(r, new_view(host)));
         self.run(running, host, host.host_id.clone());
     }
 
@@ -481,27 +486,16 @@ impl HostsService {
         let Some(running) = running.as_mut() else {
             return Err(quitting());
         };
-        self.may_come_back()?;
         let done = self.inner.store.add_this_mac(computer, socket, host_id)?;
         if let ThisMac::Added(host) = &done {
-            self.admit(running, host);
+            self.admit(running, host, HostRegistry::add_this_mac);
         }
         Ok(done)
     }
 
     /// Why this Mac couldn't be added now, by what `hosts.json` is like. Writes nothing.
     pub fn may_add_this_mac(&self) -> Result<(), StoreError> {
-        self.may_come_back()?;
         self.inner.store.may_write()
-    }
-
-    /// The row of a host that was taken out keeps its name until the next start, so this Mac can't
-    /// be added again before that.
-    fn may_come_back(&self) -> Result<(), StoreError> {
-        match self.inner.registry().has_removed() {
-            true => Err(StoreError::TakenOut),
-            false => Ok(()),
-        }
     }
 
     /// The name of the host that is this Mac, by its host ID or by its socket without one, whatever
@@ -531,7 +525,7 @@ impl HostsService {
     }
 
     /// Takes this Mac's entries out of `hosts.json`, if they still are `listed`, and ends their
-    /// connections. Their rows stay until the next start, as removed.
+    /// connections. Their rows stay as removed, until this Mac is added again or the app starts again.
     pub fn take_this_mac_out(
         &self,
         socket: &str,
@@ -1566,8 +1560,10 @@ mod tests {
     }
 
     #[test]
-    fn this_mac_is_taken_out_and_its_row_stays() {
+    fn this_mac_is_taken_out_and_comes_back() {
         let double = Double::welcome(host_id(HOST_A));
+        let again = Double::welcome(host_id(HOST_A));
+        let alias = Double::welcome(host_id(HOST_A));
         let probe: Probe = double.probe();
         let mine =
             format!(r#"{{"name":"mine","socket":"/nowhere/combined.sock","host_id":"{HOST_A}"}}"#);
@@ -1578,8 +1574,8 @@ mod tests {
         let f = start(
             &file(&[&mine, MINI_ENTRY]),
             vec![
-                ("mine", vec![Step::Serve(double)]),
-                ("mini", vec![permanent]),
+                ("mine", vec![Step::Serve(double), Step::Serve(again)]),
+                ("mini", vec![permanent, Step::Serve(alias)]),
             ],
             FakeClock::new(),
         );
@@ -1618,11 +1614,25 @@ mod tests {
         assert!(!f.service.is_local()(&id));
         assert!(retry(&f.service, "mine").is_err());
         assert_eq!(f.service.snapshot(), shown);
-        // Its row keeps the name, so it comes back only after the next start.
-        assert_eq!(f.service.may_add_this_mac(), Err(StoreError::TakenOut));
-        let added = f.service.add_this_mac("Studio", socket, &id);
-        assert_eq!(added, Err(StoreError::TakenOut));
+        // The other entry is this Mac too, as shows only now. The row still has the ID.
+        retry(&f.service, "mini").expect("it had failed");
+        wait_for_snapshot(&f.snapshots, |s| {
+            matches!(connection_of(s, "mini"), Some(ConnectionState::Failed { message, .. })
+                if message.contains("taken out"))
+        });
         assert_eq!(parse_hosts(&f.bytes()).expect("valid").hosts, left);
+
+        // It comes back, also under the name of its row, which goes. Its connections count on.
+        assert_eq!(f.service.may_add_this_mac(), Ok(()));
+        let added = f.service.add_this_mac("mine", socket, &id);
+        assert!(matches!(added, Ok(ThisMac::Added(_))), "{added:?}");
+        let shown = wait_for_snapshot(&f.snapshots, |s| {
+            connection_of(s, "mine") == Some(ConnectionState::Connected)
+        });
+        let rows: Vec<_> = shown.hosts.iter().map(|host| &*host.name).collect();
+        assert_eq!(rows, ["mini", "mine"]);
+        assert_eq!(shown.hosts[1].connection_number, DecimalU64(2));
+        assert_eq!(name().as_deref(), Some("mine"));
         stop(&f.service);
     }
 
