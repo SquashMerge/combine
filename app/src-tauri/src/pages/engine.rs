@@ -283,7 +283,7 @@ pub struct Key {
     pub control: bool,
     pub option: bool,
     /// Only of a shortcut of Combine's own, in its own view: no page gets one.
-    pub command: bool,
+    pub with_command: bool,
 }
 
 /// A script of ours (`steps/`) to be run in a page, with what it is told, as JSON.

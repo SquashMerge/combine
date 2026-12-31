@@ -2,8 +2,6 @@
 //! more of Combine than any other page here, and as little of the Mac; only what it may load isn't
 //! limited, as in a browser.
 
-use std::cell::Cell;
-
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::MainThreadMarker;
@@ -18,6 +16,7 @@ use super::super::gesture::Gestures;
 use super::super::links::Home;
 use super::copy::{self, Cover};
 use super::delegates::{Navigation, Permissions};
+use super::fence::Fence;
 use super::title::Title;
 use super::{enforce, no_files, system_version, Entry, MacEngine, Native, Parent, Shared};
 
@@ -167,8 +166,8 @@ impl Shared {
             // The user's tab has the app's own name on it.
             title,
             cover,
+            fence: Fence::of(gestures.clone()),
             gestures,
-            guarded: Cell::default(),
             own: None,
         })
     }

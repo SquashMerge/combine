@@ -259,6 +259,19 @@ class GuardTest(unittest.TestCase):
             (rule, "crates/combined/src/rpc.rs"),
         )
 
+    def test_a_command_key_is_made_by_the_shortcuts_list_alone(self):
+        sets = "fn f(key: &mut Key) { key.with_command = true; }\n"
+        self.assertFlags(
+            {
+                "app/src-tauri/src/pages/mac/keyboard.rs": sets,
+                "app/src-tauri/tests/pages_mac/own_view.rs": sets,
+                "app/src-tauri/src/pages/drive/work.rs": sets,
+                "app/src-tauri/src/pages/mac.rs": "fn f() -> Key { Key { with_command: true, ..Key::default() } }\n",
+            },
+            ("command-keys-only-by-the-shortcuts-list", "app/src-tauri/src/pages/drive/work.rs"),
+            ("command-keys-only-by-the-shortcuts-list", "app/src-tauri/src/pages/mac.rs"),
+        )
+
     def test_listener_and_pty_anywhere(self):
         self.assertFlags(
             {
