@@ -86,12 +86,19 @@ def why_kept(entry):
     with contextlib.suppress(OSError, IndexError):
         with open(os.path.join(entry["root"], "keeper.log"), encoding="utf-8") as file:
             why = file.read().splitlines()[-1]
+    if entry["alive"] is None:
+        return {"why": why}
+    try:
+        # Whoever holds another pipe in its place isn't the copy's.
+        os.close(keeper.open_alive(entry["root"], entry["alive"]))
+    except ConnectionError as error:
+        return {"why": "%s; %s" % (why, error)}
     return {"why": why, **still_running(entry["root"])}
 
 
 def still_running(root):
-    """The processes that have the copy's pipe `alive` open: its app, its daemon and what those started,
-    and never its herdr-core. Only named: ending them is up to the owner."""
+    """The processes that have the pipe `alive` in this root open, which must be the noted one: the app, the
+    daemon and what those started, and never the herdr-core. Only named: ending them is up to the owner."""
     # It finds no pipe by its path, so it is asked for all that this account's programs have open.
     try:
         opened = subprocess.run(

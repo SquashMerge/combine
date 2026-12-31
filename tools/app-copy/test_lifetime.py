@@ -590,6 +590,11 @@ class CopyTest(unittest.TestCase):
                 self.assertEqual(said["state"], "kept")
                 self.assertIn("nobody can tell whether its programs still run", said["why"])
                 self.assertEqual(self.log("stop"), [])
+                # Nor is anybody named who has another one open, as this test does.
+                with open(root / "alive", "r+b", 0) if put is os.mkfifo else contextlib.nullcontext():
+                    for it in (app_copy.listed(self.state)["slots"][0], self.stop(copy), app_copy.recover(copy, self.state)):
+                        self.assertNotIn("processes", it)
+                        self.assertRegex(it["why"], "alive (isn't the pipe that was made there|can't be opened)")
             (root / "alive").unlink(missing_ok=True)
         (root / "aside").rename(root / "alive")
         os.kill(int(self.log("daemon")[0]), signal.SIGTERM)
