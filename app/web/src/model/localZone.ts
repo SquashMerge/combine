@@ -1,7 +1,7 @@
 const MINUTE_MS = 60_000;
-const RFC3339 = /^(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:)(\d\d)(\.\d+)?([Zz]|[+-]\d\d:\d\d)$/u;
-/** No zone's clocks go back by more than this. */
-const NEAR_MS = 3 * 60 * MINUTE_MS;
+const RFC3339 = /^(\d{4}-\d\d-\d\d)[Tt ]((?:[01]\d|2[0-3]):[0-5]\d:)([0-5]\d|60)(\.\d+)?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/u;
+/** No zone's clocks went back by more than this. The most was 23 hours, over the date line. */
+const NEAR_MS = 25 * 60 * MINUTE_MS;
 
 /** Minutes east of UTC at an instant. */
 export type ZoneAt = (ms: number) => number;
@@ -45,7 +45,9 @@ export function localTime(at: string, zone: ZoneAt): LocalTime {
   if (date === undefined) return asGiven;
   // Offsets are whole minutes, so the seconds stay as given, a leap second too.
   const start = Date.parse(`${date}T${minute}00${offset!.toUpperCase()}`);
-  if (Number.isNaN(start)) return asGiven;
+  // `Date.parse` takes February 30 for March 2.
+  if (Number.isNaN(start) || !new Date(`${date}T00:00:00Z`).toISOString().startsWith(date)) return asGiven;
+  if (second === '60' && new Date(start).getUTCHours() * 60 + new Date(start).getUTCMinutes() !== 23 * 60 + 59) return asGiven;
   const ms = start + Math.min(Number(second), 59) * 1_000;
   const [day = '', clock = ''] = wall(ms, zone).split(' ');
   // Only at the very ends of the four-digit years.
