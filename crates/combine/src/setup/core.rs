@@ -249,6 +249,11 @@ fn socket_of(mac: &Places, vars: &Vars) -> PathBuf {
     }
 }
 
+/// Where the daemon's default core listens.
+pub fn default_socket(mac: &Places) -> Result<PathBuf, String> {
+    Ok(socket_of(mac, &service_vars(mac)?))
+}
+
 /// What in the services' variables keeps the daemon from the user's own core: another home
 /// folder, or another socket than the one the terminals of the user's shell use.
 fn out_of_reach(mac: &Places, shell: &Vars, service: &Vars) -> Vec<Finding> {

@@ -54,7 +54,13 @@ impl Mac {
             &release.join("combine"),
             &format!("#!/bin/sh\necho '{version}'\n"),
         );
-        write_executable(&release.join("combined"), "#!/bin/sh\nexit 1\n");
+        write_executable(
+            &release.join("combined"),
+            &format!(
+                "#!/bin/sh\necho '{}'\n",
+                version.replace("combine", "combined")
+            ),
+        );
         for provider in ["github", "jira", "linear"] {
             let dir = release.join("combine-starters").join(provider);
             fs::create_dir_all(&dir).unwrap();
@@ -90,11 +96,17 @@ bootstrap)
   if [ -f refuses ]; then cat refuses >&2; exit 5; fi
   cat job-to-be >job
   echo \"$3\" >bootstrapped ;;
+kill|kickstart) [ ! -f \"on-$1\" ] || . \"./on-$1\" ;;
 *) exit 9 ;;
 esac",
         );
         tool("osascript", "cat switch");
         tool("sw_vers", "cat macos");
+        // `-nP -a -p <pid> -U -Fn`: `serves` has the process with the daemon's socket, and that.
+        tool(
+            "lsof",
+            "read pid socket <serves 2>/dev/null && [ \"$4\" = \"$pid\" ] && echo \"n$socket\"",
+        );
         tool(
             "sysctl",
             "[ ! -f when-asked ] || . ./when-asked; cat arm64 2>/dev/null",
@@ -425,6 +437,9 @@ fn places(root: &Path, release: PathBuf) -> Places {
         osascript: at("t/osascript"),
         sw_vers: at("t/sw_vers"),
         sysctl: at("t/sysctl"),
+        lsof: at("t/lsof"),
+        magic: vec![*b"#!/b"],
+        starters: Vec::new(),
         env: vec![
             ("HOME".into(), at("h").into()),
             ("PATH".into(), "/usr/bin:/bin".into()),
@@ -433,6 +448,8 @@ fn places(root: &Path, release: PathBuf) -> Places {
         install_limit: Duration::from_secs(60),
         start_limit: Duration::from_secs(20),
         answer_limit: Duration::from_secs(30),
+        stop_limit: Duration::from_secs(20),
+        idle_limit: Duration::from_millis(500),
     }
 }
 

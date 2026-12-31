@@ -1,10 +1,14 @@
-# Combine — Spec (rev 260)
+# Combine — Spec (rev 261)
 
 Updated 2026-12-31
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 260 (#618, step 1: the helper's part of an update):**
+
+- **`combine setup plan --update` and `run --update`** replace an older Combine on this Mac with the archive's (Setting up a Mac from the app, "An update"). Nothing calls them yet: the app's part and its page come after this. What the setup itself does is the same as before.
 
 **Changes from rev 259 (#619: times in a log):**
 
@@ -6042,6 +6046,30 @@ A service that was switched off is seen in step 4, after its file was written. W
 - **What ended stays,** and nothing is undone. A run that was killed leaves the lock, which the user removes with the command the plan names; the next plan is then `finish`, or `silent` or `connect` once the service was loaded. A herdr-core that was only half installed stops the plan, since nobody but its own installer can tell.
 - **Nobody has to listen,** but whoever starts the helper keeps reading its output for as long as it holds it open: a full pipe holds up the run, its time limits included. When the app has quit, the run goes on to its end. With `--delete-archive` it deletes the unpacked archive last, and the folder around it if that is empty then. A run that did nothing leaves it to the app.
 - **The marker is the app's to remove,** once it is connected to the host.
+
+**An update** (#618). `combine setup plan --update` says what of the installed Combine is older than the archive's, and `combine setup run --update <plan ID>` replaces it, with the same lock, second look and kind of output. It never goes back to an older version, never touches herdr-core, and changes nothing but the two programs, the starters and its own note. No record says what a setup put on a Mac, so everything is recognised by what it is, and an installation by hand with the guide's paths counts too. Another program of the user's that lies on purpose is outside the threat model.
+
+| What | It is Combine's when |
+|---|---|
+| `combined`, `combine` | A regular file in `~/.local/bin` that is a Mach-O program itself, which only then is asked, and answers `--version` with exactly its name, version and protocol |
+| `combine-starters` | The whole tree, by a hash of its paths and bytes, is the archive's or a release's. The releases' hashes are in `setup/update.rs` |
+| The service file | Byte for byte the one a setup writes |
+| The loaded job | From that file, with the arguments `~/.local/bin/combined serve`, and no `HOME`, `PATH`, `HC_*` or `XDG_*` of its own |
+| The daemon | `lsof` finds the socket that answers in the job's process, and a `welcome` gives the host ID of the `host.json` in the daemon's data folder |
+
+| Found | `plan` | Steps |
+|---|---|---|
+| `install-cli`'s lock | `locked` | None |
+| A program, or the daemon that answers, is newer | `newer` | None |
+| Both programs are this version, the daemon isn't older, and there is no note | `up_to_date`, also with other bytes | None |
+| A program or the daemon is older | `update` | `replace` unless the files are the archive's, `restart`, `host` |
+| The note of an update that began | `finish_update`. The starters may be missing then | The same |
+| Anything of the first table that isn't Combine's; another Combine on the shell's `PATH` or in Homebrew's folders; no usable herdr-core by the setup's own rules, or a `herdr_core_socket` that isn't the default core's; a service that isn't loaded, is disabled or switched off; a question without an answer | `stop`, with everything that was found | None |
+
+- **Older** is what has a lower version or protocol and neither of the two higher. So a build from source with a higher protocol is newer than the last release.
+- **`replace`:** the note `update-unfinished.json` (`version`, `target`) comes first, in the app's data folder. The new files are staged beside the old ones; then the starters, `combined` and `combine` are renamed into place in this order, each compared with the plan right before.
+- **`restart`:** only then the job's process is noted, and gets one `SIGTERM`. `combined` writes its pending layouts and ends, and launchd's `KeepAlive` starts the new one. A loaded job that has no process for 5 s gets one `launchctl kickstart` without `-k`, which does nothing to one that runs: a job that was loaded from an edited file may have no `KeepAlive`. It is done when another process of the job answers at the socket with this protocol, version and host ID, and the note goes. The old process has 30 s to end, the new one 75 s to answer.
+- **What ended stays,** and the note with it, so the next plan is `finish_update`, which always restarts. There is no way back to the old programs: they may refuse files that the new daemon wrote.
 
 **The app's part.** The page asks for a plan, and runs it by its ID; that is all it can give. The app keeps one state, which it shows: looking, the plan, the run with its steps and the installation's last 20 lines, each cut at 500 characters, and how it ended. A run that failed keeps what every step of its plan came to: done, failed, not started (all of them when it stopped before the first), or perhaps still running, after a time limit or when the helper ended without saying how. A look that failed says that it was one, also the look a run begins with: nothing was done, and it has no steps.
 

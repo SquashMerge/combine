@@ -20,8 +20,8 @@ use super::ask::{answer, begin, run_script, Ended};
 use super::daemon::{self, Daemon};
 use super::files::{compare, is_there, last_lines, State as There};
 use super::{
-    core, look, marker, say, service, Finding, HerdrCore, Host, Kind, Marker, Places, Plan, Step,
-    AGENTS, APP_DATA, LOCK, LOG, LOG_LINES, MARKER,
+    core, look, marker, say, service, update, Finding, HerdrCore, Host, Kind, Marker, Places, Plan,
+    Step, AGENTS, APP_DATA, LOCK, LOG, LOG_LINES, MARKER,
 };
 
 /// How `install-cli` begins the line that says that Combine's own files are in place.
@@ -123,7 +123,7 @@ impl Drop for Lock {
     }
 }
 
-fn make_dir(path: &Path, mode: u32) -> io::Result<()> {
+pub(super) fn make_dir(path: &Path, mode: u32) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(mode).create(path)
 }
 
@@ -140,7 +140,7 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 
 /// Writes a whole file in `dir` under a name nobody has. It doesn't end in `.plist`: launchd reads
 /// those at a login. What a killed run left has another process's number, or stays all the same.
-fn write_fresh(dir: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
+pub(super) fn write_fresh(dir: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
     let mut number = 0;
     loop {
         let path = dir.join(format!(
@@ -164,7 +164,7 @@ fn publish(dir: &Path, path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     sync_dir(dir)
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
@@ -413,6 +413,134 @@ impl Run<'_> {
         })
     }
 
+    /// Has the service start again, and waits for the new daemon. `combined` writes what it still
+    /// has to when it is told to end, and launchd starts it again by itself.
+    fn restart(&mut self, plan: &Plan) -> Result<Ready, Failed> {
+        let mac = self.mac;
+        let failed = |text: String| Failed::new(Step::Restart, text);
+        let target = format!("gui/{}/{}", mac.uid, service::LABEL);
+        // From here on every start is one of the new program.
+        let old = match service::job(mac).map_err(failed)? {
+            Some(job) if job.is_stock(mac) => job.pid,
+            Some(_) => {
+                return Err(failed(
+                    "The background service changed; look again".to_owned(),
+                ))
+            }
+            None => return Err(Failed::with(Step::Restart, vec![update::not_loaded(mac)])),
+        };
+        if old.is_some() {
+            // Whether it worked shows below: it may have ended by itself.
+            let _ = service::launchctl(mac, &["kill", "SIGTERM", &target]);
+        }
+        let told = Instant::now();
+        let (mut ended, mut idle, mut asked) = (None, None, false);
+        let mut why = "launchd hasn't started it yet".to_owned();
+        let host = loop {
+            match service::job(mac) {
+                Ok(None) => {
+                    return Err(Failed::with(Step::Restart, vec![update::not_loaded(mac)]));
+                }
+                Ok(Some(job)) if job.pid.is_none() => {
+                    ended.get_or_insert_with(Instant::now);
+                    let since = idle.get_or_insert_with(Instant::now);
+                    // The loaded job may be one that launchd doesn't start again by itself. This
+                    // does nothing to one that runs.
+                    if !asked && since.elapsed() >= mac.idle_limit {
+                        asked = true;
+                        let _ = service::launchctl(mac, &["kickstart", &target]);
+                    }
+                }
+                Ok(Some(job)) if job.pid != old => {
+                    ended.get_or_insert_with(Instant::now);
+                    idle = None;
+                    match self.is_new_daemon(plan, job.pid) {
+                        Ok(host) => break host,
+                        Err(text) => why = text,
+                    }
+                }
+                // The old one still ends, or launchctl gave no answer.
+                _ => {}
+            }
+            let stuck = ended.is_none() && told.elapsed() >= mac.stop_limit;
+            let silent = ended.is_some_and(|ended: Instant| ended.elapsed() >= mac.answer_limit);
+            if stuck || silent {
+                let text = if stuck {
+                    format!(
+                        "The new programs are in place, but the old daemon didn't end within {} s. \
+                         Look again, or restart this Mac",
+                        mac.stop_limit.as_secs()
+                    )
+                } else {
+                    format!(
+                        "The new programs are in place, but the new daemon didn't answer within \
+                         {} s: {why}. launchd tries again by itself",
+                        mac.answer_limit.as_secs()
+                    )
+                };
+                return Err(Failed {
+                    still_runs: true,
+                    log: last_lines(&mac.home.join(LOG), LOG_LINES),
+                    ..failed(text)
+                });
+            }
+            std::thread::sleep(PAUSE);
+        };
+        Ok(Ready {
+            host,
+            combine: mac.bin().join("combine"),
+            found: Vec::new(),
+        })
+    }
+
+    /// Whether the daemon that answers is the process `pid`, of the archive's version and the same
+    /// host as before. The error is what it is instead.
+    fn is_new_daemon(&self, plan: &Plan, pid: Option<u32>) -> Result<Host, String> {
+        let mac = self.mac;
+        let (socket, id) = match daemon::look(mac) {
+            Daemon::Answers { socket, host_id } => (socket, host_id.0),
+            Daemon::OtherProtocol { text, .. } => return Err(text),
+            Daemon::Gone => return Err("nothing is at its socket".to_owned()),
+            Daemon::Unclear(why) => return Err(why),
+        };
+        if !daemon::has_socket(mac, pid.unwrap_or_default(), &socket)? {
+            return Err("another program answers at its socket".to_owned());
+        }
+        if plan.host.as_ref().is_some_and(|host| host.id != id) {
+            return Err("it has another host ID than before".to_owned());
+        }
+        match daemon::version(mac, &socket) {
+            Some(version) if version == mac.version => Ok(Host { socket, id }),
+            Some(version) => Err(format!("it is version {version}")),
+            None => Err("it doesn't say its version".to_owned()),
+        }
+    }
+
+    /// The steps of an update.
+    fn update_steps(&mut self, plan: &Plan) -> Result<Ready, Failed> {
+        let mac = self.mac;
+        update::write_note(mac).map_err(|error| {
+            Failed::before_the_steps(format!("The update can't be noted: {error}"))
+        })?;
+        if let Some(files) = plan
+            .files
+            .as_ref()
+            .filter(|_| plan.steps.contains(&Step::Replace))
+        {
+            self.step(Step::Replace, State::Running);
+            update::replace(mac, files).map_err(|why| Failed::new(Step::Replace, why))?;
+            self.step(Step::Replace, State::Done);
+        }
+        self.step(Step::Restart, State::Running);
+        let mut ready = self.restart(plan)?;
+        if let Err(error) = update::remove_note(mac) {
+            let text = format!("The note that the update began can't be removed: {error}");
+            ready.found.push(Finding::new("update_note", text));
+        }
+        self.step(Step::Restart, State::Done);
+        Ok(ready)
+    }
+
     /// The steps of `plan`, in order.
     fn steps(&mut self, plan: &Plan, on_path: &[PathBuf]) -> Result<Ready, Failed> {
         let mac = self.mac;
@@ -458,6 +586,21 @@ fn delete_archive(mac: &Places) {
 /// `ready` with exit code 0, or `failed` with 1. `delete` hands the unpacked archive over: it is
 /// deleted at the end of a run that began.
 pub fn run(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Write) -> u8 {
+    run_as(mac, false, id, delete, out)
+}
+
+/// `combine setup run --update`: the same for the plan of an update.
+pub fn run_update(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Write) -> u8 {
+    run_as(mac, true, id, delete, out)
+}
+
+fn run_as(
+    mac: Result<Places, String>,
+    update: bool,
+    id: &str,
+    delete: bool,
+    out: &mut dyn Write,
+) -> u8 {
     let mac = match mac {
         Ok(mac) => mac,
         Err(text) => {
@@ -471,8 +614,16 @@ pub fn run(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Wr
         let _ = say(out, "plan", plan);
         0
     };
-    let (plan, _) = look(&mac, false);
-    if plan.id != id || !matches!(plan.plan, Kind::SetUp | Kind::Finish) {
+    let look = |holding| {
+        if update {
+            (update::look(&mac, holding), Vec::new())
+        } else {
+            look(&mac, holding)
+        }
+    };
+    let (plan, _) = look(false);
+    let does = [Kind::SetUp, Kind::Finish, Kind::Update, Kind::FinishUpdate];
+    if plan.id != id || !does.contains(&plan.plan) {
         return another(plan, out);
     }
     let lock = match Lock::take(&mac) {
@@ -484,7 +635,7 @@ pub fn run(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Wr
             return 1;
         }
     };
-    let (plan, on_path) = look(&mac, true);
+    let (plan, on_path) = look(true);
     if plan.id != id {
         drop(lock);
         return another(plan, out);
@@ -494,7 +645,11 @@ pub fn run(mac: Result<Places, String>, id: &str, delete: bool, out: &mut dyn Wr
         out,
         lock,
     };
-    let ended = run.steps(&plan, &on_path);
+    let ended = if update {
+        run.update_steps(&plan)
+    } else {
+        run.steps(&plan, &on_path)
+    };
     // Not under a program that may still read it.
     if delete && !run.lock.keep {
         delete_archive(&mac);

@@ -33,6 +33,27 @@ pub struct Job {
     /// The service file it was loaded from.
     pub path: PathBuf,
     pub program: PathBuf,
+    /// The program's name first.
+    pub arguments: Vec<String>,
+    /// The names of the variables it gets of its own.
+    pub sets: Vec<String>,
+    /// Its process, if it runs.
+    pub pid: Option<u32>,
+}
+
+impl Job {
+    /// Whether it is the job of the service file that a setup and the guide write.
+    pub fn is_stock(&self, mac: &Places) -> bool {
+        let program = mac.bin().join("combined");
+        let moves = |name: &String| {
+            ["HOME", "PATH"].contains(&name.as_str())
+                || ["HC_", "XDG_"].iter().any(|start| name.starts_with(start))
+        };
+        self.path == mac.service_file()
+            && self.program == program
+            && self.arguments == [program.to_string_lossy().as_ref(), "serve"]
+            && !self.sets.iter().any(moves)
+    }
 }
 
 /// Reads `launchctl print`: only the job's own lines, which have one tab.
@@ -44,13 +65,28 @@ pub fn read_job(text: &str) -> Option<Job> {
             .filter_map(|rest| rest.strip_prefix(" = "));
         found.next().filter(|_| found.next().is_none())
     };
+    let list = |name: &str| -> Vec<String> {
+        text.lines()
+            .skip_while(|line| *line != format!("\t{name} = {{"))
+            .skip(1)
+            .take_while(|line| *line != "\t}")
+            .map(|line| line.trim().to_owned())
+            .collect()
+    };
+    let sets = list("environment").into_iter();
     Some(Job {
         path: value("path")?.into(),
         program: value("program")?.into(),
+        arguments: list("arguments"),
+        sets: sets
+            .map(|line| line.split(" => ").next().unwrap_or_default().to_owned())
+            .collect(),
+        pid: value("pid").and_then(|pid| pid.parse().ok()),
     })
 }
 
-fn launchctl(mac: &Places, args: &[&str]) -> Result<super::ask::Answer, String> {
+/// Asks `launchctl` for something.
+pub fn launchctl(mac: &Places, args: &[&str]) -> Result<super::ask::Answer, String> {
     ask(&mac.launchctl, None, args, &mac.env, &mac.home, mac.limit)
 }
 

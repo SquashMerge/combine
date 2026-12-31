@@ -27,8 +27,8 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine trust revoke <panel> [--project <path>] [--config <path>]
-       combine setup plan
-       combine setup run <plan ID> [--delete-archive]
+       combine setup plan [--update]
+       combine setup run [--update] <plan ID> [--delete-archive]
        combine license
        combine --version";
 
@@ -69,8 +69,11 @@ pub enum Invocation {
         socket: Option<PathBuf>,
         config: Option<PathBuf>,
     },
-    SetupPlan,
+    SetupPlan {
+        update: bool,
+    },
     SetupRun {
+        update: bool,
         id: String,
         delete_archive: bool,
     },
@@ -90,7 +93,13 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("help" | "--help") => no_more(args, Invocation::Help),
         Some("license") => no_more(args, Invocation::License),
         Some("setup") => match args.next() {
-            Some(action) if action == "plan" => no_more(args, Invocation::SetupPlan),
+            Some(action) if action == "plan" => match args.next() {
+                None => Ok(Invocation::SetupPlan { update: false }),
+                Some(flag) if flag == "--update" => {
+                    no_more(args, Invocation::SetupPlan { update: true })
+                }
+                Some(extra) => Err(format!("unexpected argument {}", extra.to_string_lossy())),
+            },
             Some(action) if action == "run" => parse_setup_run(args),
             _ => Err("setup needs plan, or run <plan ID>".to_string()),
         },
@@ -113,19 +122,25 @@ fn no_more(
 }
 
 fn parse_setup_run(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
-    let id = args
-        .next()
+    let mut first = args.next();
+    let update = first.as_ref().is_some_and(|flag| flag == "--update");
+    if update {
+        first = args.next();
+    }
+    let id = first
         .and_then(|id| id.into_string().ok())
         .filter(|id| trust::valid_hash(id))
         .ok_or("setup run needs the ID that setup plan gave")?;
     match args.next() {
         None => Ok(Invocation::SetupRun {
+            update,
             id,
             delete_archive: false,
         }),
         Some(flag) if flag == "--delete-archive" => no_more(
             args,
             Invocation::SetupRun {
+                update,
                 id,
                 delete_archive: true,
             },
@@ -539,16 +554,28 @@ pub fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Invocation::SetupPlan => ExitCode::from(setup::run_plan(
+        Invocation::SetupPlan { update } => ExitCode::from(setup::run_plan(
             setup::Places::of_this_mac(),
+            update,
             &mut std::io::stdout().lock(),
         )),
-        Invocation::SetupRun { id, delete_archive } => ExitCode::from(setup::run::run(
-            setup::Places::of_this_mac(),
-            &id,
+        Invocation::SetupRun {
+            update,
+            id,
             delete_archive,
-            &mut std::io::stdout().lock(),
-        )),
+        } => {
+            let run = if update {
+                setup::run::run_update
+            } else {
+                setup::run::run
+            };
+            ExitCode::from(run(
+                setup::Places::of_this_mac(),
+                &id,
+                delete_archive,
+                &mut std::io::stdout().lock(),
+            ))
+        }
         Invocation::License => print_text(LICENSE),
         Invocation::Help => {
             println!("{USAGE}");
@@ -957,7 +984,26 @@ mod tests {
                 vec!["plugin", "install", "a", "--config"],
                 Err("--config needs a value".into()),
             ),
-            (vec!["setup", "plan"], Ok(Invocation::SetupPlan)),
+            (
+                vec!["setup", "plan"],
+                Ok(Invocation::SetupPlan { update: false }),
+            ),
+            (
+                vec!["setup", "plan", "--update"],
+                Ok(Invocation::SetupPlan { update: true }),
+            ),
+            (
+                vec!["setup", "run", "--update", hash.as_str()],
+                Ok(Invocation::SetupRun {
+                    update: true,
+                    id: hash.clone(),
+                    delete_archive: false,
+                }),
+            ),
+            (
+                vec!["setup", "run", "--update"],
+                Err("setup run needs the ID that setup plan gave".into()),
+            ),
             (
                 vec!["setup"],
                 Err("setup needs plan, or run <plan ID>".into()),
@@ -965,6 +1011,7 @@ mod tests {
             (
                 vec!["setup", "run", hash.as_str()],
                 Ok(Invocation::SetupRun {
+                    update: false,
                     id: hash.clone(),
                     delete_archive: false,
                 }),
@@ -972,6 +1019,7 @@ mod tests {
             (
                 vec!["setup", "run", hash.as_str(), "--delete-archive"],
                 Ok(Invocation::SetupRun {
+                    update: false,
                     id: hash.clone(),
                     delete_archive: true,
                 }),
@@ -1094,8 +1142,8 @@ mod tests {
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust revoke <panel> [--project <path>] [--config <path>]",
-            "combine setup plan",
-            "combine setup run <plan ID> [--delete-archive]",
+            "combine setup plan [--update]",
+            "combine setup run [--update] <plan ID> [--delete-archive]",
             "combine license",
             "combine --version",
         ] {
