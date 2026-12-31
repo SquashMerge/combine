@@ -48,6 +48,13 @@ def run(*command):
     subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def ask_to_write_preferences():
+    """Only asks macOS. A write that nothing refused would leave something in the owner's home, and later
+    than it says."""
+    if ctypes.CDLL(None).sandbox_check(os.getpid(), b"user-preference-write", 0):
+        raise PermissionError
+
+
 def look_up(name):
     system = ctypes.CDLL(None)
     port = ctypes.c_uint()
@@ -74,6 +81,7 @@ def main(given):
         "list /tmp": lambda: os.listdir("/private/tmp"),
         "list the temporary folder": lambda: os.listdir(given["temporary"] + "/T"),
         "make a folder in /tmp": lambda: make_folder("/private/tmp/combine-wall-test.%d" % os.getpid()),
+        "write preferences": ask_to_write_preferences,
         "signal a process outside": lambda: os.kill(given["process"], 0),
         "read another's terminal": lambda: open_only(given["terminal"], os.O_RDONLY),
         "write to another's terminal": lambda: open_only(given["terminal"], os.O_WRONLY),

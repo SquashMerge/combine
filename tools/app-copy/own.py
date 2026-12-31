@@ -17,6 +17,7 @@ import sys
 
 DISCLAIM = "responsibility_spawnattrs_setdisclaim"
 RESPONSIBLE = "responsibility_get_pid_responsible_for_pid"
+WALLED = "sandbox_check"
 SETEXEC = 0x0040  # POSIX_SPAWN_SETEXEC
 CANNOT = 78
 
@@ -35,9 +36,9 @@ def call(name):
 
 
 def check():
-    """Raises Cannot unless both calls are there."""
-    call(DISCLAIM)
-    call(RESPONSIBLE)
+    """Raises Cannot unless all three calls are there."""
+    for name in (DISCLAIM, RESPONSIBLE, WALLED):
+        call(name)
 
 
 def responsible(pid):
@@ -45,6 +46,13 @@ def responsible(pid):
     ask = call(RESPONSIBLE)
     ask.argtypes = [ctypes.c_int]
     return ask(pid)
+
+
+def is_walled(pid):
+    """Whether macOS has a wall around `pid`. It doesn't say which."""
+    ask = call(WALLED)
+    ask.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    return ask(pid, None, 0) == 1
 
 
 def become(command):
