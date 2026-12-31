@@ -439,7 +439,11 @@ function expect(number, { el: hit }, named) {
   };
   // Has `over` run as soon as the page has drawn next: before any timer, also one that is due.
   const drawn = (begins, over) => page.requestAnimationFrame(() => {
-    if (page.performance.now() > done + 400) return ends();
+    if (page.performance.now() > done + 400) {
+      // The timer may be late too: only what was seen to get the cursor in time counts by now.
+      isLate = true;
+      return ends();
+    }
     begins();
     if (click.isOver) return;
     draws = true;
