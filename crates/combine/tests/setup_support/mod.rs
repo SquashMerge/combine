@@ -113,7 +113,8 @@ esac",
             "combined=$HOME/.local/bin/combined
 echo '    1 /sbin/launchd'
 echo \"   40 $combined connect\"
-echo \"   41 $combined-else serve\"
+echo \"   41 $combined serve\"
+echo \"   42 $combined serve\"
 if [ -f runs ]; then for pid in $(cat runs); do echo \"  $pid $combined serve\"; done; fi
 if [ -f others ]; then cat others; fi",
         );
@@ -449,6 +450,7 @@ fn places(root: &Path, release: PathBuf) -> Places {
         sysctl: at("t/sysctl"),
         ps: at("t/ps"),
         peer_pid: serves,
+        program_of: runs,
         magic: vec![*b"#!/b"],
         starters: Vec::new(),
         env: vec![
@@ -472,6 +474,16 @@ fn serves(stream: &UnixStream) -> io::Result<u32> {
     let pid = above.find_map(|dir| fs::read_to_string(dir.join("a/serves")).ok());
     let pid = pid.and_then(|pid| pid.trim().parse().ok());
     pid.ok_or_else(|| io::Error::other("nobody knows"))
+}
+
+/// The file of a process. Of the stand-in's nobody can say it, but for one that runs something else
+/// and one that is gone.
+fn runs(pid: u32) -> io::Result<PathBuf> {
+    match pid {
+        41 => Ok("/bin/sh".into()),
+        42 => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        _ => Err(io::Error::other("nobody knows")),
+    }
 }
 
 fn unpacked(root: &Path) -> PathBuf {

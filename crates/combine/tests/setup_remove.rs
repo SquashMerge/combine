@@ -2,6 +2,10 @@
 //! `combine setup plan --remove` and `run --remove` on scratch Macs (`setup_support`), with the
 //! daemon and launchd of `old.rs`.
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/peer_pid.rs"]
+mod peer_pid;
 mod setup_support;
 
 use std::collections::BTreeMap;
@@ -522,31 +526,96 @@ fn still_ending() {
     old.stops("still_ending");
 }
 
-/// `ps` has a program as it was started.
+/// Of a process whose file nobody can say only its arguments are known.
 #[test]
-fn started_in_another_way() {
+fn no_word_on_its_file() {
     let old = Old::silent("0.0.0", PROTOCOL_VERSION);
     old.unload();
-    let installed = old.mac.home(".local/bin/combined");
-    let installed = installed.display();
     for (args, counts) in [
         ("combined serve", true),
-        ("./combined serve --config x.json", true),
-        ("../.local/bin/combined serve", true),
-        (&*format!("{installed} serve --config x.json"), true),
-        (&*format!("{installed} connect"), false),
-        (&*format!("{installed}-old serve"), false),
-        ("combined", false),
+        ("/old place/combined serve --config x.json", true),
         ("combined connect", false),
         ("combined servers", false),
-        ("recombined serve", false),
-        ("/opt/other/combined serve", false),
-        ("vim combined serve", false),
-        ("-zsh", false),
+        ("other serve", false),
     ] {
         old.mac.answer("others", &format!("  100 {args}\n"));
         let still_runs = old.goes(&ALL).removal.unwrap().still_runs;
         assert_eq!(still_runs, counts.then_some(100), "{args}");
+    }
+}
+
+/// The program of the test below: it stays until its input ends. Alone it does nothing.
+#[test]
+fn stays() {
+    if std::env::var_os("COMBINE_TEST_STAYS").is_some() {
+        let _ = io::stdin().read(&mut [0]);
+    }
+}
+
+/// Real processes: the file counts, and not how it was started.
+#[cfg(target_os = "macos")]
+#[test]
+fn started_in_another_way() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    let old = Old::silent("0.0.0", PROTOCOL_VERSION);
+    let scratch = old.mac.scratch.path();
+    let this = std::env::current_exe().unwrap();
+    let installed = old.mac.home(".local/bin/combined");
+    fs::remove_file(&installed).unwrap();
+    fs::copy(&this, &installed).unwrap();
+    fs::create_dir(scratch.join("other")).unwrap();
+    fs::copy(&this, scratch.join("other/combined")).unwrap();
+    symlink(&installed, scratch.join("link")).unwrap();
+    symlink(old.mac.home(""), scratch.join("my home")).unwrap();
+
+    let absolute = |path: &str| scratch.join(path).display().to_string();
+    let start = |path: &str, name: &str, word: &str| {
+        let started = Command::new(scratch.join(path))
+            .arg0(name)
+            .args(["--exact", "stays", "--nocapture", word])
+            .env("COMBINE_TEST_STAYS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn();
+        started.unwrap()
+    };
+    let bin = "h/.local/bin/combined";
+    let spaces = "my home/.local/bin/combined";
+    let around = "h/.local/bin/../bin/combined";
+    let ours = [
+        start(bin, &absolute(bin), "serve"),
+        start(bin, "combined", "serve"),
+        start(spaces, &format!("./{spaces}"), "serve"),
+        start(around, &absolute(around), "serve"),
+        start("link", "./link", "serve"),
+    ];
+    let others = [
+        start("other/combined", &absolute("other/combined"), "serve"),
+        start("other/combined", "combined", "serve"),
+        start(bin, &absolute(bin), "connect"),
+    ];
+    let pids = |of: &[Child]| of.iter().map(Child::id).collect::<Vec<_>>();
+    let all: Vec<_> = [pids(&ours), pids(&others)].concat();
+    let all: Vec<_> = all.iter().map(u32::to_string).collect();
+    // Only these, and none of this machine's.
+    let ps = format!(
+        "#!/bin/sh\nexec /bin/ps -ww -o pid=,args= -p {}\n",
+        all.join(",")
+    );
+    write_executable(&scratch.join("t/ps"), &ps);
+    let mut places = old.mac.places.clone();
+    places.program_of = peer_pid::program_of;
+    let mut running = remove::running(&places).unwrap();
+    running.sort_unstable();
+    let mut expected = pids(&ours);
+    expected.sort_unstable();
+    assert_eq!(running, expected);
+    for mut child in ours.into_iter().chain(others) {
+        drop(child.stdin.take());
+        child.wait().unwrap();
     }
 }
 
@@ -571,15 +640,16 @@ fn started_between_the_steps() {
     }
 }
 
-/// The lock in another folder that took the place of ours is somebody else's.
+/// A lock that is in the place of ours is somebody else's, and without ours nothing is deleted.
 #[test]
-fn releases_only_its_own_lock() {
+fn only_with_its_own_lock() {
     let lock = ".combine-install.lock";
+    let ours = "This run's lock isn't at";
     let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
     let found = old.refuses_after(|| replace_by_link(&old.mac, BIN));
     let (bin, scratch) = (old.mac.home(BIN), old.mac.scratch.path());
     assert!(bin.join(lock).exists() && scratch.join("real").join(lock).exists());
-    assert!(found.contains("was replaced meanwhile"), "{found}");
+    assert!(found.contains(ours), "{found}");
     // With the folder back, the next look says how to remove it.
     fs::remove_file(&bin).unwrap();
     fs::rename(scratch.join("real"), &bin).unwrap();
@@ -588,19 +658,44 @@ fn releases_only_its_own_lock() {
     fs::remove_dir(bin.join(lock)).unwrap();
     old.removed(&old.run());
 
-    // A folder of its own instead of a link, and one that was moved and is back.
+    // The same files in a real folder, also with somebody's lock; and only the lock.
+    let copy = |mac: &Mac| {
+        replace_by_link(mac, BIN);
+        fs::remove_file(mac.home(BIN)).unwrap();
+        fs::rename(mac.scratch.path().join("copy"), mac.home(BIN)).unwrap();
+    };
+    let no_lock = |mac: &Mac| fs::remove_dir(mac.home(BIN).join(lock)).unwrap();
+    let another = |mac: &Mac| {
+        fs::rename(mac.home(BIN).join(lock), mac.scratch.path().join("moved")).unwrap();
+        fs::create_dir(mac.home(BIN).join(lock)).unwrap();
+    };
+    for (change, stays) in [
+        (&copy as &dyn Fn(&Mac), true),
+        (
+            &|mac| {
+                copy(mac);
+                no_lock(mac);
+            },
+            false,
+        ),
+        (&another, true),
+        (&no_lock, false),
+    ] {
+        let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+        let found = old.refuses_after(|| change(&old.mac));
+        assert!(found.contains("took this run's lock away"), "{found}");
+        assert!(found.contains(ours), "{found}");
+        assert_eq!(old.mac.home(BIN).join(lock).exists(), stays);
+    }
+
+    // At the end of a run too.
     let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
-    let (bin, real) = (old.mac.home(BIN), old.mac.scratch.path().join("real"));
-    let id = old.plan().id;
-    let mut app = After(|| {
-        fs::rename(&bin, &real).unwrap();
-        fs::create_dir_all(bin.join(lock)).unwrap();
-    });
-    let said = old.run_with(&id, &mut app);
-    assert!(said.1.last().unwrap()["found"]
-        .to_string()
-        .contains("was replaced meanwhile"));
-    assert!(bin.join(lock).exists() && real.join(lock).exists());
+    let said = old.run_while("remove_programs", || another(&old.mac));
+    assert_eq!(said.0, 0, "{said:?}");
+    assert!(said.1.last().unwrap()["found"].to_string().contains(ours));
+    assert!(old.mac.home(BIN).join(lock).exists());
+
+    // One that was moved and is back is ours.
     let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
     let (bin, real) = (old.mac.home(BIN), old.mac.scratch.path().join("real"));
     let id = old.plan().id;

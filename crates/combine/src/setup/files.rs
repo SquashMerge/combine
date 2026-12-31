@@ -79,6 +79,11 @@ pub fn compare_tree(path: &Path, release: &Path) -> io::Result<State> {
     Ok(State::Same)
 }
 
+/// The device and the inode of what is at `path`, which tell a file from one put in its place.
+pub(super) fn file_id(path: &Path) -> io::Result<(u64, u64)> {
+    fs::symlink_metadata(path).map(|now| (now.dev(), now.ino()))
+}
+
 /// Why a setup can't write to `home`'s folder `below`, if it can't: each part of it that exists
 /// must be a real folder, and the last of them the user's own and writable. There is no write to
 /// try it: what an access list says shows when the setup writes.

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 #[path = "../src/peer_pid.rs"]
 mod peer_pid;
 
-use peer_pid::peer_pid;
+use peer_pid::{peer_pid, program_of};
 
 const SOCKET: &str = "COMBINE_TEST_PEER_SOCKET";
 
@@ -51,4 +51,11 @@ fn the_peer_is_the_process_that_listens() {
 
     let (one, _other) = UnixStream::pair().unwrap();
     assert_eq!(peer_pid(&one).unwrap(), std::process::id());
+
+    let this = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let program = program_of(std::process::id()).unwrap();
+    assert_eq!(program.canonicalize().unwrap(), this);
+    // It ended above.
+    let error = program_of(child.id()).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
 }
