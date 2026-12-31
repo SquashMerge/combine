@@ -1811,6 +1811,8 @@ fn check_stream_resolves_an_approved_stream_entry() {
     assert!(!format!("{spec:?}").contains("SECRET-195"));
 
     let flat: StreamSpec = rig.broker.check_stream("flat", "{}").expect("no slots");
+    // As `ctx.cli.stream(label)` asks for it.
+    assert_eq!(rig.broker.check_stream("flat", "").as_ref(), Ok(&flat));
     assert!(flat.args.is_empty());
     assert_eq!(rig.runner.starts(), 0);
 }
