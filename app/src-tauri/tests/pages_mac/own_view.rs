@@ -24,11 +24,13 @@ use super::window::{stand_in, terminal};
 /// Combine's shortcuts, by the names a step gives them.
 const OURS: [&str; 4] = ["Meta+k", "Meta+,", "Shift+Meta+[", "Shift+Meta+]"];
 
-/// Notes each key that reaches a page, and keeps it there, as Combine does with its shortcuts.
-const NOTES: &str = "window.keys = []; addEventListener('keydown', (event) => {
+/// Notes each key that reaches a page, and keeps it there, as Combine does with its shortcuts. It
+/// listens once for each document: the cases share the main view, and one before may have asked too.
+const NOTES: &str = "if (!window.keys) addEventListener('keydown', (event) => {
     keys.push([event.code, event.metaKey, event.shiftKey, event.isTrusted]);
     if (event.metaKey) event.preventDefault();
-}, true);";
+}, true);
+window.keys = [];";
 
 /// What came of each step in `view`, done on a thread of its own as an agent's run does.
 type Done = Vec<Result<bool, Trouble>>;
