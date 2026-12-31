@@ -439,6 +439,7 @@ function expect(number, { el: hit }, named) {
   };
   // Has `over` run as soon as the page has drawn next: before any timer, also one that is due.
   const drawn = (begins, over) => page.requestAnimationFrame(() => {
+    if (page.performance.now() > done + 400) return ends();
     begins();
     if (click.isOver) return;
     draws = true;
@@ -458,8 +459,10 @@ function expect(number, { el: hit }, named) {
       before = focused();
       given = undefined;
     } else if (event.type === 'focusin') {
-      // By its own time: on a busy machine the timer below comes late.
-      if (!draws && (isLate ||= event.timeStamp > done + 50)) return ends();
+      // By its own time: on a busy machine the timers below come late.
+      const over = event.timeStamp - done;
+      isLate ||= over > (draws ? 400 : 50);
+      if (isLate && (!draws || over > 400)) return ends();
       [given] = event.composedPath();
     } else if (isDown) {
       click.landed = true;
