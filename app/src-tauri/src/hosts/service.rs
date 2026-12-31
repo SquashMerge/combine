@@ -15,7 +15,7 @@ use combine_protocol::{
 
 use super::app_urls::AppUrlTraffic;
 use super::attachments::{Attachments, TerminalSink};
-use super::config::{HostConfig, HostsStore, StoreError, Transport};
+use super::config::{same_file, HostConfig, HostsStore, StoreError, Transport};
 use super::link::Connector;
 use super::local::{LocalSocketConnector, SocketGuardEnv};
 use super::model::{
@@ -35,7 +35,7 @@ use super::supervisor::{
     SystemClock,
 };
 use super::terminal_actions::TerminalActionReply;
-use super::this_mac::ThisMac;
+use super::this_mac::{Entries, ThisMac};
 use super::web_pages::PageTraffic;
 
 pub trait SnapshotSink: Send + Sync {
@@ -167,7 +167,8 @@ struct Inner {
     registry: Mutex<HostRegistry>,
     sink: Arc<dyn SnapshotSink>,
     store: Arc<HostsStore>,
-    /// In the rail's order. It only grows. Taken after the registry's lock, never before it.
+    /// In the rail's order, without those that were taken out. Locked after the registry, never
+    /// before it.
     hosts: Mutex<Vec<HostConfig>>,
     deps: ServiceDeps,
     management_sink: Option<Arc<dyn SpaceManagementSink>>,
@@ -317,6 +318,20 @@ struct Running {
     thread: JoinHandle<()>,
 }
 
+/// Stops these supervisors, closing their links, and waits for them to end.
+fn end(all: Vec<Running>) {
+    for r in &all {
+        r.stop.stop();
+    }
+    for r in all {
+        let _ = r.thread.join();
+    }
+}
+
+fn quitting() -> StoreError {
+    StoreError::Io("Combine is quitting".to_string())
+}
+
 pub struct HostsService {
     inner: Arc<Inner>,
     /// `None` once stopped: nothing is started after that.
@@ -464,8 +479,9 @@ impl HostsService {
     ) -> Result<ThisMac, StoreError> {
         let mut running = self.running();
         let Some(running) = running.as_mut() else {
-            return Err(StoreError::Io("Combine is quitting".to_string()));
+            return Err(quitting());
         };
+        self.may_come_back()?;
         let done = self.inner.store.add_this_mac(computer, socket, host_id)?;
         if let ThisMac::Added(host) = &done {
             self.admit(running, host);
@@ -475,7 +491,68 @@ impl HostsService {
 
     /// Why this Mac couldn't be added now, by what `hosts.json` is like. Writes nothing.
     pub fn may_add_this_mac(&self) -> Result<(), StoreError> {
+        self.may_come_back()?;
         self.inner.store.may_write()
+    }
+
+    /// The row of a host that was taken out keeps its name until the next start, so this Mac can't
+    /// be added again before that.
+    fn may_come_back(&self) -> Result<(), StoreError> {
+        match self.inner.registry().has_removed() {
+            true => Err(StoreError::TakenOut),
+            false => Ok(()),
+        }
+    }
+
+    /// The name of the host that is this Mac, by its host ID or by its socket without one, whatever
+    /// `hosts.json` is like by now.
+    pub fn name_of_this_mac(&self, socket: &str, host_id: &HostId) -> Option<String> {
+        let registry = self.inner.registry();
+        let hosts = self.inner.hosts();
+        let id_of = |host: &HostConfig| registry.host(&host.name)?.host_id.clone();
+        let has_socket = |host: &&HostConfig| match &host.transport {
+            Transport::Local { socket: other } => {
+                id_of(host).is_none() && same_file(&other.to_string_lossy(), socket)
+            }
+            Transport::Ssh { .. } => false,
+        };
+        let by_id = hosts.iter().find(|h| id_of(h).as_ref() == Some(host_id));
+        let host = by_id.or_else(|| hosts.iter().find(has_socket))?;
+        Some(host.name.clone())
+    }
+
+    /// This Mac's entries in `hosts.json`. Writes nothing.
+    pub fn this_macs_entries(
+        &self,
+        socket: &str,
+        host_id: Option<&HostId>,
+    ) -> Result<Entries, StoreError> {
+        self.inner.store.this_macs_entries(socket, host_id)
+    }
+
+    /// Takes this Mac's entries out of `hosts.json`, if they still are `listed`, and ends their
+    /// connections. Their rows stay until the next start, as removed.
+    pub fn take_this_mac_out(
+        &self,
+        socket: &str,
+        host_id: Option<&HostId>,
+        listed: &[String],
+    ) -> Result<(), StoreError> {
+        let mut running = self.running();
+        let Some(running) = running.as_mut() else {
+            return Err(quitting());
+        };
+        let inner = &self.inner;
+        inner.store.take_this_mac_out(socket, host_id, listed)?;
+        inner.hosts().retain(|host| !listed.contains(&host.name));
+        let (gone, rest): (Vec<_>, Vec<_>) =
+            (std::mem::take(running).into_iter()).partition(|r| listed.contains(&r.name));
+        *running = rest;
+        end(gone);
+        for name in listed {
+            inner.mutate(|r| r.set_removed(name));
+        }
+        Ok(())
     }
 
     /// Tells whether a host is this Mac, reached through its own socket and not over SSH.
@@ -680,13 +757,7 @@ impl HostsService {
 
     /// Stops every supervisor, closing its link, and waits for them to end.
     pub fn stop(&self) {
-        let all: Vec<Running> = self.running().take().unwrap_or_default();
-        for r in &all {
-            r.stop.stop();
-        }
-        for r in all {
-            let _ = r.thread.join();
-        }
+        end(self.running().take().unwrap_or_default());
     }
 }
 
@@ -1492,6 +1563,67 @@ mod tests {
             .add_this_mac("Studio", "/nowhere/combined.sock", &host_id(HOST_A));
         assert_eq!(late, Err(StoreError::Io("Combine is quitting".to_string())));
         assert_eq!(f.bytes(), file(&[]).as_bytes());
+    }
+
+    #[test]
+    fn this_mac_is_taken_out_and_its_row_stays() {
+        let double = Double::welcome(host_id(HOST_A));
+        let probe: Probe = double.probe();
+        let mine =
+            format!(r#"{{"name":"mine","socket":"/nowhere/combined.sock","host_id":"{HOST_A}"}}"#);
+        let permanent = Step::ConnectError(ConnectError::Permanent(FailureText {
+            text: "cannot run /usr/bin/ssh".to_string(),
+            detail: None,
+        }));
+        let f = start(
+            &file(&[&mine, MINI_ENTRY]),
+            vec![
+                ("mine", vec![Step::Serve(double)]),
+                ("mini", vec![permanent]),
+            ],
+            FakeClock::new(),
+        );
+        wait_for_snapshot(&f.snapshots, |s| {
+            connection_of(s, "mine") == Some(ConnectionState::Connected)
+                && matches!(
+                    connection_of(s, "mini"),
+                    Some(ConnectionState::Failed { .. })
+                )
+        });
+        let (socket, id) = ("/nowhere/combined.sock", host_id(HOST_A));
+        let name = || f.service.name_of_this_mac(socket, &id);
+        assert_eq!(name().as_deref(), Some("mine"));
+        assert_eq!(f.service.name_of_this_mac(socket, &host_id(HOST_B)), None);
+        assert!(f.service.is_local()(&id));
+        let take = |listed: &str| {
+            let listed = [listed.to_string()];
+            f.service.take_this_mac_out(socket, Some(&id), &listed)
+        };
+        assert_eq!(take("mini"), Err(StoreError::OtherEntries));
+        let connection = connection_of(&f.service.snapshot(), "mine");
+        assert_eq!(connection, Some(ConnectionState::Connected));
+
+        assert_eq!(take("mine"), Ok(()));
+        assert!(probe.closed_by_client());
+        let left = parse_hosts(&f.bytes()).expect("valid").hosts;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name, "mini");
+        let shown = f.service.snapshot();
+        assert_eq!(
+            connection_of(&shown, "mine"),
+            Some(ConnectionState::Removed)
+        );
+        assert_eq!(shown.hosts.len(), 2);
+        assert_eq!(name(), None);
+        assert!(!f.service.is_local()(&id));
+        assert!(retry(&f.service, "mine").is_err());
+        assert_eq!(f.service.snapshot(), shown);
+        // Its row keeps the name, so it comes back only after the next start.
+        assert_eq!(f.service.may_add_this_mac(), Err(StoreError::TakenOut));
+        let added = f.service.add_this_mac("Studio", socket, &id);
+        assert_eq!(added, Err(StoreError::TakenOut));
+        assert_eq!(parse_hosts(&f.bytes()).expect("valid").hosts, left);
+        stop(&f.service);
     }
 
     #[test]

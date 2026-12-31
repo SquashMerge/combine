@@ -5,6 +5,22 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// What a plan is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Task {
+    #[default]
+    SetUp,
+    Update,
+    Remove,
+}
+
+impl Task {
+    fn is_set_up(&self) -> bool {
+        *self == Task::SetUp
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -15,6 +31,25 @@ pub enum Kind {
     Silent,
     SetUp,
     Stop,
+    /// These four are answers to an update.
+    Update,
+    FinishUpdate,
+    UpToDate,
+    Newer,
+    /// And these to a removal.
+    Remove,
+    NotInstalled,
+}
+
+impl Kind {
+    /// Whether a run would do something.
+    pub fn may_run(self) -> bool {
+        use Kind::*;
+        matches!(
+            self,
+            Connect | SetUp | Finish | Update | FinishUpdate | Remove
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +59,12 @@ pub enum Step {
     HerdrCore,
     ServiceFile,
     Start,
-    /// The app's own: this Mac joins its hosts.
+    /// The app's own: this Mac joins its hosts, or leaves them before a removal.
     Host,
+    Replace,
+    Restart,
+    RemoveService,
+    RemovePrograms,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +114,17 @@ pub enum HerdrCore {
     Bundled,
 }
 
+/// What a removal found, as far as the app needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct Removal {
+    /// Where the daemon listens.
+    pub socket: String,
+    /// The process of a daemon that still ends. The run waits for it.
+    #[serde(default)]
+    pub still_runs: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 pub struct Plan {
@@ -94,6 +144,14 @@ pub struct Plan {
     /// The daemon's last log lines.
     #[serde(default)]
     pub log: Vec<String>,
+    /// The version that is there, of an update or a removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<Removal>,
+    /// The app's own: the hosts that a removal takes out of `hosts.json`, by their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,13 +166,19 @@ pub struct Progress {
 pub enum Line {
     /// The answer to `plan`. To `run` it means that this Mac gets another plan by now, and that
     /// nothing was done.
-    Plan(Plan),
+    Plan(Box<Plan>),
     Step(Progress),
     /// A line of `install-cli`.
     Output {
         line: String,
     },
-    /// The end of a run that worked.
+    /// A removal holds its lock and changed nothing yet. It goes on once it is told to.
+    Waits,
+    /// The end of a removal that worked, with what stays.
+    Removed {
+        found: Vec<Finding>,
+    },
+    /// The end of any other run that worked.
     Ready {
         host: Host,
         combine: PathBuf,
@@ -138,7 +202,7 @@ pub enum Line {
 impl Line {
     /// Whether nothing comes after it.
     pub fn is_last(&self) -> bool {
-        !matches!(self, Line::Step(_) | Line::Output { .. })
+        !matches!(self, Line::Step(_) | Line::Output { .. } | Line::Waits)
     }
 }
 
@@ -184,6 +248,18 @@ pub enum Now {
         combine: Option<PathBuf>,
         found: Vec<Finding>,
     },
+    /// The new daemon of this version answers. As with `Added`, the host may still have to connect.
+    Updated {
+        name: String,
+        version: String,
+        found: Vec<Finding>,
+    },
+    /// Combine is off this Mac. These hosts went out of `hosts.json`, and their rows go at the next
+    /// start.
+    Removed {
+        entries: Vec<String>,
+        found: Vec<Finding>,
+    },
     /// The daemon works, but this Mac couldn't be added to the hosts.
     NotAdded {
         why: String,
@@ -206,5 +282,8 @@ pub enum Now {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetupState {
     pub revision: u32,
+    /// What it is about. Left out for a setup.
+    #[serde(skip_serializing_if = "Task::is_set_up")]
+    pub task: Task,
     pub now: Now,
 }

@@ -14,7 +14,7 @@ use crate::hosts::this_mac;
 use crate::setup::archive::{release_name, Archive};
 use crate::setup::helper;
 use crate::setup::model::{Host, SetupState};
-use crate::setup::service::{Joined, Places, SetupService, SetupSink, ThisMac};
+use crate::setup::service::{Entries, Joined, Look, Places, SetupService, SetupSink, ThisMac};
 use crate::state::license_notice::LicenseNotice;
 
 /// The event the webview listens on for every new state of the setup.
@@ -74,9 +74,25 @@ impl<R: Runtime> ThisMac for HostsMac<R> {
         self.hosts().may_add_this_mac().map_err(why)
     }
 
+    fn is_host(&self, host: &Host) -> bool {
+        let id = HostId(host.id.clone());
+        self.hosts().name_of_this_mac(&host.socket, &id).is_some()
+    }
+
     fn add(&self, host: &Host) -> Result<Joined, String> {
         let hosts = self.hosts();
         let id = HostId(host.id.clone());
+        // One that gave up tries again now that its daemon answers.
+        let listed = |name: String| {
+            hosts.retry(&name).map_err(|e| e.to_string())?;
+            Ok(Joined {
+                name,
+                already: true,
+            })
+        };
+        if let Some(name) = hosts.name_of_this_mac(&host.socket, &id) {
+            return listed(name);
+        }
         let added = hosts
             .add_this_mac(&this_mac::computer_name(), &host.socket, &id)
             .map_err(why)?;
@@ -85,19 +101,28 @@ impl<R: Runtime> ThisMac for HostsMac<R> {
                 name: host.name,
                 already: false,
             }),
-            this_mac::ThisMac::Listed { name } => {
-                // One that gave up tries again now that its daemon answers.
-                hosts.retry(&name).map_err(|e| e.to_string())?;
-                Ok(Joined {
-                    name,
-                    already: true,
-                })
+            this_mac::ThisMac::Listed { name } => listed(name),
+            this_mac::ThisMac::OtherId { name, recorded } => {
+                Err(StoreError::OtherId { name, recorded }.to_string())
             }
-            this_mac::ThisMac::OtherId { name, recorded } => Err(format!(
-                "host \"{name}\" in hosts.json has this Mac's socket, but another host ID ({})",
-                recorded.0
-            )),
         }
+    }
+
+    fn entries(&self, socket: &str, id: Option<&str>) -> Result<Entries, String> {
+        let id = id.map(|id| HostId(id.to_owned()));
+        let this_mac::Entries { names, unsure } = self
+            .hosts()
+            .this_macs_entries(socket, id.as_ref())
+            .map_err(why)?;
+        Ok(Entries { names, unsure })
+    }
+
+    fn take_out(&self, socket: &str, id: Option<&str>, listed: &[String]) -> Result<(), String> {
+        let id = id.map(|id| HostId(id.to_owned()));
+        let hosts = self.hosts();
+        hosts
+            .take_this_mac_out(socket, id.as_ref(), listed)
+            .map_err(why)
     }
 }
 
@@ -156,10 +181,11 @@ pub fn setup_state(service: State<'_, SetupService>) -> SetupState {
     service.state()
 }
 
-/// Looks at this Mac for a plan. It changes nothing.
+/// Looks at this Mac for a plan. It changes nothing. The page doesn't know updates and removals yet
+/// (#618): without `look` it is only a setup's.
 #[tauri::command]
-pub fn plan_setup(service: State<'_, SetupService>) -> Result<(), String> {
-    service.look()
+pub fn plan_setup(service: State<'_, SetupService>, look: Option<Look>) -> Result<(), String> {
+    service.look(look.unwrap_or(Look::SetUp))
 }
 
 /// The user chose the plan `id`. Its page shows Combine's license, so the license's notice is not
@@ -183,7 +209,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
-    use crate::setup::model::{During, Finding, Line, Now, Plan, Progress, Step, StepState};
+    use crate::setup::model::{During, Finding, Line, Now, Plan, Progress, Step, StepState, Task};
 
     /// Tauri builds the menu before most of its own state is there, and asking for that ends the app.
     /// A real menu needs the main thread (tests/starts_mac), so this one stops once it has asked.
@@ -216,6 +242,7 @@ mod tests {
         let Line::Plan(plan) = serde_json::from_value(line).unwrap() else {
             panic!("a plan");
         };
+        let plan = *plan;
         let bundled = Plan {
             herdr_core: Some(crate::setup::model::HerdrCore::Bundled),
             log: Vec::new(),
@@ -282,12 +309,75 @@ mod tests {
         ];
         let states: Vec<SetupState> = (1..)
             .zip(states)
-            .map(|(revision, now)| SetupState { revision, now })
+            .map(|(revision, now)| SetupState {
+                revision,
+                task: Task::SetUp,
+                now,
+            })
             .collect();
         assert_eq!(
             serde_json::to_value(states).unwrap(),
             contract["setupStates"]
         );
+    }
+
+    /// The page doesn't read these yet (#618), so they aren't in the contract.
+    #[test]
+    fn updates_and_removals_have_words_of_their_own() {
+        let line = json!({
+            "type": "plan", "id": "p1", "plan": "remove", "version": "0.4.0",
+            "target": "aarch64-apple-darwin", "found": [], "installed": "0.3.0",
+            "steps": ["host", "remove_service", "remove_programs"],
+            "removal": {
+                "socket": "/home/combined.sock", "files": {"combined": "1f", "combine": null},
+                "service_loaded": true, "service_file": true, "still_runs": 100,
+                "notes": [{"name": "setup-unfinished.json", "hash": "2e"}],
+            },
+        });
+        let Line::Plan(plan) = serde_json::from_value(line).unwrap() else {
+            panic!("a plan");
+        };
+        let plan = Plan {
+            entries: vec!["Studio".into()],
+            ..*plan
+        };
+        let sent = |task, now| {
+            let state = SetupState {
+                revision: 1,
+                task,
+                now,
+            };
+            serde_json::to_value(state).unwrap()
+        };
+        let changed = false;
+        let planned = sent(Task::Remove, Now::Planned { plan, changed });
+        assert_eq!(planned["task"], "remove");
+        let plan = &planned["now"]["plan"];
+        assert_eq!(plan["entries"], json!(["Studio"]));
+        assert_eq!(plan["installed"], "0.3.0");
+        let removal = json!({"socket": "/home/combined.sock", "stillRuns": 100});
+        assert_eq!(plan["removal"], removal);
+        let removed = Now::Removed {
+            entries: vec!["Studio".into()],
+            found: Vec::new(),
+        };
+        let now = json!({"kind": "removed", "entries": ["Studio"], "found": []});
+        let expected = json!({"revision": 1, "task": "remove", "now": now});
+        assert_eq!(sent(Task::Remove, removed), expected);
+        let updated = Now::Updated {
+            name: "Studio".into(),
+            version: "0.4.0".into(),
+            found: Vec::new(),
+        };
+        let now = json!({"kind": "updated", "name": "Studio", "version": "0.4.0", "found": []});
+        let expected = json!({"revision": 1, "task": "update", "now": now});
+        assert_eq!(sent(Task::Update, updated), expected);
+        // What the page asks for.
+        for (word, look) in [("set_up", Look::SetUp), ("this_mac", Look::ThisMac)] {
+            assert_eq!(serde_json::from_value::<Look>(json!(word)).unwrap(), look);
+        }
+        let look: Look = serde_json::from_value(json!("removal")).unwrap();
+        assert_eq!(look, Look::Removal);
     }
 
     #[test]

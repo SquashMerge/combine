@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::identity::{self, HostIdStore};
-use super::this_mac::{entry_name, ThisMac};
+use super::this_mac::{entry_name, Entries, ThisMac};
 
 pub const DEFAULT_COMBINED_PATH: &str = "/opt/homebrew/bin/combined";
 pub const MAX_SOCKET_PATH_BYTES: usize = 103;
@@ -256,6 +256,15 @@ pub enum StoreError {
     DuplicateHostId {
         other: String,
     },
+    /// The entry `name` has this Mac's socket and records another host ID.
+    OtherId {
+        name: String,
+        recorded: HostId,
+    },
+    /// This Mac's entries aren't those that were shown.
+    OtherEntries,
+    /// This Mac was taken out since the app started, and comes back only after another start.
+    TakenOut,
     /// With the change the file would be invalid, for this reason.
     WouldBeInvalid(ConfigError),
     Io(String),
@@ -287,6 +296,17 @@ impl fmt::Display for StoreError {
             StoreError::DuplicateHostId { other } => {
                 write!(f, "host \"{other}\" in hosts.json already has this host ID")
             }
+            StoreError::OtherId { name, recorded } => write!(
+                f,
+                "host \"{name}\" in hosts.json has this Mac's socket, but another host ID ({})",
+                recorded.0
+            ),
+            StoreError::OtherEntries => {
+                f.write_str("this Mac's entries in hosts.json changed meanwhile; look again")
+            }
+            StoreError::TakenOut => f.write_str(
+                "this Mac was taken out of hosts.json; quit Combine and open it again first",
+            ),
             StoreError::WouldBeInvalid(error) => {
                 write!(f, "Combine did not write hosts.json: {error}")
             }
@@ -309,7 +329,7 @@ struct Held {
     bytes: Vec<u8>,
 }
 
-/// The file behind the rail. Writes only a host's ID and this Mac's entry, never over an invalid or
+/// The file behind the rail. Writes only a host's ID and this Mac's entries, never over an invalid or
 /// changed file.
 pub struct HostsStore {
     path: PathBuf,
@@ -469,6 +489,51 @@ impl HostsStore {
         Ok(ThisMac::Added(added))
     }
 
+    /// This Mac's entries by its daemon's socket and its host ID, if that is known. The file must be
+    /// the one the app loaded. Writes nothing.
+    pub fn this_macs_entries(
+        &self,
+        socket: &str,
+        host_id: Option<&HostId>,
+    ) -> Result<Entries, StoreError> {
+        let state = self.lock();
+        let StoreState::Loaded { bytes: loaded } = &*state else {
+            return Err(StoreError::Invalid);
+        };
+        match self.unchanged(loaded)? {
+            Some(held) => entries_in(&parsed(&held)?.hosts, socket, host_id),
+            None => Ok(Entries::default()),
+        }
+    }
+
+    /// Takes this Mac's entries out, if they still are `listed`.
+    pub fn take_this_mac_out(
+        &self,
+        socket: &str,
+        host_id: Option<&HostId>,
+        listed: &[String],
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        let StoreState::Loaded { bytes: loaded } = &*state else {
+            return Err(StoreError::Invalid);
+        };
+        let held = self.unchanged(loaded)?;
+        let mut file = held.as_ref().map(parsed).transpose()?;
+        let hosts = file.as_ref().map_or(&[][..], |file| &file.hosts);
+        if entries_in(hosts, socket, host_id)?.names != listed {
+            return Err(StoreError::OtherEntries);
+        }
+        let (Some(held), Some(file), false) = (held, file.as_mut(), listed.is_empty()) else {
+            return Ok(());
+        };
+        file.hosts.retain(|entry| !listed.contains(&entry.name));
+        let (out, _) = checked_bytes(file)?;
+        self.replace(&held, &out)?;
+        drop(held);
+        *state = StoreState::Loaded { bytes: out };
+        Ok(())
+    }
+
     /// Makes `hosts.json`, and its folder if that is missing too. The file appears whole, through a
     /// link, which replaces nothing.
     fn create_whole(&self, bytes: &[u8]) -> Result<(), StoreError> {
@@ -614,7 +679,40 @@ fn this_mac_in(hosts: &[HostEntryV1], socket: &str, host_id: &HostId) -> Option<
     })
 }
 
-fn same_file(a: &str, b: &str) -> bool {
+/// The entries with this Mac's host ID, over SSH too, and those with its socket and no ID. Without
+/// an ID to go by, all with its socket.
+fn entries_in(
+    hosts: &[HostEntryV1],
+    socket: &str,
+    host_id: Option<&HostId>,
+) -> Result<Entries, StoreError> {
+    let mut entries = Entries::default();
+    for entry in hosts {
+        let at_socket = (entry.socket.as_deref()).is_some_and(|other| same_file(other, socket));
+        let is_ours = match (&entry.host_id, host_id) {
+            (Some(recorded), Some(ours)) if *recorded == ours.0 => true,
+            (Some(recorded), Some(_)) if at_socket => {
+                return Err(StoreError::OtherId {
+                    name: entry.name.clone(),
+                    recorded: HostId(recorded.clone()),
+                })
+            }
+            _ => at_socket,
+        };
+        if is_ours {
+            entries.names.push(entry.name.clone());
+        } else if entry.ssh.is_some() && entry.host_id.is_none() {
+            entries.unsure.push(entry.name.clone());
+        }
+    }
+    Ok(entries)
+}
+
+fn parsed(held: &Held) -> Result<HostsFileV1, StoreError> {
+    serde_json::from_slice(&held.bytes).map_err(|_| StoreError::Invalid)
+}
+
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     let real = |path: &str| fs::canonicalize(path).ok();
     a == b || real(a).is_some_and(|a| Some(a) == real(b))
 }
@@ -1584,6 +1682,105 @@ mod tests {
                 hosts.reverse();
             }
         }
+    }
+
+    /// Which entries a removal takes out, by its socket and its ID, and with no ID.
+    #[test]
+    fn exact_entries() {
+        let entries = |text: &str, host_id: Option<&str>| {
+            let dir = TestDir::new();
+            let text = format!(r#"{{"version": 1, "hosts": [{text}]}}"#);
+            let store = store_with(&dir, &text);
+            let id = host_id.map(id);
+            let found = store.this_macs_entries(SOCKET, id.as_ref());
+            assert_eq!(fs::read(dir.file()).expect("read"), text.as_bytes());
+            if let Ok(entries) = &found {
+                let all = parse_hosts(text.as_bytes()).expect("valid").hosts;
+                store
+                    .take_this_mac_out(SOCKET, id.as_ref(), &entries.names)
+                    .expect("taken out");
+                let bytes = fs::read(dir.file()).expect("read");
+                let left = parse_hosts(&bytes).expect("valid").hosts;
+                let kept = all.iter().filter(|h| !entries.names.contains(&h.name));
+                assert!(
+                    kept.eq(&left),
+                    "the others stay as they are, in their order"
+                );
+                if entries.names.is_empty() {
+                    assert_eq!(bytes, text.as_bytes());
+                }
+                assert!(temp_leftovers(&dir).is_empty());
+                // The store goes on from what it wrote.
+                let rest = store.this_macs_entries(SOCKET, id.as_ref()).expect("rest");
+                assert!(rest.names.is_empty());
+            }
+            found
+        };
+        let list = |names: &[&str], unsure: &[&str]| {
+            let owned = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+            Ok(Entries {
+                names: owned(names),
+                unsure: owned(unsure),
+            })
+        };
+        let mine = format!(r#"{{"name": "mine", "socket": "{SOCKET}", "host_id": "{ID_A}"}}"#);
+        let plain = format!(r#"{{"name": "plain", "socket": "{SOCKET}"}}"#);
+        let ssh = format!(r#"{{"name": "ssh", "ssh": "me@studio", "host_id": "{ID_A}"}}"#);
+        let others = format!(
+            r#"{{"name": "new", "ssh": "mini"}}, {{"name": "other", "ssh": "mbp", "host_id": "{ID_B}"}},
+               {{"name": "far", "socket": "/other.sock"}}"#
+        );
+        let all = |first: &str| format!("{first}, {others}");
+        let new = &["new"][..];
+        assert_eq!(entries(&all(&mine), Some(ID_A)), list(&["mine"], new));
+        assert_eq!(entries(&all(&ssh), Some(ID_A)), list(&["ssh"], new));
+        assert_eq!(
+            entries(&format!("{others}, {plain}, {ssh}"), Some(ID_A)),
+            list(&["plain", "ssh"], new)
+        );
+        assert_eq!(entries(&others, Some(ID_A)), list(&[], new));
+        let conflict = StoreError::OtherId {
+            name: "mine".to_string(),
+            recorded: id(ID_A),
+        };
+        assert_eq!(
+            entries(&format!("{mine}, {plain}"), Some(ID_B)),
+            Err(conflict)
+        );
+        // Its data folder is gone.
+        assert_eq!(
+            entries(&format!("{mine}, {plain}"), None),
+            list(&["mine", "plain"], &[])
+        );
+    }
+
+    #[test]
+    fn this_mac_is_taken_out_only_as_it_was_listed() {
+        let dir = TestDir::new();
+        let store = store_with(&dir, TWO_HOSTS);
+        add(&store).expect("added");
+        let bytes = fs::read(dir.file()).expect("read");
+        let take = |listed: &[&str]| {
+            let listed: Vec<_> = listed.iter().map(|n| n.to_string()).collect();
+            store.take_this_mac_out(SOCKET, Some(&id(ID_A)), &listed)
+        };
+        for listed in [&[][..], &["mini"], &["Studio", "mini"]] {
+            assert_eq!(take(listed), Err(StoreError::OtherEntries), "{listed:?}");
+        }
+        assert_eq!(fs::read(dir.file()).expect("read"), bytes);
+        fs::write(dir.file(), "changed").expect("changed meanwhile");
+        assert_eq!(take(&["Studio"]), Err(StoreError::ChangedOnDisk));
+        assert_eq!(fs::read(dir.file()).expect("read"), b"changed");
+
+        // Without a file there is nothing to take out, and none is made.
+        let dir = TestDir::new();
+        let (store, _) = HostsStore::load(dir.file());
+        assert_eq!(store.take_this_mac_out(SOCKET, None, &[]), Ok(()));
+        assert!(!dir.file().exists());
+        fs::write(dir.file(), "{").expect("write");
+        let (store, _) = HostsStore::load(dir.file());
+        let found = store.this_macs_entries(SOCKET, None);
+        assert_eq!(found, Err(StoreError::Invalid));
     }
 
     #[test]

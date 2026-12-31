@@ -67,6 +67,26 @@ impl HostRegistry {
         }
     }
 
+    /// The host was taken out of the list. Nothing of it waits for the user any more.
+    pub fn set_removed(&mut self, name: &str) {
+        if let Some(host) = self.host_mut(name) {
+            host.connection = ConnectionState::Removed;
+            host.spaces = Vec::new();
+            host.spaces_live = false;
+            host.backend = None;
+            host.tracker = Vec::new();
+            host.tracker_unsent = false;
+            host.questions = Vec::new();
+            host.questions_total = 0;
+            self.revision += 1;
+        }
+    }
+
+    pub fn has_removed(&self) -> bool {
+        let mut hosts = self.hosts.iter();
+        hosts.any(|host| host.connection == ConnectionState::Removed)
+    }
+
     pub fn set_host_id(&mut self, name: &str, host_id: &HostId) {
         debug_assert!(
             !self
