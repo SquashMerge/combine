@@ -1,0 +1,258 @@
+//! Where the copy's window is, and the views in it. All of this is the main thread's.
+
+use std::cell::{OnceCell, RefCell};
+use std::ptr::NonNull;
+use std::sync::mpsc;
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::{msg_send, sel, MainThreadMarker, Message};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSScreen, NSView, NSWindow,
+};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize,
+};
+use objc2_web_kit::WKWebView;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager};
+
+use super::copy::{end, ON_SCREEN, REFUSED};
+use super::guards;
+
+/// Far to the left of and below every screen.
+const PLACE: NSPoint = NSPoint::new(-20_000.0, -20_000.0);
+
+struct Shown {
+    window: Retained<NSWindow>,
+    /// The view of Combine's own page.
+    main: Retained<WKWebView>,
+    /// Whether it could be seen before it had its place.
+    was_shown: bool,
+}
+
+thread_local! {
+    static SHOWN: OnceCell<Shown> = const { OnceCell::new() };
+    /// The screens a test makes up.
+    static SCREENS: RefCell<Option<Vec<NSRect>>> = const { RefCell::new(None) };
+    /// The views that were told to go on while they are covered. Compared, never read through.
+    static WORKING: RefCell<Vec<*const WKWebView>> = const { RefCell::new(Vec::new()) };
+}
+
+fn shown<T>(call: impl FnOnce(&Shown) -> T) -> Option<T> {
+    SHOWN.with(|shown| shown.get().map(call))
+}
+
+/// Gives the window its place, and from then on lets it be shown there.
+pub fn put(app: &AppHandle, mtm: MainThreadMarker) {
+    let main = app.get_webview_window("main").expect("the window");
+    let window = main.ns_window().expect("its NSWindow").cast::<NSWindow>();
+    // SAFETY: Tauri gives the window that it keeps.
+    let window = unsafe { Retained::retain(window) }.expect("a window");
+    let was_shown = window.isVisible();
+    let (tell, told) = mpsc::channel();
+    main.with_webview(move |view| {
+        let _ = tell.send(view.inner() as usize);
+    })
+    .expect("the view");
+    // On the main thread it is given at once.
+    let view = told.try_recv().expect("the view") as *mut WKWebView;
+    // SAFETY: wry's view, which Tauri keeps, is a WKWebView, and this is the main thread.
+    let main = unsafe { Retained::retain(view) }.expect("the page's view");
+    window.setFrameOrigin(PLACE);
+    window.makeFirstResponder(Some(&main));
+    let known = Shown {
+        window,
+        main,
+        was_shown,
+    };
+    assert!(
+        SHOWN.with(|shown| shown.set(known)).is_ok(),
+        "it is put once"
+    );
+    watch_screens();
+    check(mtm);
+    guards::placed();
+    keep();
+}
+
+/// Looks again whenever a screen comes, goes or moves.
+fn watch_screens() {
+    let changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            check(mtm);
+        }
+    });
+    // SAFETY: a constant of AppKit, and a block of the type it calls, on this thread.
+    let watching = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &changed,
+        )
+    };
+    // For as long as the copy runs.
+    std::mem::forget(watching);
+}
+
+fn touch(one: NSRect, other: NSRect) -> bool {
+    let over = |a: f64, a_long: f64, b: f64, b_long: f64| a < b + b_long && b < a + a_long;
+    let (a, b) = (one.origin, other.origin);
+    over(a.x, one.size.width, b.x, other.size.width)
+        && over(a.y, one.size.height, b.y, other.size.height)
+}
+
+fn screens(mtm: MainThreadMarker) -> Vec<NSRect> {
+    let real = || NSScreen::screens(mtm).iter().map(|it| it.frame()).collect();
+    SCREENS.with_borrow(|made_up| made_up.clone().unwrap_or_else(real))
+}
+
+/// The windows that can be seen where they are, and Combine's in any case.
+fn windows(mtm: MainThreadMarker) -> Vec<NSRect> {
+    let all = NSApplication::sharedApplication(mtm).windows();
+    let seen = all.iter().filter(|window| window.isVisible());
+    let main = shown(|shown| shown.window.frame());
+    seen.map(|window| window.frame()).chain(main).collect()
+}
+
+/// Ends the copy if any window of it is on a screen, even in part.
+pub fn check(mtm: MainThreadMarker) {
+    if SHOWN.with(|shown| shown.get().is_none()) {
+        // It has no place yet, and nothing shows it before that.
+        return;
+    }
+    let screens = screens(mtm);
+    for window in windows(mtm) {
+        if screens.iter().any(|screen| touch(window, *screen)) {
+            end(ON_SCREEN, &format!("{window:?} is on a screen"));
+        }
+    }
+}
+
+/// Keeps the window shown at its place, and every page in it at work. Tauri takes a window that
+/// starts hidden out once more after it is ready, and pages open later, so this runs on each turn.
+pub fn keep() {
+    let is_out = shown(|shown| (!shown.window.isVisible()).then(|| shown.window.clone()));
+    let Some(is_out) = is_out else { return };
+    if let Some(window) = is_out {
+        window.orderBack(None);
+    }
+    let views = views();
+    let now: Vec<_> = views.iter().map(Retained::as_ptr).collect();
+    if WORKING.with_borrow(|working| *working == now) {
+        return;
+    }
+    for web in &views {
+        // SAFETY: a private setter of WebKit's, called only where the view has it.
+        unsafe {
+            if !web.respondsToSelector(sel!(_setWindowOcclusionDetectionEnabled:)) {
+                end(REFUSED, "this macOS slows a page that nobody sees");
+            }
+            let _: () = msg_send![&**web, _setWindowOcclusionDetectionEnabled: false];
+        }
+    }
+    WORKING.set(now);
+}
+
+/// Every web view in the window, from the lowest to the topmost.
+fn views() -> Vec<Retained<WKWebView>> {
+    let content = shown(|shown| shown.window.contentView()).flatten();
+    let mut found = Vec::new();
+    let mut left: Vec<Retained<NSView>> = content.into_iter().collect();
+    while let Some(view) = left.pop() {
+        match view.downcast::<WKWebView>() {
+            Ok(web) => found.push(web),
+            Err(view) => left.extend(view.subviews().to_vec().into_iter().rev()),
+        }
+    }
+    found
+}
+
+/// The view a call is for, and whether it is Combine's own: that one, or the page with this title.
+pub fn view_of(page: Option<&str>) -> Result<(Retained<WKWebView>, bool), String> {
+    let main = shown(|shown| shown.main.retain()).ok_or("the window isn't there yet")?;
+    let Some(page) = page else {
+        return Ok((main, true));
+    };
+    let mut pages = views();
+    pages.retain(|web| *web != main && !web.isHiddenOrHasHiddenAncestor());
+    // SAFETY: a getter of a live view.
+    let title = |web: &Retained<WKWebView>| unsafe { web.title() }.map(|title| title.to_string());
+    let titles: Vec<_> = pages
+        .iter()
+        .map(title)
+        .map(Option::unwrap_or_default)
+        .collect();
+    let at = the_one(&titles, page)?;
+    Ok((pages.swap_remove(at), false))
+}
+
+/// Which of `titles` is `wanted`.
+fn the_one(titles: &[String], wanted: &str) -> Result<usize, String> {
+    let is = |(_, title): &(usize, &String)| *title == wanted;
+    let found: Vec<_> = titles.iter().enumerate().filter(is).collect();
+    match found[..] {
+        [(at, _)] => Ok(at),
+        [] => Err(format!("no page {wanted:?} is in sight, only {titles:?}")),
+        _ => Err(format!(
+            "{} pages in sight are called {wanted:?}",
+            found.len()
+        )),
+    }
+}
+
+/// What the test asks, and whoever waits for a copy to be ready.
+pub fn facts(mtm: MainThreadMarker) -> Value {
+    let app = NSApplication::sharedApplication(mtm);
+    let rect = |rect: NSRect| {
+        let (at, size) = (rect.origin, rect.size);
+        json!([at.x, at.y, size.width, size.height])
+    };
+    let of_window = |shown: &Shown| {
+        // SAFETY: a getter of a live view.
+        let address = unsafe { shown.main.URL() }.and_then(|url| url.absoluteString());
+        json!({
+            "address": address.map(|address| address.to_string()),
+            "place": rect(shown.window.frame()),
+            "visible": shown.window.isVisible(),
+            "was_shown_before_its_place": shown.was_shown,
+        })
+    };
+    let mut facts = shown(of_window).unwrap_or(Value::Null);
+    facts["pid"] = json!(std::process::id());
+    facts["policy"] = json!(app.activationPolicy().0);
+    facts["active"] = json!(app.isActive());
+    facts["asked_for_the_front"] = json!(guards::asked());
+    facts["screens"] = screens(mtm).into_iter().map(rect).collect();
+    facts
+}
+
+/// Has the copy believe in these screens, and tells it as AppKit does.
+pub fn make_up_screens(rects: Vec<[f64; 4]>) {
+    let rect = |[x, y, width, height]: [f64; 4]| {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    };
+    SCREENS.set(Some(rects.into_iter().map(rect).collect()));
+    // SAFETY: a constant of AppKit, sent on the main thread as AppKit sends it.
+    unsafe {
+        NSNotificationCenter::defaultCenter()
+            .postNotificationName_object(NSApplicationDidChangeScreenParametersNotification, None);
+    }
+}
+
+pub fn picks_one_page_and_knows_a_screen() {
+    let titles = ["a", "b", "b", ""].map(str::to_owned);
+    assert_eq!(the_one(&titles, "a"), Ok(0));
+    assert!(the_one(&titles, "b").is_err_and(|why| why.contains("2 pages")));
+    assert!(the_one(&titles, "c").is_err_and(|why| why.contains("no page")));
+
+    let rect = |x, y, width, height| NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+    let screen = rect(0.0, 0.0, 100.0, 100.0);
+    assert!(touch(rect(99.0, 99.0, 10.0, 10.0), screen));
+    assert!(touch(rect(-10.0, -10.0, 500.0, 500.0), screen));
+    assert!(touch(rect(10.0, 10.0, 1.0, 1.0), screen));
+    assert!(!touch(rect(100.0, 0.0, 10.0, 10.0), screen));
+    assert!(!touch(rect(0.0, -10.0, 10.0, 10.0), screen));
+    assert!(!touch(rect(-20_000.0, -20_000.0, 1200.0, 800.0), screen));
+}

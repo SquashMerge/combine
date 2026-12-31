@@ -21,6 +21,9 @@ mod app;
 #[cfg(target_os = "macos")]
 mod apps;
 #[cfg(target_os = "macos")]
+#[path = "../support/at_screen.rs"]
+mod at_screen;
+#[cfg(target_os = "macos")]
 mod cases;
 #[cfg(target_os = "macos")]
 mod drives;
@@ -64,6 +67,7 @@ mod harness {
     use combined::testing::ShortTempDir;
 
     use super::app::App;
+    use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
     use super::pages::program::{asked, print_result, run};
     use super::{
         apps, cases, drives, hidden_apps, own, own_view, plugin, reach, steps, through, whole_way,
@@ -255,35 +259,6 @@ mod harness {
         ),
     ];
 
-    /// Whether this account is the one logged in at the Mac's screen, also from a background job.
-    fn has_window_session() -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let owner = |path: &Path| std::fs::metadata(path).map(|found| found.uid()).ok();
-        let program = std::env::current_exe().ok();
-        owner(Path::new("/dev/console")) == program.and_then(|program| owner(&program))
-    }
-
-    /// Names a file that gets a line when the tests can't run here: tools/verify ends with it.
-    const NOT_RUN: &str = "COMBINE_VERIFY_NOT_RUN";
-
-    fn say_not_run(tests: usize) {
-        use std::io::Write;
-        let Some(path) = std::env::var_os(NOT_RUN) else {
-            return;
-        };
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path);
-        let mut file = file.expect("the list of tests that didn't run");
-        let why = "this account isn't logged in at the screen";
-        writeln!(
-            file,
-            "{tests} tests of web pages in real views (pages_mac): {why}"
-        )
-        .expect("a line in the list");
-    }
-
     pub fn main() {
         if let Some(dir) = std::env::var_os(cases::STORED) {
             cases::print_stored(&App::new(), Path::new(&dir));
@@ -303,9 +278,12 @@ mod harness {
         }
         if !has_window_session() {
             for (name, _) in &wanted {
-                println!("test {name} ... ignored, this account isn't logged in at the screen");
+                println!("test {name} ... ignored, {WHY_NOT}");
             }
-            say_not_run(wanted.len());
+            let count = wanted.len();
+            say_not_run(&format!(
+                "{count} tests of web pages in real views (pages_mac)"
+            ));
             print_result(0, 0, wanted.len(), CASES.len() - wanted.len());
             return;
         }
