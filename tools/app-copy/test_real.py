@@ -61,9 +61,16 @@ class RealTest(unittest.TestCase):
 
     def stop(self):
         """Ends it, and nothing of it is left."""
+        programs = self.programs()
+        counted = self.counted(programs)
         self.assertEqual(app_copy.stop(self.copy, self.state)["state"], "ended")
         self.assertFalse(self.root.exists())
-        self.assertFalse(app_copy.uses(str(self.root)[len("/private"):]))
+        # WebKit's may take a moment more.
+        self.nothing_is_left(programs, counted, 20)
+
+    def taken(self):
+        """The files of taken slots, also of those nobody can read."""
+        return [name for name in os.listdir(self.state) if name.startswith("slot-") or name.endswith(".held")]
 
     def read(self, **how):
         said = app_copy.read(self.copy, self.state, **how)
@@ -130,6 +137,15 @@ class RealTest(unittest.TestCase):
     def screen(self, name):
         return next(terminal["text"] for terminal in self.read()["terminals"] if terminal["name"] == name)
 
+    def open_terminal(self):
+        self.act({"do": "key", "key": "Meta+k"}, {"do": "type", "text": "zsh"}, {"do": "wait", "text": "/bin/zsh"}, {"do": "key", "key": "Enter"})
+        self.until(lambda: self.controls("Terminal"), "no terminal is open")
+
+    def a_command(self, text):
+        """The steps that run one in the open terminal."""
+        place = self.controls("Terminal")[0]
+        return {"do": "click", "x": place["x"] + 100, "y": place["y"] + 100}, {"do": "type", "text": text}, {"do": "key", "key": "Enter"}
+
     def test_the_five_flows(self):
         """Combine calls a terminal by its program, whatever its name in herdr-core is."""
         self.start(stand_ins=["agent-asks"])
@@ -137,19 +153,16 @@ class RealTest(unittest.TestCase):
 
         with self.subTest("the palette opens a terminal"):
             self.assertEqual(self.controls("Terminal"), [])
-            self.act({"do": "key", "key": "Meta+k"}, {"do": "type", "text": "zsh"}, {"do": "wait", "text": "/bin/zsh"}, {"do": "key", "key": "Enter"})
-            self.until(lambda: self.controls("Terminal"), "no terminal is open")
+            self.open_terminal()
             self.assertEqual(self.controls("Search spaces, terminals and panels"), [])
 
         with self.subTest("a command in it"):
-            place = self.controls("Terminal")[0]
-            self.act(
-                {"do": "click", "x": place["x"] + 100, "y": place["y"] + 100}, {"do": "type", "text": "echo it-is-$((6*7))"}, {"do": "key", "key": "Enter"},
-            )
+            self.act(*self.a_command("echo it-is-$((6*7))"))
             self.until(lambda: "\nit-is-42\n" in self.screen("shell"), "the command didn't run")
 
         with self.subTest("a menu renames it"):
-            self.act({"do": "click", "on": "Actions: zsh"}, {"do": "click", "on": "Rename…"})
+            self.until(lambda: self.controls("Actions: zsh"), "its row has no menu")
+            self.act({"do": "click", "on": "Actions: zsh"}, {"do": "wait", "text": "Rename…"}, {"do": "click", "on": "Rename…"})
             self.until(lambda: self.controls("Terminal name"), "there is no field for its name")
             self.act({"do": "type", "text": "renamed", "clear": True}, {"do": "key", "key": "Enter"})
             self.until(lambda: self.controls("Actions: renamed") and not self.controls("Actions: zsh"), "it has its old name")
@@ -159,59 +172,124 @@ class RealTest(unittest.TestCase):
             self.act({"do": "click", "on": question})
             self.until(lambda: "antigravity, idle" in self.read()["text"], "Combine doesn't know who asks")
             self.act({"do": "type", "text": "a dark red", "on": "Your answer to: " + question}, {"do": "click", "on": "Send answer"})
-            self.until(lambda: "a dark red" in self.screen("agent-asks"), "the agent didn't get it")
+            # Its own words, since a terminal shows what is typed also when nobody reads it.
+            self.until(lambda: "\ngot: a dark red\n" in self.screen("agent-asks") + "\n", "the agent didn't get it")
+            self.until(lambda: "Sent to antigravity" in self.read()["text"], "the item doesn't say that it was sent")
             self.act({"do": "key", "key": "Escape"})
+            self.until(lambda: self.controls("▸ In progress (1)") and "waiting for you in project" not in self.read()["text"], "it still waits")
 
         with self.subTest("a tile is split and closed"):
+            (old,) = self.controls("Close tile")
             self.act({"do": "click", "on": "Split right"})
             self.until(lambda: self.controls("Cancel"), "it doesn't ask what to add")
             self.act({"do": "click", "on": "Cancel"})
             tiles = self.until(lambda: len(it := self.controls("Close tile")) == 2 and it, "there is no second tile")
-            self.act({"do": "click", "control": max(tiles, key=lambda it: it["x"])["control"]})
-            self.until(lambda: len(self.controls("Close tile")) == 1, "the second tile is still there")
+            left, right = sorted(tiles, key=lambda it: it["x"])
+            self.assertEqual((left["y"], right["y"], right["x"]), (old["y"], old["y"], old["x"]))
+            # The terminal is in the left one, and the right one has nothing.
+            self.assertLess(self.controls("Terminal")[0]["x"], left["x"])
+            self.assertLess(self.controls("Active: renamed")[0]["x"], left["x"])
+            self.assertIn("No panels", self.read()["text"])
+            self.act({"do": "click", "control": right["control"]})
+            (last,) = self.until(lambda: len(it := self.controls("Close tile")) == 1 and it, "the second tile is still there")
+            self.assertEqual((last["x"], last["y"]), (old["x"], old["y"]))
+            self.assertNotIn("No panels", self.read()["text"])
+            self.assertTrue(self.controls("Active: renamed"))
+            self.act(*self.a_command("echo still-$((6*8))"))
+            self.until(lambda: "\nstill-48\n" in self.screen("shell"), "the first tile's terminal takes no command")
         self.stop()
 
     # What ends by itself.
 
     def programs(self):
-        """The processes of the copy by name, and WebKit's for it, which macOS counts under its app."""
+        """The processes of the copy by name."""
         found = app_copy.ask(slots.find(self.state, self.copy)[1], "about", 10)["processes"]
         root, known = str(self.root), keeper.identity(self.root)
         found["daemon"] = supervisor.listens(root + "/daemon/wire.sock", root, known)
         status = json.loads(self.hc("server", "status", "--json"))
         self.assertEqual(status["core"]["id"], (self.root / "pin").read_text().strip())
         found["core"] = status["pid"]
-        of_all = subprocess.run(["/bin/ps", "-axo", "pid="], capture_output=True, text=True).stdout.split()
-        helpers = [int(pid) for pid in of_all if int(pid) != found["app"] and own.responsible(int(pid)) == found["app"]]
-        self.assertGreater(len(helpers), 1)
-        return found, helpers
+        for number, holder in enumerate(status["holders"]):
+            found["holder %d" % number] = holder["pid"]
+        return found
+
+    def counted(self, programs):
+        """What macOS counts under the programs of the copy, by ID and start: WebKit's processes, and what
+        runs in the terminals. Nothing else says whose those are."""
+        of_ours = set(programs.values())
+        return {one for one in self.all_running() if one[0] not in of_ours and own.responsible(one[0]) in of_ours}
+
+    def all_running(self):
+        listed = subprocess.run(["/bin/ps", "-axo", "pid=,lstart="], capture_output=True, text=True).stdout.splitlines()
+        return {(int(pid), started.strip()) for pid, started in (line.split(None, 1) for line in listed)}
+
+    WHY = {"app": "the app ended by itself (-9)", "daemon": "its daemon ended by itself", "core": "its herdr-core is gone"}
 
     def test_a_kill_leaves_nothing(self):
         for what in ("app", "supervisor", "daemon", "core"):
             for in_step in (False, True):
                 with self.subTest(what, in_step=in_step):
                     self.start()
-                    programs, helpers = self.programs()
-                    said = {}
-                    step = threading.Thread(target=lambda said=said: said.update(app_copy.act(self.copy, self.state, [{"type": "wait", "ms": 20000, "text": "never there"}])))
+                    programs, said = self.programs(), {}
                     if in_step:
-                        step.start()
-                        time.sleep(1)
+                        step = self.a_long_step(said)
+                    counted = self.counted(programs)
+                    shell = json.loads(self.hc("get", "shell", "--json"))["pid"]
+                    self.assertIn(shell, [pid for pid, _ in counted])
+                    self.assertGreater(len([pid for pid, _ in counted if own.responsible(pid) == programs["app"]]), 1, "WebKit's")
+                    self.assertEqual(said, {}, "the step ended before the kill")
                     os.kill(programs[what], signal.SIGKILL)
-                    self.nothing_is_left([*programs.values(), *helpers])
+                    self.nothing_is_left(programs, counted)
+                    kept = os.path.join(self.state, self.copy)
                     if in_step:
                         step.join()
-                        self.assertIn(said["state"], ("ending", "ended"), said)
-                        # Nobody is left to say why, or to keep the logs, when the supervisor is killed.
-                        self.assertEqual("why" in said, what != "supervisor", said)
-                        self.assertEqual(os.path.exists(os.path.join(self.state, self.copy, "why")), what != "supervisor")
+                        self.interrupted(what, said, kept)
+                    # A call that comes after the end.
+                    late = app_copy.act(self.copy, self.state, [{"type": "wait", "ms": 1}])
+                    self.assertEqual(late["state"], "ended")
+                    # Nobody is left to say why, or to keep the logs, when the supervisor is killed.
+                    self.assertEqual(late.get("logs"), None if what == "supervisor" else kept)
+                    self.assertIn(self.WHY.get(what, ""), late.get("why", ""))
 
-    def nothing_is_left(self, processes, seconds=120):
-        end = time.monotonic() + seconds
+    def a_long_step(self, said):
+        """An `act` that is seen to be under way: its first steps have run a command, and its last one waits."""
+        self.open_terminal()
+        asked = steps.steps([*self.a_command("echo begun-$((1+1))"), {"do": "wait", "text": "never there"}])
+        asked[-1]["ms"] = 20000
+        step = threading.Thread(target=lambda: said.update(app_copy.act(self.copy, self.state, asked)))
+        step.start()
+        end = time.monotonic() + 20
+        # Asked of the core, since the app takes one call at a time.
+        while "\nbegun-2" not in self.hc("read", "shell"):
+            self.assertEqual(said, {})
+            self.assertLess(time.monotonic(), end, "the step didn't begin")
+            time.sleep(0.1)
+        self.assertEqual(app_copy.ask(slots.find(self.state, self.copy)[1], "about", 10)["calls"], 1)
+        return step
+
+    def interrupted(self, what, said, kept):
+        """What the call says that was under way."""
+        self.assertIn(said["state"], ("ending", "ended"), said)
+        self.assertEqual("why" in said, what != "supervisor", said)
+        self.assertIn(self.WHY.get(what, ""), said.get("why", ""))
+        # While it ends its logs aren't kept yet.
+        self.assertEqual(said.get("logs", kept), kept)
+        if said["state"] == "ended" and what != "supervisor":
+            self.assertEqual(said.get("logs"), kept)
+        if what in ("daemon", "core"):
+            # The app was there until the step came to its end.
+            self.assertEqual(said["steps_done"], 3, said)
+            self.assertIn("problem", said["from_app"])
+
+    def nothing_is_left(self, programs, counted, seconds=120):
+        """No process, slot or root. Folders of WebKit under the copy's identifier may stay, as the design has it."""
+        end, known = time.monotonic() + seconds, set(counted)
 
         def left():
-            there = subprocess.run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(map(str, processes))], capture_output=True, text=True).stdout
-            return slots.find(self.state, self.copy) is not None or self.root.exists() or there
+            # One that came since the kill counts too.
+            known.update(self.counted(programs))
+            ours = subprocess.run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(map(str, programs.values()))], capture_output=True, text=True).stdout
+            return self.taken() or (self.root.exists() and "its root") or known & self.all_running() or ours
 
         while it := left():
             self.assertLess(time.monotonic(), end, "left: %s\n%s" % (it, app_copy.listed(self.state)))
