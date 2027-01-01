@@ -299,6 +299,7 @@ mod tests {
                 during: During::Look,
                 step: None,
                 steps: Vec::new(),
+                entries: Vec::new(),
                 found: vec![Finding::new("archive", "The disk is full.")],
                 log: Vec::new(),
             },
@@ -313,6 +314,7 @@ mod tests {
                 ]
                 .map(|(step, state)| Progress { step, state })
                 .into(),
+                entries: Vec::new(),
                 found,
                 log: vec!["no".into()],
             },

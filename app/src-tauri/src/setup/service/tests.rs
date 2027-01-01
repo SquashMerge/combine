@@ -475,6 +475,7 @@ fn a_run_can_answer_with_another_plan_or_a_failure() {
         during: During::Run,
         step: Some(Step::Start),
         steps: outcomes([NotStarted, NotStarted, NotStarted, Failed, NotStarted]),
+        entries: vec![],
         found,
         log: vec!["no".to_owned()],
     };
@@ -559,6 +560,7 @@ fn a_look_that_failed_is_no_run_that_stopped() {
         during: During::Look,
         step: None,
         steps: vec![],
+        entries: vec![],
         found: vec![Finding::new("unclear", "no")],
         log: vec![],
     };
@@ -1095,6 +1097,24 @@ fn an_update_of_a_mac_that_is_no_host_adds_it() {
     let states: Vec<_> = steps.iter().map(|step| step.state).collect();
     assert_eq!(states, [NotStarted, MayStillRun, NotStarted]);
     assert_eq!(f.task(), Task::Update);
+
+    // It is a host since the plan, so the last step is another one: nothing runs before it is shown.
+    f.look_for(Look::ThisMac);
+    f.entries(&["Studio"]);
+    let now = f.run();
+    assert_eq!(planned(&now), (Kind::Update, true, vec![]));
+    assert!(matches!(&now, Now::Planned { plan, .. } if plan.entries == names(&["Studio"])));
+
+    // And of a host, that it is one, also without a last word.
+    for run in [format!("echo '{failed}'\n{DELETE}"), "exit 9\n".to_owned()] {
+        f.look_for(Look::ThisMac);
+        f.write("run", &run);
+        let now = f.run();
+        let Now::Failed { entries, .. } = &now else {
+            panic!("it failed: {now:?}");
+        };
+        assert_eq!(entries, &names(&["Studio"]), "{run}");
+    }
 }
 
 fn names(names: &[&str]) -> Vec<String> {

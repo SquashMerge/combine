@@ -105,7 +105,10 @@ def check_release(root=ROOT):
     tree = hashlib.sha256()
     for path, data in sorted(verify_head(root).items()):
         tree.update(f"{path}\0{len(data)}\0".encode("ascii") + data)
-    if f'"{tree.hexdigest()}"'.encode("ascii") not in git(root, "cat-file", "blob", f"HEAD:{RELEASED}"):
+    source = git(root, "cat-file", "blob", f"HEAD:{RELEASED}").decode()
+    known = re.search(r"^pub const STARTERS_OF_RELEASES: \[&str; [0-9]+\] = \[$(.*?)^\];$", source, re.M | re.S)
+    members = [] if known is None else re.findall(r'^    "([0-9a-f]{64})",$', known[1], re.M)
+    if tree.hexdigest() not in members:
         raise ValueError(f"add this release's starters to STARTERS_OF_RELEASES in {RELEASED}: {tree.hexdigest()}")
 
 

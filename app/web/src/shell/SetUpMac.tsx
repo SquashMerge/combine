@@ -332,7 +332,7 @@ export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRe
     body = (
       <>
         <Found found={now.found} onCopy={copy} />
-        {steps.length > 0 && <Steps steps={steps.map(({ step }) => step)} task={task} progress={steps} hostsPath={hostsPath} />}
+        {steps.length > 0 && <Steps steps={steps.map(({ step }) => step)} task={task} progress={steps} hostsPath={hostsPath} entries={now.entries} />}
         {isOut && <p>This Mac isn’t in this app’s list any more, but Combine is still on it, all or in part.</p>}
         {began && (
           <p>
@@ -571,7 +571,7 @@ function Steps({ steps, task, progress, hostsPath, entries }: {
   task: SetupTask;
   progress: readonly SetupProgress[];
   hostsPath: string;
-  entries?: readonly string[];
+  entries?: readonly string[] | undefined;
 }) {
   return (
     <ol className="setup-steps" data-progress="true">
