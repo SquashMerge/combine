@@ -127,6 +127,7 @@ cat >"$work/ask.sh" <<SH
   sleep 5
 } | "$bin/combine" mcp >"$out/tracker.txt" 2>&1
 SH
+must "the core has a layout, as after the herdr app" first_layout
 opened=$(python3 -I "$here/terminal.py" "$socket" "$HOME/first" "$protocol" "sh $work/ask.sh")
 echo "$opened"
 terminal=${opened%: the shell answered}
