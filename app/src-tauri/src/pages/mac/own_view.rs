@@ -82,6 +82,7 @@ pub fn use_this_view(
         until,
         in_vain: Cell::default(),
         commands,
+        signs: None,
     }
 }
 

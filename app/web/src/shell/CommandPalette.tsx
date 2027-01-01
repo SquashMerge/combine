@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MutableRefObject } from 'react';
+import type { AgentTest } from '../model/agentTests';
 import type { HostsSnapshot } from '../model/hosts';
 import type { HostId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
@@ -27,6 +28,8 @@ interface CommandPaletteProps extends PaletteHandlers {
   closeSpace?: { space: SpaceKey; label: string; reason: string | null } | null;
   /** The space in view and why it can't be renamed, or null. */
   renameSpace?: { space: SpaceKey; reason: string | null } | null;
+  /** The pages that agents test in this app. */
+  tests?: readonly AgentTest[];
   /** The palette opens. */
   onShown?: () => void;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
@@ -37,6 +40,7 @@ interface CommandPaletteProps extends PaletteHandlers {
   spaceOrders?: ReadonlyMap<HostId, readonly string[]>;
 }
 
+const NO_TESTS: readonly AgentTest[] = [];
 const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
 
 interface PaletteDialogProps extends Omit<CommandPaletteProps, 'blocked' | 'shownRef'> {
@@ -50,6 +54,7 @@ function PaletteDialog({
   terminalActions = null,
   closeSpace = null,
   renameSpace = null,
+  tests = NO_TESTS,
   onShown,
   spaceOrders = NO_ORDERS,
   onClose,
@@ -78,8 +83,9 @@ function PaletteDialog({
         handlers.onOpenSetup !== undefined,
         closeSpace,
         renameSpace,
+        tests,
       ),
-    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup, closeSpace, renameSpace],
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders, handlers.onOpenAbout, handlers.onOpenSetup, closeSpace, renameSpace, tests],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const marked = results.findIndex((entry) => entry.id === mark.id);

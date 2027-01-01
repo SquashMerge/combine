@@ -1,0 +1,90 @@
+//! Somebody watches an agent's test copy (#563): what they see is the page, and what is done in it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use combine_app::pages::drive::watch::{Over, StepKind, Test, TestState};
+use combine_app::pages::drive::Times;
+use combine_protocol::{PageAt, PageStep, PageTarget};
+
+use super::app::{host, App, Rig};
+use super::drives::{near, Pixels, RED};
+use super::pages::runs::{ask, press, Runs, USUAL};
+
+pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let copies = &rig.copies(dir, Times::default());
+    let drives = &rig.hosts.drives;
+    let heard: Arc<Mutex<Vec<Test>>> = Arc::default();
+    let hears = Arc::clone(&heard);
+    drives.watched_by(move |tests| hears.lock().unwrap().extend(tests.tests));
+    let page = r#"<body style="margin:0;background:white"><button style="position:absolute;left:100px;top:50px;width:80px;height:40px"
+      onclick="document.body.style.background = 'rgb(220,30,30)'">Paint</button>
+      <input style="position:absolute;top:200px" aria-label="Name">
+      <input style="position:absolute;top:250px" type="password" aria-label="Secret">"#;
+    rig.put("p", &[], &[("index.html", page)]);
+    ask(&rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let is_idle =
+        || matches!(&drives.tests().tests[..], [test] if test.doing.state == TestState::Waiting);
+    assert!(app.until(is_idle));
+    let test = drives.tests().tests.remove(0);
+    assert_eq!((test.width, test.height), (500, 400));
+
+    let look = |seen: u32| {
+        let (drives, id) = (drives.clone(), test.id);
+        let looks = thread::spawn(move || drives.look_at(id, seen));
+        assert!(app.until(|| looks.is_finished()));
+        looks.join().unwrap()
+    };
+    let (white, jpeg) = look(0).unwrap().expect("a picture");
+    assert!(near(Pixels::of(&jpeg).at(400, 300), [255.0; 3]));
+    // The page stays as it is.
+    assert_eq!(look(white), Ok(None));
+
+    let runs = Runs {
+        app,
+        rig: &rig,
+        copies,
+    };
+    let into = |name: &str, text: &str| PageStep::Type {
+        text: text.to_owned(),
+        at: Some(PageAt::Text {
+            text: name.to_owned(),
+        }),
+        clear: false,
+    };
+    let steps = vec![
+        press("Paint"),
+        into("Name", "hello"),
+        into("Secret", "hunter2"),
+    ];
+    runs.done(2, PageTarget::Test, steps);
+    let (red, jpeg) = look(white).unwrap().expect("another picture");
+    assert_ne!(red, white);
+    assert!(near(Pixels::of(&jpeg).at(400, 300), RED));
+
+    assert!(app.until(is_idle));
+    let heard = std::mem::take(&mut *heard.lock().unwrap());
+    let doing = || heard.iter().map(|test| &test.doing);
+    let steps = || doing().filter_map(|doing| Some((doing, doing.step.as_ref()?)));
+    let pressed = steps().find_map(|(doing, step)| {
+        doing
+            .clicked
+            .filter(|_| (step.number, step.kind) == (1, StepKind::Click))
+    });
+    let pressed = pressed.expect("the click is told of");
+    assert!((100.0..180.0).contains(&pressed.x) && (50.0..90.0).contains(&pressed.y));
+    let typed = |number: u32| {
+        let of = move |step: &&combine_app::pages::drive::watch::TestStep| step.number == number;
+        steps().map(|(_, step)| step).filter(of)
+    };
+    assert!(typed(2).any(|step| step.text.as_deref() == Some("hello")));
+    assert!(typed(3).count() > 0);
+    assert!(typed(3).all(|step| step.text.is_none() && step.characters == Some(7)));
+
+    drives.agent_gone(&host(), 9);
+    assert_eq!(look(red), Err(Over));
+    assert!(app.until(|| drives.tests().tests.is_empty()));
+}

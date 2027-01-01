@@ -120,6 +120,7 @@ pub fn ask(drives: &Drives, of: &PageRef, url: &str, path: Option<&str>, run: u6
         run,
         agent: 9,
         agent_name: "an agent".to_owned(),
+        terminal: None,
         space: of.space.clone(),
         page: DrivenPage::App {
             url: url.to_owned(),

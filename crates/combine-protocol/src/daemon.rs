@@ -1664,7 +1664,7 @@ pub enum DaemonMessage {
     PageDataSaved(PageDataSaved),
     PageDataArrived(PageDataArrived),
     PageChanged(PageChanged),
-    DrivePage(DrivePage),
+    DrivePage(Box<DrivePage>),
     StopPageDrive(StopPageDrive),
     PageAgentGone(PageAgentGone),
     PagePartArrived(PagePartArrived),

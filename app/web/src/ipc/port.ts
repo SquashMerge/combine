@@ -1,3 +1,4 @@
+import type { AgentTests, TestPicture } from '../model/agentTests';
 import type { ClientSpaceState, ClientState } from '../model/clientState';
 import type { AppSettings, AppSettingsLoad } from '../model/appSettings';
 import type { HerdrLookReport } from '../model/herdrLook';
@@ -77,6 +78,19 @@ export interface LayoutPort {
     ops: LayoutOp[],
   ): Promise<DecimalU64>;
   onLayoutEvent(listener: (event: LayoutEvent) => void): Promise<Unsubscribe>;
+}
+
+/** The hidden copies in which agents try pages in this app (#563), for the user to look on. */
+export interface AgentTestPort {
+  /** Those there are now. */
+  tests(): Promise<AgentTests>;
+  /** All of them, whenever one changes. */
+  onTests(listener: (tests: AgentTests) => void, onInvalid: (cause: unknown) => void): Promise<Unsubscribe>;
+  /**
+   * Has a picture of one taken, which nothing else does, and waits for it: some seconds at most. Null when it
+   * looks as the one numbered `seen`, or couldn't be taken. Rejects once the test is over.
+   */
+  picture(test: number, seen: number): Promise<TestPicture | null>;
 }
 
 /**

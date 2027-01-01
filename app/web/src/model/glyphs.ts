@@ -7,6 +7,7 @@ export type GlyphShape =
   | 'cross'
   | 'check'
   | 'bang'
+  | 'eye'
   | 'flag';
 
 /** One SVG element of a glyph, with attribute names as SVG spells them. */
@@ -56,6 +57,10 @@ export const GLYPH_PARTS: Readonly<Record<GlyphShape, readonly GlyphPart[]>> = {
       attrs: { d: 'M6 2v5', fill: 'none', 'stroke-width': '2', 'stroke-linecap': 'round' },
     },
     { tag: 'circle', attrs: { cx: '6', cy: '9.75', r: '1.25', stroke: 'none' } },
+  ],
+  eye: [
+    { tag: 'path', attrs: { d: 'M1 6q5-7 10 0q-5 7-10 0z', fill: 'none', 'stroke-width': '1.5', 'stroke-linejoin': 'round' } },
+    { tag: 'circle', attrs: { cx: '6', cy: '6', r: '1.75', stroke: 'none' } },
   ],
   flag: [
     { tag: 'path', attrs: { d: 'M2.5 1.5v9.5', fill: 'none', 'stroke-width': '1.75', 'stroke-linecap': 'round' } },

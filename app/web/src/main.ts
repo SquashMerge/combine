@@ -20,6 +20,7 @@ import {
 } from './ipc/tauri';
 import { createTauriTerminalPort, startTerminalPage } from './ipc/tauriTerminal';
 import { createTauriAppUrlPort } from './ipc/appUrls';
+import { createTauriAgentTestPort } from './ipc/agentTests';
 import { createTauriWebPagePort } from './ipc/webPage';
 import { fontLoadSpecs } from './model/look';
 import { App } from './shell/App';
@@ -67,6 +68,7 @@ void look.ready.then(() =>
           aboutPort: createTauriAboutPort(),
           setupPort: createTauriSetupPort(),
           webPagePort: createTauriWebPagePort(),
+          agentTestPort: createTauriAgentTestPort(),
           appUrlPort: createTauriAppUrlPort(),
           lookController: look,
         }),

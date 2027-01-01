@@ -11,7 +11,7 @@
  */
 export const OVERLAYS = [
   '[role="dialog"]', '[role="alertdialog"]', '[role="menu"]', '[role="listbox"]',
-  '.palette-backdrop', '.confirm-backdrop', '.settings-backdrop', '.tracker-popup',
+  '.palette-backdrop', '.confirm-backdrop', '.settings-backdrop', '.tracker-popup', '.test-window',
   '.tile-drop-shield', '.client-state-error', '.combine-view__tooltip', '.record-menu',
   // Menus and lists of selects: this is what moves, and it is there a moment before what it holds.
   '.popup-place',

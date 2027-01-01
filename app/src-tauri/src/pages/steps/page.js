@@ -550,7 +550,7 @@ const DOES = {
     if (el?.closest(OFF)) throw new Error('the control is disabled');
     known.click?.end();
     known.click = expect(press, hit, el);
-    return point;
+    return { ...point, name: el ? nameOf(el) : '' };
   },
   /** Whether a click has landed, or there is nothing left to wait for. */
   landed({ press, last }) {
@@ -579,7 +579,7 @@ const DOES = {
     }
     // For `write.js`: the text is for this field alone, as long as it is in this document.
     known.field = { el, from: el.ownerDocument };
-    return { empty: el.isContentEditable ? el.textContent === '' : el.value === '' };
+    return { empty: el.isContentEditable ? el.textContent === '' : el.value === '', secret: isSecret(el) };
   },
   key({ opens }) {
     const el = focusedHere();
@@ -606,7 +606,7 @@ const DOES = {
       if (el.value !== value) throw new Error(`the field took ${JSON.stringify(cut(el.value, 100))} for it`);
     } else throw new Error(GIVEN);
     tell(el);
-    return {};
+    return { secret: isSecret(el) };
   },
   says: ({ text }) => ({ yes: cut(textOf(document), 1e7).toLowerCase().includes(cut(text, 1000).toLowerCase()) }),
 };

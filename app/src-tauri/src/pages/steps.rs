@@ -186,6 +186,22 @@ fn key_for(text: &str, commands: CommandKeys) -> Result<Key, String> {
     parse_key(text)
 }
 
+/// What a step has come to, told while it is done to who shows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sign<'a> {
+    /// It clicks there, in the page's points, on what the page gives this name.
+    Clicks {
+        x: f64,
+        y: f64,
+        name: Option<&'a str>,
+    },
+    /// What it writes or chooses goes in a field that isn't for a password.
+    NoSecret(&'a str),
+}
+
+/// Takes the signs of a run's steps.
+pub type Signs = Box<dyn Fn(Sign<'_>) + Send>;
+
 /// A page an agent uses.
 pub struct Held {
     pub pages: PagesHandle,
@@ -197,9 +213,17 @@ pub struct Held {
     /// How long the page has been asked in vain. The next question waits that much less.
     pub in_vain: Cell<Duration>,
     pub commands: CommandKeys,
+    /// Hears what the steps come to, where somebody may look on.
+    pub signs: Option<Signs>,
 }
 
 impl Held {
+    fn sign(&self, sign: Sign<'_>) {
+        if let Some(signs) = &self.signs {
+            signs(sign);
+        }
+    }
+
     fn may(&self) -> Result<(), Trouble> {
         if let Some(why) = self.hold.ended() {
             return Err(why.into());
@@ -341,7 +365,7 @@ impl Held {
         what: &str,
         at: Option<&PageAt>,
         press: Option<u32>,
-    ) -> Result<(f64, f64), Trouble> {
+    ) -> Result<(f64, f64, Option<String>), Trouble> {
         let mut args = match at {
             None => json!({}),
             Some(PageAt::Control { control }) => json!({ "control": control }),
@@ -351,7 +375,7 @@ impl Held {
         args["press"] = json!(press);
         let found = self.ask(what, args)?;
         match (found["x"].as_f64(), found["y"].as_f64()) {
-            (Some(x), Some(y)) => Ok((x, y)),
+            (Some(x), Some(y)) => Ok((x, y, found["name"].as_str().map(str::to_owned))),
             _ => Err(step("the page couldn't be looked into")),
         }
     }
@@ -359,7 +383,9 @@ impl Held {
     /// Clicks, and gives the number of that click. The page may get it much later.
     fn click(&self, at: &PageAt) -> Result<u32, Trouble> {
         let press = press_number();
-        let (x, y) = self.point("press", Some(at), Some(press))?;
+        let (x, y, name) = self.point("press", Some(at), Some(press))?;
+        let name = name.as_deref();
+        self.sign(Sign::Clicks { x, y, name });
         self.input(Input::Move { x, y })?;
         self.input(Input::Click { x, y })?;
         Ok(press)
@@ -435,6 +461,9 @@ impl Held {
             PageStep::Type { text, at, clear } => {
                 let press = at.as_ref().map(|at| self.click(at)).transpose()?;
                 let field = self.field(*clear, press)?;
+                if field["secret"] == json!(false) {
+                    self.sign(Sign::NoSecret(text));
+                }
                 if !text.is_empty() || (*clear && field["empty"] == json!(false)) {
                     by_page = self.write(text)?;
                 }
@@ -448,7 +477,7 @@ impl Held {
                 self.key(&key)?;
             }
             PageStep::Scroll { dx, dy, at } => {
-                let (x, y) = self.point("locate", at.as_ref(), None)?;
+                let (x, y, _) = self.point("locate", at.as_ref(), None)?;
                 self.input(Input::Move { x, y })?;
                 let (dx, dy) = (*dx, *dy);
                 self.input(Input::Scroll { x, y, dx, dy })?;
@@ -466,7 +495,9 @@ impl Held {
                 // By the clock that the page's `Date.now()` goes by.
                 let until = (SystemTime::now() + CHOOSES_WITHIN).duration_since(UNIX_EPOCH);
                 args["until"] = json!(until.map_or(0, |until| until.as_millis() as u64));
-                self.ask("choose", args)?;
+                if self.ask("choose", args)?["secret"] == json!(false) {
+                    self.sign(Sign::NoSecret(value));
+                }
             }
             PageStep::Wait { ms, text } => self.wait(*ms, text.as_deref(), waited)?,
         }
@@ -739,6 +770,7 @@ mod tests {
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
             commands,
+            signs: None,
         };
         let step = PageStep::Key {
             key: key.to_owned(),
@@ -855,6 +887,7 @@ mod tests {
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
             commands: CommandKeys::default(),
+            signs: None,
         };
         let mut waited = Duration::ZERO;
         let mut steps = steps.iter();
@@ -930,6 +963,7 @@ mod tests {
                     until: Instant::now() + Duration::from_secs(60),
                     in_vain: Cell::default(),
                     commands: CommandKeys::default(),
+                    signs: None,
                 };
                 let done = held.act(step, &mut Duration::default());
                 assert_eq!(done, Err(Trouble::Step(UNGUARDED.to_owned())), "{step:?}");
@@ -960,6 +994,7 @@ mod tests {
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
             commands: CommandKeys::default(),
+            signs: None,
         };
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let before = now() + CHOOSES_WITHIN;
@@ -1016,6 +1051,7 @@ mod tests {
                 until: Instant::now() + Duration::from_secs(60),
                 in_vain: Cell::default(),
                 commands: CommandKeys::default(),
+                signs: None,
             };
             let step = PageStep::Type {
                 text: "a".to_owned(),
@@ -1067,6 +1103,7 @@ mod tests {
             until: Instant::now() + Duration::from_secs(60),
             in_vain: Cell::default(),
             commands: CommandKeys::default(),
+            signs: None,
         };
         let click = PageStep::Click {
             at: PageAt::Control { control: 1 },
@@ -1103,6 +1140,7 @@ mod tests {
             until: Instant::now() + Duration::from_millis(100),
             in_vain: Cell::default(),
             commands: CommandKeys::default(),
+            signs: None,
         };
         let path = "/slow".to_owned();
         let step = held.act(&PageStep::Go { path }, &mut Duration::default());

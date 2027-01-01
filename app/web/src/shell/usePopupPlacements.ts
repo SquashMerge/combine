@@ -9,10 +9,10 @@ export const POPUP_WRITE_MS = 300;
 /**
  * Where the user left each popup, read once at start and written a moment after each change. A change
  * made before the read is done wins over it. Without a readable file the popups have their standard
- * size, and a box that can't be written lasts until the app quits. The Tracker's popup is never in the file.
+ * size, and a box that can't be written lasts until the app quits. The Tracker's popup and a test's window are never in the file.
  */
 export function usePopupPlacements(port: ClientStatePort): Readonly<Record<PopupKind, PopupPlacement>> {
-  const [boxes, setBoxes] = useState<PopupBoxes & { tracker?: PopupBox }>({});
+  const [boxes, setBoxes] = useState<PopupBoxes & { tracker?: PopupBox; test?: PopupBox }>({});
   const changed = useRef(new Set<StoredPopup>());
   const timers = useRef(new Map<StoredPopup, ReturnType<typeof setTimeout>>());
 
@@ -45,5 +45,6 @@ export function usePopupPlacements(port: ClientStatePort): Readonly<Record<Popup
     detail: { box: boxes.detail ?? null, onBox: (box) => keep('detail', box) },
     records: { box: boxes.records ?? null, onBox: (box) => keep('records', box) },
     tracker: { box: boxes.tracker ?? null, onBox: (box) => place('tracker', box) },
+    test: { box: boxes.test ?? null, onBox: (box) => place('test', box) },
   };
 }

@@ -10,6 +10,7 @@ use combine_protocol::{
     PageDataPart, PageDriven, PagePart, PageVersion, PanelRefreshProvenance, ReadPageFile,
     RequestId, RequestPanelRefresh, RevokePage, SavePageData,
 };
+use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::hosts::outbound::{Outbound, RequestKind};
@@ -17,6 +18,7 @@ use crate::hosts::service::HostsService;
 use crate::hosts::web_pages::PageTraffic;
 use crate::pages::address::{PageRef, Record};
 use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
+use crate::pages::drive::watch::{Over, Seen, Tests};
 use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
 use crate::pages::engine::{AppEngine, Go, NoEngine, Place, ViewId};
 use crate::pages::fetch::Ask;
@@ -30,6 +32,8 @@ use crate::pages::service::{
 
 /// The event the webview listens on for everything about its open pages.
 pub const WEB_PAGE_EVENT: &str = "web-page";
+/// The event with the agents' test copies, all of them, whenever one changes.
+pub const AGENT_TESTS_EVENT: &str = "agent-tests";
 
 #[derive(Clone)]
 struct HostsLink(Arc<Outbound>);
@@ -647,6 +651,45 @@ pub fn stop_page_drive(drives: State<'_, Drives>, host_id: String, space: String
     drives.stop_shown(&page(host_id, space, panel));
 }
 
+/// Tells the webview of the agents' test copies from now on.
+pub fn tell_of_tests<R: Runtime>(app: AppHandle<R>, drives: &Drives) {
+    drives.watched_by(move |tests| {
+        if let Err(err) = app.emit(AGENT_TESTS_EVENT, tests) {
+            eprintln!("could not emit {AGENT_TESTS_EVENT}: {err}");
+        }
+    });
+}
+
+/// The agents' test copies there are now.
+#[tauri::command]
+pub fn agent_tests(drives: State<'_, Drives>) -> Tests {
+    drives.tests()
+}
+
+/// Waits for a picture of an agent's test copy, for the window that shows it. Nothing else has one
+/// taken to be shown, so without that window there is none. The answer is the picture's number, four
+/// bytes with the highest first, and its JPEG; it is empty when nothing looks different from the
+/// picture numbered `seen`. It fails once the copy is gone.
+#[tauri::command]
+pub async fn look_at_test(
+    drives: State<'_, Drives>,
+    test: u32,
+    seen: u32,
+) -> Result<Response, String> {
+    let drives = drives.inner().clone();
+    let looked = tauri::async_runtime::spawn_blocking(move || drives.look_at(test, seen));
+    let looked = looked.await.map_err(|err| err.to_string())?;
+    looked
+        .map(|picture| Response::new(framed(picture)))
+        .map_err(|Over| "the test is over".to_owned())
+}
+
+fn framed(picture: Option<Seen>) -> Vec<u8> {
+    picture.map_or_else(Vec::new, |(number, jpeg)| {
+        [&number.to_be_bytes(), jpeg.as_slice()].concat()
+    })
+}
+
 /// Sends the host what the user decided about a page. A `decided` event answers it.
 #[tauri::command]
 pub fn decide_page(
@@ -835,6 +878,80 @@ mod tests {
         drop((first, second));
         PagesFolder::take(temp.path());
         assert_eq!((there(&goes), there(&stays)), (0, 2));
+    }
+
+    #[test]
+    fn the_agents_tests_are_the_ones_the_webview_reads() {
+        use crate::pages::drive::watch::{
+            Doing, Point, StepKind, Test, TestPage, TestState, TestStep,
+        };
+        use combine_protocol::TermId;
+        let contract = contract();
+        assert_eq!(contract["agentTestsEvent"], AGENT_TESTS_EVENT);
+        assert_eq!(contract["commands"]["agentTests"], stringify!(agent_tests));
+        assert_eq!(contract["commands"]["lookAtTest"], stringify!(look_at_test));
+        let host_id = || HostId("6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c".to_owned());
+        let since = 1_800_000_000_000;
+        let panel = Test {
+            id: 7,
+            host_id: host_id(),
+            space: "/work".to_owned(),
+            agent: 9.to_string(),
+            terminal: Some(TermId("hc:t3k".to_owned())),
+            agent_name: "builder".to_owned(),
+            page: TestPage::Panel {
+                panel: "board".to_owned(),
+            },
+            title: Some("Board".to_owned()),
+            width: 1000,
+            height: 700,
+            doing: Doing {
+                state: TestState::Working,
+                step: Some(TestStep {
+                    number: 2,
+                    of: 3,
+                    kind: StepKind::Click,
+                    on: Some("Save".to_owned()),
+                    text: None,
+                    characters: None,
+                }),
+                clicked: Some(Point { x: 10.5, y: 20.0 }),
+                since,
+            },
+        };
+        let app = Test {
+            id: 8,
+            host_id: host_id(),
+            space: "/work".to_owned(),
+            agent: u64::MAX.to_string(),
+            terminal: None,
+            agent_name: "an agent".to_owned(),
+            page: TestPage::App {
+                url: "http://localhost:3000/".to_owned(),
+            },
+            title: None,
+            width: 390,
+            height: 844,
+            doing: Doing {
+                since: since + 1,
+                ..Doing::default()
+            },
+        };
+        let tests = Tests {
+            number: 4,
+            tests: vec![panel, app],
+        };
+        assert_eq!(
+            serde_json::to_value(tests).expect("JSON"),
+            contract["agentTests"]
+        );
+    }
+
+    #[test]
+    fn a_picture_has_its_number_before_it() {
+        assert!(framed(None).is_empty());
+        let picture = (258, std::sync::Arc::new(vec![7, 8]));
+        assert_eq!(framed(Some(picture)), [0, 0, 1, 2, 7, 8]);
     }
 
     #[test]

@@ -101,6 +101,8 @@ macro_rules! with_commands {
             pages::unfocus_page,
             pages::app_used,
             pages::stop_page_drive,
+            pages::agent_tests,
+            pages::look_at_test,
             pages::decide_page,
             app_urls::save_app_urls,
             app_urls::approve_app_url,
@@ -227,6 +229,7 @@ pub fn build(builder: tauri::Builder<Wry>, context: tauri::Context) -> tauri::Re
             let hidden: Vec<AppsQueue> = (0..COPIES_MAX).map(|_| AppsQueue::default()).collect();
             let asks = std::iter::once(&tabs).chain(&hidden).map(AppsQueue::ways);
             let ways = app_urls::Forwards::start(forward_queue, &service, asks.collect());
+            pages::tell_of_tests(app.handle().clone(), &drives);
             pages::start_drives(
                 &|reports, rules| pages::engine(app.handle(), reports, rules, &folder),
                 &drives,

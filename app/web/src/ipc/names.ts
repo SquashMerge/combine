@@ -99,6 +99,10 @@ export const FOCUS_APP_COMMAND = 'focus_app';
 export const UNFOCUS_PAGE_COMMAND = 'unfocus_page';
 export const APP_USED_COMMAND = 'app_used';
 export const STOP_PAGE_DRIVE_COMMAND = 'stop_page_drive';
+/** Every test copy the agents have in this app; the event tells of each change. */
+export const AGENT_TESTS_COMMAND = 'agent_tests';
+export const AGENT_TESTS_EVENT = 'agent-tests';
+export const LOOK_AT_TEST_COMMAND = 'look_at_test';
 export const DECIDE_PAGE_COMMAND = 'decide_page';
 export const WEB_PAGE_EVENT = 'web-page';
 export const SAVE_APP_URLS_COMMAND = 'save_app_urls';

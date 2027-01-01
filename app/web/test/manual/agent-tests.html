@@ -1,0 +1,14 @@
+<!doctype html>
+<!--
+  The mark of an agent that tests a page, and the window that shows it (#563), over the app as a browser
+  lays it out. Run `npx vite --config test/manual/vite.config.ts --port <port>` in app/web and open /agent-tests.html; `?light` is
+  the light theme, `&closed` leaves the window closed, `&waits` and `&ended` are its later states, and
+  `&phone` tests an app in a narrow page. No build includes this page.
+-->
+<html lang="en">
+  <head><meta charset="UTF-8" /><title>Agent tests</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./agent-tests.tsx"></script>
+  </body>
+</html>

@@ -24,6 +24,7 @@ import {
   isLive,
 } from '../model/hosts';
 import type { HostId, TermId } from '../model/ids';
+import { type AgentTest, testsIn } from '../model/agentTests';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import { herdrIdsOf } from '../model/spaceManagement';
 import { type ActionSession, type TerminalActionKind, actionSessionOf } from '../model/terminalActions';
@@ -35,7 +36,8 @@ import type { CloseOpener } from './closeQuestion';
 import { moveSpace, sortSpaces } from './order';
 import { useSpaceDrag } from './useSpaceDrag';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
-import { type ActiveTerminals, TerminalList } from './TerminalList';
+import { type ActiveTerminals, TerminalList, type Testing, isWatched } from './TerminalList';
+import { TestMark } from './TestMark';
 import { noRepeat } from './trackerParts';
 import { type NameClicks, type NamedRow, useNameClicks } from './useNameClicks';
 import logoUrl from './combine-icon-small.svg';
@@ -69,6 +71,8 @@ interface SpaceRailProps {
    * Given always or never: the rail's rows are drawn anew when that changes.
    */
   tracker?: ReactNode;
+  /** The pages that agents test in this app. */
+  testing?: Testing | undefined;
   /** How much waits for the user in each space, by its ID: the Tracker's own count (`TrackerView.waitingIn`). */
   waitingIn?: ReadonlyMap<string, number> | undefined;
   /** Shows what waits in a space; `opener` is the button pressed. */
@@ -136,6 +140,7 @@ interface HostSectionProps {
   rail: HostRail;
   onMoveSpaces: SpaceRailProps['onMoveSpaces'];
   onToggleHost: SpaceRailProps['onToggleHost'];
+  testing: Testing | undefined;
   waitingIn: SpaceRailProps['waitingIn'];
   onShowWaiting: SpaceRailProps['onShowWaiting'];
   actions: RailActions | undefined;
@@ -185,6 +190,7 @@ function HostSection({
   rail,
   onMoveSpaces,
   onToggleHost,
+  testing,
   waitingIn,
   onShowWaiting,
   actions,
@@ -370,6 +376,10 @@ function HostSection({
               disclosure.opened.has(id) ||
               (actions?.renamed != null && actions.renamed.terminal !== null && sameSpace(actions.renamed.space, space.key)) ||
               (isSelected && !disclosure.closed.has(id)));
+          const tested = live && testing !== undefined ? testsIn(testing.tests, space.key) : [];
+          // Each at its agent's terminal where that is in sight, and the rest here: the newest of them.
+          const shownBelow = ({ terminal }: AgentTest): boolean => expanded && space.terminals.some(({ id }) => id === terminal);
+          const test = tested.filter((each) => !shownBelow(each)).sort((a, b) => b.id - a.id)[0];
           const dropAt = drag?.target ?? null;
           const drop =
             dropAt === index ? 'before' : dropAt === spaces.length && index === spaces.length - 1 ? 'after' : undefined;
@@ -450,6 +460,9 @@ function HostSection({
                     <span className="visually-hidden">waiting for you in {name}</span>
                   </button>
                 )}
+                {test !== undefined && testing !== undefined && (
+                  <TestMark test={test} at={`${test.agentName} in ${name}`} watched={isWatched(testing, test)} onWatch={testing.onWatch} />
+                )}
                 {isSelected && addTerminal}
               </div>
               <RailNameFault row={{ space: space.key, terminal: null }} actions={actions} />
@@ -468,6 +481,7 @@ function HostSection({
                   }
                   busy={busyTerminals}
                   inView={isSelected}
+                  testing={testing === undefined ? undefined : { ...testing, tests: tested }}
                   actions={actions}
                   names={names}
                 />
@@ -511,6 +525,7 @@ export function SpaceRail({
   seen = NO_SEEN,
   notices,
   tracker,
+  testing,
   waitingIn,
   onShowWaiting,
   onTerminalAction,
@@ -609,6 +624,7 @@ export function SpaceRail({
             rail={(host.hostId === null ? undefined : rails?.get(host.hostId)) ?? NO_RAIL}
             onMoveSpaces={onMoveSpaces}
             onToggleHost={onToggleHost}
+            testing={testing}
             waitingIn={waitingIn}
             onShowWaiting={onShowWaiting}
             actions={actions}

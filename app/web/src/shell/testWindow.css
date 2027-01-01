@@ -1,0 +1,108 @@
+/* The window that shows an agent's test of a page (#563), and the mark that opens it. */
+.test-window {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  /* Under every dialog and its backdrop. */
+  z-index: 50;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(560px, 100vw - 24px);
+  height: min(440px, 100vh - 24px);
+  padding: 12px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+  box-shadow: var(--float);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.test-window[data-placed] {
+  right: auto;
+  bottom: auto;
+}
+
+.test-window h2 {
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-body {
+  container-type: size;
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  color: var(--text-muted);
+}
+
+.test-body[data-dimmed="true"] > .test-picture {
+  opacity: var(--disabled-opacity);
+}
+
+/* As large as fits, and never larger than the page is. */
+.test-picture {
+  position: relative;
+  flex: none;
+  width: min(100cqw, 100cqh * var(--test-width) / var(--test-height), var(--test-width) * 1px);
+}
+
+.test-picture > canvas {
+  display: block;
+  width: 100%;
+  border-radius: 4px;
+}
+
+.test-ring {
+  position: absolute;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  margin: -12px 0 0 -12px;
+  border: 3px solid var(--purple);
+  border-radius: 50%;
+  outline: 1px solid var(--text);
+  pointer-events: none;
+}
+
+.test-says {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.test-step {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-color: transparent;
+  color: var(--text);
+}
+
+.test-mark[aria-pressed="true"] {
+  background: var(--raised);
+  border-color: var(--purple);
+}

@@ -486,7 +486,7 @@ describe('focus and opacity', () => {
     }
   });
 
-  it('uses opacity only for disabled controls, an unhovered tab ×, a drag source, the offline tile, the stale screen, a held instance, the greyed last good result, a record that is gone and a picture that is', () => {
+  it('uses opacity only for disabled controls, an unhovered tab ×, a drag source, the offline tile, the stale screen, a held instance, the greyed last good result, a record that is gone, a picture that is and that of a test that ended', () => {
     const used = rules
       .filter((r) => r.declarations['opacity'] !== undefined)
       .map((r) => `${r.selector} = ${r.declarations['opacity']}`)
@@ -498,6 +498,7 @@ describe('focus and opacity', () => {
         '.record-sheet-body [data-greyed] = var(--disabled-opacity)',
         '.tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus)) > .tab-close = 0',
         '.layout[data-offline] .tile = 0.85',
+        '.test-body[data-dimmed="true"] > .test-picture = var(--disabled-opacity)',
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',

@@ -18,13 +18,24 @@ import {
   sessionKey,
   terminalActionFor,
 } from '../model/terminalActions';
+import { type AgentTest, newestOf, ofSameAgent } from '../model/agentTests';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
 import type { CloseOpener } from './closeQuestion';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
+import { TestMark } from './TestMark';
 import { noRepeat } from './trackerParts';
 import type { NameClicks, NamedRow } from './useNameClicks';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
+
+/** The agents' tests, the one in the window, and what a press on a mark does. */
+export interface Testing {
+  tests: readonly AgentTest[];
+  watched: AgentTest | null;
+  onWatch: (test: AgentTest) => void;
+}
+
+export const isWatched = ({ watched }: Testing, test: AgentTest): boolean => watched !== null && ofSameAgent(watched, test);
 
 interface TerminalListProps {
   host: HostView;
@@ -47,6 +58,8 @@ interface TerminalListProps {
   busy?: ReadonlySet<string>;
   /** The space is the selected one. */
   inView?: boolean;
+  /** The pages that the space's agents test, and the window that shows them. */
+  testing?: Testing | undefined;
   /** What the menus of the rows do. Without it they have none. */
   actions?: RailActions | undefined;
   /** Tells a double click on a name. Without it none renames. */
@@ -93,6 +106,7 @@ export function TerminalList({
   onTerminalAction,
   busy,
   inView = false,
+  testing,
   actions,
   names,
 }: TerminalListProps) {
@@ -170,6 +184,8 @@ export function TerminalList({
         const delivery = live ? terminal.subscribed : null;
         const marked = delivery !== null;
         const markId = `${markIds}-${terminal.id}`;
+        const known = live ? testing?.tests.find((each) => each.terminal === terminal.id) : undefined;
+        const test = known === undefined || testing === undefined ? null : newestOf(testing.tests, known);
         const row: NamedRow = { space: space.key, terminal: terminal.id, session: actionSessionOf(host), herdr: '' };
         const parts = (named: ReactNode) => (
           <>
@@ -196,7 +212,7 @@ export function TerminalList({
             data-dimmed={dimmed}
             aria-current={isActive ? 'true' : undefined}
             data-actionable={action === null ? undefined : 'true'}
-            data-marked={marked ? 'true' : undefined}
+            data-marked={marked || test !== null ? 'true' : undefined}
           >
             {actions !== undefined && sameRow(actions.renamed, space.key, terminal.id) ? (
               <div className="terminal-entry" data-agent={badge?.state}>
@@ -225,6 +241,9 @@ export function TerminalList({
             )}
             {actions !== undefined && <RailMenu label={terminal.name} session={actionSessionOf(host)} entries={(opened) => entriesOf(terminal, opened)} />}
             {delivery !== null && <EventsMark id={markId} delivery={delivery} />}
+            {test !== null && testing !== undefined && (
+              <TestMark test={test} at={terminal.name} watched={isWatched(testing, test)} onWatch={testing.onWatch} />
+            )}
             {action !== null && wording !== null && session !== null && (
               <button
                 // A new session or action (End becoming Remove when the program exits) replaces the
