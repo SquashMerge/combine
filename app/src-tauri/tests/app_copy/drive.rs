@@ -127,6 +127,10 @@ impl Copy {
                 let to = folder.join(format!("{name}.jpg"));
                 let (tell, told) = mpsc::channel();
                 self.on_main(move |_, mtm| picture::take(to, tell, mtm))?;
+                if let Ok(said) = told.recv_timeout(PATIENCE) {
+                    return said;
+                }
+                self.on_main(|_, _| picture::without_the_rest())?;
                 waited(&told, "the pages aren't drawn")?
             }
             "lists" => {
@@ -160,6 +164,12 @@ impl Copy {
                         place::cover(which, place, mtm);
                     });
                 });
+                Ok(json!({}))
+            }
+            "hide" if self.given.for_test => {
+                let which = place::COVERS.iter().position(|it| asked["title"] == *it);
+                let which = which.ok_or("the test has no such page")?;
+                self.on_main(move |_, mtm| place::hide(which, mtm))??;
                 Ok(json!({}))
             }
             // The main thread does nothing for longer than the copy waits for it.

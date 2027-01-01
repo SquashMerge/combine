@@ -664,6 +664,25 @@ fn a_picture_has_every_page_as_it_lies() {
         assert_eq!(is, wanted, "{at:?} is {color:?}");
     }
     assert!(copy.ask(&json!({ "op": "picture", "name": "../x" }))["problem"].is_string());
+
+    // One under a plain cover of its own, as an agent's test copy is, is no page in sight.
+    copy.ask(&json!({ "op": "hide", "title": "Lower" }));
+    let said = copy.ask(&json!({ "op": "picture", "name": 8 }));
+    assert_eq!(said["missing"], json!([]), "{said}");
+    let (_, colors) = looked_at(&copy.root.join("pictures/8.jpg"), &points[1..4]);
+    assert!(!near(colors[0], red), "{colors:?}");
+    assert!(near(colors[2], blue), "{colors:?}");
+    let said = copy.ask(&json!({ "op": "read", "page": "Lower" }));
+    assert!(said["problem"].to_string().contains("no page"), "{said}");
+
+    // One that hangs is missed by name, and the others are there.
+    let hang = json!({ "op": "act", "page": "Upper", "steps": [click("Hang")] });
+    assert_eq!(copy.ask(&hang)["steps_done"], 1);
+    thread::sleep(Duration::from_secs(1));
+    let said = copy.ask(&json!({ "op": "picture", "name": 9 }));
+    assert_eq!(said["missing"], json!(["Upper"]), "{said}");
+    let (_, colors) = looked_at(&copy.root.join("pictures/9.jpg"), &points[3..4]);
+    assert!(!near(colors[0], blue), "{colors:?}");
     copy.is_out_of_sight();
 }
 

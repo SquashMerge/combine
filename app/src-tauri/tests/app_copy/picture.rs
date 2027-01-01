@@ -27,6 +27,11 @@ use super::place;
 /// What one page draws and where that is in the picture, from its lower left corner.
 type Layer = (Retained<NSImage>, NSRect);
 
+thread_local! {
+    /// The picture that is being taken: a copy takes one at a time.
+    static TAKING: RefCell<Option<Rc<Taking>>> = const { RefCell::new(None) };
+}
+
 struct Taking {
     /// From the lowest to the topmost, as they come. None is one that isn't there or couldn't be drawn.
     layers: RefCell<Vec<Option<Layer>>>,
@@ -52,6 +57,7 @@ pub fn take(to: PathBuf, tell: Sender<Result<Value, String>>, mtm: MainThreadMar
         to,
         tell,
     });
+    TAKING.set(Some(Rc::clone(&taking)));
     for (number, (web, at)) in views.into_iter().enumerate() {
         let taking = Rc::clone(&taking);
         let done = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
@@ -59,7 +65,7 @@ pub fn take(to: PathBuf, tell: Sender<Result<Value, String>>, mtm: MainThreadMar
             let image = unsafe { Retained::retain(image) };
             taking.layers.borrow_mut()[number] = image.map(|image| (image, at));
             taking.left.set(taking.left.get() - 1);
-            if taking.left.get() == 0 {
+            if taking.left.get() == 0 && is_taken(&taking) {
                 let _ = taking.tell.send(taking.finish());
             }
         });
@@ -68,6 +74,24 @@ pub fn take(to: PathBuf, tell: Sender<Result<Value, String>>, mtm: MainThreadMar
             let config = WKSnapshotConfiguration::new(mtm);
             web.takeSnapshotWithConfiguration_completionHandler(Some(&config), &done);
         }
+    }
+}
+
+/// Whether this is the picture being taken still. It isn't from then on.
+fn is_taken(taking: &Rc<Taking>) -> bool {
+    TAKING.with_borrow_mut(|now| {
+        let is = now.as_ref().is_some_and(|now| Rc::ptr_eq(now, taking));
+        if is {
+            *now = None;
+        }
+        is
+    })
+}
+
+/// Finishes the picture being taken with the pages that are drawn. One that hangs never is.
+pub fn without_the_rest() {
+    if let Some(taking) = TAKING.take() {
+        let _ = taking.tell.send(taking.finish());
     }
 }
 
