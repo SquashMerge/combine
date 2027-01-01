@@ -101,6 +101,7 @@ class StarterInventory(unittest.TestCase):
             (released.format(f'    "{other}",\n    /* "{digest}", */\n'), odd),
             (released.format(f'    "{other}",\n    /* /* */\n    "{digest}",\n    */\n'), odd),
             (f'    "{digest}",\n', odd),
+            ("/*\n" + released.format(f'    "{digest}",\n') + "*/\n" + released.format(f'    "{other}",\n'), "more than once"),
         ):
             known.write_text(text)
             self.commit()
