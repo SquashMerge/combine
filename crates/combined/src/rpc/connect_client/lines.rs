@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use combine_protocol::{self as wire, DaemonMessage, ThreadDelivery, ThreadHold};
 use serde::Serialize;
 
+use super::acts::{Outcome, Why};
 use crate::core::{cut_text, short_line, QUESTION_CUTS};
 
 /// The versions this program speaks, the newest two at most.
 pub const VERSIONS: [u64; 1] = [1];
-const FEATURES: [&str; 1] = ["tracker"];
+const FEATURES: [&str; 3] = ["tracker", "tracker_acts", "alive"];
 /// The most bytes of a line from the host, without its line feed.
 pub const LINE_MAX: usize = 1 << 20;
 const SAY_MAX: usize = 300;
@@ -38,7 +39,7 @@ enum Line<'a> {
         version: u64,
         host_id: &'a str,
         combine: &'a str,
-        features: [&'a str; 1],
+        features: [&'a str; 3],
     },
     Error {
         code: Code,
@@ -51,6 +52,15 @@ enum Line<'a> {
         questions: Vec<Question<'a>>,
         questions_total: u64,
     },
+    Result {
+        id: &'a str,
+        outcome: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        why: Option<Why>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        say: Option<String>,
+    },
+    Alive {},
 }
 
 #[derive(Serialize)]
@@ -96,11 +106,13 @@ struct Agent<'a> {
 
 /// How a message of the user to an item's agent stands.
 #[derive(Serialize)]
-struct Sent {
-    id: u64,
-    state: &'static str,
+pub struct Sent {
+    pub id: u64,
+    pub state: &'static str,
     held: Option<&'static str>,
     at: u64,
+    /// When the user last had it sent: another time for each press, where `id` stays.
+    pub pressed: u64,
 }
 
 #[derive(Serialize)]
@@ -153,6 +165,27 @@ pub fn error(code: Code, say: &str) -> String {
     })
 }
 
+pub fn result(id: &str, outcome: Outcome) -> String {
+    let (outcome, why, say) = match outcome {
+        Outcome::Ok => ("ok", None, None),
+        Outcome::Refused(why, say) => ("refused", Some(why), Some(short_line(&say, SAY_MAX))),
+        Outcome::Unsure => {
+            let say = "It may have been done the first time. Nothing was done now.";
+            ("unsure", None, Some(say.to_owned()))
+        }
+    };
+    text(&Line::Result {
+        id,
+        outcome,
+        why,
+        say,
+    })
+}
+
+pub fn alive() -> String {
+    text(&Line::Alive {})
+}
+
 /// What the daemon said of its Tracker so far.
 pub struct Lists {
     /// What the desktop calls each space that is listed.
@@ -175,6 +208,20 @@ impl Default for Lists {
 }
 
 impl Lists {
+    /// Whether the client has been sent them.
+    pub fn is_begun(&self) -> bool {
+        self.begun
+    }
+
+    /// `None` when the daemon couldn't list them.
+    pub fn items(&self) -> Option<&[wire::TrackerItem]> {
+        self.items.as_deref()
+    }
+
+    pub fn questions(&self) -> &[wire::Question] {
+        &self.questions.questions
+    }
+
     /// Takes a message of the daemon, and gives the new `tracker` line if it changes that.
     pub fn take(&mut self, message: DaemonMessage) -> Option<String> {
         match message {
@@ -329,13 +376,13 @@ fn agent(owner: &wire::ItemOwner) -> Agent<'_> {
 }
 
 /// An item's thread has one request with one message, the user's. Gives that and its words.
-fn sent(thread: &wire::PanelThread) -> Option<(Sent, &str)> {
+pub fn sent(thread: &wire::PanelThread) -> Option<(Sent, &str)> {
     let request = thread.requests.last()?;
     let wire::ThreadMessage::User {
         text,
         at_ms,
+        queued_ms,
         delivery,
-        ..
     } = request.messages.last()?
     else {
         return None;
@@ -362,6 +409,7 @@ fn sent(thread: &wire::PanelThread) -> Option<(Sent, &str)> {
         state,
         held: other.or(held).filter(|_| state == "queued"),
         at: *at_ms,
+        pressed: *queued_ms,
     };
     Some((sent, text))
 }
