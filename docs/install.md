@@ -8,7 +8,7 @@ Combine has three parts:
 
 One machine can be both an agent host and a client.
 
-**On a Mac, start with the app:** it can install the rest there, see [Set up this Mac from the app](#set-up-this-mac-from-the-app). For other machines, for Linux, and to do it by hand, follow steps 1 through 6 in order: install `combined`, `combine`, herdr-core and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
+**On a Mac, start with the app:** it can install the rest there, see [Set up this Mac from the app](#set-up-this-mac-from-the-app). Later it also [updates](#update-this-mac-from-the-app) and [removes](#remove-combine-with-the-app) it. For other machines, for Linux, and to do it by hand, follow steps 1 through 6 in order: install `combined`, `combine`, herdr-core and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
 
@@ -55,14 +55,14 @@ It doesn't install Claude Code, Codex or any other agent. Install the ones you u
 
 **Before you click,** Combine looks at this Mac. If it finds something it isn't sure about, it says so, offers no setup and changes nothing:
 
-- **Combine already runs here, in another version:** see [Upgrading](#upgrading). The setup doesn't update.
+- **Combine is here already, in an older version:** then the window offers to [update it](#update-this-mac-from-the-app). If it is newer than the app, install the newer app.
 - **An installation may still be running:** wait a few minutes, then click **Look again**. If it was interrupted, and surely isn't running any more (after a restart of the Mac it isn't), remove its lock with the command on the page.
 - **The background service is switched off:** turn it on in **System Settings → General → Login Items & Extensions**, then click **Look again**.
 - **A part of Combine is there already:** go on by hand from step 1.
 
 **After you clicked,** it can still stop, for instance when the background service is switched off or doesn't answer. What was done until then stays: the programs, herdr-core and the service's file may be there already. The page shows which steps are done, which one failed, which never started, and which may still be running. Do what the page says, then click **Look again**: Combine offers to do what is left, or says what is in the way.
 
-**To undo it,** whether it got to its end or not, follow [Remove Combine from a Mac](#remove-combine-from-a-mac).
+**To undo it,** whether it got to its end or not, see [Remove Combine from a Mac](#remove-combine-from-a-mac).
 
 Then go on with [Open your first panel](#open-your-first-panel).
 
@@ -184,7 +184,7 @@ When it worked, `launchctl print` shows `state = running`, `~/Library/Logs/combi
 
 launchd starts the daemon with a minimal environment, so it uses the default herdr-core socket unless `daemon.json` names another one.
 
-- **Restart after an upgrade:** `launchctl kickstart -k gui/$(id -u)/com.squashmerge.combined`
+- **Restart after an upgrade:** `launchctl kill SIGTERM gui/$(id -u)/com.squashmerge.combined`. The daemon saves what is pending and ends, and launchd starts the new one within about 10 seconds.
 - **Remove the service:** `launchctl bootout gui/$(id -u)/com.squashmerge.combined`, then delete the plist. To remove all of Combine, see [Remove Combine from a Mac](#remove-combine-from-a-mac).
 
 ### Linux: systemd user service
@@ -390,9 +390,26 @@ When it worked, an agent started in one of your spaces sees Combine's MCP tools 
 
 ## Upgrading
 
-Rerun the tarball install from [step 1](#1-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`, and leaves herdr-core as it is), restart the service (see [Run the daemon as a service](#3-run-the-daemon-as-a-service)), install the app again from [step 4](#4-install-the-app), and update the starter plugins you use, from the Plugins screen or with `combine plugin setup <provider>`.
+The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together when a release changes the protocol version. A host that doesn't fit isn't connected, and the rail says that its Combine is older or newer than the app. Versions up to 0.3.0 show `protocol version mismatch: client <c>, daemon <d>` instead, where `client` is the app; a newer one has these numbers in **About Combine**.
 
-The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together when a release changes the protocol version; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host, where `client` is the app.
+### Update this Mac from the app
+
+An app newer than 0.3.0 can update the Combine on its own Mac, also one you installed by hand with the paths of this page.
+
+1. Quit Combine, [install the new app](#4-install-the-app) and open it.
+2. In the rail, click **Update this Mac…** below this Mac's name. If it isn't there, choose **Set up this Mac…** in the **Combine** menu.
+3. Combine shows both versions and what it would do. Nothing is changed until you click **Update this Mac**.
+4. When it says that this Mac is updated, restart the agents that were running: they get Combine's tools back then. Starter plugins may have updates of their own, under **Plugins…**.
+
+It replaces `combined`, `combine` and the starter plugins, and restarts the background service. herdr-core, your terminals and agents, your data and the settings stay as they are. It doesn't go back to an older version.
+
+If Combine finds something it isn't sure about, it says so and changes nothing. If an update stops halfway, open the same window again: it offers **Finish the update**.
+
+Update your other machines by hand.
+
+### By hand
+
+Rerun the tarball install from [step 1](#1-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`, and leaves herdr-core as it is), restart the service (see [Run the daemon as a service](#3-run-the-daemon-as-a-service)), install the app again from [step 4](#4-install-the-app), and update the starter plugins you use, from the Plugins screen or with `combine plugin setup <provider>`.
 
 ### From 0.2 to 0.3
 
@@ -406,7 +423,7 @@ The app and every daemon it connects to must speak the same protocol version. Un
 
 **While versions are mixed,** the host shows why it doesn't connect. The 0.3.0 app shows `protocol version mismatch: client 33, daemon 29` for a host that still runs 0.2: upgrade it, then click **Retry** under its name. A 0.2 app shows `client 29, daemon 33` for a host you have upgraded: upgrade that app. An app that is still running stays the old version until you quit it.
 
-**Set up this Mac** doesn't upgrade. On a Mac that runs 0.2, follow the steps above.
+**Set up this Mac** in the 0.3.0 app doesn't upgrade. On a Mac that runs 0.2, follow the steps above. A newer app [can do it](#update-this-mac-from-the-app).
 
 **Going back to 0.2** isn't supported. 0.2 refuses a plugin that brings its own page or asks for a longer run (`time_limit_secs`), and a settings file in which a CLI source has a `timeout_ms` over 8000.
 
@@ -433,13 +450,27 @@ Go straight to 0.3.0.
 
 ## Remove Combine from a Mac
 
-This undoes [Set up this Mac](#set-up-this-mac-from-the-app), also one that didn't get to its end, and an installation by hand with the paths of this page. Go through it in this order.
+This undoes [Set up this Mac](#set-up-this-mac-from-the-app), also one that didn't get to its end, and an installation by hand with the paths of this page.
 
 **herdr-core stays, with the terminals and agents that run in it.** They are yours and don't need Combine: `~/.local/bin/herdr-core ls` in a terminal lists them. Leave its programs `herdr-core` and `hc` in `~/.local/bin`, and its folders `herdr-core` in `~/.local/share`, `~/.local/state` and `~/.config`, as they are. Your projects stay as they are too, with what is in their `.workspace` folders. If you also want to remove herdr-core, follow [its own documentation](https://github.com/herdrdev/herdr-core); that ends every terminal it runs.
 
+### Remove Combine with the app
+
+An app newer than 0.3.0 does it for you:
+
+1. Choose **Set up this Mac…** in the **Combine** menu and click **Remove from this Mac…**.
+2. Combine lists what goes and what stays. Nothing is changed until you click **Remove Combine from this Mac**.
+3. At the end it says what is left for you to do: your agents' settings, the line in `~/.zprofile`, [your data](#delete-your-data-too) and the app itself. You can also quit Combine there, or set this Mac up again.
+
+It takes this Mac out of the app's list, stops the background service, and deletes its file, the programs and the starter plugins. All your data stays. If it stops halfway, open the same window again: it shows what is left.
+
+If Combine on another computer connects to this Mac, delete the entry in that computer's `hosts.json` too.
+
+The parts below do the same by hand. Go through them in this order.
+
 ### Stop Combine
 
-If a setup is still running, wait until it has ended: it goes on when you quit Combine, and would put files back. While it runs there is a folder `~/.local/bin/.combine-install.lock`. If that folder stays and surely nothing is installing Combine any more (after a restart of the Mac nothing is), remove it with `rmdir ~/.local/bin/.combine-install.lock`.
+If a setup, an update or a removal is still running, wait until it has ended: it goes on when you quit Combine, and a setup would put files back. While it runs there is a folder `~/.local/bin/.combine-install.lock`. If that folder stays and surely nothing is installing Combine any more (after a restart of the Mac nothing is), remove it with `rmdir ~/.local/bin/.combine-install.lock`.
 
 Quit Combine (Cmd+Q). Then open **Terminal** and stop the background service:
 
@@ -459,6 +490,7 @@ rm ~/Library/LaunchAgents/com.squashmerge.combined.plist
 rm ~/.local/bin/combined ~/.local/bin/combine
 rm -r ~/.local/bin/combine-starters
 rm -f ~/Library/Application\ Support/com.squashmerge.combine/setup-unfinished.json
+rm -f ~/Library/Application\ Support/com.squashmerge.combine/update-unfinished.json
 ```
 
 After a setup that didn't get to its end, some of these aren't there: `rm` then says `No such file or directory`, and you can go on.
