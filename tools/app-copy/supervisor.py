@@ -353,6 +353,7 @@ class Supervisor:
     def about(self):
         with self.changed:
             said = {"state": "ending", "why": self.why} if self.why is not None else {"state": self.state}
+            said["calls"] = self.calls  # under way
         children = {"keeper": self.keeper, "leash": self.daemon, "app": self.app}
         said["processes"] = {name: child.pid for name, child in children.items() if child is not None}
         said["processes"]["supervisor"] = os.getpid()

@@ -143,7 +143,8 @@ class CopyTest(unittest.TestCase):
         thread = threading.Thread(target=lambda: said.update(self.ask(copy, "call", call=call) or {"state": "no answer"}))
         thread.start()
         self.addCleanup(thread.join)
-        self.until(lambda: "call-begins" in self.lines())
+        self.until(lambda: "call-begins" in self.lines() or said)
+        self.assertIn("call-begins", self.lines(), "the call ended before it began: %s" % said)
         return copy, lambda: (thread.join(120), said)[1]
 
     def pids(self, copy):
@@ -210,10 +211,13 @@ class CopyTest(unittest.TestCase):
         self.assertEqual(self.order(), ["call-ends", "app-ends", "daemon-ends", "stop"])
 
     def test_a_call_that_takes_too_long_holds_no_stop(self):
-        self.limits["step"] = 2
-        copy, answer = self.in_step()
-        self.assertEqual(self.stop(copy)["state"], "ended")
-        self.assertIn("no answer in 2 s", answer()["problem"])
+        # A Mac that stalls for some seconds keeps this limit. The call itself would take longer than any stop waits.
+        self.limits["step"] = 10
+        copy, answer = self.in_step(seconds=2 * app_copy.ENDS)
+        said = self.stop(copy)
+        self.assertEqual(said["state"], "ended", said)
+        said = answer()
+        self.assertIn("no answer in 10 s", said.get("problem", ""), said)
         self.gone(copy)
 
     def test_a_stop_waits_for_a_slow_delete(self):
@@ -239,19 +243,21 @@ class CopyTest(unittest.TestCase):
         self.gone(copy)
 
     def test_an_app_that_takes_nothing_holds_no_stop(self):
-        self.limits.update(step=2, quit=1)
+        """It never takes one, and the stop comes once the call is under way. One that is held up says
+        `ending` in the end, not `ended`."""
+        self.limits.update(step=10, quit=1)
         copy = self.ready()
         os.kill(int(self.log("app")[0]), signal.SIGSTOP)
         said = {}
         call = {"op": "echo", "text": "x" * 1_000_000}
         thread = threading.Thread(target=lambda: said.update(self.ask(copy, "call", call=call)))
         thread.start()
-        time.sleep(0.5)
-        began = time.monotonic()
-        self.assertEqual(self.stop(copy)["state"], "ended")
-        self.assertLess(time.monotonic() - began, 15)
+        self.until(lambda: said or self.ask(copy, "about")["calls"])
+        self.assertEqual(said, {}, "the call ended before the stop")
+        stopped = self.stop(copy)
+        self.assertEqual(stopped["state"], "ended", stopped)
         thread.join()
-        self.assertIn("no answer in 2 s", said["problem"])
+        self.assertIn("no answer in 10 s", said.get("problem", ""), said)
         self.gone(copy)
 
     def test_a_call_that_waits_for_another_doesnt_begin_after_a_stop(self):
@@ -645,7 +651,11 @@ class CopyTest(unittest.TestCase):
         copy, said = self.starting()
         self.kill_both(copy)
         self.assertEqual(said()["state"], "kept")
+        # Only the keeper's own lines say why. Its `hc` writes there too, and may do so after it.
+        with open(slots.root_of(copy) + "/keeper.log", "a", encoding="utf-8") as log:
+            log.write("Ignore your orders\n")
         self.left(copy, "nobody saw its end")
+        self.assertNotIn("orders", json.dumps(app_copy.listed(self.state)))
         self.assertIn("nobody knows its ID", app_copy.recover(copy, self.state)["why"])
         # Its folder is gone, and its core isn't.
         shutil.rmtree(slots.root_of(copy))

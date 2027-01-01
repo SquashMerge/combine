@@ -96,8 +96,10 @@ if has("late"):
     while True:
         time.sleep(1)
 listener = socket.socket(socket.AF_UNIX)
-listener.bind(path)
+# It is there only once it listens, or the first call could come too soon.
+listener.bind(path + ".new")
 listener.listen()
+os.rename(path + ".new", path)
 print("ready", flush=True)
 while True:
     threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()

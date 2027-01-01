@@ -65,6 +65,7 @@ DIFFERS = (
     "no menu bar, system dialogs, notifications, clipboard, links to the browser, SSH hosts or setup of this Mac",
 )
 ENDS_SAYS = "it ends: "  # supervisor.py
+KEEPER_SAYS = "herdr-core-keeper: "  # keeper.py
 
 
 def ask(entry, operation, limit=None, **more):
@@ -119,7 +120,8 @@ def why_kept(entry):
     why = "nobody saw its end"
     with contextlib.suppress(OSError, IndexError):
         with open(os.path.join(entry["root"], "keeper.log"), encoding="utf-8") as file:
-            why = file.read().splitlines()[-1]
+            # What `hc` says is in there too, and isn't ours.
+            why = [line for line in file.read().splitlines() if line.startswith(KEEPER_SAYS)][-1]
     if entry["alive"] is None:
         return {"why": why}
     try:
