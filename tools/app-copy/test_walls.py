@@ -44,6 +44,22 @@ ask.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
 SERVICE = 2
 print(json.dumps({name: ask(os.getpid(), b"mach-lookup", SERVICE, ctypes.c_char_p(name.encode())) for name in sys.argv[1:]}))
 """
+UNKNOWN = 1102  # BOOTSTRAP_UNKNOWN_SERVICE
+EVERYWHERE = "com.apple.SecurityServer"  # not one for each account
+# Runs tries.py with these answers to who looks for a service.
+LOOKS_UP = """
+import json, runpy, sys
+program, given, answers = sys.argv[1:]
+tries = runpy.run_path(program)
+answers, real = json.loads(answers), tries["look_up"]
+def look_up(name):
+    if name not in answers:
+        return real(name)
+    if answers[name]:
+        raise OSError("macOS answers %d" % answers[name])
+tries["main"].__globals__["look_up"] = look_up
+print(json.dumps(tries["main"](json.loads(given))))
+"""
 # Tries what its arguments name, and says of each whether the wall refused it.
 OTHER_COPY = """
 import json, os, socket, sys
@@ -101,15 +117,50 @@ class WallTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(root)), ["app.sb", "core.sb"])
 
     def test_without_a_wall_every_try_is_noticed(self):
-        with mock.patch.object(walls, "behind", lambda root, which, command: command):
+        at_the_screen = walls.is_at_the_screen()
+        aside = self.every_try_is_noticed(at_the_screen)
+        if not at_the_screen:
+            print("without a login at the screen; services that macOS doesn't have here: %s" % sorted(aside), file=sys.stderr)
+
+    def test_a_service_may_be_unknown_only_without_a_login(self):
+        """With a stand-in for what macOS answers to one who looks for a service."""
+        real, some = list(tries.SERVICES), ["com.apple.pasteboard.1", "com.apple.usernoted.client"]
+        for at_the_screen, names, answer, good in (
+            (False, some, UNKNOWN, True), (False, [], 0, True), (True, some, UNKNOWN, False), (False, some, 1103, False),
+            # The whole Mac has this one, so a lookup that doesn't find it says nothing about the others.
+            (False, [EVERYWHERE], UNKNOWN, False), (False, real, UNKNOWN, False),
+        ):
+            with self.subTest(at_the_screen=at_the_screen, names=names, answer=answer):
+                answers = {name: answer if name in names else 0 for name in real}
+                if good:
+                    self.assertEqual(self.every_try_is_noticed(at_the_screen, answers), set(names))
+                else:
+                    with self.assertRaises(AssertionError):
+                        self.every_try_is_noticed(at_the_screen, answers)
+
+    def every_try_is_noticed(self, at_the_screen, answers=None):
+        """Gives the services that macOS doesn't know here, which is right only without a login at the screen."""
+        def behind(_, __, command):
+            if answers is None:
+                return command
+            return [*command[:-2], "-c", LOOKS_UP, *command[-2:], json.dumps(answers)]
+
+        with mock.patch.object(walls, "behind", behind):
             found = walls.problems(self.walled(), self.state)
+        aside = set()
+        if not at_the_screen:
+            says = "%s: it couldn't reach the service %s, but not for the wall: macOS answers %d"
+            unknown = {name: [says % (which, name, UNKNOWN) for which in (walls.APP, walls.CORE)] for name in tries.SERVICES if name != EVERYWHERE}
+            aside = {name for name, both in unknown.items() if set(both) <= set(found)}
+            found = [it for it in found if not any(it in unknown[name] for name in aside)]
         self.assertEqual([it for it in found if " it could " not in it and "a connection" not in it], [])
         # Both ways: the tries that are for the app's wall alone are the last two.
         of_app = {it[len("app: "):] for it in found if it.startswith("app: ")}
         of_core = {it[len("core: "):] for it in found if it.startswith("core: ")}
         self.assertEqual(of_app - of_core, {"it could run an hc", "it could make a terminal"})
-        self.assertEqual(len(of_core), 25)
+        self.assertEqual(len(of_core), 25 - len(aside))
         self.assertEqual(found.count("a connection reached a port of this Mac"), 1)
+        return aside
 
     def test_a_hole_in_a_wall_is_noticed(self):
         for hole, seen in (

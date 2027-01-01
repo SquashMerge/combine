@@ -25,12 +25,12 @@ class CommandTest(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp(prefix="app-copy-commands."))
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def start(self, **env):
+    def start(self, at_the_screen=True, **env):
         """What a start says at once, in an environment that has only this."""
         with mock.patch.dict(os.environ, {"COMBINE_HC_BIN": "/bin/sh", **env}, clear=True), \
                 mock.patch.object(app_copy, "LEASES", str(self.dir / "heavy.lock.lease*/owner")), \
                 mock.patch.object(app_copy, "start", lambda *_: {"state": "ready"}), \
-                mock.patch.object(app_copy, "is_at_the_screen", lambda: True):
+                mock.patch.object(app_copy.walls, "is_at_the_screen", lambda: at_the_screen):
             return app_copy.start_app("none", patience=0)
 
     def test_a_start_waits_for_a_job_that_measures_but_not_for_long(self):
@@ -51,6 +51,11 @@ class CommandTest(unittest.TestCase):
         for hc in (str(self.dir / "none"), str(self.dir)):
             said = self.start(COMBINE_HC_BIN=hc)
             self.assertEqual((said["state"], app_copy.exit_code(said, "start")), ("cannot_run", 75))
+
+    def test_no_start_without_a_login_at_the_screen(self):
+        said = self.start(at_the_screen=False)
+        self.assertEqual((said["state"], app_copy.exit_code(said, "start")), ("cannot_run", 75))
+        self.assertIn("isn't logged in at the Mac's screen", said["why"])
 
     def test_only_a_ready_copy_is_a_start(self):
         """An end that left nothing is what `stop` wants, and no start."""

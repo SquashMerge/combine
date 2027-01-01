@@ -338,16 +338,12 @@ def measures():
     return None
 
 
-def is_at_the_screen():
-    return os.stat("/dev/console").st_uid == os.getuid()
-
-
 def start_app(state, size=None, scheme=None, patience=MEASURES):
     """Starts a copy of the app as it was built from this checkout."""
     hc = os.environ.get("COMBINE_HC_BIN") or shutil.which("hc")
     if hc is None or not (os.path.isfile(hc) and os.access(hc, os.X_OK)):
         return {"state": NOT_HERE, "why": "there is no hc (COMBINE_HC_BIN, or on PATH)"}
-    if not is_at_the_screen():
+    if not walls.is_at_the_screen():
         return {"state": NOT_HERE, "why": "this account isn't logged in at the Mac's screen"}
     end = time.monotonic() + patience
     while (who := measures()) is not None:
