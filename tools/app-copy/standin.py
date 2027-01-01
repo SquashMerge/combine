@@ -4,7 +4,7 @@
 
 It notes its start and its end in FOLDER/calls.log, where the stand-in core notes its own. Files there
 steer it: `<role>-dies` (it ends at once), `<role>-late` (it never makes its socket), `<role>-stays` (it
-doesn't end when it is asked to). `page-text` has what its page shows, and `spaces` the folders it lists. `all-end` ends every one, whatever else is there: so a test needs to
+doesn't end when it is asked to). `page-text` has what its page shows, and `spaces` the folders it lists. With `draws` it writes a picture, which lacks the pages named there. `all-end` ends every one, whatever else is there: so a test needs to
 kill nothing that it holds no handle of.
 """
 
@@ -67,6 +67,14 @@ def serve(client):
             with contextlib.suppress(FileNotFoundError), open(os.path.join(folder, "page-text"), encoding="utf-8") as file:
                 answer = {"view": {"text": file.read(), "title": "Combine"}, "errors": [], "console": []}
                 client.sendall(json.dumps(answer).encode() + b"\n")
+                return
+        if call["op"] == "picture":
+            with contextlib.suppress(FileNotFoundError), open(os.path.join(folder, "draws"), encoding="utf-8") as file:
+                pictures = os.path.join(os.path.dirname(path), "pictures")
+                os.makedirs(pictures, exist_ok=True)
+                with open(os.path.join(pictures, "%d.jpg" % call["name"]), "w", encoding="utf-8") as picture:
+                    picture.write("number %d" % call["name"])
+                client.sendall(json.dumps({"width": 8, "height": 6, "missing": file.read().split()}).encode() + b"\n")
                 return
         if call["op"] == "lists":
             with contextlib.suppress(FileNotFoundError), open(os.path.join(folder, "spaces"), encoding="utf-8") as file:

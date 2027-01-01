@@ -29,6 +29,7 @@ sys.path.insert(0, str(HERE))
 import agent  # noqa: E402
 import app_copy  # noqa: E402
 import keeper  # noqa: E402
+import pack  # noqa: E402
 import slots  # noqa: E402
 import supervisor  # noqa: E402
 import walls  # noqa: E402
@@ -453,6 +454,68 @@ class CopyTest(unittest.TestCase):
         with mock.patch.object(walls, "unproven", read), self.assertRaisesRegex(supervisor.Ends, "could reach a port"):
             one.why_unproven()
         came[0].close()
+
+    def test_a_picture_is_a_file_of_the_copy(self):
+        copy = self.ready()
+        root = slots.root_of(copy)
+        # An app that makes none.
+        said = app_copy.picture(copy, self.state)
+        self.assertNotIn("picture", said)
+        self.assertEqual((said["problem"], app_copy.exit_code(said, "picture")), ("the picture isn't there or lacks a page: from_app says more", 1))
+        self.put("draws")
+        said = app_copy.picture(copy, self.state)
+        self.assertEqual(said["from_app"], {"width": 8, "height": 6, "missing": []})
+        self.assertEqual((os.path.realpath(said["picture"]), app_copy.exit_code(said, "picture")), (os.path.realpath(root) + "/pictures/2.jpg", 0))
+        self.assertEqual(Path(said["picture"]).read_text(), "number 2")
+        # One without a page is there too, and its name isn't ours to say.
+        self.put("draws", "Lost")
+        said = app_copy.picture(copy, self.state)
+        self.assertEqual((said["from_app"]["missing"], app_copy.exit_code(said, "picture")), (["Lost"], 1))
+        self.assertNotIn("Lost", json.dumps({**said, "from_app": None}))
+        for _ in range(supervisor.PICTURES_KEPT):
+            said = app_copy.picture(copy, self.state)
+        last = 3 + supervisor.PICTURES_KEPT
+        self.assertEqual(sorted(os.listdir(root + "/pictures")), sorted("%d.jpg" % number for number in range(4, last + 1)))
+        # The last one stays with the logs of a copy that ended by itself.
+        self.ask(copy, "call", call={"op": "crash"})
+        self.gone(copy)
+        said = app_copy.picture(copy, self.state)
+        self.assertEqual(said["state"], "ended")
+        self.assertEqual(Path(said["logs"], "last.jpg").read_text(), "number %d" % last)
+
+    def test_the_stand_in_makes_panels(self):
+        """With a stand-in for `combine` that has no tile at first."""
+        (self.dir / "combine").write_text("""#!%s -I
+import json, os, sys
+log, tiles = %r, []
+for line in sys.stdin:
+    call = json.loads(line)
+    if call.get("method") == "tools/call":
+        asked = call["params"]
+        if asked["name"] == "list_tiles":
+            tiles = [{"tile": "first"}, {"tile": "second"}] if os.path.exists(log) else []
+            text = json.dumps({"tabs": [{"tiles": tiles}]})
+        else:
+            text = "made"
+        with open(log, "a") as file:
+            file.write(json.dumps(asked) + "\\n")
+        print(json.dumps({"id": call["id"], "result": {"content": [{"text": text}]}}), flush=True)
+""" % (sys.executable, str(self.dir / "asked")))
+        (self.dir / "combine").chmod(0o755)
+        self.assertEqual({"screen", "agent", "agent-asks", *agent.PANELS}, set(pack.STAND_INS))
+        for what, (arguments, wants_tile) in agent.PANELS.items():
+            with self.subTest(what):
+                (self.dir / "asked").unlink(missing_ok=True)
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", str(HERE / "agent.py"), str(self.dir), what], input="hello\n", capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                words = re.sub("\x1b][^\x07]*\x07", "", done.stdout).splitlines()
+                self.assertEqual(words[2:], ["made: " + what, "got: hello"])
+                asked = [json.loads(line) for line in (self.dir / "asked").read_text().splitlines()]
+                self.assertEqual([it["name"] for it in asked], ["list_tiles"] * 2 * wants_tile + ["create_panel"])
+                tile = {"placement": "first"} if wants_tile else {}
+                self.assertEqual(asked[-1]["arguments"], {**arguments, **tile, "idempotency_key": "stand-in-" + what})
 
     def test_the_stand_in_for_an_agent(self):
         """With a stand-in for `combine`, which doesn't know the terminal at first."""

@@ -172,6 +172,37 @@ fn views() -> Vec<Retained<WKWebView>> {
     found
 }
 
+/// A page and its place in a picture of the window, from that one's lower left corner.
+type Placed = (Retained<WKWebView>, NSRect);
+
+/// The pages in sight from the lowest to the topmost, each with its place in a picture of the window,
+/// and the size of that. The picture has no title bar: WebKit draws a page from the top of its view,
+/// while in the window it begins below the bar, and so a view that the bar covers is drawn that much
+/// lower.
+pub fn in_sight() -> Option<(Vec<Placed>, NSSize)> {
+    let content = shown(|shown| shown.window.contentView()).flatten()?;
+    let whole = content.bounds().size;
+    let bar = content.safeAreaInsets().top;
+    let placed = |web: Retained<WKWebView>| {
+        let mut at = web.convertRect_toView(web.bounds(), Some(&content));
+        if content.isFlipped() {
+            at.origin.y = whole.height - at.origin.y - at.size.height;
+        }
+        at.origin.y -= web.safeAreaInsets().top;
+        (web, at)
+    };
+    let mut pages = views();
+    pages.retain(|web| !web.isHiddenOrHasHiddenAncestor());
+    let size = NSSize::new(whole.width, whole.height - bar);
+    Some((pages.into_iter().map(placed).collect(), size))
+}
+
+pub fn title(web: &WKWebView) -> String {
+    // SAFETY: a getter of a live view.
+    let title = unsafe { web.title() };
+    title.map(|title| title.to_string()).unwrap_or_default()
+}
+
 /// The view a call is for: Combine's own, or the page with this title.
 pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
     let main = shown(|shown| shown.main.retain()).ok_or("the window isn't there yet")?;
@@ -180,13 +211,7 @@ pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
     };
     let mut pages = views();
     pages.retain(|web| *web != main && !web.isHiddenOrHasHiddenAncestor());
-    // SAFETY: a getter of a live view.
-    let title = |web: &Retained<WKWebView>| unsafe { web.title() }.map(|title| title.to_string());
-    let titles: Vec<_> = pages
-        .iter()
-        .map(title)
-        .map(Option::unwrap_or_default)
-        .collect();
+    let titles: Vec<_> = pages.iter().map(|web| title(web)).collect();
     let at = the_one(&titles, page)?;
     Ok(pages.swap_remove(at))
 }
@@ -231,12 +256,15 @@ pub fn is_own(web: &WKWebView) -> bool {
 
 /// The pages that the test lays over Combine's.
 pub const COVERS: [&str; 2] = ["Lower", "Upper"];
+/// What each of them is drawn in, in parts of 255.
+pub const COLORS: [[f64; 3]; 2] = [[220.0, 30.0, 30.0], [30.0, 30.0, 220.0]];
 
 /// Lays one of [`COVERS`] over what is there, in place of the one it laid before. It has a button and
 /// a field. Its place is in points of the window's content, and the button says at which of its own
 /// points it was pressed.
 pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarker) {
     let title = COVERS[which];
+    let [red, green, blue] = COLORS[which];
     if let Ok(before) = view_of(Some(title)) {
         before.removeFromSuperview();
     }
@@ -249,7 +277,7 @@ pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarke
     };
     let place = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
     let text = format!(
-        "<title>{title}</title><style>body {{ margin: 0 }} button {{ width: 100px; height: 40px; \
+        "<title>{title}</title><style>body {{ margin: 0; background: rgb({red} {green} {blue}) }} button {{ width: 100px; height: 40px; \
          display: block }}</style><button onclick=\"said.textContent += ` pressed at ${{event.clientX}},${{event.clientY}}`\">Press</button>\
          <input aria-label=Field><p id=said>{title}</p>"
     );

@@ -1,11 +1,13 @@
 """Stands in for an agent in a terminal of a private copy. Never a real one: it only repeats what it gets.
 
-    /usr/bin/python3 -I -B agent.py ROOT screen|agent|agent-asks
+    /usr/bin/python3 -I -B agent.py ROOT screen|agent|agent-asks|diagram|records|web-page
 
 `screen` prints a known screen and waits. `agent` does that too, reports its state to herdr-core as
 Antigravity does, since Combine types only into an agent it knows, and answers each line with
 `got: <line>`. The lines `working`, `blocked` and `idle` set the state instead, and `ask <text>` puts a
 question into Combine's Tracker, through this copy's own `combine mcp`. `agent-asks` begins with one.
+`diagram`, `records` and `web-page` begin with such a panel, made as an agent makes one. The first and
+the last are in the first tile of the space. The page names no site, so Combine opens it without asking.
 """
 
 import json
@@ -18,6 +20,22 @@ SCREEN = (
     "\x1b[1;36mStand-in\x1b[0m  \x1b[32m■\x1b[33m■\x1b[31m■\x1b[0m  ünïcödé ✓ 漢字",
     "\x1b[7m inverse \x1b[0m \x1b[4munderlined\x1b[0m \x1b[1mbold\x1b[0m \x1b[48;5;24m blue ground \x1b[0m",
 )
+PAGE = """<!doctype html><title>Stand-in page</title>
+<style>body { margin: 0; background: rgb(220 30 30); color: white; font: 20px sans-serif }</style>
+<button onclick="said.textContent = 'pressed'">Press</button><input aria-label=Field><p id=said>not pressed</p>
+"""
+# What each makes: the arguments of `create_panel`, and whether it wants a tile.
+PANELS = {
+    "diagram": ({"renderer": "mermaid", "title": "Stand-in diagram", "content": "flowchart TD\n  A[Begin] --> B[End]"}, True),
+    "records": ({
+        "renderer": "records", "title": "Stand-in records", "columns": [{"id": "what", "label": "What", "type": "text"}],
+        "records": {
+            "type": "combine/row@1", "as_of": "2026-12-01T09:00:00.000Z", "errors": [],
+            "records": [{"key": key, "cells": {"what": "row " + key}} for key in ("one", "two")],
+        },
+    }, False),
+    "web-page": ({"renderer": "web", "title": "Stand-in page", "content": PAGE}, True),
+}
 STATES = {"working": "working", "blocked": "blocked:kind=question", "idle": "idle"}
 LISTED = 30  # seconds until Combine knows this terminal
 
@@ -51,16 +69,39 @@ def tool(root, name, arguments):
     return False, "combine mcp ended"
 
 
-def ask(root, question):
+def until_done(call, did, didnt):
+    """Until Combine knows this terminal and its space."""
     end = time.monotonic() + LISTED
     while True:
-        done, said = tool(root, "tracker_add", {
-            "title": question, "detail": "Pick **red** or blue.", "status": "waiting_on_operator", "key": "stand-in-%d" % time.time_ns(),
-        })
+        done, said = call()
         if done or time.monotonic() >= end:
-            print("asked: " + question if done else "it couldn't ask: " + said, flush=True)
+            print(did if done else didnt + said, flush=True)
             return
         time.sleep(0.5)
+
+
+def ask(root, question):
+    until_done(lambda: tool(root, "tracker_add", {
+        "title": question, "detail": "Pick **red** or blue.", "status": "waiting_on_operator", "key": "stand-in-%d" % time.time_ns(),
+    }), "asked: " + question, "it couldn't ask: ")
+
+
+def make(root, what):
+    arguments, wants_tile = PANELS[what]
+
+    def call():
+        # The same key each time, so that a second try makes no second one. All stand-ins are in one space,
+        # where a key that another has used would only give that one's panel back.
+        more = {"idempotency_key": "stand-in-" + what}
+        if wants_tile:
+            done, said = tool(root, "list_tiles", {})
+            tiles = [tile["tile"] for tab in json.loads(said)["tabs"] for tile in tab["tiles"]] if done else []
+            if not tiles:
+                return False, "there is no tile: " + said
+            more["placement"] = tiles[0]
+        return tool(root, "create_panel", {**arguments, **more})
+
+    until_done(call, "made: " + what, "it couldn't make it: ")
 
 
 def main(root, what):
@@ -71,6 +112,8 @@ def main(root, what):
     report("idle")
     if what == "agent-asks":
         ask(root, QUESTION)
+    elif what in PANELS:
+        make(root, what)
     for line in map(str.strip, sys.stdin):
         if line in STATES:
             report(line)

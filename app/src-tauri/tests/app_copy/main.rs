@@ -33,6 +33,8 @@ mod guards;
 #[cfg(target_os = "macos")]
 mod page_files;
 #[cfg(target_os = "macos")]
+mod picture;
+#[cfg(target_os = "macos")]
 mod place;
 #[cfg(target_os = "macos")]
 #[path = "../support/pages/program.rs"]
