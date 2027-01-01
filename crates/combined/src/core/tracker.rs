@@ -276,7 +276,8 @@ impl Tracker {
             set_status(&mut item, status, DoneBy::Agent, call.now_ms);
         }
         if item != *before {
-            item.written_ms = call.now_ms;
+            // Another time for each change, also where the clock stands still or goes back.
+            item.written_ms = call.now_ms.max(before.written_ms + 1);
         }
         item.checked_ms = call.now_ms;
         if let Some(caller) = call.caller {

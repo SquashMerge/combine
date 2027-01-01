@@ -225,6 +225,9 @@ pub struct TrackerItemView {
     pub answer: Option<IpcPanelThread>,
     /// The `wait` that `answer` is for.
     pub answer_to: Option<DecimalU64>,
+    /// Which press `start` is of, and `answer`.
+    pub start_press: Option<DecimalU64>,
+    pub answer_press: Option<DecimalU64>,
 }
 
 /// The agent that registered an item. `app` is trimmed, and empty when it named none.
@@ -282,6 +285,8 @@ impl From<TrackerItem> for TrackerItemView {
             start: item.start.map(Into::into),
             answer: item.answer.map(Into::into),
             answer_to: item.answer_to.map(DecimalU64),
+            start_press: item.start_press.map(DecimalU64),
+            answer_press: item.answer_press.map(DecimalU64),
         }
     }
 }
@@ -675,6 +680,8 @@ mod tests {
             start: None,
             answer: None,
             answer_to: None,
+            start_press: None,
+            answer_press: None,
         };
         let start = PanelThread {
             agent: Some(ThreadAgent {
@@ -721,6 +728,7 @@ mod tests {
             },
             TrackerItem {
                 start: Some(start),
+                start_press: Some(44),
                 ..item(41, "Split the loader tests", ItemStatus::Todo)
             },
             TrackerItem {
@@ -812,6 +820,8 @@ mod tests {
             start: None,
             answer: None,
             answer_to: None,
+            start_press: None,
+            answer_press: None,
         });
         assert_eq!(shown.title, format!("{long} end"));
         assert_eq!(shown.owner.expect("an owner").app, "codex");

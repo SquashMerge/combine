@@ -663,6 +663,8 @@ fn a_started_item_is_worked_off() {
     let start = ActOnItem {
         request: RequestId(2),
         item: id,
+        seen: None,
+        name: None,
         action: ItemAction::Start {
             terminal: rig.term.clone(),
             postponed_until_ms: None,
@@ -778,6 +780,8 @@ fn a_postponed_item_says_until_when() {
     let postpone = ActOnItem {
         request: RequestId(2),
         item: id,
+        seen: None,
+        name: None,
         action: ItemAction::Postpone {
             until_ms: 4_000_000_000_000,
         },

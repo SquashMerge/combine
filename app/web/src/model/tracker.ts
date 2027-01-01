@@ -9,7 +9,7 @@ import { type PanelThread, type RequestView, appName, isUnfinished, lastAsked, r
 import { isPostponed, untilText } from './postpone';
 import { agoText } from './records';
 import { type SpaceKey, folderName, spaceKeyId } from './space';
-import { type ActionSession, type ItemAction, actionSessionOf } from './terminalActions';
+import { type ActionSession, type ItemAction, type SentPress, actionSessionOf } from './terminalActions';
 import { openableUrl } from './urls';
 
 /** A group of the list: a status, or what the user has put off until later. */
@@ -270,6 +270,14 @@ interface Sent {
 export const asSeen = ({ owner, postponedUntilMs }: TrackerItem): { terminal: TermId; postponed_until_ms?: number } | null =>
   (owner === null ? null : { terminal: owner.terminal, ...(postponedUntilMs === null ? {} : { postponed_until_ms: postponedUntilMs }) });
 
+/** The item's Start or answer, as the user sees it. */
+export function sentPress(thread: PanelThread | null, press: DecimalU64 | null): SentPress | null {
+  const request = thread?.requests[0];
+  const message = request?.messages[0];
+  if (request === undefined || message?.from !== 'user' || press === null) return null;
+  return { request: request.id, press, delivery: message.delivery };
+}
+
 /** What a Start or an answer shows, from the words of a panel's request. No other agent can be chosen here. */
 function sentView(
   host: HostView,
@@ -363,7 +371,7 @@ function rowOf(host: HostView, listed: Listed, hostId: HostId, item: TrackerItem
   const told = <View extends StartView>(view: View | null): View | null => (view === null || !postponed ? view
     : { ...view, buttons: view.buttons.filter(({ action }) => action === 'drop_start' || action === 'drop_answer') });
   const started = item.status !== 'todo' ? null
-    : told(sent({ thread: item.start, again: 'start', drop: { action: 'drop_start', label: 'Drop request' } }));
+    : told(sent({ thread: item.start, again: 'start_again', drop: { action: 'drop_start', label: 'Drop request' } }));
   const answered = told(answerView(item, actionsOff, sent));
   const space = listed.spaces.get(item.space)?.name ?? folderName(item.space);
   const spaceOff = listed.spaces.has(item.space) ? null : SPACE_GONE;

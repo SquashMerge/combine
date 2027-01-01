@@ -129,6 +129,9 @@ export interface TrackerItem {
   answer: PanelThread | null;
   /** The `wait` that `answer` is for: another than the item's once the item has asked anew. */
   answerTo: DecimalU64 | null;
+  /** Which press `start` is of, and `answer`: another for each. */
+  startPress: DecimalU64 | null;
+  answerPress: DecimalU64 | null;
 }
 
 /** A request of a panel's thread that an agent answered with a question. The title is one safe line. */
@@ -397,6 +400,8 @@ function parseItem(value: unknown): TrackerItem {
     start: r['start'] === null ? null : parsePanelThread(r['start']),
     answer: r['answer'] === null ? null : parsePanelThread(r['answer']),
     answerTo: r['answerTo'] === null ? null : parseDecimalU64(r['answerTo']),
+    startPress: r['startPress'] === null ? null : parseDecimalU64(r['startPress']),
+    answerPress: r['answerPress'] === null ? null : parseDecimalU64(r['answerPress']),
   };
 }
 

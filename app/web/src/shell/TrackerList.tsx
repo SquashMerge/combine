@@ -244,7 +244,7 @@ export function TrackerList({ view, all = view, presses, onOpen, goneQuestion, a
   const act = (row: TrackerRow, action: ItemAction, keyed: boolean): void => {
     if (row.session === null) return;
     growing.current = row.key;
-    const moves = !['start', 'drop_start', 'send_answer_again', 'drop_answer'].includes(action.type);
+    const moves = !['start', 'start_again', 'drop_start', 'send_answer_again', 'drop_answer'].includes(action.type);
     leaving.current = moves ? { row: row.key, action, keyed } : null;
     presses.act(row, action, () => {
       newestShow.current(row.key);

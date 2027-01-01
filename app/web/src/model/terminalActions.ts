@@ -61,16 +61,24 @@ export function actionSessionOf(host: HostView): ActionSession | null {
 /** The subscription to stop: a terminal's, or that of a session with no terminal. */
 export type SubscriptionTarget = TermId | { session: string };
 
+/** A Start or an answer as the row showed it. The host does nothing once it is another, or stands otherwise. */
+export interface SentPress {
+  request: DecimalU64;
+  press: DecimalU64;
+  delivery: 'queued' | 'sending' | 'sent' | 'unsure';
+}
+
 /**
  * What the user does to a tracker item. Start and an answer name the terminal the row showed as its
- * agent's; `answer` is the request of the answer that is sent again or dropped.
+ * agent's; `sent` is the Start or the answer that is sent again or dropped.
  */
 export type ItemAction =
   | { type: 'start'; terminal: TermId; postponed_until_ms?: number }
-  | { type: 'drop_start' }
-  | { type: 'answer'; terminal: TermId; wait: DecimalU64; text: string; postponed_until_ms?: number }
-  | { type: 'send_answer_again'; terminal: TermId; answer: DecimalU64; postponed_until_ms?: number }
-  | { type: 'drop_answer'; answer: DecimalU64 }
+  | { type: 'start_again'; terminal: TermId; sent: SentPress; postponed_until_ms?: number }
+  | { type: 'drop_start'; sent: SentPress }
+  | { type: 'answer'; terminal: TermId; wait: DecimalU64; text: string; replaces?: SentPress; postponed_until_ms?: number }
+  | { type: 'send_answer_again'; terminal: TermId; sent: SentPress; postponed_until_ms?: number }
+  | { type: 'drop_answer'; sent: SentPress }
   | { type: 'done' }
   | { type: 'reopen' }
   | { type: 'postpone'; until_ms: number }

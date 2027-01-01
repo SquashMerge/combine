@@ -8,13 +8,21 @@ use common::{client_detail, control_frame, daemon_detail, decode_client, decode_
 
 const ANSWER: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"answer","terminal":"hc:t8","wait":43,"text":"Five.\nAnd say so."}}"#;
 const ANSWER_SEEN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"answer","terminal":"hc:t8","wait":43,"text":"Five.\nAnd say so.","postponed_until_ms":9}}"#;
-const AGAIN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"send_answer_again","terminal":"hc:t8","answer":42}}"#;
-const AGAIN_SEEN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"send_answer_again","terminal":"hc:t8","answer":42,"postponed_until_ms":9}}"#;
-const DROP: &str =
-    r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"drop_answer","answer":42}}"#;
+const AGAIN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"send_answer_again","terminal":"hc:t8","sent":{"request":42,"press":45,"delivery":"unsure"}}}"#;
+const AGAIN_SEEN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"send_answer_again","terminal":"hc:t8","sent":{"request":42,"press":45,"delivery":"unsure"},"postponed_until_ms":9}}"#;
+const DROP: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"drop_answer","sent":{"request":42,"press":45,"delivery":"unsure"}}}"#;
+const SENT: &str = r#","sent":{"request":42,"press":45,"delivery":"unsure"}"#;
 const QUESTION: &str = r#"{"type":"answer_question","request":7,"space":"/work","panel":"plan","question":42,"asking":1,"terminal":"hc:t8","text":"Five."}"#;
 const ANSWERED: &str = r#"{"type":"question_answered","request":7}"#;
-const ITEM: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Three or five?","status":"in_progress","detail":null,"links":[],"owner":{"terminal":"hc:t8","app":"codex","presence":"here"},"written_ms":1,"checked_ms":1,"status_ms":3,"wait":43,"done_by":null,"postponed_until_ms":null,"start":null,"answer":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":null,"requests":[{"id":42,"origin":"user","reached":true,"phase":"open","progress":null,"messages":[{"from":"user","text":"Five.","at_ms":2,"queued_ms":2,"delivery":"sent"}],"created_ms":2,"updated_ms":2,"anchor":null}],"other_app":null,"drafts":[]},"answer_to":43}]}"#;
+const ITEM: &str = r#"{"type":"tracker","items":[{"id":41,"space":"/work","title":"Three or five?","status":"in_progress","detail":null,"links":[],"owner":{"terminal":"hc:t8","app":"codex","presence":"here"},"written_ms":1,"checked_ms":1,"status_ms":3,"wait":43,"done_by":null,"postponed_until_ms":null,"start":null,"answer":{"agent":{"terminal":"hc:t8","app":"codex"},"hold":null,"requests":[{"id":42,"origin":"user","reached":true,"phase":"open","progress":null,"messages":[{"from":"user","text":"Five.","at_ms":2,"queued_ms":2,"delivery":"sent"}],"created_ms":2,"updated_ms":2,"anchor":null}],"other_app":null,"drafts":[]},"answer_to":43,"answer_press":45}]}"#;
+
+fn sent() -> SentPress {
+    SentPress {
+        request: 42,
+        press: 45,
+        delivery: ThreadDelivery::Unsure,
+    }
+}
 
 #[test]
 fn the_client_messages_round_trip() {
@@ -22,6 +30,8 @@ fn the_client_messages_round_trip() {
         ClientMessage::ActOnItem(ActOnItem {
             request: RequestId(7),
             item: 41,
+            seen: None,
+            name: None,
             action,
         })
     };
@@ -30,17 +40,18 @@ fn the_client_messages_round_trip() {
             terminal: TermId("hc:t8".into()),
             wait: 43,
             text: "Five.\nAnd say so.".into(),
+            replaces: None,
             postponed_until_ms,
         })
     };
     let again = |postponed_until_ms| {
         act(ItemAction::SendAnswerAgain {
             terminal: TermId("hc:t8".into()),
-            answer: 42,
+            sent: sent(),
             postponed_until_ms,
         })
     };
-    let drop = act(ItemAction::DropAnswer { answer: 42 });
+    let drop = act(ItemAction::DropAnswer { sent: sent() });
     let question = ClientMessage::AnswerQuestion(AnswerQuestion {
         request: RequestId(7),
         space: "/work".into(),
@@ -95,16 +106,10 @@ fn malformed_ones_are_refused() {
         (ANSWER.replace(r#","wait":43"#, ""), "missing field `wait`"),
         (ANSWER.replace(r#""Five.\nAnd say so.""#, "5"), "string"),
         (ANSWER_SEEN.replace(":9}", past), "out of range"),
-        (
-            AGAIN.replace(r#","answer":42"#, ""),
-            "missing field `answer`",
-        ),
+        (AGAIN.replace(SENT, ""), "missing field `sent`"),
         (AGAIN.replace(r#","terminal":"hc:t8""#, ""), "terminal"),
         (AGAIN_SEEN.replace(":9}", past), "out of range"),
-        (
-            DROP.replace(r#","answer":42"#, ""),
-            "missing field `answer`",
-        ),
+        (DROP.replace(SENT, ""), "missing field `sent`"),
         (QUESTION.replace(r#","terminal":"hc:t8""#, ""), "terminal"),
         (QUESTION.replace(r#","question":42"#, ""), "question"),
         (QUESTION.replace(r#","asking":1"#, ""), "asking"),

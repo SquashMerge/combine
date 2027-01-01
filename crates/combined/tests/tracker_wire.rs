@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use combine_protocol::{
     read_message, write_message, ActOnItem, ClientMessage, DaemonMessage, ErrorCode, ItemAction,
-    ItemDoneBy, ItemOwner, ItemStatus, OwnerPresence, RequestId, TermId, TrackerItem, WatchLayout,
-    WatchTerminals, MAX_TIME_MS,
+    ItemDoneBy, ItemOwner, ItemStatus, OwnerPresence, RequestId, SentPress, TermId, ThreadDelivery,
+    TrackerItem, WatchLayout, WatchTerminals, MAX_TIME_MS,
 };
 use combined::adapters::fs::tracker_store::FsTrackerStore;
 use combined::core::{
@@ -174,6 +174,8 @@ impl Window {
         self.client.send(&ClientMessage::ActOnItem(ActOnItem {
             request,
             item,
+            seen: None,
+            name: None,
             action,
         }));
         loop {
@@ -350,7 +352,14 @@ fn a_refused_action_says_why() {
     let id = add(&server, "One");
     let mut window = Window::open(&server.socket);
     let invalid = |why: &str| Err((ErrorCode::InvalidRequest, why.to_owned()));
-    for action in [ItemAction::Done, ItemAction::Reopen, ItemAction::DropStart] {
+    let drop = ItemAction::DropStart {
+        sent: SentPress {
+            request: 1,
+            press: 1,
+            delivery: ThreadDelivery::Queued,
+        },
+    };
+    for action in [ItemAction::Done, ItemAction::Reopen, drop] {
         assert_eq!(
             window.act(id + 1, action),
             invalid("That item isn't on the list any more")

@@ -312,6 +312,8 @@ mod tests {
             start: None,
             answer: None,
             answer_to: None,
+            start_press: None,
+            answer_press: None,
         }
     }
 

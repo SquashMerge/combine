@@ -77,6 +77,7 @@ impl Client {
         fs::write(&config, json!({"version": 1, "socket": socket}).to_string()).unwrap();
         let mut command = combined_command(scratch);
         command.args(["connect-client", "--config"]).arg(config);
+        command.env("COMBINE_TEST_CLIENT_NOW_MS", T.to_string());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         more(&mut command);
         let mut child = Running(alone(|| command.spawn()).unwrap());
@@ -281,6 +282,10 @@ fn item(id: u64, space: &str, title: &str, status: &str, fields: Value) -> Value
         panic!("no fields");
     };
     item.as_object_mut().unwrap().extend(fields);
+    // Each is as it was first pressed.
+    for (press, of) in [("start_press", "start"), ("answer_press", "answer")] {
+        item[press] = item[of]["requests"][0]["id"].clone();
+    }
     item
 }
 
@@ -455,6 +460,16 @@ fn what_the_user_does_has_one_result_after_the_list_that_shows_it() {
         questions(1, &json!([rye_or_wheat()])),
         bakery(),
     ];
+    let mut again = menu(pressed_start());
+    again["start_press"] = json!(46);
+    let refuses = |request, code, message: &str| {
+        DaemonMessage::Error(ErrorMessage {
+            code,
+            message: message.to_owned(),
+            request: Some(RequestId(request)),
+            attachment: None,
+        })
+    };
     let steps = vec![
         first,
         vec![
@@ -475,31 +490,37 @@ fn what_the_user_does_has_one_result_after_the_list_that_shows_it() {
         ],
         vec![],
         vec![tracker(&json!([menu(pressed_start()), goes_on]))],
-        vec![],
+        vec![refuses(5, ErrorCode::ItemChanged, "It has changed")],
         vec![
             tracker(&json!([menu(pressed_start()), done])),
-            item_set(5, 14),
+            item_set(6, 14),
         ],
         vec![],
-        vec![DaemonMessage::Error(ErrorMessage {
-            code: ErrorCode::InvalidRequest,
-            message: "The item can't be saved".to_owned(),
-            request: Some(RequestId(6)),
-            attachment: None,
-        })],
+        vec![tracker(&json!([again, done])), item_set(7, 12)],
+        vec![],
+        vec![refuses(
+            8,
+            ErrorCode::InvalidRequest,
+            "The item can't be saved",
+        )],
         vec![],
     ];
     play("acts.jsonl", Some(acts), steps);
 
     let first = vec![tracker(&json!([menu(pressed_start()), goes_on])), bakery()];
-    let steps = vec![first, vec![item_set(2, 14)], vec![], vec![]];
+    let steps = vec![
+        first,
+        vec![item_set(2, 14)],
+        vec![item_set(3, 12)],
+        vec![refuses(4, ErrorCode::ItemChanged, "It has changed")],
+    ];
     play("acts-again.jsonl", Some(acts), steps);
 }
 
 /// An answer to item 14 as [`flour`] asks it.
 fn answer_line(id: &str, text: &str) -> String {
     json!({"act": {
-        "id": id, "item": 14, "seen": {"status_since": T, "wait": 5, "postponed_until": null},
+        "id": id, "item": 14, "seen": {"written": T, "status_since": T, "wait": 5, "postponed_until": null},
         "do": {"answer": {"terminal": "hc:t1", "text": text}},
     }})
     .to_string()
@@ -523,7 +544,7 @@ fn a_daemon_that_does_not_answer_is_waited_for_only_so_long() {
     assert_eq!(client.hear()["tracker"]["items"][0]["id"], 14);
 
     // Every byte of the longest text escaped.
-    let line = answer_line("long", "-").replace('-', &"\\u0009".repeat(8_192));
+    let line = answer_line("long", "-").replace('-', &"\\u0078".repeat(8_192));
     let asked = Instant::now();
     client.say(&line);
     let told = read_message::<ClientMessage, _>(&mut &daemon).unwrap();
@@ -533,7 +554,7 @@ fn a_daemon_that_does_not_answer_is_waited_for_only_so_long() {
     let ItemAction::Answer { text, wait, .. } = act.action else {
         panic!("{:?}", act.action);
     };
-    assert_eq!((text, wait), ("\t".repeat(8_192), 5));
+    assert_eq!((text, wait), ("x".repeat(8_192), 5));
     // One after another, as many as may wait.
     for id in 2..=9 {
         client.say(&answer_line(&format!("a{id}"), "Yes"));
@@ -952,14 +973,19 @@ fn phone(scratch: &ShortTempDir, server: &PanelServer) -> (Client, Value) {
     (client, item)
 }
 
-/// The same press as `what` on the item as `seen`.
-fn press(seen: &Value, what: &Value, repeat: bool) -> String {
-    let fields = ["status_since", "wait", "postponed_until"];
+/// The press `id` of `what` on the item as `seen`.
+fn press(id: &str, seen: &Value, what: &Value, repeat: bool) -> String {
+    let fields = ["written", "status_since", "wait", "postponed_until"];
     let shown: BTreeMap<_, _> = fields.iter().map(|name| (name, &seen[name])).collect();
     json!({"act": {
-        "id": "p1", "repeat": repeat, "item": seen["id"], "seen": shown, "do": what,
+        "id": id, "repeat": repeat, "item": seen["id"], "seen": shown, "do": what,
     }})
     .to_string()
+}
+
+/// A Start or an answer as it was told.
+fn shown(told: &Value) -> Value {
+    json!({"id": told["id"], "press": told["press"], "state": told["state"]})
 }
 
 /// What comes of it, and the item as it was told last before that.
@@ -983,25 +1009,27 @@ fn an_answer_that_is_sent_again_is_typed_once() {
     let (mut client, seen) = phone(&scratch, &server);
     server.wall.advance(1);
     let yes = json!({"answer": {"terminal": terminal.0, "text": "Yes"}});
-    client.say(&press(&seen, &yes, false));
+    client.say(&press("p1", &seen, &yes, false));
     server.wait_prompts(1);
     drop(client);
 
     let ok = json!({"id": "p1", "outcome": "ok"});
     let (mut client, _) = phone(&scratch, &server);
-    client.say(&press(&seen, &yes, true));
+    client.say(&press("p1", &seen, &yes, true));
     assert_eq!(result(&mut client).0, ok);
-    // Another text was not the one that it has.
-    let no = json!({"answer": {"terminal": terminal.0, "text": "No"}});
-    client.say(&press(&seen, &no, true));
+    // Another press was not the one that it has, be its text the same.
+    client.say(&press("p2", &seen, &yes, true));
     assert_eq!(result(&mut client).0["outcome"], "unsure");
-    client.say(&press(&seen, &no, false));
+    let no = json!({"answer": {"terminal": terminal.0, "text": "No"}});
+    client.say(&press("p3", &seen, &no, true));
+    assert_eq!(result(&mut client).0["outcome"], "unsure");
+    client.say(&press("p4", &seen, &no, false));
     assert_eq!(result(&mut client).0["why"], "changed");
     drop(client);
 
     server.restart();
     let (mut client, _) = phone(&scratch, &server);
-    client.say(&press(&seen, &yes, true));
+    client.say(&press("p1", &seen, &yes, true));
     assert_eq!(result(&mut client).0, ok);
     thread::sleep(Duration::from_millis(300));
     let prompts = server.control.prompts();
@@ -1017,9 +1045,9 @@ fn a_start_from_two_clients_is_typed_once() {
     add(&server, &terminal, ItemStatus::Todo);
     let (mut one, seen) = phone(&scratch, &server);
     let (mut other, _) = phone(&scratch, &server);
-    let start = json!({"start": {"terminal": terminal.0, "start": null}});
-    one.say(&press(&seen, &start, false));
-    other.say(&press(&seen, &start, false));
+    let start = json!({"start": {"terminal": terminal.0}});
+    one.say(&press("p1", &seen, &start, false));
+    other.say(&press("p2", &seen, &start, false));
     let mut done = 0;
     for client in [&mut one, &mut other] {
         let (result, item) = result(client);
@@ -1029,13 +1057,133 @@ fn a_start_from_two_clients_is_typed_once() {
             "{result}"
         );
         // The list before the result shows the Start.
-        assert!(item.unwrap()["start"]["pressed"].is_u64());
+        assert!(item.unwrap()["start"]["press"].is_u64());
     }
-    assert!(done > 0);
+    assert_eq!(done, 1);
     becomes(&server, &terminal, AgentState::Idle);
     server.wait_prompts(1);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(server.control.prompts().len(), 1);
+}
+
+/// What was told of the item's `start` or `answer`, once it is in `state`.
+fn told_as(client: &mut Client, which: &str, state: &str) -> Value {
+    loop {
+        let line = client.hear();
+        let item = &line["tracker"]["items"][0];
+        if item[which]["state"] == state {
+            return item[which].clone();
+        }
+    }
+}
+
+/// The user presses a Start again that waits. It is typed, and only then the line drops.
+#[test]
+fn a_waiting_start_pressed_again_is_not_typed_twice() {
+    let (server, terminal) = with_agent(AgentState::Blocked);
+    let scratch = ShortTempDir::new();
+    add(&server, &terminal, ItemStatus::Todo);
+    let (mut client, seen) = phone(&scratch, &server);
+    let start = json!({"start": {"terminal": terminal.0}});
+    client.say(&press("p1", &seen, &start, false));
+    let (_, item) = result(&mut client);
+    let first = shown(&item.unwrap()["start"]);
+    let again = json!({"start_again": {"terminal": terminal.0, "start": first}});
+    client.say(&press("p2", &seen, &again, false));
+    let (done, item) = result(&mut client);
+    assert_eq!(done["outcome"], "ok");
+    let second = shown(&item.unwrap()["start"]);
+    assert_eq!(second["id"], first["id"]);
+    assert!(second["press"].as_u64() > first["press"].as_u64());
+    // The older press takes nothing away.
+    client.say(&press("p3", &seen, &json!({"drop_start": first}), false));
+    assert_eq!(result(&mut client).0["why"], "changed");
+    becomes(&server, &terminal, AgentState::Idle);
+    server.wait_prompts(1);
+    told_as(&mut client, "start", "sent");
+    drop(client);
+
+    let (mut client, _) = phone(&scratch, &server);
+    client.say(&press("p2", &seen, &again, true));
+    assert_eq!(result(&mut client).0, json!({"id": "p2", "outcome": "ok"}));
+    for (id, what) in [("p1", &start), ("p4", &again)] {
+        client.say(&press(id, &seen, what, true));
+        assert_eq!(result(&mut client).0["outcome"], "unsure");
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.control.prompts().len(), 1);
+    client.ends(0);
+}
+
+/// It asked about rye when the user answered, and the client has the new list only after that.
+#[test]
+fn an_answer_to_other_words_is_refused() {
+    let (server, terminal) = with_agent(AgentState::Idle);
+    let scratch = ShortTempDir::new();
+    let id = add(&server, &terminal, ItemStatus::WaitingOnOperator);
+    let (mut client, seen) = phone(&scratch, &server);
+    let fields = ItemFields {
+        title: Some("Use wheat?".to_owned()),
+        ..ItemFields::default()
+    };
+    let call = TrackerCall::Update { id, fields };
+    let by = Some(terminal.clone());
+    server
+        .panels
+        .tracker(&server.space, by, call)
+        .unwrap()
+        .unwrap();
+    // The daemon compares, whatever list the client has.
+    let yes = json!({"answer": {"terminal": terminal.0, "text": "Yes"}});
+    client.say(&press("p1", &seen, &yes, false));
+    let (refused, item) = result(&mut client);
+    assert_eq!(refused["why"], "changed");
+    let item = item.unwrap();
+    assert_eq!(item["title"], "Use wheat?");
+    client.say(&press("p2", &item, &yes, false));
+    assert_eq!(result(&mut client).0["outcome"], "ok");
+    client.ends(0);
+}
+
+/// No more results wait than there is room for, and those that the daemon still owes have theirs.
+#[test]
+fn the_acts_that_are_open_count_among_the_results() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    // The daemon has 30 s, longer than this takes.
+    let mut client = Client::start_short(&scratch, &socket, 270_000);
+    client.say(HELLO);
+    let daemon = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    begin(&daemon);
+    // The client reads nothing more, and this fills its pipe.
+    let long = item(1, BAKERY, &"x".repeat(500_000), "blocked", json!({}));
+    write_message(&mut &daemon, &tracker(&json!([long]))).unwrap();
+    write_message(&mut &daemon, &bakery()).unwrap();
+    assert_eq!(client.hear()["welcome"]["version"], 1);
+    client.stdout.fill_buf().unwrap();
+    for id in 0..8 {
+        client.say(&answer_line(&format!("a{id}"), "Yes"));
+        let told = read_message::<ClientMessage, _>(&mut &daemon).unwrap();
+        assert!(matches!(told, Some(ClientMessage::ActOnItem(_))));
+    }
+    // 56 more are refused at once, and there is no room for the next.
+    for id in 8..72 {
+        client.say(&answer_line(&format!("a{id}"), "Yes"));
+    }
+    thread::sleep(Duration::from_millis(500));
+    for request in 2..10 {
+        let _ = write_message(&mut &daemon, &item_set(request, 14));
+    }
+    let mut results = 0;
+    while results <= 64 {
+        let line = client.hear();
+        if let Some(error) = line.get("error") {
+            assert_eq!(error["code"], "bad_request");
+            break;
+        }
+        results += u32::from(line.get("result").is_some());
+    }
+    assert!((56..=64).contains(&results), "{results} results waited");
 }
 
 #[test]
@@ -1055,7 +1203,7 @@ fn an_item_is_done_reopened_and_postponed_from_outside() {
         ),
         (json!({"bring_back": {}}), "postponed_until", Value::Null),
     ] {
-        client.say(&press(&seen, &what, false));
+        client.say(&press("p1", &seen, &what, false));
         let (result, item) = result(&mut client);
         assert_eq!(result["outcome"], "ok", "{what}: {result}");
         seen = item.unwrap();

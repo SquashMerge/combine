@@ -680,6 +680,8 @@ mod tests {
             start: None,
             answer: None,
             answer_to: None,
+            start_press: None,
+            answer_press: None,
         };
         let hosts = vec![host("a", Some(HOST_A)), host("b", Some(HOST_B))];
         let mut registry = HostRegistry::new(config(None), hosts);

@@ -256,10 +256,24 @@ impl Threads {
         self.threads.get(&key)
     }
 
-    /// The user's answer to the item, if its request is still `answer`.
-    pub(super) fn answer_named(&self, item: &TrackerItem, answer: u64) -> Option<&Thread> {
-        let thread = self.answer_of(item)?;
-        (thread.requests.first()?.id == answer).then_some(thread)
+    /// The item's Start or answer as a client names the one it saw.
+    pub(super) fn sent_press(
+        &self,
+        item: &TrackerItem,
+        what: ItemThread,
+    ) -> Option<wire::SentPress> {
+        let thread = self.threads.get(&(item.space.clone(), what.panel_id()))?;
+        Some(wire::SentPress {
+            request: thread.requests.first()?.id,
+            press: thread.last_press()?,
+            delivery: wire_delivery(user_message(thread)?.1),
+        })
+    }
+
+    /// Whether the last press of it was the one the client calls `name`.
+    pub(super) fn pressed_as(&self, item: &TrackerItem, what: ItemThread, name: &str) -> bool {
+        let thread = self.threads.get(&(item.space.clone(), what.panel_id()));
+        thread.is_some_and(|thread| thread.pressed_as.as_deref() == Some(name))
     }
 
     /// Whether the user's answer to `wait` of the item is there, with these words.
@@ -1197,20 +1211,17 @@ impl Server {
         })
     }
 
-    /// The user pressed Start on an item whose owner is `agent`. A press while the last one
-    /// waits or is being typed changes nothing, except that one a day old counts as new.
+    /// The user pressed Start on an item that has none, whose owner is `agent`.
     pub(super) fn press_start(
         &mut self,
         item: u64,
         space: &SpaceId,
         agent: ThreadAgent,
+        name: Option<String>,
     ) -> Result<(), Refusal> {
-        let key = (space.clone(), ItemThread::Start(item).panel_id());
-        let thread = self.thread_or_new(&key);
-        match thread.requests.first().map(|request| request.id) {
-            None => self.press_new(thread, &start_text(item), agent),
-            Some(id) => self.press_again(thread, id, agent),
-        }
+        let mut thread = Thread::new(space.clone(), ItemThread::Start(item).panel_id());
+        thread.pressed_as = name;
+        self.press_new(thread, &start_text(item), agent)
     }
 
     /// The user answers an item that waits for them, whose owner is `agent`. It takes the place of
@@ -1221,6 +1232,7 @@ impl Server {
         item: &TrackerItem,
         agent: ThreadAgent,
         text: &str,
+        name: Option<String>,
     ) -> Result<(), Refusal> {
         let key = (item.space.clone(), ItemThread::Answer(item.id).panel_id());
         let there = self.threads.threads.get(&key).and_then(user_message);
@@ -1234,6 +1246,7 @@ impl Server {
         }
         let mut thread = Thread::new(key.0, key.1);
         thread.wait = item.wait;
+        thread.pressed_as = name;
         thread.title = Some(item.title.clone());
         self.press_new(thread, text, agent)
     }
@@ -1253,22 +1266,30 @@ impl Server {
         Ok(())
     }
 
-    /// Sends the thread's one request again, unless it waits for less than a day.
+    /// Sends the item's Start or answer again. While it waits for less than a day, or is being
+    /// typed, only the press is another.
     pub(super) fn press_again(
         &mut self,
-        mut thread: Thread,
-        request: u64,
+        item: &TrackerItem,
+        what: ItemThread,
         agent: ThreadAgent,
+        name: Option<String>,
     ) -> Result<(), Refusal> {
+        let key = (item.space.clone(), what.panel_id());
+        let mut thread = self.thread_or_new(&key);
+        thread.press = Some(self.driver.core_mut().take_id());
+        thread.pressed_as = name;
         let now = self.wall.now_unix_ms();
         let terminal = agent.terminal.clone();
         let waiting = oldest_queued(&thread)
             .is_some_and(|queued| now.saturating_sub(queued) < HELD_MAX_AGE_MS);
         if waiting {
+            self.keep_thread(thread);
             return Ok(());
         }
+        let ids: Vec<u64> = thread.requests.iter().map(|request| request.id).collect();
         // It leaves a line that is being typed alone.
-        release(&mut thread, &[request], agent, now).map_err(refused)?;
+        release(&mut thread, &ids, agent, now).map_err(refused)?;
         self.threads.held.remove(&terminal);
         self.keep_thread(thread);
         Ok(())
@@ -1793,6 +1814,15 @@ fn wire_request(request: &PanelRequest, instance: &str) -> wire::ThreadRequest {
     }
 }
 
+fn wire_delivery(delivery: Delivery) -> wire::ThreadDelivery {
+    match delivery {
+        Delivery::Queued => wire::ThreadDelivery::Queued,
+        Delivery::Sending => wire::ThreadDelivery::Sending,
+        Delivery::Sent => wire::ThreadDelivery::Sent,
+        Delivery::Unsure => wire::ThreadDelivery::Unsure,
+    }
+}
+
 fn wire_message(message: &ThreadMessage, instance: &str) -> wire::ThreadMessage {
     match message {
         ThreadMessage::User {
@@ -1804,12 +1834,7 @@ fn wire_message(message: &ThreadMessage, instance: &str) -> wire::ThreadMessage 
             text: text.clone(),
             at_ms: *at_ms,
             queued_ms: *queued_ms,
-            delivery: match delivery {
-                Delivery::Queued => wire::ThreadDelivery::Queued,
-                Delivery::Sending => wire::ThreadDelivery::Sending,
-                Delivery::Sent => wire::ThreadDelivery::Sent,
-                Delivery::Unsure => wire::ThreadDelivery::Unsure,
-            },
+            delivery: wire_delivery(*delivery),
         },
         ThreadMessage::Agent {
             text,

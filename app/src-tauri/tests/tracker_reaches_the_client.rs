@@ -25,7 +25,7 @@ use combine_app::hosts::terminal_actions::TerminalActionReply;
 use combine_app::hosts::threads::IpcThreadMessage;
 use combine_protocol::{
     ActOnItem, ClientMessage, ErrorCode, HostId, ItemAction, ItemDoneBy, ItemSet, ItemStatus,
-    LayoutSnapshot, OwnerPresence, RequestId, TermId, ThreadDelivery, ThreadHold,
+    LayoutSnapshot, OwnerPresence, RequestId, SentPress, TermId, ThreadDelivery, ThreadHold,
 };
 use combined::core::{ItemFields, TrackerCall};
 use combined::model::{self as daemon, AgentState, AgentStatus, TermGroup};
@@ -172,6 +172,8 @@ impl Rig {
                 ClientMessage::ActOnItem(ActOnItem {
                     request,
                     item,
+                    seen: None,
+                    name: None,
                     action,
                 })
             },
@@ -397,7 +399,15 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
     set(item, start());
     rig.started(item, ThreadDelivery::Queued, Some(ThreadHold::Blocked));
     assert_eq!(rig.published(), rig.host().tracker);
-    set(item, ItemAction::DropStart);
+    let host = rig.host();
+    let known = host.tracker.iter().find(|known| known.id.0 == item);
+    let known = known.expect("the item");
+    let sent = SentPress {
+        request: known.start.as_ref().expect("a Start").requests[0].id.0,
+        press: known.start_press.expect("a press").0,
+        delivery: ThreadDelivery::Queued,
+    };
+    set(item, ItemAction::DropStart { sent });
     let host = rig.wait("the Start to go", |host| {
         host.tracker.iter().all(|item| item.start.is_none())
     });
@@ -428,6 +438,7 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
         terminal: term.clone(),
         wait,
         text: text.to_string(),
+        replaces: None,
         postponed_until_ms: None,
     };
     refused(
@@ -460,8 +471,12 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
     ));
     let prompts = rig.daemon.control.prompts();
     assert!(prompts[1].text.contains("Five\nor six"), "{prompts:?}");
-    let answer = thread.requests[0].id.0;
-    set(asked, ItemAction::DropAnswer { answer });
+    let sent = SentPress {
+        request: thread.requests[0].id.0,
+        press: item.and_then(|item| item.answer_press).expect("a press").0,
+        delivery: ThreadDelivery::Sent,
+    };
+    set(asked, ItemAction::DropAnswer { sent });
 
     rig.service.stop();
     rig.daemon.stop();

@@ -214,7 +214,8 @@ fn run_connect_client(config: Option<&Path>) -> ExitCode {
     let socket = load_config(config, &env).and_then(|file| {
         config::connect_socket(None, file.as_ref(), &env).map_err(StartError::from)
     });
-    rpc::connect_client::run(socket.map_err(|error| error.to_string()), client_silence())
+    let socket = socket.map_err(|error| error.to_string());
+    rpc::connect_client::run(socket, client_silence(), client_clock())
 }
 
 /// How long an outside client may be silent. Only a test build reads another time.
@@ -224,6 +225,16 @@ fn client_silence() -> Duration {
         return Duration::from_millis(millis.parse().expect("a number"));
     }
     rpc::connect_client::SILENCE
+}
+
+/// The time of day for an outside client's acts. Only a test build takes another.
+fn client_clock() -> Arc<dyn WallClock> {
+    #[cfg(feature = "test-support")]
+    if let Ok(millis) = std::env::var("COMBINE_TEST_CLIENT_NOW_MS") {
+        let now = millis.parse().expect("a number");
+        return Arc::new(crate::testing::FakeWallClock::new(now));
+    }
+    Arc::new(SystemWallClock)
 }
 
 /// Tells outside clients where this `combined` is, by the path it was started by: where a link

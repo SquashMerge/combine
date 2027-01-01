@@ -558,11 +558,11 @@ describe('how an answer stands', () => {
     expect(popup().querySelector('.tracker-words b, .tracker-words a')).toBeNull();
     expect(document.querySelector('.tracker-tile .tracker-words')!.textContent).toBe(`Your answer: ${WORDS}`);
     expect([names(), field()]).toEqual([buttons, null]);
-    for (const [name, action] of [['Send again', { type: 'send_answer_again', terminal: AGENT, answer: '1' }], ['Drop answer', { type: 'drop_answer', answer: '1' }]] as const) {
+    for (const [name, action] of [['Send again', { type: 'send_answer_again', terminal: AGENT }], ['Drop answer', { type: 'drop_answer' }]] as const) {
       if (!(buttons as readonly string[]).includes(name)) continue;
       click(button(name));
       await settle();
-      expect(actions.itemCalls.at(-1)!.action).toEqual(action);
+      expect(actions.itemCalls.at(-1)!.action).toEqual({ ...action, sent: { request: '1', press: '1', delivery } });
     }
   });
 
@@ -584,7 +584,9 @@ describe('how an answer stands', () => {
     expect(actions.itemCalls).toEqual([]);
     click(button('Send again'));
     await settle();
-    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{ type: 'send_answer_again', terminal: AGENT, answer: '6' }]);
+    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{
+      type: 'send_answer_again', terminal: AGENT, sent: { request: '6', press: '6', delivery: 'queued' },
+    }]);
   });
 
   it('says that it answers what was asked before, once the item asks anew', () => {
@@ -612,6 +614,20 @@ describe('how an answer stands', () => {
     expect(popup().textContent).not.toContain('Sent to codex');
     expect(field()).not.toBeNull();
     expect(flag()).not.toBeNull();
+  });
+
+  it('that is over is named by the next one, which takes its place', async () => {
+    const thread = answerOf('unsure');
+    const over = { ...thread, requests: thread.requests.map((request) => ({ ...request, phase: 'done' as const })) };
+    const { actions } = mount([item(1, { answer: over, answerPress: '9007199254740993' as DecimalU64 })]);
+    openRow('Item 1');
+    write('Six');
+    click(send());
+    await settle();
+    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{
+      type: 'answer', terminal: AGENT, wait: '77', text: 'Six',
+      replaces: { request: '1', press: '9007199254740993', delivery: 'unsure' },
+    }]);
   });
 
   it('is said again when it needs the user', () => {

@@ -159,6 +159,9 @@ pub enum ErrorCode {
     /// prompt, or the agent isn't one verified to submit a multi-line paste once. Also a
     /// `paste_image` the host's backend can't write a file for.
     NotSupported,
+    /// An `act_on_item` whose item, Start or answer isn't as the client saw it; nothing was done
+    /// (version 36).
+    ItemChanged,
     /// A `send_prompt` naming a terminal that reports no agent status.
     NoAgentStatus,
     /// A `send_prompt` naming a terminal that already has a send in flight, or whose agent's

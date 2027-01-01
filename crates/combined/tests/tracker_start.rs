@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use combine_protocol::{
     ActOnItem, Anchor, ClientMessage, DaemonMessage, DiffAnchor, DiffSide, ErrorCode, ItemAction,
-    ItemStatus as WireStatus, PanelThread, PanelThreadAction, RequestId, SavePanelDraft,
-    SendPanelRequest, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage, TrackerItem,
-    WatchTerminals,
+    ItemSeen, ItemStatus as WireStatus, PanelThread, PanelThreadAction, RequestId, SavePanelDraft,
+    SendPanelRequest, SentPress, TermId, ThreadAction, ThreadDelivery, ThreadHold, ThreadMessage,
+    TrackerItem, WatchTerminals,
 };
 use combined::core::{
     DeliveryLimits, ItemFields, PanelApiError, ResponsePhase, TrackerCall, HELD_MAX_AGE_MS,
@@ -43,7 +43,7 @@ const NO_WAIT: &str = "The item doesn't wait for you any more";
 const ASKS_ANEW: &str = "The item asks something else now. Read it before you answer.";
 const ON_ITS_WAY: &str =
     "Another answer is still on its way to the agent. Drop it first, or wait until it was sent.";
-const NOT_THERE: &str = "That answer isn't there any more, so nothing was sent.";
+const MEANWHILE: &str = "It has changed meanwhile, so nothing was done. Look at it again.";
 const WAITING: WireStatus = WireStatus::WaitingOnOperator;
 const STARTED: WireStatus = WireStatus::InProgress;
 
@@ -343,37 +343,84 @@ impl Window {
             ClientMessage::ActOnItem(ActOnItem {
                 request,
                 item,
+                seen: None,
+                name: None,
                 action,
             })
         })
     }
 
+    /// The press the client calls `name`, on the item as it was `seen`.
+    fn act_named(&mut self, name: &str, seen: &TrackerItem, action: ItemAction) -> Answer {
+        self.call(|request| {
+            ClientMessage::ActOnItem(ActOnItem {
+                request,
+                item: seen.id,
+                seen: Some(ItemSeen {
+                    written_ms: seen.written_ms,
+                    status_ms: seen.status_ms,
+                    wait: seen.wait,
+                    postponed_until_ms: seen.postponed_until_ms,
+                }),
+                name: Some(name.to_owned()),
+                action,
+            })
+        })
+    }
+
+    /// Presses Start, or Send again on the Start that the item has by now.
     fn start(&mut self, item: u64, terminal: &TermId) -> Answer {
-        let terminal = terminal.clone();
-        self.act(
-            item,
-            ItemAction::Start {
-                terminal,
-                postponed_until_ms: None,
-            },
-        )
+        self.asked(item);
+        self.presses_start(item, terminal, None)
     }
 
     fn start_seen(&mut self, item: u64, terminal: &TermId, until_ms: u64) -> Answer {
+        self.asked(item);
+        self.presses_start(item, terminal, Some(until_ms))
+    }
+
+    /// As this window shows the item.
+    fn presses_start(
+        &mut self,
+        item: u64,
+        terminal: &TermId,
+        postponed_until_ms: Option<u64>,
+    ) -> Answer {
         let terminal = terminal.clone();
-        self.act(
-            item,
-            ItemAction::Start {
+        let action = match self.start_of(item) {
+            None => ItemAction::Start {
                 terminal,
-                postponed_until_ms: Some(until_ms),
+                postponed_until_ms,
             },
-        )
+            Some(sent) => ItemAction::StartAgain {
+                terminal,
+                sent,
+                postponed_until_ms,
+            },
+        };
+        self.act(item, action)
+    }
+
+    fn start_of(&self, id: u64) -> Option<SentPress> {
+        let item = self.items.iter().find(|item| item.id == id)?;
+        pressed(item.start.as_ref(), item.start_press)
+    }
+
+    fn answer_of(&self, id: u64) -> Option<SentPress> {
+        let item = self.items.iter().find(|item| item.id == id)?;
+        pressed(item.answer.as_ref(), item.answer_press)
+    }
+
+    fn drops_start(&mut self, item: u64) {
+        self.asked(item);
+        let sent = self.start_of(item).unwrap();
+        self.act(item, ItemAction::DropStart { sent }).unwrap();
     }
 
     /// What the item asks now.
     fn asked(&mut self, id: u64) -> u64 {
         // What was pushed before comes before this refusal.
-        self.act(0, ItemAction::DropStart).unwrap_err();
+        self.act(0, ItemAction::Done).unwrap_err();
         let item = self.items.iter().find(|item| item.id == id);
         item.and_then(|item| item.wait).unwrap_or_default()
     }
@@ -388,6 +435,7 @@ impl Window {
             terminal: terminal.clone(),
             wait,
             text: text.to_owned(),
+            replaces: self.answer_of(item),
             postponed_until_ms: None,
         };
         self.act(item, action)
@@ -397,23 +445,18 @@ impl Window {
         self.items.iter().find(|item| item.id == id).unwrap()
     }
 
-    /// The request of the item's answer, as this window saw it last.
-    fn answer_of(&self, id: u64) -> u64 {
-        self.item(id).answer.as_ref().unwrap().requests[0].id
-    }
-
     /// Presses Send again on that one.
-    fn sends_again(&mut self, item: u64, terminal: &TermId, answer: u64) -> Answer {
+    fn sends_again(&mut self, item: u64, terminal: &TermId, sent: SentPress) -> Answer {
         let action = ItemAction::SendAnswerAgain {
             terminal: terminal.clone(),
-            answer,
+            sent,
             postponed_until_ms: None,
         };
         self.act(item, action)
     }
 
-    fn drops(&mut self, item: u64, answer: u64) {
-        self.act(item, ItemAction::DropAnswer { answer }).unwrap();
+    fn drops(&mut self, item: u64, sent: SentPress) -> Answer {
+        self.act(item, ItemAction::DropAnswer { sent })
     }
 
     /// Waits until the item has `status`, and its answer this state or none.
@@ -457,6 +500,15 @@ impl Window {
     }
 }
 
+fn pressed(thread: Option<&PanelThread>, press: Option<u64>) -> Option<SentPress> {
+    let thread = thread?;
+    Some(SentPress {
+        request: thread.requests[0].id,
+        press: press.unwrap(),
+        delivery: delivery(thread),
+    })
+}
+
 /// The state of the only message of a Start or an answer.
 fn delivery(start: &PanelThread) -> ThreadDelivery {
     assert_eq!(
@@ -471,6 +523,11 @@ fn delivery(start: &PanelThread) -> ThreadDelivery {
 
 fn refused(why: &str) -> Answer {
     Err((ErrorCode::InvalidRequest, why.to_owned()))
+}
+
+/// The refusal of what isn't as the user saw it any more.
+fn is_another() -> Answer {
+    Err((ErrorCode::ItemChanged, MEANWHILE.to_owned()))
 }
 
 fn ask(request: RequestId, rig: &Rig, panel: &str) -> ClientMessage {
@@ -616,7 +673,7 @@ fn a_waiting_start_is_withdrawn() {
         |rig, _, id| rig.update(&rig.term, id, status(ItemStatus::Done)),
         |rig, _, id| rig.remove(id),
         |_, window, id| window.act(id, ItemAction::Done).unwrap(),
-        |_, window, id| window.act(id, ItemAction::DropStart).unwrap(),
+        |_, window, id| window.drops_start(id),
         |_, window, id| {
             // Also with a time that has passed: what was pressed is what counts.
             let postpone = ItemAction::Postpone { until_ms: 1 };
@@ -686,7 +743,7 @@ fn a_late_outcome_changes_nothing() {
     let ends: [End; 4] = [
         |rig, _, id| rig.update(&rig.term, id, status(ItemStatus::InProgress)),
         |rig, _, id| rig.remove(id),
-        |_, window, id| window.act(id, ItemAction::DropStart).unwrap(),
+        |_, window, id| window.drops_start(id),
         |rig, _, id| {
             // Another agent can take the item only once its owner is gone.
             rig.set(&rig.term, "another", AgentState::Idle);
@@ -726,7 +783,7 @@ fn a_new_start_outlasts_the_dropped_one() {
     let hold = rig.server.control.hold_sends();
     window.start(id, &rig.term).unwrap();
     rig.server.wait_prompts(1);
-    window.act(id, ItemAction::DropStart).unwrap();
+    window.drops_start(id);
     window.start(id, &rig.term).unwrap();
     window.held(id, ThreadHold::Busy);
     hold.release();
@@ -748,7 +805,7 @@ fn a_start_after_a_dropped_one_is_tried() {
     // A press while it waits isn't another try.
     window.start(id, &rig.term).unwrap();
     rig.stays_at(1);
-    window.act(id, ItemAction::DropStart).unwrap();
+    window.drops_start(id);
     window.dropped(id);
     window.start(id, &rig.term).unwrap();
     window.delivered(id, Sent);
@@ -777,7 +834,7 @@ fn a_start_never_goes_to_another_backends_terminal() {
     rig.stays_at(0);
     window.held(id, ThreadHold::Gone);
     assert_eq!(window.start(id, &rig.term), refused(CHANGED));
-    window.act(id, ItemAction::DropStart).unwrap();
+    window.drops_start(id);
     assert_eq!(window.start(id, &rig.term), refused(CHANGED));
     rig.stays_at(0);
 }
@@ -997,7 +1054,7 @@ fn a_late_receipt_types_no_withdrawn_start() {
                 window.act(id, ItemAction::Postpone { until_ms }).unwrap();
             }
             "done" => window.act(id, ItemAction::Done).unwrap(),
-            "drop_start" => window.act(id, ItemAction::DropStart).unwrap(),
+            "drop_start" => window.drops_start(id),
             _ => rig.remove(id),
         }
         receipts.release();
@@ -1037,7 +1094,7 @@ fn a_start_withdrawn_during_the_look_is_not_typed() {
                 window.act(id, ItemAction::Postpone { until_ms }).unwrap();
             }
             "done" => window.act(id, ItemAction::Done).unwrap(),
-            "drop_start" => window.act(id, ItemAction::DropStart).unwrap(),
+            "drop_start" => window.drops_start(id),
             _ => rig.remove(id),
         }
         hold.release();
@@ -1204,7 +1261,10 @@ fn a_waiting_answer_is_withdrawn() {
         |rig, _, id| rig.sets(id, ItemStatus::Done),
         |rig, _, id| rig.remove(id),
         |_, window, id| window.act(id, ItemAction::Done).unwrap(),
-        |_, window, id| window.drops(id, window.answer_of(id)),
+        |_, window, id| {
+            let sent = window.answer_of(id).unwrap();
+            window.drops(id, sent).unwrap();
+        },
         |_, window, id| {
             let postpone = ItemAction::Postpone { until_ms: 1 };
             window.act(id, postpone).unwrap();
@@ -1215,6 +1275,8 @@ fn a_waiting_answer_is_withdrawn() {
                 let act = ActOnItem {
                     request: RequestId(request),
                     item: id,
+                    seen: None,
+                    name: None,
                     action,
                 };
                 window.client.send(&ClientMessage::ActOnItem(act));
@@ -1246,13 +1308,13 @@ fn a_waiting_answer_is_withdrawn() {
 /// The same while its send waits for the thread store.
 #[test]
 fn a_late_receipt_types_no_withdrawn_answer() {
-    let ways: [fn(u64) -> Option<ItemAction>; 4] = [
+    let ways: [fn(SentPress) -> Option<ItemAction>; 4] = [
         |_| {
             let until_ms = 9_000_000_000_000;
             Some(ItemAction::Postpone { until_ms })
         },
         |_| Some(ItemAction::Done),
-        |answer| Some(ItemAction::DropAnswer { answer }),
+        |sent| Some(ItemAction::DropAnswer { sent }),
         |_| None,
     ];
     for way in ways {
@@ -1263,7 +1325,7 @@ fn a_late_receipt_types_no_withdrawn_answer() {
         receipts.hold();
         window.answers(id, &rig.term, "Five").unwrap();
         window.answered(id, WAITING, Some(Sending));
-        match way(window.answer_of(id)) {
+        match way(window.answer_of(id).unwrap()) {
             Some(action) => window.act(id, action).unwrap(),
             None => rig.remove(id),
         }
@@ -1307,6 +1369,7 @@ fn an_answer_needs_a_waiting_item_and_its_owner() {
         terminal: rig.term.clone(),
         wait: window.asked(id),
         text: "Five".to_owned(),
+        replaces: None,
         postponed_until_ms: Some(1),
     };
     window.act(id, seen).unwrap();
@@ -1356,18 +1419,20 @@ fn a_doubtful_answer_is_sent_again_or_replaced() {
     // The first press made again after a lost reply isn't Send again.
     window.answers(id, &rig.term, "Five").unwrap();
     rig.stays_at(1);
-    let first = window.answer_of(id);
+    let first = window.answer_of(id).unwrap();
     lose();
-    window.sends_again(id, &rig.term, first).unwrap();
+    window.sends_again(id, &rig.term, first.clone()).unwrap();
     rig.server.wait_prompts(2);
     window.answered(id, WAITING, Some(Unsure));
-    assert_eq!(window.answer_of(id), first);
+    let second = window.answer_of(id).unwrap();
+    assert_eq!(second.request, first.request);
+    assert!(second.press > first.press);
     window.answers(id, &rig.term, "Six").unwrap();
     window.answered(id, STARTED, Some(Sent));
     // The one it replaced is gone for another window that still shows it.
-    let replaced = window.sends_again(id, &rig.term, first);
-    assert_eq!(replaced, refused(NOT_THERE));
-    window.drops(id, first);
+    let replaced = window.sends_again(id, &rig.term, second.clone());
+    assert_eq!(replaced, is_another());
+    assert_eq!(window.drops(id, second), is_another());
     window.asked(id);
     window.answered(id, STARTED, Some(Sent));
     rig.typed(&[reply(id, "Five"), reply(id, "Five"), reply(id, "Six")]);
@@ -1535,17 +1600,18 @@ fn an_old_answer_is_sent_again_whatever_its_item_does() {
             item.and_then(|item| item.answer.as_ref())
                 .is_some_and(|answer| answer.hold == held)
         });
-        let answer = window.answer_of(id);
-        window.sends_again(id, &rig.term, answer).unwrap();
+        let answer = window.answer_of(id).unwrap();
+        window.sends_again(id, &rig.term, answer.clone()).unwrap();
         rig.server.wait_prompts(1);
         if to == ItemStatus::InProgress {
             window.answered(id, STARTED, Some(Sent));
             // From another window that still showed it as old.
-            window.sends_again(id, &rig.term, answer).unwrap();
+            let late = window.sends_again(id, &rig.term, answer);
+            assert_eq!(late, is_another());
         } else {
             window.wait_item(id, |item| item.is_some_and(|item| item.answer.is_none()));
             let gone = window.sends_again(id, &rig.term, answer);
-            assert_eq!(gone, refused(NOT_THERE));
+            assert_eq!(gone, is_another());
         }
         rig.typed(&[reply(id, "Five")]);
     }
@@ -1560,7 +1626,7 @@ fn a_late_press_on_an_answer_leaves_the_next_one() {
     rig.state(AgentState::Blocked);
     window.answers(id, &rig.term, "Five").unwrap();
     window.answered(id, WAITING, Some(Queued));
-    let old = window.answer_of(id);
+    let old = window.answer_of(id).unwrap();
     rig.sets(id, ItemStatus::InProgress);
     rig.sets(id, ItemStatus::WaitingOnOperator);
     // The list says that the words answer what it asked before.
@@ -1575,16 +1641,16 @@ fn a_late_press_on_an_answer_leaves_the_next_one() {
     rig.state(AgentState::Blocked);
     window.answers(id, &rig.term, "Six").unwrap();
     window.answered(id, WAITING, Some(Queued));
-    let new = window.answer_of(id);
-    assert!(new > old);
+    let new = window.answer_of(id).unwrap();
+    assert!(new.request > old.request);
 
-    window.drops(id, old);
+    assert_eq!(window.drops(id, old.clone()), is_another());
     let again = window.sends_again(id, &rig.term, old);
-    assert_eq!(again, refused(NOT_THERE));
+    assert_eq!(again, is_another());
     rig.stays_at(1);
     rig.state(AgentState::Idle);
     window.answered(id, STARTED, Some(Sent));
-    assert_eq!(window.answer_of(id), new);
+    assert_eq!(window.answer_of(id).unwrap().request, new.request);
     assert_eq!(window.item(id).answer_to, window.item(id).wait);
     rig.typed(&[reply(id, "Five"), reply(id, "Six")]);
 }
@@ -1676,7 +1742,7 @@ fn long_answers_are_cut_in_the_list() {
         cut.len()
     );
     // Sending it again never types the cut words.
-    let answer = window.answer_of(last);
+    let answer = window.answer_of(last).unwrap();
     window.sends_again(last, &rig.term, answer).unwrap();
     for id in &ids[..49] {
         window.act(*id, ItemAction::Done).unwrap();
@@ -1686,4 +1752,194 @@ fn long_answers_are_cut_in_the_list() {
     window.answered(last, STARTED, Some(Sent));
     assert_eq!(shown(&window), words);
     rig.typed(&[reply(last, &words)]);
+}
+
+fn first_start(rig: &Rig) -> ItemAction {
+    ItemAction::Start {
+        terminal: rig.term.clone(),
+        postponed_until_ms: None,
+    }
+}
+
+fn start_again(rig: &Rig, sent: &SentPress) -> ItemAction {
+    ItemAction::StartAgain {
+        terminal: rig.term.clone(),
+        sent: sent.clone(),
+        postponed_until_ms: None,
+    }
+}
+
+/// From a window that didn't know of the Start yet.
+#[test]
+fn a_late_first_start_is_refused_once_there_is_one() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.add();
+    window.asked(id);
+    let seen = window.item(id).clone();
+    window.start(id, &rig.term).unwrap();
+    window.delivered(id, Sent);
+    assert_eq!(window.act(id, first_start(&rig)), is_another());
+    for name in ["other", "other"] {
+        let late = window.act_named(name, &seen, first_start(&rig));
+        assert_eq!(late, is_another());
+    }
+    rig.typed(&[line(id)]);
+}
+
+/// The clock stands still, and then goes back. A restart comes in between.
+#[test]
+fn each_press_has_its_own_number_whatever_the_clock_says() {
+    let mut rig = rig();
+    let mut window = rig.window();
+    let id = rig.add();
+    window.asked(id);
+    let seen = window.item(id).clone();
+    window.act_named("one", &seen, first_start(&rig)).unwrap();
+    window.delivered(id, Sent);
+    let one = window.start_of(id).unwrap();
+    window
+        .act_named("two", &seen, start_again(&rig, &one))
+        .unwrap();
+    rig.server.wait_prompts(2);
+    window.delivered(id, Sent);
+    let two = window.start_of(id).unwrap();
+    assert!(two.press > one.press && two.request == one.request);
+    // That press again does nothing, and another one on what was there before is refused.
+    let same = window.act_named("two", &seen, start_again(&rig, &one));
+    assert_eq!(same, Ok(()));
+    let other = window.act_named("three", &seen, start_again(&rig, &one));
+    assert_eq!(other, is_another());
+
+    assert!(wait_until(ANSWER_WAIT, || rig.thread_files() == 1));
+    rig.server.wall.set(1);
+    rig.server.restart();
+    let mut window = rig.window();
+    window.delivered(id, Sent);
+    assert_eq!(window.start_of(id).unwrap(), two);
+    let same = window.act_named("two", &seen, start_again(&rig, &one));
+    assert_eq!(same, Ok(()));
+    let first = window.act_named("one", &seen, first_start(&rig));
+    assert_eq!(first, is_another());
+    rig.stays_at(2);
+    rig.report(&rig.term, APP, AgentState::Idle);
+    window
+        .act_named("four", &seen, start_again(&rig, &two))
+        .unwrap();
+    rig.server.wait_prompts(3);
+    window.delivered(id, Sent);
+    assert!(window.start_of(id).unwrap().press > two.press);
+    rig.stays_at(3);
+}
+
+/// Send again on a Start that waits types nothing by itself, and is known once that was typed.
+#[test]
+fn a_waiting_start_that_is_pressed_again_is_typed_once() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.waiting(&mut window);
+    let seen = window.item(id).clone();
+    let waits = window.start_of(id).unwrap();
+    let again = start_again(&rig, &waits);
+    window.act_named("again", &seen, again.clone()).unwrap();
+    window.asked(id);
+    let now = window.start_of(id).unwrap();
+    assert!(now.press > waits.press && now.delivery == Queued);
+    rig.state(AgentState::Idle);
+    window.delivered(id, Sent);
+    assert_eq!(window.act_named("again", &seen, again.clone()), Ok(()));
+    assert_eq!(window.act_named("more", &seen, again), is_another());
+    // The state counts too: this one was still waiting when it was looked at.
+    let waited = start_again(&rig, &now);
+    assert_eq!(window.act_named("more", &seen, waited), is_another());
+    rig.typed(&[line(id)]);
+}
+
+#[test]
+fn only_the_start_that_was_seen_is_withdrawn() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.waiting(&mut window);
+    let old = window.start_of(id).unwrap();
+    window.drops_start(id);
+    window.start(id, &rig.term).unwrap();
+    let drop = |sent: &SentPress| ItemAction::DropStart { sent: sent.clone() };
+    assert_eq!(window.act(id, drop(&old)), is_another());
+    window.held(id, ThreadHold::Blocked);
+    // Nor is one that was pressed again.
+    let old = window.start_of(id).unwrap();
+    window.start(id, &rig.term).unwrap();
+    assert_eq!(window.act(id, drop(&old)), is_another());
+    rig.state(AgentState::Idle);
+    window.delivered(id, Sent);
+    rig.typed(&[line(id)]);
+}
+
+/// Each took the place of what was there, so the first can't come back.
+#[test]
+fn of_two_doubtful_answers_the_first_does_not_come_back() {
+    let rig = rig();
+    let (mut one, mut two) = (rig.window(), rig.window());
+    let id = rig.asks();
+    one.asked(id);
+    let seen = one.item(id).clone();
+    let answer = |text: &str, replaces: Option<SentPress>| ItemAction::Answer {
+        terminal: rig.term.clone(),
+        wait: seen.wait.unwrap(),
+        text: text.to_owned(),
+        replaces,
+        postponed_until_ms: None,
+    };
+    let lose = || rig.server.control.answer_next_send(FakeSendAnswer::Lost);
+    lose();
+    one.act_named("one", &seen, answer("Five", None)).unwrap();
+    two.answered(id, WAITING, Some(Unsure));
+    let first = two.answer_of(id);
+    lose();
+    two.act_named("two", &seen, answer("Six", first)).unwrap();
+    rig.server.wait_prompts(2);
+    two.answered(id, WAITING, Some(Unsure));
+    let again = one.act_named("one", &seen, answer("Five", None));
+    assert_eq!(again, is_another());
+    // The same words from another client are another press.
+    let same = one.act_named("three", &seen, answer("Six", None));
+    assert_eq!(same, is_another());
+    assert_eq!(one.act_named("two", &seen, answer("Six", None)), Ok(()));
+    rig.typed(&[reply(id, "Five"), reply(id, "Six")]);
+}
+
+/// The clock stands still while the agent puts it in other words.
+#[test]
+fn an_item_in_other_words_is_another_one() {
+    let rig = rig();
+    let mut window = rig.window();
+    let id = rig.asks();
+    window.asked(id);
+    let seen = window.item(id).clone();
+    let title = ItemFields {
+        title: Some("All of them?".to_owned()),
+        ..ItemFields::default()
+    };
+    rig.update(&rig.term, id, title);
+    let yes = ItemAction::Answer {
+        terminal: rig.term.clone(),
+        wait: seen.wait.unwrap(),
+        text: "Yes".to_owned(),
+        replaces: None,
+        postponed_until_ms: None,
+    };
+    assert_eq!(window.act_named("yes", &seen, yes), is_another());
+    for (name, action) in [
+        ("done", ItemAction::Done),
+        ("later", ItemAction::Postpone { until_ms: 9 }),
+    ] {
+        assert_eq!(window.act_named(name, &seen, action), is_another());
+    }
+    // What is so already is no change.
+    window.act_named("open", &seen, ItemAction::Reopen).unwrap();
+    window
+        .act_named("back", &seen, ItemAction::BringBack)
+        .unwrap();
+    window.act_named("", &seen, ItemAction::Done).unwrap_err();
+    rig.stays_at(0);
 }

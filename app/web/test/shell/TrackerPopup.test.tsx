@@ -108,7 +108,7 @@ describe('what it shows', () => {
     expect(popup().textContent).toContain('May not have arrived');
     expect(names()).toEqual(['Go to terminal', 'Send again', 'Drop request', 'Postpone', 'Done']);
     click(button('Drop request'));
-    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{ type: 'drop_start' }]);
+    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{ type: 'drop_start', sent: { request: '1', press: '1', delivery: 'unsure' } }]);
   });
 
   it('has a question in full, which is answered on its panel or in the terminal', () => {
