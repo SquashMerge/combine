@@ -9,10 +9,10 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     client_handshake, read_message, write_message, ClientMessage, DaemonMessage, ErrorCode,
@@ -26,6 +26,11 @@ use lines::{Code, Lists, VERSIONS};
 const CLIENT_LINE_MAX: usize = 16 * 1024;
 /// How long the client has for its first line, and the daemon for its first answer.
 const FIRST: Duration = Duration::from_secs(10);
+/// How long the client may say nothing after its hello, or take nothing of what is written to it.
+/// Three of its signs of life may come in that time.
+pub const SILENCE: Duration = Duration::from_secs(90);
+/// How much is written at a time: what the client took is known by that.
+const PIECE: usize = 4096;
 /// How long the last line may take to be written.
 const LAST: Duration = Duration::from_secs(5);
 const WATCH: RequestId = RequestId(1);
@@ -41,13 +46,14 @@ enum Event {
 }
 
 /// Serves the client on stdin and stdout from the daemon at `socket`, or says why there is none.
-/// It exits 0 once the client has gone, and 1 after an `error` line.
-pub fn run(socket: Result<PathBuf, String>) -> ExitCode {
-    let (events, inbox) = channel();
+/// It exits 0 once the client has gone, and 1 after an `error` line. `silence` is [`SILENCE`].
+pub fn run(socket: Result<PathBuf, String>, silence: Duration) -> ExitCode {
+    // Small, so that a client that says much is read no faster than it is heard.
+    let (events, inbox) = sync_channel(1);
     let from_client = events.clone();
     thread::spawn(move || read_client(&mut BufReader::new(io::stdin()), &from_client));
     let outbox = Arc::new(Outbox::default());
-    let Some((code, say)) = serve(socket, &inbox, events, &outbox) else {
+    let Some((code, say)) = serve(socket, &inbox, events, &outbox, silence) else {
         // A line that is still being written has nobody to read it.
         return ExitCode::SUCCESS;
     };
@@ -59,8 +65,9 @@ pub fn run(socket: Result<PathBuf, String>) -> ExitCode {
 fn serve(
     socket: Result<PathBuf, String>,
     inbox: &Receiver<Event>,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     outbox: &Arc<Outbox>,
+    silence: Duration,
 ) -> Option<Failure> {
     let writer = Arc::clone(outbox);
     let gone = events.clone();
@@ -91,27 +98,42 @@ fn serve(
         Ok(socket) => socket,
         Err(why) => return Some((Code::Failed, why)),
     };
-    let (stream, host) = match connect(&socket) {
-        Ok(connected) => connected,
-        Err(failure) => return Some(failure),
-    };
-    outbox.put(lines::welcome(*version, &host.0));
-    let lists = Arc::clone(outbox);
+    let out = Arc::clone(outbox);
+    // Beside this, so that the client is heard while the daemon takes its time.
     thread::spawn(move || {
-        let _ = events.send(Event::Failed(follow(stream, &lists)));
+        let failure = connect(&socket).map_or_else(
+            |failure| failure,
+            |(stream, host)| {
+                out.put(lines::welcome(*version, &host.0));
+                follow(stream, &out)
+            },
+        );
+        let _ = events.send(Event::Failed(failure));
     });
+    let silent = |what: &str| {
+        let say = format!("The client {what} for {} seconds", silence.as_secs());
+        Some((Code::Silent, say))
+    };
+    let mut heard = Instant::now();
     loop {
-        match inbox.recv() {
-            // No line after the hello has a meaning yet.
-            Ok(Event::Line(_)) => {}
+        match inbox.recv_timeout((silence / 10).min(Duration::from_secs(1))) {
+            // No line after the hello has a meaning yet, but that the client is there.
+            Ok(Event::Line(_)) => heard = Instant::now(),
             Ok(Event::Failed(failure)) => return Some(failure),
-            Ok(Event::Left) | Err(_) => return None,
+            Ok(Event::Left) | Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if heard.elapsed() >= silence {
+            return silent("said nothing");
+        }
+        if outbox.is_stuck(silence) {
+            return silent("read nothing");
         }
     }
 }
 
 /// Reads the client's lines until it goes or sends what isn't one.
-fn read_client(stdin: &mut impl BufRead, events: &Sender<Event>) {
+fn read_client(stdin: &mut impl BufRead, events: &SyncSender<Event>) {
     loop {
         let mut line = Vec::new();
         let read = stdin
@@ -200,6 +222,12 @@ fn follow(stream: UnixStream, outbox: &Outbox) -> Failure {
     let mut stream = BufReader::new(stream);
     loop {
         match read_message(&mut stream) {
+            // The list of the terminals didn't fit a frame. Of that only the spaces' names are used.
+            Ok(Some(DaemonMessage::Error(error))) if error.code == ErrorCode::Internal => {
+                if error.request == Some(WATCH) {
+                    outbox.put_list(lists.begin());
+                }
+            }
             Ok(Some(DaemonMessage::Error(error))) => {
                 return (Code::Failed, error.trimmed_message().to_owned());
             }
@@ -227,6 +255,8 @@ struct Waiting {
     list: Option<String>,
     last: Option<String>,
     written: bool,
+    /// Since when the client has had a piece to take.
+    writing: Option<Instant>,
 }
 
 impl Outbox {
@@ -251,6 +281,13 @@ impl Outbox {
         let _ = self.changed.wait_timeout_while(waiting, LAST, unwritten);
     }
 
+    fn is_stuck(&self, limit: Duration) -> bool {
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting
+            .writing
+            .is_some_and(|since| since.elapsed() >= limit)
+    }
+
     /// Writes the lines as they come, until the last one is written.
     fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
         loop {
@@ -268,7 +305,15 @@ impl Outbox {
                 None => (true, waiting.last.take().unwrap_or_default()),
             };
             drop(waiting);
-            let written = writeln!(out, "{line}").and_then(|()| out.flush());
+            let written = (line + "\n")
+                .as_bytes()
+                .chunks(PIECE)
+                .try_for_each(|piece| {
+                    self.change(|waiting| waiting.writing = Some(Instant::now()));
+                    out.write_all(piece)?;
+                    out.flush()
+                });
+            self.change(|waiting| waiting.writing = None);
             if is_last || written.is_err() {
                 self.change(|waiting| waiting.written = true);
                 return written;
@@ -279,6 +324,8 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{channel, Sender};
+
     use super::*;
 
     /// Takes each write only when it is told to.
@@ -321,7 +368,7 @@ mod tests {
     }
 
     fn events(input: &[u8]) -> Vec<Event> {
-        let (send, events) = channel();
+        let (send, events) = sync_channel(9);
         read_client(&mut io::BufReader::new(input), &send);
         drop(send);
         events.iter().collect()

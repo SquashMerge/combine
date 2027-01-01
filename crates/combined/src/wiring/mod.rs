@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::adapters::fs::client_note;
 use crate::adapters::fs::config as config_file;
@@ -213,7 +214,16 @@ fn run_connect_client(config: Option<&Path>) -> ExitCode {
     let socket = load_config(config, &env).and_then(|file| {
         config::connect_socket(None, file.as_ref(), &env).map_err(StartError::from)
     });
-    rpc::connect_client::run(socket.map_err(|error| error.to_string()))
+    rpc::connect_client::run(socket.map_err(|error| error.to_string()), client_silence())
+}
+
+/// How long an outside client may be silent. Only a test build reads another time.
+fn client_silence() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Ok(millis) = std::env::var("COMBINE_TEST_CLIENT_SILENCE_MS") {
+        return Duration::from_millis(millis.parse().expect("a number"));
+    }
+    rpc::connect_client::SILENCE
 }
 
 /// Tells outside clients where this `combined` is, by the path it was started by: where a link

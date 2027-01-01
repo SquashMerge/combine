@@ -785,6 +785,18 @@ fn not_ours() {
         // Opened, it would hold up the look for good.
         with(&|mac| pipe(&mac.home(at)), "note");
     }
+    let long = format!(r#"{{"version":1,"program":"/{}"}}"#, "x".repeat(4096));
+    for other in [
+        r#"{"version":1,"program":"/a/combined","theme":"dark"}"#,
+        r#"{"version":1,"program":"other"}"#,
+        r#"{"version":1,"program":"/a\u000ab"}"#,
+        r#"{"version":7,"program":"/a/combined"}"#,
+        r#"{"program":"/a/combined"}"#,
+        r#"[1,"/a/combined"]"#,
+        &long,
+    ] {
+        with(&|mac| mac.write(CLIENT_NOTE, other), "note");
+    }
     with(&|mac| mac.answer("shell", "exit 1\n"), "unclear");
     with(
         &|mac| {

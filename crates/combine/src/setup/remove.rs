@@ -4,17 +4,17 @@
 //! removal that was interrupted is finished by the next one. herdr-core and all data stay.
 
 use std::fs;
-use std::io;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::ask::ask;
 use super::daemon::{self, Daemon};
 use super::files::{compare, file_id, folder_problem, is_there, State, STARTERS};
 use super::run::{sync_dir, PAUSE};
-use super::update::{self, changed, file_hash, Age, Files, Version};
+use super::update::{self, changed, file_hash, hash_of, Age, Files, Version};
 use super::{
     core, elsewhere, service, Finding, Kind, Places, Plan, Step, AGENTS, APP_DATA, LOCK, MARKER,
     PROGRAMS,
@@ -123,14 +123,16 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     let mut notes = Vec::new();
     for (dir, name) in NOTES {
         let path = mac.home.join(dir).join(name);
-        let is_ours = match name {
-            CLIENT_NOTE => is_client_note(&path),
-            _ => update::version_noted(&path).is_ok(),
+        let noted = match name {
+            CLIENT_NOTE => client_note(&path).ok(),
+            _ => update::version_noted(&path)
+                .ok()
+                .and_then(|_| file_hash(&path).ok()),
         };
-        match file_hash(&path) {
-            Ok(None) => {}
-            Ok(Some(hash)) if is_ours => notes.push(Note { name, hash }),
-            _ => {
+        match noted {
+            Some(None) => {}
+            Some(Some(hash)) => notes.push(Note { name, hash }),
+            None => {
                 let text = format!("{} isn't a note of Combine's", path.display());
                 found.push(Finding::new("note", text));
             }
@@ -221,13 +223,37 @@ fn folder_problems(mac: &Places) -> Vec<Finding> {
     problems.map(|text| Finding::new("folder", text)).collect()
 }
 
-/// Whether the file at `path` is a note for outside clients, of any version.
-fn is_client_note(path: &Path) -> bool {
-    // Never opened otherwise: a pipe would hold this up.
-    let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-    let bytes = is_file.then(|| fs::read(path).ok()).flatten();
-    let note = bytes.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    note.is_some_and(|note| note["version"].is_u64() && note["program"].is_string())
+/// What a daemon writes for outside clients, and nothing more.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientNote {
+    version: u32,
+    program: String,
+}
+
+/// The hash of the daemon's note for outside clients at `path`, if one is there. The folder is the
+/// user's, so a file that isn't just as a daemon writes it is an error.
+fn client_note(path: &Path) -> io::Result<Option<String>> {
+    const MAX: u64 = 4096;
+    let other = || io::Error::from(ErrorKind::InvalidData);
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // Never opened otherwise: a pipe would hold this up.
+        meta => meta?.is_file().then_some(()).ok_or_else(other)?,
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)?;
+    let note: ClientNote = serde_json::from_slice(&bytes)?;
+    let program = &note.program;
+    // A list of the two values would be read too.
+    let is_ours = bytes.first() == Some(&b'{')
+        && bytes.len() as u64 <= MAX
+        && note.version == 1
+        && Path::new(program).is_absolute()
+        && !program.contains(char::is_control);
+    is_ours.then(|| Some(hash_of(&bytes))).ok_or_else(other)
 }
 
 /// What a removal leaves and the user may want to know of: what an interrupted run may have left, the

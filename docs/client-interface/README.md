@@ -8,6 +8,7 @@ Only these files, also under Apache-2.0; everything else in this repository stay
 - `examples/failed.jsonl`
 - `examples/later-release.jsonl`
 - `examples/not-running.jsonl`
+- `examples/silent.jsonl`
 - `examples/too-large.jsonl`
 - `examples/tracker.jsonl`
 - `examples/updating.jsonl`

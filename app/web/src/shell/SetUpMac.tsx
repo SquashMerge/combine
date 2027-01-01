@@ -53,7 +53,7 @@ function StepText({ step, task, hostsPath, entries = [] }: {
     case 'remove_service':
       return <>Stop the background service and delete its file.</>;
     case 'remove_programs':
-      return <>Delete Combine’s programs and the starter plugins from <code>~/.local/bin</code>.</>;
+      return <>Delete Combine’s programs and the starter plugins from <code>~/.local/bin</code>, and the note that tells phone apps where Combine is, <code>~/.config/combine/client.json</code>.</>;
     case 'programs':
       return <>Install Combine’s two programs in <code>~/.local/bin</code>, with the starter plugins, which can show GitHub, Jira and Linear beside your terminals.</>;
     case 'herdr_core':
