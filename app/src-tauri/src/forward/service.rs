@@ -900,6 +900,8 @@ mod tests {
         assert!(by.is_some() || cfg!(not(target_os = "macos")));
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
         drop(theirs);
+        // A program that another test starts just then has it for a moment longer.
+        rig.until_free(port);
         rig.opened("a", &app);
     }
 
