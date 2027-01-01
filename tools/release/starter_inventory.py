@@ -106,6 +106,7 @@ def check_release(root=ROOT):
     for path, data in sorted(verify_head(root).items()):
         tree.update(f"{path}\0{len(data)}\0".encode("ascii") + data)
     source = git(root, "cat-file", "blob", f"HEAD:{RELEASED}").decode()
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
     known = re.search(r"^pub const STARTERS_OF_RELEASES: \[&str; [0-9]+\] = \[$(.*?)^\];$", source, re.M | re.S)
     members = [] if known is None else re.findall(r'^    "([0-9a-f]{64})",$', known[1], re.M)
     if tree.hexdigest() not in members:

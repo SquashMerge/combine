@@ -462,7 +462,7 @@ An app newer than 0.3.0 does it for you:
 2. Combine lists what goes and what stays. Nothing is changed until you click **Remove Combine from this Mac**.
 3. At the end it says what is left for you to do: your agents' settings, the line in `~/.zprofile`, [your data](#delete-your-data-too) and the app itself. You can also quit Combine there, or set this Mac up again.
 
-It takes this Mac out of the app's list, stops the background service, and deletes its file, the programs and the starter plugins. All your data stays. If you quit Combine meanwhile, a removal that has begun to remove goes on, and one that hasn't ends there. Open the same window again afterwards: it shows what is left.
+It takes this Mac out of the app's list, stops the background service, and deletes its file, the programs and the starter plugins. All your data stays. Once the window shows that it is stopping the background service, it goes on when you quit Combine. If you quit before that, it may end there, with this Mac out of the list and Combine still installed. Open the same window again afterwards: it shows what is left.
 
 If Combine on another computer connects to this Mac, delete the entry in that computer's `hosts.json` too.
 
@@ -470,7 +470,7 @@ The parts below do the same by hand. Go through them in this order.
 
 ### Stop Combine
 
-If a setup, an update or a removal is still running, wait until it has ended: a setup and an update go on when you quit Combine, and so does a removal once it has begun to remove. A setup would put files back. While it runs there is a folder `~/.local/bin/.combine-install.lock`. If that folder stays and surely nothing is installing Combine any more (after a restart of the Mac nothing is), remove it with `rmdir ~/.local/bin/.combine-install.lock`.
+If a setup, an update or a removal is still running, wait until it has ended: a setup and an update go on when you quit Combine, and so does a removal once the window shows that it is stopping the background service. A setup would put files back. While it runs there is a folder `~/.local/bin/.combine-install.lock`. If that folder stays and surely nothing is installing Combine any more (after a restart of the Mac nothing is), remove it with `rmdir ~/.local/bin/.combine-install.lock`.
 
 Quit Combine (Cmd+Q). Then open **Terminal** and stop the background service:
 

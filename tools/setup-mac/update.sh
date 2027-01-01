@@ -52,6 +52,10 @@ look() { # <kept|all> <name>
 same() { # <kept|all> <name> <name>
   diff "$out/$1-$2.txt" "$out/$1-$3.txt" && [ "$(cat "$out/ids-$2.txt")" -le "$(cat "$out/ids-$3.txt")" ]
 }
+same_but_notice() { # <name> <name>: a setup closes the license's notice, and no more
+  grep -v '/license-notice\.json$' "$out/kept-$2.txt" >"$out/kept-$2-rest.txt" && cp "$out/ids-$2.txt" "$out/ids-$2-rest.txt" &&
+    same kept "$1" "$2-rest"
+}
 # This Mac is in the app's list `$1` times, by its daemon's socket or ID, and the other machine's
 # entry is as it was written.
 listed() {
@@ -255,7 +259,7 @@ check "nothing is left half done" within 10 nothing_half_done
 check "this Mac is listed again, with its old ID" listed 1
 check "a setup closes the license's notice" within 5 [ -e "$client/license-notice.json" ]
 look kept again
-check "what must stay is the same" same kept after-first again
+check "what must stay is the same" same_but_notice after-first again
 check "the terminal works" python3 -I "$here/terminal.py" "$socket" "$terminal"
 window press "Close"
 check "the Tracker shows the item again" in_tracker
