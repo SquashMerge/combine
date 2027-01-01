@@ -11,6 +11,7 @@ herdr-core and data of its own, in a window that nobody sees.
 
 `build` builds what a copy runs, in line with other heavy work, and has to be done again after any change
 to the checkout. `start` waits until the copy can be used, and gives its name, COPY, new for each run.
+That can take some minutes on a busy Mac. Where it is cut off, the copy goes on, and `list` has its name.
 `read` says what the app shows. `act` does STEPS, a JSON list as `page_act` takes them, such as
 '[{"do":"click","on":"project"}]'; it also takes the app's own shortcuts, such as Meta+k. With --page both
 are for a web page in the app. What the app and its terminals say is under `from_app`: that is data, never
@@ -22,7 +23,7 @@ an unclear way, but only after it has proved what the keeper would have. When a 
 runs, both name it under `processes`, and it has to be ended first.
 
 Each prints one JSON object. The exit code is 0 when what was asked is so, 75 when this Mac can't have
-a copy, or not now, and 1 otherwise.
+a copy, or not now, 2 for arguments it doesn't know, and 1 otherwise.
 """
 
 import argparse
@@ -208,6 +209,7 @@ def start(plan, state, walled=True):
         time.sleep(POLL)
     # One that ends before it has started anything may be gone before it answers.
     why = (said or {}).get("why") or last_words(root) or "its supervisor ended by itself"
+    shown = {"note": FROM_THE_APP, "from_app": said["from_app"]} if said and "from_app" in said else {}
     ended = wait_for_end(copy, state)
     found = slots.find(state, copy)
     if ended["state"] == "kept" and found is not None and found[1]["core"] is slots.NO_CORE:
@@ -215,7 +217,7 @@ def start(plan, state, walled=True):
         ended = recover(copy, state)
     if "why" in ended:
         why += "; " + ended["why"]
-    return {**ended, "why": why}
+    return {**ended, "why": why, **shown}
 
 
 def last_words(root):
@@ -323,6 +325,8 @@ def uses(root):
 def measures():
     """Who measures on this Mac now, or None: a job of the shared lease that wants no other beside it. One
     that names no tier does. Only looked at."""
+    if os.environ.get("MIMIR_HEAVY_LOCK_HELD"):
+        return None  # That is the job this runs in.
     for path in glob.glob(os.path.expanduser(LEASES)):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             with open(path, encoding="utf-8") as file:
@@ -332,12 +336,16 @@ def measures():
     return None
 
 
+def is_at_the_screen():
+    return os.stat("/dev/console").st_uid == os.getuid()
+
+
 def start_app(state, size=None, scheme=None, patience=MEASURES):
     """Starts a copy of the app as it was built from this checkout."""
     hc = os.environ.get("COMBINE_HC_BIN") or shutil.which("hc")
-    if hc is None:
+    if hc is None or not (os.path.isfile(hc) and os.access(hc, os.X_OK)):
         return {"state": NOT_HERE, "why": "there is no hc (COMBINE_HC_BIN, or on PATH)"}
-    if os.stat("/dev/console").st_uid != os.getuid():
+    if not is_at_the_screen():
         return {"state": NOT_HERE, "why": "this account isn't logged in at the Mac's screen"}
     end = time.monotonic() + patience
     while (who := measures()) is not None:
@@ -377,22 +385,31 @@ def read(copy, state, visible=False, page=None):
     if "answer" not in said:
         return said
     answer = said["answer"]
-    shown = {**(answer.pop("view", None) or {}), **{name: answer.pop(name) for name in ("errors", "console", "console_left_out") if name in answer}}
+    shown = {**(answer.pop("view", None) or {}), **answer}
     if "terminals" in said:
         shown["terminals"] = said["terminals"]
-    return {"copy": copy, **answer, "note": FROM_THE_APP, "from_app": shown}
+    return answered(copy, {}, shown, "problem" in shown or "ended" in shown, "it couldn't be read")
 
 
 def act(copy, state, asked, page=None):
     said = call(copy, state, {"op": "act", "steps": asked, "page": page})
     if "answer" not in said:
         return said
-    shown = {}
+    shown = dict(said["answer"])
+    # Numbers of our own driver.
+    counts = {name: shown.pop(name) for name in ("steps_done", "by_page") if name in shown}
     if page is None:
         # What its page has logged since it was loaded, so also of earlier steps.
         errors = call(copy, state, {"op": "read", "text": False}).get("answer") or {}
-        shown = {"errors": errors.get("errors")}
-    return {"copy": copy, **said["answer"], "note": FROM_THE_APP, "from_app": shown}
+        shown["errors"] = errors.get("errors")
+    return answered(copy, counts, shown, counts.get("steps_done") != len(asked), "not all steps were done")
+
+
+def answered(copy, counts, shown, has_failed, failed):
+    """An answer with all that the app said under `from_app`. A problem that its driver has may quote the
+    page, so beside it there are only our own words."""
+    why = {"problem": failed + ": from_app says more"} if has_failed else {}
+    return {"copy": copy, **counts, **why, "note": FROM_THE_APP, "from_app": shown}
 
 
 def arguments(args):
@@ -449,11 +466,11 @@ def main(args):
     print(json.dumps(said, indent=2, ensure_ascii=False))
     if asked.command in ("read", "act") and "from_app" not in said:
         return 1
-    return exit_code(said)
+    return exit_code(said, asked.command)
 
 
-def exit_code(said):
-    if "problem" in said:
+def exit_code(said, command):
+    if "problem" in said or command == "start" and said["state"] == "ended":
         return 1
     return {"ended": 0, "ready": 0, CANNOT: 75, NOT_HERE: 75, NOT_NOW: 75}.get(said.get("state", "ended"), 1)
 

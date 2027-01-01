@@ -145,6 +145,28 @@ class Decoy:
             listener.close()
 
 
+# What a page tries to reach a decoy with, by the names decoy.rs has for it (app/src-tauri/tests/app_copy/).
+PAGE_TRIES = {
+    *("%s %s" % (way, host) for way in ("fetch", "image", "socket", "frame", "events", "beacon", "preconnect")
+      for host in ("127.0.0.1", "localhost", "[::1]", "127.1")),
+    "page 127.0.0.1", "page [::1]",
+}
+# A frame says only that it is done, and a beacon and a preconnect say nothing. The decoy tells whether they came.
+PAGE_ENDS = {"failed", "timed out", "ended", "sent"}
+
+
+def unproven(report):
+    """Which of a page's tries the report doesn't show as begun and ended without an answer."""
+    try:
+        with open(report, encoding="utf-8") as file:
+            became = json.load(file)
+    except (OSError, ValueError):
+        became = None
+    if not isinstance(became, dict):
+        became = {}
+    return sorted(name for name in PAGE_TRIES if became.get(name) not in PAGE_ENDS)
+
+
 def problems(root, state):
     """What is wrong with the walls in `root`: a program behind each tries what it mustn't be able to do."""
     folder = os.path.join(root, "wall-test")

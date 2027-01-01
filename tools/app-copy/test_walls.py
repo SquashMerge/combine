@@ -257,7 +257,7 @@ class WallTest(unittest.TestCase):
                 said = self.start()
                 self.assertEqual(said["state"], "cannot_separate")
                 self.assertIn("no it_is_no_more", said["why"])
-                self.assertEqual(app_copy.exit_code(said), 75)
+                self.assertEqual(app_copy.exit_code(said, "start"), 75)
         self.assertEqual(slots.read(self.state), {})
 
     def test_no_start_in_a_sandbox(self):
@@ -284,7 +284,8 @@ class WallTest(unittest.TestCase):
                 (parts / name).write_text("#!/bin/sh\nenv >%s/parts/%s.env\n%s\n" % (real, role, line))
             (parts / "combine").write_text("")
             (parts / "page").mkdir()
-            (parts / "page-text").write_text("project\n")
+            (parts / "spaces").write_text(real + "/project\n")
+            (parts / "page-tries").write_text(json.dumps(dict.fromkeys(walls.PAGE_TRIES, "failed")))
             for path in parts.iterdir():
                 path.chmod(0o755)
             made = pack.plan(root, number, {name: str(parts / name) for name in ("hc", "combined", "combine", "app", "page")})

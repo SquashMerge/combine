@@ -19,6 +19,7 @@ use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
 use super::copy::{
     ALIVE, DAEMON, DECOY, EARLY, FOR_TEST, HUNG, ON_SCREEN, REFUSED, ROOT, SCHEME, SIZE,
 };
+use super::decoy;
 use super::page_files::{is_as_tauri_packs_it, SMALL};
 use super::place::picks_one_page_and_knows_a_screen;
 use super::program::{asked, print_result, run};
@@ -340,7 +341,7 @@ fn it_runs_behind_its_wall() {
 
 /// What `decoy.rs` asks for comes in, but for the wall. So a decoy nobody came to means something.
 fn a_page_reaches_a_port_only_without_a_wall() {
-    let (port, asked) = decoy();
+    let (port, asked) = a_decoy();
     for walled in [false, true] {
         let mut copy = start(&Start {
             walled,
@@ -354,11 +355,22 @@ fn a_page_reaches_a_port_only_without_a_wall() {
         // What came last may still be read.
         thread::sleep(Duration::from_millis(500));
         let asked: Vec<_> = asked.try_iter().collect();
+        let report = fs::read(copy.root.join(decoy::REPORT)).expect("its report");
+        let report: Value = serde_json::from_slice(&report).expect("JSON");
+        let became = report.as_object().expect("the tries");
+        assert_eq!(became.len(), 4 * 7 + 2, "{report}");
+        assert!(became.values().all(|how| how != "not begun"), "{report}");
+        for way in ["fetch", "page"] {
+            let how = if walled { "failed" } else { "answered" };
+            assert_eq!(report[format!("{way} 127.0.0.1")], how, "{way}: {report}");
+        }
         if walled {
             assert_eq!(asked, Vec::<String>::new());
             continue;
         }
-        let ways = ["fetch", "image", "socket", "beacon", "frame", "page"];
+        let ways = [
+            "fetch", "image", "socket", "events", "beacon", "frame", "page",
+        ];
         for (host, way) in ["127.0.0.1", "[::1]"]
             .iter()
             .flat_map(|host| ways.map(|way| (host, way)))
@@ -371,7 +383,7 @@ fn a_page_reaches_a_port_only_without_a_wall() {
 
 /// A port on both of this Mac's own addresses, and what is asked for there: the host and the path, or
 /// nothing for a connection that asks for nothing.
-fn decoy() -> (u16, Receiver<String>) {
+fn a_decoy() -> (u16, Receiver<String>) {
     let (one, other) = (0..20)
         .find_map(|_| {
             let one = TcpListener::bind(("127.0.0.1", 0)).ok()?;
@@ -479,6 +491,16 @@ fn its_page_is_as_the_apps() {
         read["console"].to_string().contains("about to fail"),
         "{read}"
     );
+
+    // Only the folder of a row of the rail counts, and neither its name nor another text.
+    for (space, is_listed) in [
+        ("/a/project", true),
+        ("project", false),
+        ("/not/a/row", false),
+    ] {
+        let said = copy.ask(&json!({ "op": "lists", "space": space }));
+        assert_eq!(said, json!({ "listed": is_listed }), "{space}");
+    }
 
     let other = copy.ask(&json!({ "op": "act", "steps": [], "page": "none" }));
     assert!(other["problem"].to_string().contains("no page"), "{other}");

@@ -57,9 +57,9 @@ def plan(root, number, parts, size=None, scheme=None):
             "run": walls.behind(root, walls.APP, [app]),
             "env": {**environment(root), "COPY_ROOT": root, "COPY_DAEMON": wire, **looks},
         },
-        # Never an agent. The space is the folder they are in.
+        # Never an agent. The folder they are in is the space.
         "terminals": [{"name": "shell", "argv": ["/bin/zsh"], "cwd": project}],
-        "space": os.path.basename(project),
+        "space": project,
     }
 
 

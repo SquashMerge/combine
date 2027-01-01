@@ -5,6 +5,7 @@
 //! - `{"op":"act","steps":[…]}`, with steps as the protocol has them.
 //! - `{"op":"read","visible":false,"text":true}`: the page as an agent reads one, and of Combine's
 //!   own page the errors and the console.
+//! - `{"op":"lists","space":"<folder>"}`: whether Combine's rail has a row for that space.
 //! - `{"op":"close"}`: what the window's red button does, which may ask first.
 //!
 //! `act` and `read` are for Combine's own page, or with `"page":"<title>"` for one in sight in it. A
@@ -113,6 +114,14 @@ impl Copy {
                     }
                 }
                 Ok(said)
+            }
+            "lists" => {
+                let (tell, told) = mpsc::channel();
+                let ask = move |web: Retained<WKWebView>, mtm| console::spaces(&web, tell, mtm);
+                self.on_main(move |_, mtm| place::view_of(None).map(|web| ask(web, mtm)))??;
+                let folders = waited(&told, "the page doesn't say what it lists")?;
+                let is = |folder: &String| asked["space"] == *folder;
+                Ok(json!({ "listed": folders.iter().any(is) }))
             }
             "close" => {
                 let window = self.app.get_webview_window("main").ok_or("no window")?;

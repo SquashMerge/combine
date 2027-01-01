@@ -4,13 +4,14 @@
 
 It notes its start and its end in FOLDER/calls.log, where the stand-in core notes its own. Files there
 steer it: `<role>-dies` (it ends at once), `<role>-late` (it never makes its socket), `<role>-stays` (it
-doesn't end when it is asked to). `page-text` has what its page shows. `all-end` ends every one, whatever else is there: so a test needs to
+doesn't end when it is asked to). `page-text` has what its page shows, and `spaces` the folders it lists. `all-end` ends every one, whatever else is there: so a test needs to
 kill nothing that it holds no handle of.
 """
 
 import contextlib
 import json
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -67,6 +68,10 @@ def serve(client):
                 answer = {"view": {"text": file.read(), "title": "Combine"}, "errors": [], "console": []}
                 client.sendall(json.dumps(answer).encode() + b"\n")
                 return
+        if call["op"] == "lists":
+            with contextlib.suppress(FileNotFoundError), open(os.path.join(folder, "spaces"), encoding="utf-8") as file:
+                client.sendall(json.dumps({"listed": call["space"] in file.read().splitlines()}).encode() + b"\n")
+                return
         log("call-begins")
         time.sleep(call.get("seconds", 0))
         log("call-ends")
@@ -74,7 +79,9 @@ def serve(client):
 
 
 if "COPY_DECOY" in os.environ:
-    sys.exit()  # It has no page that could ask for that port.
+    # It has no page that could ask for that port. The test gives the report of one.
+    shutil.copyfile(os.path.join(folder, "page-tries"), os.path.join(os.environ["COPY_ROOT"], "decoy.json"))
+    sys.exit()
 log("%s %d" % (role, os.getpid()))
 threading.Thread(target=until_all_end, daemon=True).start()
 if has("dies"):

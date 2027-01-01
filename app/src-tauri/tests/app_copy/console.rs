@@ -39,15 +39,39 @@ pub fn plugin() -> TauriPlugin<Wry> {
 
 /// Has the page say what it noted.
 pub fn ask(web: &WKWebView, tell: Sender<Value>, mtm: MainThreadMarker) {
+    let noted = "return globalThis.__copyConsole?.() ?? null";
+    run(web, noted, mtm, move |said| {
+        let _ = tell.send(said.map_or(Value::Null, |said| sorted(&said)));
+    });
+}
+
+/// The folders of the spaces that have a row in the rail. Each row's button has its space's folder as
+/// its title (`SpaceRail.tsx`).
+pub fn spaces(web: &WKWebView, tell: Sender<Vec<String>>, mtm: MainThreadMarker) {
+    let rows = "const rows = document.querySelectorAll('li[data-space-id] > .space-row > button.space-button'); \
+                return JSON.stringify([...rows].map((row) => row.title))";
+    run(web, rows, mtm, move |said| {
+        let folders = said.and_then(|said| serde_json::from_str(&said).ok());
+        let _ = tell.send(folders.unwrap_or_default());
+    });
+}
+
+/// Runs a script in a page and hands on the text it returns, if it does.
+pub fn run(
+    web: &WKWebView,
+    script: &str,
+    mtm: MainThreadMarker,
+    told: impl Fn(Option<String>) + 'static,
+) {
     let done = RcBlock::new(move |said: *mut AnyObject, _: *mut NSError| {
         // SAFETY: WebKit passes null or an object that lives for the call.
         let said = unsafe { said.as_ref() }.and_then(|said| said.downcast_ref::<NSString>());
-        let _ = tell.send(said.map_or(Value::Null, |said| sorted(&said.to_string())));
+        told(said.map(ToString::to_string));
     });
     // SAFETY: a public call on the main thread, with the block type it calls.
     unsafe {
         web.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
-            &NSString::from_str("return globalThis.__copyConsole?.() ?? null"),
+            &NSString::from_str(script),
             None,
             None,
             &WKContentWorld::pageWorld(mtm),

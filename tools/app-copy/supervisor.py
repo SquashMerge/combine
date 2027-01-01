@@ -48,6 +48,7 @@ LIMITS = {
     "client": 60,  # the app and the leash, once this one is gone
     "back": 30,  # a core that doesn't answer at the end
 }
+LAST_LOOK = 5  # seconds for what the page shows when it isn't as it has to be
 LOGS_KEPT = 5
 RECORD = "copy.json"  # in a folder with logs
 SOL_LOCAL, LOCAL_PEERPID = 0, 2  # sys/un.h
@@ -82,6 +83,7 @@ class Supervisor:
         self.one_call = threading.Lock()
         self.keeper = self.daemon = self.app = self.core = None
         self.asks = self.decoy = None
+        self.seen = None  # what the app answered last, when that is why it ends
 
     def path(self, *names):
         return os.path.join(self.root, *names)
@@ -188,20 +190,23 @@ class Supervisor:
             time.sleep(POLL)
         if self.asks.returncode:
             raise Ends("the test of what a page can reach failed (%d)" % self.asks.returncode)
+        unproven = walls.unproven(self.path("decoy.json"))
+        if unproven:
+            raise Ends("the test of what a page can reach didn't try all: " + ", ".join(unproven))
         self.decoy.close()
 
     def wait_for_space(self):
-        """Until Combine's own page lists the space. A key that is sent sooner may be lost."""
+        """Until the rail of Combine's own page has a row for the space. A key that is sent sooner may be lost."""
         space = self.plan.get("space")
         end = time.monotonic() + self.limits["ready"]
         while space is not None:
             self.look()
-            said = self.ask_app({"op": "read"})
-            view = (said.get("answer") or {}).get("view") or {}
-            if space in (line.strip() for line in str(view.get("text")).splitlines()):
+            left = end - time.monotonic()
+            if left <= 0:
+                self.seen = self.ask_app({"op": "read"}, LAST_LOOK).get("answer")
+                raise Ends("Combine didn't list its space in %d s" % self.limits["ready"])
+            if (self.ask_app({"op": "lists", "space": space}, left).get("answer") or {}).get("listed") is True:
                 return
-            if time.monotonic() >= end:
-                raise Ends("Combine didn't list its space in %d s: %s" % (self.limits["ready"], json.dumps(said)[-500:]))
             time.sleep(POLL)
 
     def start_app(self):
@@ -318,6 +323,8 @@ class Supervisor:
         children = {"keeper": self.keeper, "leash": self.daemon, "app": self.app}
         said["processes"] = {name: child.pid for name, child in children.items() if child is not None}
         said["processes"]["supervisor"] = os.getpid()
+        if self.seen is not None:
+            said["from_app"] = self.seen
         return said
 
     def call(self, call):
@@ -342,11 +349,12 @@ class Supervisor:
                 self.used = time.monotonic()
                 self.changed.notify_all()
 
-    def ask_app(self, call):
-        end = time.monotonic() + self.limits["step"]
+    def ask_app(self, call, limit=None):
+        limit = self.limits["step"] if limit is None else limit
+        end = time.monotonic() + limit
         got = b""
         try:
-            path, limit = self.path("drive.sock"), self.limits["step"]
+            path = self.path("drive.sock")
             with keeper.connect(path, self.root, self.identity, limit, self.drive) as line:
                 # Sent in pieces: an app that takes nothing holds this up no longer than one that says nothing.
                 line.setblocking(False)
