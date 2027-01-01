@@ -285,6 +285,21 @@ class CopyTest(unittest.TestCase):
         self.gone(copy)
         self.assertEqual(self.lines().count("call-begins"), 1)
 
+    def test_a_step_that_the_end_comes_into_says_so(self):
+        copy, said = self.ready(), {}
+        # Its end comes while the step is under way, and after it the copy says why, or nobody is there any more.
+        self.put("step-takes", "2")
+        step = threading.Thread(target=lambda: said.update(app_copy.act(copy, self.state, [{"type": "key", "key": "a"}])))
+        step.start()
+        self.until(lambda: "call-begins" in self.lines())
+        os.kill(int(self.log("daemon")[0]), signal.SIGKILL)
+        step.join()
+        self.assertIn(said["state"], ("ending", "ended"), said)
+        self.assertIn("its daemon ended by itself", said["why"])
+        self.assertIn("echo", said["from_app"])
+        self.assertEqual(app_copy.exit_code(said, "act"), 1)
+        self.gone(copy)
+
     def test_an_old_name_reaches_no_other_copy(self):
         old = self.ready()
         self.stop(old)
