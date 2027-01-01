@@ -295,14 +295,8 @@ export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRe
       <>
         <Steps steps={steps} task={task} progress={now.steps} hostsPath={hostsPath} entries={now.plan.entries} />
         <p className="about-note">You can close this window: the {NOUN[task]} goes on.</p>
-        {task === 'update' && (
-          <p className="about-note">If you quit Combine, it goes on by itself too. This Mac connects when you open Combine again.</p>
-        )}
-        {task === 'remove' && (
-          <p className="about-note">
-            If you quit Combine before anything is removed, nothing is. After that it goes on by itself. Open this window again
-            to see what is left.
-          </p>
+        {task !== 'set_up' && (
+          <p className="about-note">If you quit Combine, open this window again afterwards: it shows what is left to do.</p>
         )}
         {task === 'set_up' && now.plan.plan !== 'connect' && (
           <p className="about-note">

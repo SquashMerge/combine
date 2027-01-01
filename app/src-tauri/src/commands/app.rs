@@ -193,20 +193,24 @@ pub fn build(builder: tauri::Builder<Wry>, context: tauri::Context) -> tauri::Re
             let drives = Drives::default();
             let forward_queue = ForwardQueue::default();
             let (connected, connections) = std::sync::mpsc::channel();
+            let mut deps = ServiceDeps::system(
+                layout::layout_sink(
+                    app.handle().clone(),
+                    PageHosts {
+                        pages: page_queue.hosts(),
+                        drives: drives.clone(),
+                    },
+                    forward_queue.hosts(),
+                ),
+                spawn::spawn_sink(app.handle().clone()),
+                terminal_sink.clone(),
+            );
+            // Only a Mac can be updated by its app.
+            deps.home =
+                (std::env::var_os("HOME").filter(|_| cfg!(target_os = "macos"))).map(Into::into);
             let service = HostsService::start_with_management(
                 &data_dir,
-                ServiceDeps::system(
-                    layout::layout_sink(
-                        app.handle().clone(),
-                        PageHosts {
-                            pages: page_queue.hosts(),
-                            drives: drives.clone(),
-                        },
-                        forward_queue.hosts(),
-                    ),
-                    spawn::spawn_sink(app.handle().clone()),
-                    terminal_sink.clone(),
-                ),
+                deps,
                 hosts::sink(app.handle().clone(), connected),
                 Some(space_management::sink(app.handle().clone())),
                 Some(plugin_management::sink(app.handle().clone())),
@@ -496,6 +500,7 @@ mod tests {
             Arc::new(TauriTerminalSink::default()),
         );
         deps.connector_for = Box::new(move |_| connector.clone());
+        deps.home = Some(data.path().join("home"));
         let (ready, live) = mpsc::channel();
         let service = HostsService::start_with_management(
             data.path(),
@@ -543,7 +548,23 @@ mod tests {
             .build(mock_context(noop_assets()))
             .unwrap();
         let mac = setup::HostsMac(app.handle().clone());
-        assert!(mac.is_connected(None), "a host with a local socket");
+        assert!(
+            !mac.is_connected(None),
+            "its socket may lead to another machine"
+        );
+        assert!(mac.is_connected(Some(id)));
+        let own = (data
+            .path()
+            .join("home/Library/Application Support/com.squashmerge.combined"))
+        .join("host.json");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        let installed = |id: &str| {
+            std::fs::write(&own, format!(r#"{{"version":1,"host_id":"{id}"}}"#)).unwrap()
+        };
+        installed(other);
+        assert!(!mac.is_connected(None), "another Combine is installed here");
+        installed(id);
+        assert!(mac.is_connected(None));
         assert_eq!(mac.may_add(), Ok(()));
         let host = |id: &str| Host {
             socket: "/unused/combined.sock".into(),

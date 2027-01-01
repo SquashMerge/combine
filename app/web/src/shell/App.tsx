@@ -54,7 +54,7 @@ import { keepMarkdownPlaces } from '../panels/markdownReader';
 import { keepPanelViews } from '../panels/panelViewMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
-import { type HostView, type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
+import { type HostView, type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive, isRemoved } from '../model/hosts';
 import {
   type LayoutSnapshot,
   type LayoutTab,
@@ -684,7 +684,7 @@ export function App({
   // Mirrors of `selected` and `unsettled`, written as they are set, before React renders them.
   const selectedRef = useRef<SpaceKey | null>(null);
   const unsettledRef = useRef<ReadonlyMap<string, TermId>>(new Map());
-  const chooseSpace = useCallback((space: SpaceKey) => {
+  const chooseSpace = useCallback((space: SpaceKey | null) => {
     selectedRef.current = space;
     setSelected(space);
   }, []);
@@ -1526,6 +1526,15 @@ export function App({
     competeWithDetail();
     focusIntentRef.current?.request.cancel();
   }, [competeWithDetail, endChoices]);
+  // This Mac was removed: its space goes from the screen as its row's spaces do, for its host won't
+  // reconnect. What is saved of it stays, for when this Mac is set up again.
+  const leavesSpace = selected !== null && snapshot !== null && isRemoved(snapshot, selected.hostId);
+  useLayoutEffect(() => {
+    if (!leavesSpace) return;
+    endEarlierChoices();
+    lastLayout.current = null;
+    chooseSpace(null);
+  }, [leavesSpace, endEarlierChoices, chooseSpace]);
   const trackerPopup = useTrackerPopup(endEarlierChoices);
   const endTabChoices = useCallback(() => {
     presses.end();
@@ -2105,9 +2114,11 @@ export function App({
     if (!hasWeb) webPages.endApps(selected.hostId, selected.path);
   }, [webPages, selected, shownLayout, layout.snapshot]);
   useEffect(() => {
-    // A host that hasn't said who it is may be any page's.
-    const hosts = snapshot?.hosts.filter(({ connection }) => connection.kind !== 'removed').map((host) => host.hostId) ?? [null];
-    if (!hosts.includes(null)) webPages?.keepHosts(new Set(hosts.flatMap((host) => host ?? [])));
+    if (webPages === undefined || snapshot === null) return;
+    const hosts = snapshot.hosts.map((host) => host.hostId);
+    for (const host of hosts) if (host !== null && isRemoved(snapshot, host)) webPages.endHost(host);
+    // Of the others, a host that hasn't said who it is may be any page's.
+    if (!hosts.includes(null)) webPages.keepHosts(new Set(hosts.flatMap((host) => host ?? [])));
   }, [webPages, snapshot]);
   // The question before a quit and About come from the menu, where a page may have the keyboard.
   const quitQuestion = quitAsked !== null;

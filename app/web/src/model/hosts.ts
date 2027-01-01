@@ -502,6 +502,12 @@ export function isConnected(host: HostView): boolean {
   return host.connection.kind === 'connected';
 }
 
+/** Whether the host was taken out of the app's list. One that is back has a row of its own. */
+export function isRemoved({ hosts }: HostsSnapshot, hostId: HostId): boolean {
+  const rows = hosts.filter((host) => host.hostId === hostId);
+  return rows.length > 0 && rows.every((host) => host.connection.kind === 'removed');
+}
+
 /** Connected and has sent its terminal list on this connection: the spaces can be trusted. */
 export function isLive(host: HostView): boolean {
   return isConnected(host) && host.spacesLive;

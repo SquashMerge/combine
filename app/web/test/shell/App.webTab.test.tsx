@@ -23,7 +23,7 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { DEFAULT_LOOK } from '../../src/model/look';
 import { pageTheme } from '../../src/model/pageTheme';
 import { MemoryWebPagePort } from '../support/memoryWebPagePort';
-import { HOST_A, agent, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
 import { trackerHost } from '../support/trackerItems';
 
@@ -283,12 +283,30 @@ it('keeps the shown page when an agent makes another', async () => {
   expect(port!.last('open')).toMatchObject({ panel: 'panel-10' });
 });
 
-it('ends the pages of this Mac once it was removed', async () => {
+it('leaves the space of this Mac once it was removed, and opens its page anew when it is back', async () => {
   const web = new MemoryWebPagePort();
-  const { hosts } = await mount(tile('t1', [WEB_TAB]), [page('a')], web);
-  await waitFor(() => expect(web.of('open')).toHaveLength(1));
-  act(() => hosts.push(snapshot([trackerHost([], { connection: { kind: 'removed' }, spaces: [] })], '2')));
-  await waitFor(() => expect(web.last('drop')).toMatchObject({ panel: 'a' }));
+  const apps = new MemoryAppUrlPort();
+  apps.onOpen = (opened) => { void web.open(opened, { x: 0, y: 0, width: 0, height: 0, under: false }); };
+  // Another host that hasn't said yet who it is.
+  const other = host('builder', null, { kind: 'connecting' });
+  const { hosts, lay, list } = await mount(split(tile('t1', [WEB_TAB]), tile('t2', ['a'])), [page('a')], web, apps);
+  act(() => apps.list(HOST_A, HERE, [{ name: 'Shop', url: 'http://localhost:3000/', ports: [], allowed: true }]));
+  await click(within(strip()).getByRole('tab', { name: 'Shop' }));
+  const opened = () => web.of('open').map((call) => 'panel' in call && call.panel).sort();
+  await waitFor(() => expect(opened()).toEqual(['a', SHOP_PANEL].sort()));
+  act(() => hosts.push(snapshot([trackerHost([], { connection: { kind: 'removed' }, spaces: [] }), other], '2')));
+  await waitFor(() => expect(web.of('drop')).toHaveLength(2));
+  expect(tileOf('t1')).toBeNull();
+  expect(document.body.textContent).not.toContain('until the host reconnects');
+  // The same name and ID, in a row of its own.
+  act(() => hosts.push(snapshot([other, trackerHost([], { spaces: [space(HOST_A, HERE, [CLAUDE])], connectionNumber: '2' as DecimalU64 })], '3')));
+  await act(async () => {});
+  expect(tileOf('t1'), 'nobody opened it').toBeNull();
+  await click(screen.getByText('alpha'));
+  await lay(split(tile('t1', [WEB_TAB]), tile('t2', ['a'])));
+  await list([page('a')]);
+  act(() => apps.list(HOST_A, HERE, [{ name: 'Shop', url: 'http://localhost:3000/', ports: [], allowed: true }]));
+  await waitFor(() => expect(opened()).toEqual(['a', 'a', SHOP_PANEL, SHOP_PANEL].sort()));
 });
 
 it('says so without web pages', async () => {

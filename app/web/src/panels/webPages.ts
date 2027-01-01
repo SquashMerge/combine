@@ -352,6 +352,10 @@ export class WebPages {
     for (const page of [...this.pages.values()]) if (!hosts.has(page.ref.hostId)) this.forget(page);
   }
 
+  endHost(hostId: HostId): void {
+    for (const page of [...this.pages.values()]) if (page.ref.hostId === hostId) this.forget(page);
+  }
+
   private withPage(ref: PageRef, act: (page: Page) => void): void {
     const page = this.pages.get(pageKey(ref));
     if (page !== undefined) act(page);
