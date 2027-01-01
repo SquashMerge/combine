@@ -1,4 +1,4 @@
-//! The command line: `serve`, `connect`, `check-config`, `--version` and `--help`.
+//! The command line: `serve`, `connect`, `connect-client`, `check-config`, `--version` and `--help`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use super::StartError;
 pub const USAGE: &str = "usage:
   combined serve [--config <path>]
   combined connect [--socket <path>] [--config <path>]
+  combined connect-client [--config <path>]
   combined check-config [--config <path>]
   combined --version";
 
@@ -18,6 +19,9 @@ pub enum Command {
     },
     Connect {
         socket: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
+    ConnectClient {
         config: Option<PathBuf>,
     },
     CheckConfig {
@@ -42,6 +46,10 @@ where
         Some("connect") => {
             let (config, socket) = flags(args, true)?;
             Ok(Command::Connect { socket, config })
+        }
+        Some("connect-client") => {
+            let (config, _) = flags(args, false)?;
+            Ok(Command::ConnectClient { config })
         }
         Some("check-config") => {
             let (config, _) = flags(args, false)?;

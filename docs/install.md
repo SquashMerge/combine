@@ -462,7 +462,7 @@ An app newer than 0.3.0 does it for you:
 2. Combine lists what goes and what stays. Nothing is changed until you click **Remove Combine from this Mac**.
 3. At the end it says what is left for you to do: your agents' settings, the line in `~/.zprofile`, [your data](#delete-your-data-too) and the app itself. You can also quit Combine there, or set this Mac up again.
 
-It takes this Mac out of the app's list, stops the background service, and deletes its file, the programs and the starter plugins. All your data stays. Once the window shows that it is stopping the background service, it goes on when you quit Combine. If you quit before that, it may end there, with this Mac out of the list and Combine still installed. Open the same window again afterwards: it shows what is left.
+It takes this Mac out of the app's list, stops the background service, and deletes its file, the programs, the starter plugins and the note that tells phone apps where Combine is. All your data stays. Once the window shows that it is stopping the background service, it goes on when you quit Combine. If you quit before that, it may end there, with this Mac out of the list and Combine still installed. Open the same window again afterwards: it shows what is left.
 
 If Combine on another computer connects to this Mac, delete the entry in that computer's `hosts.json` too.
 
@@ -491,6 +491,7 @@ rm ~/.local/bin/combined ~/.local/bin/combine
 rm -r ~/.local/bin/combine-starters
 rm -f ~/Library/Application\ Support/com.squashmerge.combine/setup-unfinished.json
 rm -f ~/Library/Application\ Support/com.squashmerge.combine/update-unfinished.json
+rm -f ~/.config/combine/client.json
 ```
 
 After a setup that didn't get to its end, some of these aren't there: `rm` then says `No such file or directory`, and you can go on.

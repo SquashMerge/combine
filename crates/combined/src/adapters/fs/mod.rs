@@ -1,8 +1,9 @@
 //! The filesystem adapter: the daemon's data directory, its identity and ID files, the start-up
-//! config, the git probe, project folder checks, the project files that panels follow, the on-disk file store and its watcher, the
+//! config, the note for outside clients, the git probe, project folder checks, the project files that panels follow, the on-disk file store and its watcher, the
 //! local git exclude line for `.workspace/`, the scratch panel store, the panel thread store, the tracker store, the host settings, and host trust (trust.json watch and plugin store),
 //! whose two watches share one file watch loop.
 
+pub mod client_note;
 pub mod config;
 pub mod data_dir;
 pub mod file_store;

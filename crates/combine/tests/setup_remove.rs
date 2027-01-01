@@ -26,6 +26,8 @@ use setup_support::old::{
 };
 use setup_support::{lines, tree, Mac, AGENT, APP_DATA, DATA, HOST, MARKER};
 
+const CLIENT_NOTE: &str = ".config/combine/client.json";
+
 const ALL: [Step; 3] = [Step::Host, Step::RemoveService, Step::RemovePrograms];
 const STARTERS: &str = ".local/bin/combine-starters";
 
@@ -182,6 +184,11 @@ impl Old {
         self.run_with(&remove::plan(&self.mac.places).id, &mut &GO[..])
     }
 
+    fn client_note(&self) {
+        let note = r#"{"version":1,"program":"/made/up/combined"}"#;
+        self.mac.write(CLIENT_NOTE, note);
+    }
+
     /// The paths of what is Combine's, and of the socket that ends with its daemon.
     fn ours(&self) -> Vec<PathBuf> {
         let names = [
@@ -191,6 +198,7 @@ impl Old {
             AGENT,
             NOTE,
             MARKER,
+            CLIENT_NOTE,
         ];
         let paths = names.iter().map(|name| self.mac.home(name));
         paths.chain([self.socket.clone()]).collect()
@@ -219,12 +227,32 @@ impl Old {
     }
 }
 
+/// The note for outside clients, also behind a link to where the user keeps the settings.
+#[test]
+fn takes_the_note_for_outside_clients_alone() {
+    let old = Old::silent("0.0.0", PROTOCOL_VERSION);
+    old.unload();
+    for part in [AGENT, ".local/bin/combined", ".local/bin/combine"] {
+        fs::remove_file(old.mac.home(part)).unwrap();
+    }
+    fs::remove_dir_all(old.mac.home(STARTERS)).unwrap();
+    old.client_note();
+    let (config, real) = (old.mac.home(".config/combine"), old.mac.home("dotfiles"));
+    fs::rename(&config, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &config).unwrap();
+    old.goes(&[Step::Host, Step::RemovePrograms]);
+    old.removed(&old.run());
+    assert!(real.is_dir());
+}
+
 /// Also of its own data, herdr-core and a project.
 #[test]
 fn takes_nothing_else() {
     let old = Old::to_remove("0.0.0", PROTOCOL_VERSION - 1);
     old.note("0.0.0");
     old.mac.marker();
+    old.client_note();
+    old.mac.write(".config/combine/settings.json", "{}");
     let hosts = format!("{APP_DATA}/hosts.json");
     old.mac.write(&hosts, "{}");
     let before = old.rest();
@@ -238,7 +266,14 @@ fn takes_nothing_else() {
     assert_eq!(removal["service_file"], json!(true));
     let notes = removal["notes"].as_array().unwrap();
     let names: Vec<_> = notes.iter().map(|note| &note["name"]).collect();
-    assert_eq!(names, ["setup-unfinished.json", "update-unfinished.json"]);
+    assert_eq!(
+        names,
+        [
+            "setup-unfinished.json",
+            "update-unfinished.json",
+            "client.json"
+        ]
+    );
     assert_eq!(old.plan().id, plan.id);
 
     let said = old.run_with(&plan.id, &mut &GO[..]);
@@ -390,12 +425,14 @@ fn finishes_a_removal() {
         ".local/bin/combine",
         STARTERS,
         MARKER,
+        NOTE,
     ];
     for gone in 0..=parts.len() {
         let old = Old::silent("0.0.0", PROTOCOL_VERSION);
         fs::remove_file(old.mac.scratch.path().join("a/job")).unwrap();
         old.mac.marker();
         old.note("0.0.1");
+        old.client_note();
         for part in &parts[..gone] {
             let path = old.mac.home(part);
             if path.is_dir() {
@@ -742,7 +779,7 @@ fn not_ours() {
             );
         }
     }
-    for at in [NOTE, MARKER] {
+    for at in [NOTE, MARKER, CLIENT_NOTE] {
         with(&|mac| mac.write(at, "mine"), "note");
         with(&|mac| fs::create_dir_all(mac.home(at)).unwrap(), "note");
         // Opened, it would hold up the look for good.
@@ -883,8 +920,10 @@ fn changed_right_before_it_is_deleted() {
         (".local/bin/combine", "remove_programs"),
         (&plugin, "remove_programs"),
         (NOTE, "remove_programs"),
+        (CLIENT_NOTE, "remove_programs"),
     ] {
         let old = Old::to_remove("0.0.0", PROTOCOL_VERSION);
+        old.client_note();
         let path = old.mac.home(name);
         let said = old.run_while(step, || old.mac.write(name, "mine"));
         assert!(
