@@ -106,6 +106,8 @@ def check_release(root=ROOT):
     for path, data in sorted(verify_head(root).items()):
         tree.update(f"{path}\0{len(data)}\0".encode("ascii") + data)
     source = git(root, "cat-file", "blob", f"HEAD:{RELEASED}").decode()
+    if len(re.findall(r"\bconst\s+STARTERS_OF_RELEASES\b", source)) > 1:
+        raise ValueError(f"STARTERS_OF_RELEASES is declared more than once in {RELEASED}, comments included")
     known = re.search(r"^pub const STARTERS_OF_RELEASES: \[&str; [0-9]+\] = \[$(.*?)^\];$", source, re.M | re.S)
     body = "" if known is None else re.sub(r"//[^\n]*", "", known[1])
     # Anything else in the list isn't read, but refused.
