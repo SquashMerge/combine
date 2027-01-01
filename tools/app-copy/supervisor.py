@@ -17,6 +17,7 @@ which the app and the leash hold too. So the keeper still comes last.
 It signals only its own children that it hasn't reaped, and saves no process ID.
 """
 
+import contextlib
 import json
 import os
 import select
@@ -140,35 +141,46 @@ class Supervisor:
             )
         self.wait_for(self.plan["daemon"]["ready"], "its daemon")
 
-    def ask_core(self, *calls):
-        """The core's answers to these calls, each with its method and what goes with it."""
+    @contextlib.contextmanager
+    def asking_core(self):
+        """Gives what asks the core: a function of a method and of what goes with it, on one connection."""
         limit = self.limits["core"]
         with keeper.connect(self.core_socket, self.root, self.identity, limit) as line:
             if keeper.status(line)[0] != self.pin:
                 raise ValueError("another core answers there")
-            return [keeper.ask(line, method, limit, more) for method, more in calls]
+            yield lambda method, more: keeper.ask(line, method, limit, more)
 
     def start_terminals(self):
         for terminal in self.plan.get("terminals", ()):
             try:
-                self.ask_core(("terminal.run", terminal))
+                with self.asking_core() as ask:
+                    ask("terminal.run", terminal)
             except (OSError, ValueError) as error:
                 raise Ends("its terminal %s didn't start: %s" % (terminal["name"], error)) from error
 
     def terminals(self):
         """What is on the screen of each terminal. The page only draws that, and has no text of it."""
+        shown = []
         try:
-            (listed,) = self.ask_core(("terminal.list", {}))
-            names = [terminal.get("name") or terminal["address"] for terminal in listed["terminals"]]
-            screens = self.ask_core(*(("terminal.read", {"terminal": name}) for name in names)) if names else []
-            return [{"name": name, "text": screen["text"]} for name, screen in zip(names, screens)]
+            with self.asking_core() as ask:
+                for terminal in ask("terminal.list", {})["terminals"]:
+                    name = terminal.get("name") or terminal["address"]
+                    try:
+                        shown.append({"name": name, "text": ask("terminal.read", {"terminal": name})["text"]})
+                    except keeper.Refused as error:
+                        if error.kind != "not_found":  # It has gone since.
+                            raise
         except (OSError, ValueError, KeyError, TypeError) as error:
             return {"problem": "its herdr-core doesn't say what they show: %s" % error}
+        return shown
 
     def start_asking(self):
-        """Has a page ask for a port of this Mac in every way it can: in the app's own program, behind the
-        app's wall, and before there is an app."""
-        self.decoy = walls.Decoy()
+        """Has a page ask for a port of this Mac in the ways that walls.PAGE_TRIES has: in the app's own program,
+        behind the app's wall, and before there is an app."""
+        if self.decoy is None:
+            self.decoy = walls.Decoy()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path("decoy.json"))  # an earlier run's
         env = {**self.plan["app"]["env"], "COPY_ALIVE": str(self.alive), "COPY_DECOY": str(self.decoy.port)}
         with self.log("decoy.log") as log:
             self.asks = subprocess.Popen(
@@ -177,26 +189,44 @@ class Supervisor:
             )
 
     def wait_for_refusal(self):
+        """Until it is proven that a page reaches no port. A Mac that is very busy gets a second run for it."""
         began = time.monotonic()
-        end = began + self.limits["ready"]
-        while True:
-            # First, so that nobody came before it ended.
-            has_ended = self.asks.poll() is not None
-            if self.decoy.was_reached():
-                raise Ends("a page in it could reach a port of this Mac")
-            if has_ended:
-                break
-            self.look()
-            if time.monotonic() >= end:
-                raise Ends("the test of what a page can reach took more than %d s" % self.limits["ready"])
-            time.sleep(POLL)
-        if self.asks.returncode:
-            raise Ends("the test of what a page can reach failed (%d)" % self.asks.returncode)
-        unproven = walls.unproven(self.path("decoy.json"))
-        if unproven:
-            raise Ends("the test of what a page can reach didn't try all: " + ", ".join(unproven))
+        why = self.why_unproven()
+        if why is not None:
+            print("a page's tries, once more: %s" % why, flush=True)
+            self.start_asking()
+            why = self.why_unproven()
+        if why is not None:
+            raise Ends("it couldn't be proven that a page in it reaches no port of this Mac: " + why)
         self.decoy.close()
         self.waited = time.monotonic() - began
+
+    def why_unproven(self):
+        """Waits for the end of a run. Ends the copy when somebody came, and says what else is missing."""
+        end = time.monotonic() + self.limits["ready"]
+        why = None
+        while self.asks.poll() is None:
+            self.look_at_decoy()
+            self.look()
+            if time.monotonic() >= end:
+                why = "the page took more than %d s" % self.limits["ready"]
+                self.asks.kill()
+                self.asks.wait()
+                break
+            time.sleep(POLL)
+        self.let_go(self.asks)
+        if why is None and self.asks.returncode:
+            why = "its program failed (%d)" % self.asks.returncode
+        if why is None:
+            missing = walls.unproven(self.path("decoy.json"))
+            why = "no refusal of " + ", ".join(missing) if missing else None
+        # Last, so that whoever came until now is seen.
+        self.look_at_decoy()
+        return why
+
+    def look_at_decoy(self):
+        if self.decoy.was_reached():
+            raise Ends("a page in it could reach a port of this Mac")
 
     def wait_for_space(self):
         """Until the rail of Combine's own page has a row for the space. A key that is sent sooner may be lost."""

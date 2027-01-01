@@ -141,6 +141,15 @@ def remove(folder, noted):
     return not os.path.lexists(folder)
 
 
+class Refused(ValueError):
+    """The core answered with an error. `kind` is the name that it has for it, if any."""
+
+    def __init__(self, error):
+        super().__init__("no result: %s" % json.dumps(error))
+        data = error.get("data") if isinstance(error, dict) else None
+        self.kind = data.get("kind") if isinstance(data, dict) else None
+
+
 def ask(line, method, limit, params=None):
     """The core's answer to one call on an open connection. OSError or ValueError when it gives none in
     `limit` seconds, whatever else it sends."""
@@ -155,7 +164,7 @@ def ask(line, method, limit, params=None):
             answer = json.loads(first)
             if isinstance(answer, dict) and answer.get("id") == method:
                 if not isinstance(answer.get("result"), dict):
-                    raise ValueError("no result")
+                    raise Refused(answer.get("error"))
                 return answer["result"]
         left = deadline - time.monotonic()
         if left <= 0:

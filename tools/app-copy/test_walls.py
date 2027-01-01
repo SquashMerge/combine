@@ -285,7 +285,7 @@ class WallTest(unittest.TestCase):
             (parts / "combine").write_text("")
             (parts / "page").mkdir()
             (parts / "spaces").write_text(real + "/project\n")
-            (parts / "page-tries").write_text(json.dumps(dict.fromkeys(walls.PAGE_TRIES, "failed")))
+            (parts / "page-tries").write_text(json.dumps({name: ends[0] for name, ends in walls.PAGE_TRIES.items()}))
             for path in parts.iterdir():
                 path.chmod(0o755)
             made = pack.plan(root, number, {name: str(parts / name) for name in ("hc", "combined", "combine", "app", "page")})

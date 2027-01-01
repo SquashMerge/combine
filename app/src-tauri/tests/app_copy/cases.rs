@@ -365,6 +365,12 @@ fn a_page_reaches_a_port_only_without_a_wall() {
             assert_eq!(report[format!("{way} 127.0.0.1")], how, "{way}: {report}");
         }
         if walled {
+            // A start takes nothing else for these.
+            for (name, how) in became {
+                let way = name.split(' ').next().expect("a way");
+                let tells = ["fetch", "image", "socket", "events", "page"].contains(&way);
+                assert!(!tells || how == "failed", "{name}: {report}");
+            }
             assert_eq!(asked, Vec::<String>::new());
             continue;
         }

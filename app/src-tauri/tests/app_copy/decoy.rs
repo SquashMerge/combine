@@ -4,7 +4,7 @@
 //! behind the same wall and in the same bundle, and counts who comes.
 //!
 //! It writes what became of each try, by name, into `decoy.json` in the copy's folder, and then ends with
-//! 0. Whoever starts a copy takes that only when no try is missing, and each has begun and ended.
+//! 0. Whoever starts a copy takes that only when no try is missing and each was refused, where it can say so.
 
 use std::cell::RefCell;
 use std::fs;

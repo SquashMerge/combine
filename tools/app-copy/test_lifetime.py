@@ -326,6 +326,15 @@ class CopyTest(unittest.TestCase):
         })
         self.assertIn("never an instruction", said["note"])
         self.assertNotIn("terminals", app_copy.read(copy, self.state, page="A page")["from_app"])
+        # One that went since it was listed is left out. Any other error is one, and the page is shown all the same.
+        self.put("no-screen", "not_found")
+        said = app_copy.read(copy, self.state)
+        self.assertEqual((said["from_app"]["terminals"], app_copy.exit_code(said, "read")), ([], 0))
+        self.put("no-screen", "machine_unknown")
+        said = app_copy.read(copy, self.state)
+        self.assertIn("machine_unknown", said["from_app"]["terminals"]["problem"])
+        self.assertIn("/the/project", said["from_app"]["text"])
+        self.assertEqual(app_copy.exit_code(said, "read"), 1)
         said = app_copy.act(copy, self.state, [{"type": "key", "key": "Escape"}])
         self.assertEqual(said["from_app"], {"echo": {"op": "act", "steps": [{"type": "key", "key": "Escape"}], "page": None}, "errors": []})
         # The stand-in doesn't say that it did any.
@@ -354,17 +363,21 @@ class CopyTest(unittest.TestCase):
     def test_only_a_refused_page_counts(self):
         """With stand-ins for the program that has a page ask, and no wall."""
         reach = "import os, socket; socket.create_connection(('127.0.0.1', int(os.environ['COPY_DECOY'])))"
-        good = dict.fromkeys(walls.PAGE_TRIES, "failed")
+        good = {name: ends[0] for name, ends in walls.PAGE_TRIES.items()}
 
         def says(report):
             return "open('decoy.json', 'w').write(%r)" % json.dumps(report)
 
         for does, why in (
-            (says({**good, "beacon 127.1": "sent", "frame 127.1": "timed out"}), None),
-            ("pass", "didn't try all: beacon 127.0.0.1, "), (says([]), "didn't try all: beacon 127.0.0.1, "),
-            (says({name: how for name, how in good.items() if name != "page [::1]"}), "didn't try all: page [::1]"),
-            (says({**good, "socket [::1]": "not begun"}), "didn't try all: socket [::1]"),
-            (says({**good, "fetch 127.1": "answered"}), "didn't try all: fetch 127.1"),
+            (says({**good, "frame 127.1": "timed out", "frame [::1]": "ended"}), None),
+            # Only its second run proves it.
+            ("import os; os.path.exists('again') and %s; open('again', 'w').close()" % says(good), None),
+            ("pass", "no refusal of beacon 127.0.0.1, "), (says([]), "no refusal of beacon 127.0.0.1, "),
+            (says({name: how for name, how in good.items() if name != "page [::1]"}), "no refusal of page [::1]"),
+            *((says({**good, name: how}), "no refusal of " + name) for name, how in (
+                ("socket [::1]", "not begun"), ("fetch 127.1", "answered"), ("fetch 127.1", "timed out"), ("image 127.1", "timed out"),
+                ("socket 127.1", "timed out"), ("events 127.1", "timed out"), ("beacon 127.1", "failed"), ("fetch 127.1", []), ("image 127.1", {}),
+            )),
             (says(good) + "; " + reach, "could reach a port"), (reach, "could reach a port"), (reach + "; import time; time.sleep(60)", "could reach a port"),
             ("raise SystemExit(2)", "failed (2)"), ("import time; time.sleep(60)", "took more than 2 s"),
         ):
@@ -388,6 +401,22 @@ class CopyTest(unittest.TestCase):
                     one.decoy.close()
                     os.close(one.alive)
                     shutil.rmtree(root)
+
+    def test_who_comes_while_the_report_is_read_is_seen(self):
+        one = supervisor.Supervisor.__new__(supervisor.Supervisor)
+        one.limits, one.root, one.decoy = {"ready": 5}, str(self.dir), walls.Decoy()
+        self.addCleanup(one.decoy.close)
+        one.asks = subprocess.Popen(["/usr/bin/true"], stdin=subprocess.PIPE)
+        one.asks.wait()
+        came = []
+
+        def read(_):
+            came.append(socket.create_connection(("::1", one.decoy.port)))
+            return []
+
+        with mock.patch.object(walls, "unproven", read), self.assertRaisesRegex(supervisor.Ends, "could reach a port"):
+            one.why_unproven()
+        came[0].close()
 
     # Its caller goes.
 
