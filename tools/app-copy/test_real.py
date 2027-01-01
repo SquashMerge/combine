@@ -110,13 +110,14 @@ class RealTest(unittest.TestCase):
 
     def test_it_starts_every_time(self):
         """Once in about 70 starts of the trial the app was never ready, and nothing said why."""
-        took = []
+        took, waited = [], []
         for _ in range(STARTS):
             began = time.monotonic()
             self.start()
             took.append(round(time.monotonic() - began, 1))
+            waited.append(app_copy.ask(slots.find(self.state, self.copy)[1], "about", 10)["waited_for_page_test"])
             self.stop()
-        print("%d starts, in seconds: %s" % (STARTS, took), file=sys.stderr)
+        print("%d starts, in seconds: %s\nof that only for the page's tries: %s" % (STARTS, took, waited), file=sys.stderr)
 
     def test_the_real_parts_work_behind_the_walls(self):
         self.start()
