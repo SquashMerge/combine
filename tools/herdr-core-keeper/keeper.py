@@ -142,10 +142,11 @@ def remove(folder, noted):
 
 
 class Refused(ValueError):
-    """The core answered with an error. `kind` is the name that it has for it, if any."""
+    """The core answered with an error: `error`, in its own words. `kind` is the name that it has for it, if any."""
 
     def __init__(self, error):
-        super().__init__("no result: %s" % json.dumps(error))
+        super().__init__("no result")
+        self.error = error
         data = error.get("data") if isinstance(error, dict) else None
         self.kind = data.get("kind") if isinstance(data, dict) else None
 

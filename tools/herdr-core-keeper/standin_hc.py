@@ -52,6 +52,11 @@ def serve(client):
                 os.unlink(path)
                 result = {"stopped": True}
             elif call["method"] == "terminal.run":
+                if words := read("no-terminal", None):
+                    error = {"code": -32000, "message": words, "data": {"kind": "spawn_failed", "detail": words}}
+                    both.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "error": error}) + "\n")
+                    both.flush()
+                    continue
                 log("terminal %s" % call["params"]["name"])
                 RAN.append(call["params"]["name"])
                 result = {}
