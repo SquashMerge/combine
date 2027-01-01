@@ -72,6 +72,13 @@ impl HostRegistry {
         }
     }
 
+    /// Comes before a change of the connection, which is what publishes it.
+    pub fn set_this_mac(&mut self, name: &str, this_mac: bool) {
+        if let Some(host) = self.host_mut(name) {
+            host.this_mac = this_mac;
+        }
+    }
+
     /// The host was taken out of the list. Nothing of it waits for the user any more. It keeps its ID,
     /// which the store gives no other entry as long as this row is there.
     pub fn set_removed(&mut self, name: &str) {

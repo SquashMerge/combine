@@ -71,11 +71,10 @@ fn why(error: StoreError) -> String {
 impl<R: Runtime> ThisMac for HostsMac<R> {
     fn is_connected(&self, id: Option<&str>) -> bool {
         let hosts = self.hosts();
-        let is_local = hosts.is_local();
         hosts.snapshot().hosts.iter().any(|host| {
             matches!(host.connection, ConnectionState::Connected)
-                && (host.host_id.as_ref())
-                    .is_some_and(|host| Some(host.0.as_str()) == id || is_local(host))
+                && ((host.host_id.as_ref()).is_some_and(|host| Some(host.0.as_str()) == id)
+                    || hosts.is_this_mac(&host.name))
         })
     }
 
@@ -196,8 +195,7 @@ pub fn plan_setup(service: State<'_, SetupService>, look: Look) -> Result<(), St
 #[tauri::command]
 pub async fn run_setup<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
     let service = app.state::<SetupService>();
-    service.run(&id)?;
-    if service.state().task != Task::SetUp {
+    if service.run(&id)? != Task::SetUp {
         return Ok(());
     }
     // The file's lock can be held, so on a worker, and nothing waits for it.

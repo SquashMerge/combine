@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -35,7 +35,7 @@ use super::supervisor::{
     SystemClock,
 };
 use super::terminal_actions::TerminalActionReply;
-use super::this_mac::{Entries, ThisMac};
+use super::this_mac::{self, Entries, ThisMac};
 use super::web_pages::PageTraffic;
 
 pub trait SnapshotSink: Send + Sync {
@@ -60,6 +60,8 @@ pub struct ServiceDeps {
     pub layout_sink: Arc<dyn LayoutSink>,
     pub spawn_sink: Arc<dyn SpawnSink>,
     pub attachments: Arc<Attachments>,
+    /// The home folder, to tell which host is this Mac. None where no host can be one.
+    pub home: Option<PathBuf>,
 }
 
 impl ServiceDeps {
@@ -99,6 +101,7 @@ impl ServiceDeps {
             layout_sink,
             spawn_sink,
             attachments,
+            home: None,
         }
     }
 }
@@ -184,6 +187,16 @@ impl Inner {
         self.hosts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the host of that name is this Mac, by what is installed here now.
+    fn is_this_mac(&self, name: &str) -> bool {
+        let Some(home) = &self.deps.home else {
+            return false;
+        };
+        let id = (self.registry().host(name)).and_then(|host| host.host_id.clone());
+        let host = self.hosts().iter().find(|host| host.name == name).cloned();
+        host.is_some_and(|host| this_mac::is_own(home, &host, id.as_ref()))
+    }
+
     /// Mutates the registry and publishes the result while still holding the lock, so
     /// snapshots reach the sink in revision order.
     fn mutate(&self, change: impl FnOnce(&mut HostRegistry)) {
@@ -195,7 +208,11 @@ impl Inner {
 
 impl HostEvents for Inner {
     fn connection(&self, name: &str, state: ConnectionState) {
-        self.mutate(|r| r.set_connection(name, state));
+        let this_mac = self.is_this_mac(name);
+        self.mutate(|r| {
+            r.set_this_mac(name, this_mac);
+            r.set_connection(name, state);
+        });
     }
 
     fn host_id(&self, name: &str, host_id: &HostId) {
@@ -301,7 +318,7 @@ fn new_view(host: &HostConfig) -> HostView {
         name: host.name.clone(),
         host_id: host.host_id.clone(),
         connection: ConnectionState::Connecting,
-        this_mac: cfg!(target_os = "macos") && matches!(host.transport, Transport::Local { .. }),
+        this_mac: false,
         combine: None,
         spaces: Vec::new(),
         spaces_live: false,
@@ -498,6 +515,12 @@ impl HostsService {
     /// Why this Mac couldn't be added now, by what `hosts.json` is like. Writes nothing.
     pub fn may_add_this_mac(&self) -> Result<(), StoreError> {
         self.inner.store.may_write()
+    }
+
+    /// Whether the host is the Combine that is installed on this Mac, and not one that only a local
+    /// socket leads to.
+    pub fn is_this_mac(&self, name: &str) -> bool {
+        self.inner.is_this_mac(name)
     }
 
     /// The name of the host that is this Mac, by its host ID or by its socket without one, whatever
@@ -770,7 +793,6 @@ mod tests {
     use combine_protocol::{ErrorCode, ErrorMessage, Spawned, TermId, MAX_FRAME_LEN};
     use std::collections::HashMap;
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Receiver;
 
@@ -846,6 +868,7 @@ mod tests {
             layout_sink: RecordingLayoutSink::new().0,
             spawn_sink: RecordingSpawnSink::new().0,
             attachments: Arc::new(Attachments::new(RecordingTerminalSink::new())),
+            home: Some(dir.path().join("home")),
         };
         let (sink, snapshots) = RecordingSink::new();
         let service = Arc::new(HostsService::start(dir.path(), deps, sink));
@@ -1561,6 +1584,44 @@ mod tests {
             .add_this_mac("Studio", "/nowhere/combined.sock", &host_id(HOST_A));
         assert_eq!(late, Err(StoreError::Io("Combine is quitting".to_string())));
         assert_eq!(f.bytes(), file(&[]).as_bytes());
+    }
+
+    /// Each failed by its version: only the one that is installed here is this Mac.
+    #[test]
+    fn a_forwarded_socket_isnt_this_mac() {
+        let old = || {
+            Step::ConnectError(ConnectError::Permanent(FailureText {
+                text: "protocol version mismatch: client 2, daemon 1".to_string(),
+                detail: None,
+            }))
+        };
+        let forwarded = r#"{"name":"far","socket":"/nowhere/forwarded.sock"}"#;
+        let ours = format!(r#"{{"name":"here","ssh":"example@here","host_id":"{HOST_A}"}}"#);
+        let f = start(
+            &file(&[forwarded, &ours]),
+            vec![("far", vec![old(), old()]), ("here", vec![old(), old()])],
+            FakeClock::new(),
+        );
+        let this_mac =
+            |s: &HostsSnapshot| -> Vec<bool> { s.hosts.iter().map(|h| h.this_mac).collect() };
+        let failed = |s: &HostsSnapshot| {
+            (s.hosts.iter()).all(|h| matches!(h.connection, ConnectionState::Failed { .. }))
+        };
+        let shown = wait_for_snapshot(&f.snapshots, failed);
+        assert_eq!(this_mac(&shown), [false, false], "nothing is installed");
+        let data = (f.dir.path()).join("home/Library/Application Support/com.squashmerge.combined");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            data.join("host.json"),
+            format!(r#"{{"host_id":"{HOST_A}"}}"#),
+        )
+        .unwrap();
+        for name in ["far", "here"] {
+            retry(&f.service, name).expect("it had failed");
+        }
+        let shown = wait_for_snapshot(&f.snapshots, |s| failed(s) && this_mac(s) != [false, false]);
+        assert_eq!(this_mac(&shown), [false, true]);
+        stop(&f.service);
     }
 
     #[test]

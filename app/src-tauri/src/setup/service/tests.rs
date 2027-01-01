@@ -1184,6 +1184,17 @@ fn an_entry_that_was_left_is_named() {
     f.entries(&[]);
     let now = f.look_for(Look::Removal);
     assert_eq!(planned(&now), (Kind::NotInstalled, false, vec![]));
+    // The list is another one than the app knows.
+    *f.hosts.refuses.lock().unwrap() = Some("it changed".to_owned());
+    let Now::Planned { plan, .. } = f.look_for(Look::Removal) else {
+        panic!("a plan");
+    };
+    assert_eq!(plan.plan, Kind::NotInstalled);
+    let [found] = &plan.found[..] else {
+        panic!("{:?}", plan.found);
+    };
+    assert_eq!(found.code, "hosts_file");
+    assert!(found.text.ends_with("in this app's list: it changed"));
 }
 
 /// Then nothing at all is done.

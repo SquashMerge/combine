@@ -33,7 +33,8 @@ const OUTPUT_CHARS: usize = 500;
 
 /// This Mac as one of the app's hosts.
 pub trait ThisMac: Send + Sync {
-    /// Whether a connected host is this Mac: by its own socket, or because it has the ID `id`.
+    /// Whether a connected host is this Mac: by what is installed here, or because it has the
+    /// ID `id`.
     fn is_connected(&self, id: Option<&str>) -> bool;
     /// Why it couldn't be added to the hosts now, by what `hosts.json` is like.
     fn may_add(&self) -> Result<(), String>;
@@ -190,8 +191,8 @@ impl SetupService {
         Ok(())
     }
 
-    /// Does the plan that is shown, by its ID.
-    pub fn run(&self, id: &str) -> Result<(), String> {
+    /// Does the plan that is shown, by its ID, and says what that is for.
+    pub fn run(&self, id: &str) -> Result<Task, String> {
         let mut shown = self.0.free()?;
         let plan = match &shown.state.now {
             Now::Planned { plan, .. } if plan.id == id => plan.clone(),
@@ -206,10 +207,11 @@ impl SetupService {
             steps: Vec::new(),
             output: Vec::new(),
         };
+        let task = shown.state.task;
         self.0.show(&mut shown, now);
         drop(shown);
         self.0.work(move |inner| inner.run(plan, unpacked));
-        Ok(())
+        Ok(task)
     }
 }
 
@@ -451,10 +453,18 @@ impl Inner {
 
     /// With Combine gone from this Mac, says which hosts in the list are still for it.
     fn name_left_entries(&self, plan: &mut Plan) {
-        let Ok(entries) =
-            place(plan).and_then(|(socket, id)| self.mac.entries(&socket, id.as_deref()))
-        else {
+        // Only a removal says where the daemon was.
+        let Ok((socket, id)) = place(plan) else {
             return;
+        };
+        let entries = match self.mac.entries(&socket, id.as_deref()) {
+            Ok(entries) => entries,
+            Err(why) => {
+                let text =
+                    format!("Combine can't tell if this Mac is still in this app's list: {why}");
+                plan.found.push(Finding::new("hosts_file", text));
+                return;
+            }
         };
         plan.found.extend(entries.names.iter().map(|name| {
             let text = format!(

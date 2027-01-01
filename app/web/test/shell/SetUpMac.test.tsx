@@ -552,7 +552,7 @@ describe('an update of this Mac', () => {
   it('says where it stopped, with the reason, and that the setup’s words are not its own', async () => {
     const { setup, openUrl } = await openWith({ kind: 'running', plan: UPDATE, steps: [{ step: 'replace', state: 'running' }], output: [] }, [old()], 'update');
     expect(within(dialog()!).getByRole('status').textContent).toBe('Updating this Mac: step 1 of 2');
-    expect(shown()).toContain('it goes on by itself too');
+    expect(shown()).toContain('If you quit Combine, open this window again afterwards: it shows what is left to do.');
     say(setup, {
       kind: 'failed', during: 'run', step: 'restart', log: [], steps: [{ step: 'replace', state: 'done' }, { step: 'restart', state: 'failed' }],
       found: [{ code: 'failed', text: 'The new daemon doesn’t answer yet', command: null }],
