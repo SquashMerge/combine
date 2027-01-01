@@ -293,6 +293,9 @@ pub enum Now {
         step: Option<Step>,
         /// What each step of the run's plan came to, in the plan's order. Empty for a look.
         steps: Vec<Progress>,
+        /// The `entries` of the run's plan, which its steps name.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        entries: Vec<String>,
         found: Vec<Finding>,
         log: Vec<String>,
     },

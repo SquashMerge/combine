@@ -86,13 +86,22 @@ class StarterInventory(unittest.TestCase):
         files = {f"{name}/{file}": (self.root / "plugins" / name / file).read_bytes()
                  for name, members in starter.FILES.items() for file in members}
         tree = b"".join(b"%s\0%d\0%s" % (path.encode(), len(files[path]), files[path]) for path in sorted(files))
-        known.write_text(f'["{hashlib.sha256(tree).hexdigest()}"]')
+        digest = hashlib.sha256(tree).hexdigest()
+        other = "0" * 64
+        released = 'pub const STARTERS_OF_RELEASES: [&str; 2] = [\n{}];\n'
+        known.write_text(released.format(f'    "{other}",\n    "{digest}",\n'))
         self.commit()
         starter.check_release(self.root)
-        known.write_text('["0"]')
-        self.commit()
-        with self.assertRaisesRegex(ValueError, "STARTERS_OF_RELEASES.*: [0-9a-f]{64}$"):
-            starter.check_release(self.root)
+        for text in (
+            released.format(f'    "{other}",\n'),
+            f'// "{digest}"\n' + released.format(f'    "{other}",\n') + f'const OLD: &str = "{digest}";\n',
+            released.format(f'    "{other}",\n    // "{digest}",\n'),
+            f'    "{digest}",\n',
+        ):
+            known.write_text(text)
+            self.commit()
+            with self.subTest(text), self.assertRaisesRegex(ValueError, "STARTERS_OF_RELEASES.*: [0-9a-f]{64}$"):
+                starter.check_release(self.root)
 
     def test_release_and_each_digest_come_from_file_bytes(self):
         files = starter.curated_bytes(self.root)

@@ -283,6 +283,7 @@ impl Inner {
                 During::Look => Vec::new(),
                 During::Run => self.outcomes(None),
             },
+            entries: self.entries(),
             found: vec![Finding::new(code, text)],
             log: Vec::new(),
         }
@@ -308,6 +309,14 @@ impl Inner {
             state: outcome(step),
         });
         steps.collect()
+    }
+
+    /// The hosts that the run which goes on names.
+    fn entries(&self) -> Vec<String> {
+        match &self.shown().state.now {
+            Now::Running { plan, .. } => plan.entries.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// Runs `job` on a thread of its own and shows what it came to.
@@ -404,7 +413,9 @@ impl Inner {
         }
         if plan.steps.contains(&Step::Host) {
             let hosts = match task {
-                Task::SetUp | Task::Update => self.may_join(task, &mut plan),
+                Task::SetUp | Task::Update => {
+                    self.joins(task, &plan).map(|names| plan.entries = names)
+                }
                 Task::Remove => self.list_entries(&mut plan),
             };
             if let Err(why) = hosts {
@@ -424,16 +435,13 @@ impl Inner {
         Now::Planned { plan, changed }
     }
 
-    /// Why this Mac couldn't be a host at the end of `plan`. An update of one that is a host already
-    /// needs no change of `hosts.json`, and its plan names it.
-    fn may_join(&self, task: Task, plan: &mut Plan) -> Result<(), String> {
+    /// The host that an update of this Mac connects again, if it is one already. Any other Mac is added
+    /// at the end of `plan`, or the error says why it couldn't be.
+    fn joins(&self, task: Task, plan: &Plan) -> Result<Vec<String>, String> {
         let host = plan.host.as_ref().filter(|_| task == Task::Update);
         match host.and_then(|host| self.mac.name(host)) {
-            Some(name) => {
-                plan.entries = vec![name];
-                Ok(())
-            }
-            None => self.mac.may_add(),
+            Some(name) => Ok(vec![name]),
+            None => self.mac.may_add().map(|()| Vec::new()),
         }
     }
 
@@ -517,8 +525,8 @@ impl Inner {
                 other => other,
             };
         }
-        // Before anything is done: without it the last step would fail.
-        if task != Task::Remove && self.may_join(task, &plan).is_err() {
+        // Before anything is done: without it the last step would fail, or be another one than was shown.
+        if task != Task::Remove && self.joins(task, &plan).as_ref() != Ok(&plan.entries) {
             return self.plan(Ok(plan), unpacked, true);
         }
         if plan.plan == Kind::Connect {
@@ -567,6 +575,7 @@ impl Inner {
                     step: Step::Host,
                     state: StepState::Failed,
                 })),
+                entries: plan.entries,
                 found: vec![Finding::new("hosts_file", why)],
                 log: Vec::new(),
             };
@@ -600,6 +609,7 @@ impl Inner {
                         StepState::Failed
                     },
                 })),
+                entries: plan.entries,
                 found,
                 log,
             },

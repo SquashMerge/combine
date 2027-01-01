@@ -73,7 +73,7 @@ export type SetupNow =
   | { kind: 'removed'; entries: string[]; found: Finding[] }
   | { kind: 'not_added'; why: string; combine: string | null; found: Finding[] }
   /** After a run, `steps` has what each step of its plan came to. A look has none, and did nothing. */
-  | { kind: 'failed'; during: 'look' | 'run'; step: SetupStep | null; steps: SetupProgress[]; found: Finding[]; log: string[] };
+  | { kind: 'failed'; during: 'look' | 'run'; step: SetupStep | null; steps: SetupProgress[]; entries?: string[]; found: Finding[]; log: string[] };
 
 export interface SetupState {
   /** The highest is the newest. The app leaves states out, so there are gaps. */
@@ -175,7 +175,9 @@ function now(r: Fields): SetupNow {
     case 'failed':
       return {
         kind: 'failed', during: during(r['during'], 'setup.during'), step: r['step'] === null ? null : step(r['step'], 'setup.step'),
-        steps: list(r['steps'], 'setup.steps', progress), found: found(), log: list(r['log'], 'setup.log', text),
+        steps: list(r['steps'], 'setup.steps', progress),
+        ...(r['entries'] === undefined ? {} : { entries: list(r['entries'], 'setup.entries', text) }),
+        found: found(), log: list(r['log'], 'setup.log', text),
       };
     default:
       throw new ModelError('setup.kind is not a known state');
