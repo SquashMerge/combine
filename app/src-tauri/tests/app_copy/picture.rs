@@ -63,7 +63,10 @@ pub fn take(to: PathBuf, tell: Sender<Result<Value, String>>, mtm: MainThreadMar
         let done = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
             // SAFETY: WebKit passes null or an image that lives for the call.
             let image = unsafe { Retained::retain(image) };
-            taking.layers.borrow_mut()[number] = image.map(|image| (image, at));
+            // A finished picture has no layers any more, and this one comes too late.
+            if let Some(layer) = taking.layers.borrow_mut().get_mut(number) {
+                *layer = image.map(|image| (image, at));
+            }
             taking.left.set(taking.left.get() - 1);
             if taking.left.get() == 0 && is_taken(&taking) {
                 let _ = taking.tell.send(taking.finish());
@@ -97,7 +100,8 @@ pub fn without_the_rest() {
 
 impl Taking {
     fn finish(&self) -> Result<Value, String> {
-        let layers = self.layers.borrow();
+        // Taken out, since a page that never answers keeps the rest of this for good.
+        let layers = self.layers.take();
         let (width, height) =
             starts_at(self.size.width, self.size.height).ok_or("the window has no size")?;
         let draw = |width: f64, height: f64| stacked(&layers, self.size, width, height);

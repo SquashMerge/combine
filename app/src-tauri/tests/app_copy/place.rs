@@ -8,8 +8,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSBox, NSScreen, NSView,
-    NSWindow, NSWindowOrderingMode,
+    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSBox, NSBoxType, NSColor,
+    NSScreen, NSView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -184,13 +184,20 @@ fn is_in_sight(web: &WKWebView) -> bool {
         return false;
     };
     let beside = parent.subviews().to_vec();
-    let mut over = beside
-        .iter()
-        .skip_while(|view| !std::ptr::eq(&***view, &**web))
-        .skip(1);
-    !over
-        .next()
-        .is_some_and(|view| view.downcast_ref::<NSBox>().is_some() && view.frame() == web.frame())
+    let at = beside.iter().position(|view| std::ptr::eq(&**view, &**web));
+    let over = at.and_then(|at| beside.get(at + 1));
+    !over.is_some_and(|over| over.frame() == web.frame() && is_cover(over))
+}
+
+/// Whether a view is a cover as the app makes them, which nothing under it shows through.
+fn is_cover(view: &NSView) -> bool {
+    view.downcast_ref::<NSBox>().is_some_and(|cover| {
+        !cover.isHidden()
+            && cover.alphaValue() >= 1.0
+            && cover.boxType() == NSBoxType::Custom
+            && !cover.isTransparent()
+            && cover.fillColor().alphaComponent() >= 1.0
+    })
 }
 
 /// A page and its place in a picture of the window, from that one's lower left corner.
@@ -311,10 +318,15 @@ pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarke
     }
 }
 
-/// Puts a plain cover over one of [`COVERS`], as an agent's test copy has one.
-pub fn hide(which: usize, mtm: MainThreadMarker) -> Result<(), String> {
+/// Puts a cover right over one of [`COVERS`], as the app does over an agent's test copy, or one that
+/// it shows through.
+pub fn hide(which: usize, is_clear: bool, mtm: MainThreadMarker) -> Result<(), String> {
     let web = view_of(Some(COVERS[which]))?;
     let over = NSBox::new(mtm);
+    over.setBoxType(NSBoxType::Custom);
+    over.setBorderWidth(0.0);
+    over.setTransparent(is_clear);
+    over.setFillColor(&NSColor::windowBackgroundColor());
     over.setFrame(web.frame());
     // SAFETY: a getter of a live view, on the main thread.
     let parent = unsafe { web.superview() }.ok_or("it isn't in the window")?;

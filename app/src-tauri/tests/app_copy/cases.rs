@@ -665,7 +665,14 @@ fn a_picture_has_every_page_as_it_lies() {
     }
     assert!(copy.ask(&json!({ "op": "picture", "name": "../x" }))["problem"].is_string());
 
-    // One under a plain cover of its own, as an agent's test copy is, is no page in sight.
+    // A page that shows through what lies right over it is in sight.
+    copy.ask(&json!({ "op": "hide", "title": "Lower", "clear": true }));
+    let said = copy.ask(&json!({ "op": "read", "page": "Lower" }));
+    assert!(said["problem"].is_null(), "{said}");
+    copy.ask(&json!({ "op": "picture", "name": 10 }));
+    let (_, colors) = looked_at(&copy.root.join("pictures/10.jpg"), &points[1..2]);
+    assert!(near(colors[0], red), "{colors:?}");
+    // One under a plain cover, as an agent's test copy is, isn't.
     copy.ask(&json!({ "op": "hide", "title": "Lower" }));
     let said = copy.ask(&json!({ "op": "picture", "name": 8 }));
     assert_eq!(said["missing"], json!([]), "{said}");
