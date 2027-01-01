@@ -213,10 +213,28 @@ pub fn free_port() -> u16 {
     let first = 20_000 + u16::try_from(std::process::id() % 60).unwrap_or(0) * 100;
     loop {
         let port = first + NEXT.fetch_add(1, Ordering::SeqCst);
-        let at = ADDRESSES.map(|address| SocketAddr::new(address, port));
-        if at.iter().all(|at| TcpStream::connect(at).is_err()) {
+        if is_free(port) {
             return port;
         }
+    }
+}
+
+/// Whether nothing answers at either address of `port`.
+#[cfg(test)]
+pub fn is_free(port: u16) -> bool {
+    ADDRESSES
+        .iter()
+        .all(|address| TcpStream::connect((*address, port)).is_err())
+}
+
+/// Waits until `port` is free. A program that another test starts just when a listener is closed
+/// has it for a moment longer.
+#[cfg(test)]
+pub fn until_free(port: u16) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !is_free(port) {
+        assert!(Instant::now() < end, "port {port} is still open");
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -269,9 +287,9 @@ mod tests {
                 assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
             }
             drop(held);
-            for address in ["127.0.0.1", "::1"] {
-                assert!(TcpStream::connect((address, port)).is_err());
-            }
+            // Its threads, which have the listeners, are gone by now.
+            assert_eq!(Arc::strong_count(&took), 1);
+            until_free(port);
         }
     }
 
@@ -297,6 +315,7 @@ mod tests {
                 "::1"
             };
             drop(theirs);
+            until_free(port);
             assert!(TcpStream::connect((other, port)).is_err(), "{address}");
         }
     }
@@ -313,7 +332,7 @@ mod tests {
         });
         assert!(matches!(opened, Err((port, NoPort::Taken(_))) if port == second));
         assert_eq!(accepts.get(), 0);
-        assert!(TcpStream::connect(("127.0.0.1", first)).is_err());
+        until_free(first);
     }
 
     #[test]
@@ -335,10 +354,9 @@ mod tests {
         assert!(matches!(opened, Err((port, NoPort::Failed(_))) if port == second));
         assert_eq!(tabs.len(), 1);
         assert!(takes.try_recv().is_err());
+        assert_eq!(Arc::strong_count(&took), 1);
         for port in [first, second] {
-            for address in ["127.0.0.1", "::1"] {
-                assert!(TcpStream::connect((address, port)).is_err());
-            }
+            until_free(port);
         }
     }
 
