@@ -212,7 +212,10 @@ impl Old {
         for path in self.ours() {
             assert!(fs::symlink_metadata(&path).is_err(), "{}", path.display());
         }
-        assert_eq!(self.plan().plan, Kind::NotInstalled);
+        let plan = self.plan();
+        assert_eq!(plan.plan, Kind::NotInstalled);
+        // The app looks for an entry that was left by it.
+        assert!(plan.removal.is_some_and(|there| there.socket.is_absolute()));
     }
 }
 
