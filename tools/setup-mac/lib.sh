@@ -86,5 +86,5 @@ if reply.get("result", {}).get("version") != 1:
     sys.exit(f"no first layout: {reply}")
 PY
 }
-open_app() { open--stdout "$out/$name-output.txt" --stderr "$out/$name-output.txt" "$app"; }
+open_app() { open --stdout "$out/$name-output.txt" --stderr "$out/$name-output.txt" "$app"; }
 quit_app() { window menu "Quit Combine" && within 20 eval '! pgrep -x combine-app >/dev/null'; }
