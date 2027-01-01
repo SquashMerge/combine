@@ -24,6 +24,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -81,7 +82,8 @@ class Supervisor:
         self.why, self.asked, self.now = None, False, False
         self.told = False
         self.calls = 0
-        self.pictures = 0  # taken so far, and the name of the last
+        self.tries = 0  # at a picture, each with its number as its name
+        self.made = []  # the numbers of those that are there, the newest last
         self.changed = threading.Condition()
         self.one_call = threading.Lock()
         self.keeper = self.daemon = self.app = self.core = None
@@ -394,16 +396,42 @@ class Supervisor:
                 self.changed.notify_all()
 
     def picture(self):
-        """Has the app write one, of its whole window, and says where. Only the newest stay."""
-        self.pictures += 1
-        folder = self.path("pictures")
-        said = self.ask_app({"op": "picture", "name": self.pictures})
-        made = os.path.join(folder, "%d.jpg" % self.pictures)
-        if "answer" in said and "problem" not in said["answer"] and os.path.isfile(made):
-            said["picture"] = made
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(folder, "%d.jpg" % (self.pictures - PICTURES_KEPT)))
+        """Has the app write one, of its whole window, and says where. Only the newest stay, and a try that
+        makes none takes none away."""
+        self.tries += 1
+        said = self.ask_app({"op": "picture", "name": self.tries})
+        # A file that the app doesn't speak of is no picture.
+        if "width" not in said.get("answer", ()):
+            return said
+        try:
+            self.open_picture(self.tries).close()
+        except OSError as error:
+            return {"answer": {"problem": "its file isn't one of the copy's: %s" % error}}
+        said["picture"] = self.path("pictures", "%d.jpg" % self.tries)
+        self.made.append(self.tries)
+        if len(self.made) > PICTURES_KEPT:
+            with contextlib.suppress(OSError), self.pictures() as folder:
+                os.unlink("%d.jpg" % self.made.pop(0), dir_fd=folder)
         return said
+
+    @contextlib.contextmanager
+    def pictures(self):
+        """Their folder, which the app makes. No link is followed to it, nor from it: this isn't behind its wall."""
+        folder = os.open(self.path("pictures"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            yield folder
+        finally:
+            os.close(folder)
+
+    def open_picture(self, number):
+        with self.pictures() as folder:
+            # A pipe there would have it wait.
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            file = os.fdopen(os.open("%d.jpg" % number, flags, dir_fd=folder), "rb")
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            file.close()
+            raise OSError("it is no plain file")
+        return file
 
     def ask_app(self, call, limit=None):
         limit = self.limits["step"] if limit is None else limit
@@ -521,8 +549,10 @@ class Supervisor:
         kept = os.path.join(state, self.copy)
         shutil.copytree(self.path("logs"), kept)
         # The last thing that somebody saw of it.
-        with contextlib.suppress(FileNotFoundError):
-            shutil.copyfile(self.path("pictures", "%d.jpg" % self.pictures), os.path.join(kept, "last.jpg"))
+        if self.made:
+            with contextlib.suppress(OSError), self.open_picture(self.made[-1]) as picture:
+                with open(os.path.join(kept, "last.jpg"), "wb") as file:
+                    shutil.copyfileobj(picture, file)
         with open(os.path.join(kept, "why"), "w", encoding="utf-8") as file:
             file.write(self.why + "\n")
         with open(os.path.join(kept, RECORD), "w", encoding="utf-8") as file:

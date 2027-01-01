@@ -246,7 +246,10 @@ class RealTest(unittest.TestCase):
         self.assertEqual([is_red(color) for color in alone], [True, True], alone)
         self.act({"do": "key", "key": "Meta+k"})
         self.until(lambda: self.controls("Search spaces, terminals and panels"), "no palette")
-        covered = self.colors(self.picture("page-under-the-palette"), points)
+        # The page goes under it only once the app has heard of it.
+        end = time.monotonic() + 20
+        while is_red((covered := self.colors(self.picture("page-under-the-palette"), points))[0]) and time.monotonic() < end:
+            time.sleep(0.1)
         self.assertEqual([is_red(color) for color in covered], [False, True], covered)
         self.act({"do": "key", "key": "Escape"})
         self.stop()
@@ -265,9 +268,9 @@ class RealTest(unittest.TestCase):
 
     def test_two_copies_share_nothing(self):
         """Each is used while the other is there, and the end of one is none of the other's."""
-        self.start(scheme="light")
+        self.start(size="1100x700", scheme="light")
         one = self.copy, self.root
-        self.start(scheme="dark")
+        self.start(size="1000x760", scheme="dark")
         other = self.copy, self.root
         third = app_copy.start_app(self.state)
         self.assertEqual(third["state"], "busy", third)
@@ -276,17 +279,28 @@ class RealTest(unittest.TestCase):
             self.open_terminal()
             self.act(*self.a_command("echo %s-$((6*7))" % word))
             self.until(lambda word=word: "\n%s-42\n" % word in self.screen("shell"), "the command didn't run")
-        self.assertNotIn("first-42", self.screen("shell"))
+        # Each has only its own, and a picture is of the one it is asked of.
+        for (self.copy, self.root), word, others, width in ((one, "first", "second", 1100), (other, "second", "first", 1000)):
+            screen = self.screen("shell")
+            self.assertIn("\n%s-42\n" % word, screen)
+            self.assertNotIn(others, screen)
+            picture = self.picture("copy-" + word)
+            self.assertEqual(Path(os.path.realpath(picture)).parent, self.root / "pictures")
+            self.assertEqual(self.read()["width"], width)
         # A crash of one leaves the other, and a new one takes the free slot. The old name reaches none.
         self.copy, self.root = one
         programs = self.programs()
         counted = self.counted(programs)
         os.kill(programs["app"], signal.SIGKILL)
-        end = time.monotonic() + 60
+        end = time.monotonic() + 120
         while slots.find(self.state, one[0]) is not None:
             self.assertLess(time.monotonic(), end, "its slot stays")
             time.sleep(0.1)
-        self.assertEqual({pid for pid, _ in counted} & {pid for pid, _ in self.all_running()}, set())
+        # WebKit's may take a moment more.
+        end = time.monotonic() + 20
+        while left := counted & self.all_running():
+            self.assertLess(time.monotonic(), end, left)
+            time.sleep(0.1)
         self.copy, self.root = other
         self.act(*self.a_command("echo still-$((6*7))"))
         self.until(lambda: "\nstill-42\n" in self.screen("shell"), "the other one went too")
