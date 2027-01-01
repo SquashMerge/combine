@@ -145,6 +145,10 @@ python3 -I -B tools/release/herdr_core.py check
 python3 -I -B tools/release/test_herdr_core.py
 python3 -I -B tools/release/test_install_core.py
 
+# What the pass on GitHub's Macs compares, with a made-up home and core.
+step "tools: setup-mac"
+python3 -I -B tools/setup-mac/test_state.py
+
 if [ -f app/web/package-lock.json ]; then
   step "frontend: npm ci, typecheck, tests"
   npm ci --prefix app/web --ignore-scripts

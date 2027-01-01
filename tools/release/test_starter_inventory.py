@@ -96,6 +96,7 @@ class StarterInventory(unittest.TestCase):
             released.format(f'    "{other}",\n'),
             f'// "{digest}"\n' + released.format(f'    "{other}",\n') + f'const OLD: &str = "{digest}";\n',
             released.format(f'    "{other}",\n    // "{digest}",\n'),
+            released.format(f'    "{other}",\n    /*\n    "{digest}",\n    */\n'),
             f'    "{digest}",\n',
         ):
             known.write_text(text)

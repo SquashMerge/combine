@@ -68,8 +68,12 @@ class State(unittest.TestCase):
             self.assertNotEqual(self.read(), before, path)
             self.write(path, path)
             self.assertEqual(self.read(), before, path)
-        self.write("first/more.txt", "")
-        self.assertNotEqual(self.read(), before)
+        notice = f"{state.CLIENT}/license-notice.json"
+        for path in ("first/more.txt", notice):
+            self.write(path, "")
+            self.assertNotEqual(self.read(), before, path)
+            (self.home / path).unlink()
+            self.assertEqual(self.read(), before, path)
 
     def test_what_an_update_and_a_removal_change_is_only_in_all(self):
         kept, whole = self.read(), self.read("all")

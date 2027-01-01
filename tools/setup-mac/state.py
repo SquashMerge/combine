@@ -24,8 +24,8 @@ CLIENT = "Library/Application Support/com.squashmerge.combine"
 KEPT = (DAEMON, CLIENT, ".config/combine", "first", ".local/share/herdr-core", ".zprofile",
         ".local/bin/herdr-core", ".local/bin/hc")
 CHANGED = (".local/bin", "Library/LaunchAgents", f"{CLIENT}/hosts.json", f"{DAEMON}/ids.json")
-# Each start of a daemon takes the next numbers of ids.json, and a setup closes the license's notice.
-OTHERS = {f"{CLIENT}/hosts.json", f"{CLIENT}/license-notice.json", f"{DAEMON}/ids.json", f"{DAEMON}/scratch"}
+# Each start of a daemon takes the next numbers of ids.json.
+OTHERS = {f"{CLIENT}/hosts.json", f"{DAEMON}/ids.json", f"{DAEMON}/scratch"}
 
 
 def files(home, path):
