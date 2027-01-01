@@ -195,7 +195,7 @@ pub enum Sign<'a> {
         y: f64,
         name: Option<&'a str>,
     },
-    /// What it writes or chooses goes in a field that isn't for a password.
+    /// What it wrote or chose is in a field that wasn't for a password before, meanwhile or after.
     NoSecret(&'a str),
 }
 
@@ -445,6 +445,19 @@ impl Held {
         }
     }
 
+    /// Tells who looks on what was written, unless it may be a secret. Before the pause after the step: with
+    /// the next one it would be too late to be read.
+    fn uncover(&self, text: &str) {
+        if self.signs.is_none() {
+            return;
+        }
+        // Whatever goes wrong here is no matter of the step, which is done: the text stays covered.
+        let covers = self.ask("covers", json!({}));
+        if covers.is_ok_and(|said| said["yes"] == json!(false)) {
+            self.sign(Sign::NoSecret(text));
+        }
+    }
+
     /// Does one step. `waited` is how long the steps before it waited. True when it is done, but
     /// what came of it is by the page's own doing.
     pub fn act(&self, what: &PageStep, waited: &mut Duration) -> Result<bool, Trouble> {
@@ -461,9 +474,6 @@ impl Held {
             PageStep::Type { text, at, clear } => {
                 let press = at.as_ref().map(|at| self.click(at)).transpose()?;
                 let field = self.field(*clear, press)?;
-                if field["secret"] == json!(false) {
-                    self.sign(Sign::NoSecret(text));
-                }
                 if !text.is_empty() || (*clear && field["empty"] == json!(false)) {
                     by_page = self.write(text)?;
                 }
@@ -495,11 +505,12 @@ impl Held {
                 // By the clock that the page's `Date.now()` goes by.
                 let until = (SystemTime::now() + CHOOSES_WITHIN).duration_since(UNIX_EPOCH);
                 args["until"] = json!(until.map_or(0, |until| until.as_millis() as u64));
-                if self.ask("choose", args)?["secret"] == json!(false) {
-                    self.sign(Sign::NoSecret(value));
-                }
+                self.ask("choose", args)?;
             }
             PageStep::Wait { ms, text } => self.wait(*ms, text.as_deref(), waited)?,
+        }
+        if let PageStep::Type { text, .. } | PageStep::Choose { value: text, .. } = what {
+            self.uncover(text);
         }
         if !matches!(what, PageStep::Wait { .. }) {
             self.hold.wait(AFTER)?;
@@ -675,6 +686,13 @@ pub fn parse_key(text: &str) -> Result<Key, String> {
     };
     key.code = *code;
     Ok(key)
+}
+
+/// Whether a step's key may be told to who looks on: one that the page gets under a name and that writes no
+/// character, whatever is held with it. What is no key at all may be a part of a secret too.
+pub(super) fn is_open(key: &str) -> bool {
+    parse_key(key)
+        .is_ok_and(|key| key.plain != " " && NAMED.iter().any(|(_, _, code)| *code == key.code))
 }
 
 impl Key {
@@ -1074,6 +1092,65 @@ mod tests {
         let (done, written, took) = typed(None, None);
         assert_eq!((done, written), (no_field, false));
         assert!(took < LANDS_WITHIN, "{took:?}");
+    }
+
+    #[test]
+    fn a_text_is_told_only_once_the_page_says_that_its_field_never_was_for_a_secret() {
+        let told = |step: &PageStep, covers: &'static str| {
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let (hears, log) = (Arc::clone(&heard), Arc::clone(&heard));
+            let held = Held {
+                pages: PagesHandle::new(move |need| match need {
+                    Need::Script(_, Script::Change(call), _, answer) => {
+                        let call: Value = serde_json::from_str(&call).unwrap();
+                        let covering = call["what"] == json!("covers");
+                        let says = if covering {
+                            covers
+                        } else {
+                            r#"{"ok":{"empty":true,"secret":false}}"#
+                        };
+                        answer(Some(says.to_owned()));
+                    }
+                    Need::Script(_, _, _, answer) => answer(Some("{}".to_owned())),
+                    Need::Input(_, input, _, made) => {
+                        log.lock().unwrap().push(format!("{input:?}"));
+                        made(Ok(()));
+                    }
+                    _ => {}
+                }),
+                page: super::super::testing::page("p"),
+                view: ViewId(1),
+                hold: Arc::new(Hold::default()),
+                until: Instant::now() + Duration::from_secs(60),
+                in_vain: Cell::default(),
+                commands: CommandKeys::default(),
+                signs: Some(Box::new(move |sign| {
+                    hears.lock().unwrap().push(format!("{sign:?}"));
+                })),
+            };
+            assert_eq!(held.act(step, &mut Duration::default()), Ok(false));
+            drop(held);
+            Arc::into_inner(heard).unwrap().into_inner().unwrap()
+        };
+        let text = "a".to_owned();
+        let typed = PageStep::Type {
+            text,
+            at: None,
+            clear: false,
+        };
+        let at = PageAt::Control { control: 1 };
+        let chosen = PageStep::Choose {
+            at,
+            value: "a".to_owned(),
+        };
+        // After the text is in, and not before.
+        let (open, wrote) = ("NoSecret(\"a\")", "Text(\"a\")");
+        assert_eq!(told(&typed, r#"{"ok":{"yes":false}}"#), [wrote, open]);
+        assert_eq!(told(&chosen, r#"{"ok":{"yes":false}}"#), [open]);
+        for covers in [r#"{"ok":{"yes":true}}"#, r#"{"error":"it is gone"}"#, "no"] {
+            assert_eq!(told(&typed, covers), [wrote], "{covers}");
+            assert!(told(&chosen, covers).is_empty(), "{covers}");
+        }
     }
 
     #[test]

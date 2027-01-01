@@ -30,11 +30,16 @@ it('reads the tests of the shared ipc contract, and hears of each change', async
   expect([hears.mock.calls.length, invalid.mock.calls.length]).toEqual([1, 1]);
 });
 
-it('takes a picture apart into its number and the JPEG', async () => {
+it('reads what came of a look, and a picture with its number', async () => {
   const port = createTauriAgentTestPort();
-  invoke.mockResolvedValue(new Uint8Array([0, 0, 1, 2, 7, 8]).buffer);
-  expect(await port.picture(7, 3)).toEqual({ number: 258, jpeg: new Uint8Array([7, 8]) });
+  const look = (...bytes: number[]) => {
+    invoke.mockResolvedValue(new Uint8Array(bytes).buffer);
+    return port.look(7, 3);
+  };
+  expect(await look(1, 0, 0, 3, 132, 0, 0, 1, 2, 7, 8)).toEqual({ kind: 'picture', again: 900, picture: { number: 258, jpeg: new Uint8Array([7, 8]) } });
   expect(invoke).toHaveBeenCalledWith(contract.commands['lookAtTest'], { test: 7, seen: 3 });
-  invoke.mockResolvedValue(new ArrayBuffer(0));
-  expect(await port.picture(7, 258)).toBeNull();
+  expect(await look(0, 0, 0, 3, 132)).toEqual({ kind: 'same', again: 900, picture: null });
+  expect(await look(2, 0, 0, 0, 1)).toEqual({ kind: 'nothing', again: 1, picture: null });
+  expect((await look(3, 0, 0, 0, 0)).kind).toBe('over');
+  for (const wrong of [[], [0, 0, 0], [4, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0, 0, 1]]) await expect(look(...wrong)).rejects.toThrow();
 });

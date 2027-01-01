@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { type TestStep, lasting, newestOf, ofSameAgent, pageName, stepWords } from '../../src/model/agentTests';
+import { type TestStep, goesOnWith, lasting, ofSameAgent, pageName, stepWords } from '../../src/model/agentTests';
 import type { TermId } from '../../src/model/ids';
 import { agentTest } from '../support/memoryAgentTestPort';
 
@@ -22,13 +22,21 @@ it('says what a step does, and of a text that may be a secret only how long it i
   ]);
 });
 
-it('knows an agent by its connection, or by its terminal when that is new', () => {
+it('knows an agent by its terminal, and by its connection only where that isn’t known', () => {
   const first = agentTest();
   expect(ofSameAgent(first, agentTest({ id: 2, terminal: null }))).toBe(true);
   expect(ofSameAgent(first, agentTest({ id: 2, agent: '10' }))).toBe(true);
-  expect(ofSameAgent(first, agentTest({ id: 2, agent: '10', terminal: 't9' as TermId }))).toBe(false);
+  expect(ofSameAgent(first, agentTest({ id: 2, terminal: 't9' as TermId }))).toBe(false);
+  // A host that starts anew counts its agents from 1 again.
+  expect(ofSameAgent(agentTest({ terminal: null }), agentTest({ id: 2, terminal: null, connection: '4' }))).toBe(false);
   expect(ofSameAgent(agentTest({ terminal: null }), agentTest({ agent: '10', terminal: null }))).toBe(false);
-  expect(newestOf([agentTest({ id: 3 }), agentTest({ id: 5 }), agentTest({ id: 9, agent: '1', terminal: null })], first)?.id).toBe(5);
+});
+
+it('stays with the chosen test while it lives, and goes on with the newest of its agent', () => {
+  const others = [agentTest({ id: 3 }), agentTest({ id: 5 }), agentTest({ id: 9, agent: '1', terminal: null })];
+  expect(goesOnWith([...others, agentTest()], agentTest())?.id).toBe(1);
+  expect(goesOnWith(others, agentTest())?.id).toBe(5);
+  expect(goesOnWith(others, agentTest({ terminal: 't9' as TermId }))).toBeNull();
 });
 
 it('names the page and how long something lasts', () => {

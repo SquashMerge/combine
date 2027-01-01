@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use combine_app::pages::drive::watch::{Over, StepKind, Test, TestState};
+use combine_app::pages::drive::watch::{Look, Looked, Over, StepKind, Test, TestState};
 use combine_app::pages::drive::Times;
 use combine_protocol::{PageAt, PageStep, PageTarget};
 
@@ -22,7 +22,10 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
     let page = r#"<body style="margin:0;background:white"><button style="position:absolute;left:100px;top:50px;width:80px;height:40px"
       onclick="document.body.style.background = 'rgb(220,30,30)'">Paint</button>
       <input style="position:absolute;top:200px" aria-label="Name">
-      <input style="position:absolute;top:250px" type="password" aria-label="Secret">"#;
+      <input style="position:absolute;top:250px" type="password" aria-label="Secret">
+      <input style="position:absolute;top:340px" aria-label="Blinks" oninput="this.type = 'password'; this.type = 'text'">
+      <input style="position:absolute;top:370px;left:250px" type="date" aria-label="Day">
+      <input style="position:absolute;top:340px;left:250px" type="password" aria-label="Opens" oninput="this.type = 'text'">"#;
     rig.put("p", &[], &[("index.html", page)]);
     ask(&rig, 1, 9, "p", USUAL);
     copies.report(app, 1);
@@ -32,16 +35,27 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
     let test = drives.tests().tests.remove(0);
     assert_eq!((test.width, test.height), (500, 400));
 
+    // With the wait that the window makes before it looks again.
     let look = |seen: u32| {
         let (drives, id) = (drives.clone(), test.id);
-        let looks = thread::spawn(move || drives.look_at(id, seen));
+        let looks = thread::spawn(move || {
+            let look = drives.look_at(id, seen);
+            if let Ok(Look { again, .. }) = look {
+                thread::sleep(again);
+            }
+            look
+        });
         assert!(app.until(|| looks.is_finished()));
-        looks.join().unwrap()
+        looks.join().unwrap().map(|look| look.what)
     };
-    let (white, jpeg) = look(0).unwrap().expect("a picture");
+    let pictured = |look: Result<Looked, Over>| match look {
+        Ok(Looked::Picture(seen)) => seen,
+        other => panic!("no picture: {other:?}"),
+    };
+    let (white, jpeg) = pictured(look(0));
     assert!(near(Pixels::of(&jpeg).at(400, 300), [255.0; 3]));
     // The page stays as it is.
-    assert_eq!(look(white), Ok(None));
+    assert_eq!(look(white), Ok(Looked::Same));
 
     let runs = Runs {
         app,
@@ -55,13 +69,22 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
         }),
         clear: false,
     };
+    let choose = |name: &str, value: &str| PageStep::Choose {
+        at: PageAt::Text {
+            text: name.to_owned(),
+        },
+        value: value.to_owned(),
+    };
     let steps = vec![
         press("Paint"),
         into("Name", "hello"),
         into("Secret", "hunter2"),
+        into("Blinks", "hunter2"),
+        choose("Opens", "hunter2"),
+        choose("Day", "2027-01-01"),
     ];
     runs.done(2, PageTarget::Test, steps);
-    let (red, jpeg) = look(white).unwrap().expect("another picture");
+    let (red, jpeg) = pictured(look(white));
     assert_ne!(red, white);
     assert!(near(Pixels::of(&jpeg).at(400, 300), RED));
 
@@ -81,8 +104,13 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
         steps().map(|(_, step)| step).filter(of)
     };
     assert!(typed(2).any(|step| step.text.as_deref() == Some("hello")));
-    assert!(typed(3).count() > 0);
-    assert!(typed(3).all(|step| step.text.is_none() && step.characters == Some(7)));
+    // A field for a password, and one that is that for a part of the time only.
+    for step in 3..=5 {
+        assert!(typed(step).count() > 0, "{step}");
+        assert!(typed(step).all(|step| step.text.is_none()), "{step}");
+    }
+    assert!(typed(3).all(|step| step.characters == Some(7)));
+    assert!(typed(6).any(|step| step.text.as_deref() == Some("2027-01-01")));
 
     drives.agent_gone(&host(), 9);
     assert_eq!(look(red), Err(Over));

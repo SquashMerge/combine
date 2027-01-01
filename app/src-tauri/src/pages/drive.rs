@@ -35,7 +35,7 @@ pub mod watch;
 mod work;
 
 use sends::{Answer, Sends};
-use watch::{Glance, Over, Seen, Test, TestPage, TestState, Tests};
+use watch::{short, Glance, Look, Over, Test, TestPage, TestState, Tests};
 use work::{Does, Work, Worked};
 
 /// The most test copies there are at a time.
@@ -343,15 +343,16 @@ impl Drives {
             id: copy.opened,
             host_id: copy.page.host.clone(),
             space: copy.page.space.clone(),
+            connection: copy.session.to_string(),
             agent: copy.agent.to_string(),
             terminal: copy.terminal.clone(),
-            agent_name: copy.agent_name.clone(),
+            agent_name: short(&copy.agent_name),
             page: match &copy.app {
                 Some(app) => TestPage::App {
-                    url: app.url.clone(),
+                    url: short(&app.url),
                 },
                 None => TestPage::Panel {
-                    panel: copy.page.panel.clone(),
+                    panel: short(&copy.page.panel),
                 },
             },
             title: copy
@@ -378,10 +379,9 @@ impl Drives {
         }
     }
 
-    /// Waits for a picture of the test copy `test`, for who watches it: one is taken for this alone.
-    /// None when it looks as the one numbered `seen` does, or none could be taken. It may take some
-    /// seconds.
-    pub fn look_at(&self, test: u32, seen: u32) -> Result<Option<Seen>, Over> {
+    /// Has a picture of the test copy `test` taken for who watches it, which nothing else does, and waits
+    /// for it: some seconds at most. Too early for another, it says at once how long it still is.
+    pub fn look_at(&self, test: u32, seen: u32) -> Result<Look, Over> {
         let (at, page, of_app, glance) = {
             let state = self.state();
             let mut copies = state.copies.iter().enumerate();
@@ -393,7 +393,7 @@ impl Drives {
             found.ok_or(Over)?
         };
         let slot = self.slots().get(at).ok_or(Over)?;
-        glance.picture(seen, |taken| match &slot.apps {
+        glance.look(seen, |taken| match &slot.apps {
             Some(apps) if of_app => apps.picture(page, test, taken),
             _ => slot.service.picture(page, test, taken),
         })
@@ -1316,6 +1316,7 @@ mod tests {
     use super::super::results::tests::{answer, failed, list, offer};
     use super::super::sdk::{About, Act, Feed, Pick, Saves, SELECTION_MAX};
     use super::super::testing::{page, version, version_of, Call, DriveRig, Rig, LONG_TIMES};
+    use super::watch::Looked;
     use super::*;
 
     const TEXT: &str = "<h1>one</h1>";
@@ -1485,12 +1486,19 @@ mod tests {
         };
         let looks = look(0);
         rig.wants_picture(0)(picture(50));
-        let (number, jpeg) = looks.join().unwrap().unwrap().unwrap();
+        let first = looks.join().unwrap().unwrap();
+        let Looked::Picture((number, jpeg)) = first.what else {
+            panic!("{first:?}");
+        };
         assert_eq!((number, jpeg.len()), (1, 50));
-        assert!(rig.slots[0].no_picture(long));
+        // Who asks too early hears so at once, and nothing is taken later for it: they may be gone by then.
+        let early = look(number).join().unwrap().unwrap();
+        assert_eq!(early.what, Looked::Same);
+        assert!(!early.again.is_zero() && early.again <= Duration::from_secs(2));
+        assert!(rig.slots[0].no_picture(early.again + long));
         let looks = look(number);
         rig.wants_picture(0)(picture(50));
-        assert!(looks.join().unwrap().unwrap().is_none());
+        assert_eq!(looks.join().unwrap().unwrap().what, Looked::Same);
     }
 
     #[test]

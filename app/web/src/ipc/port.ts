@@ -1,4 +1,4 @@
-import type { AgentTests, TestPicture } from '../model/agentTests';
+import type { AgentTests, TestLook } from '../model/agentTests';
 import type { ClientSpaceState, ClientState } from '../model/clientState';
 import type { AppSettings, AppSettingsLoad } from '../model/appSettings';
 import type { HerdrLookReport } from '../model/herdrLook';
@@ -87,10 +87,10 @@ export interface AgentTestPort {
   /** All of them, whenever one changes. */
   onTests(listener: (tests: AgentTests) => void, onInvalid: (cause: unknown) => void): Promise<Unsubscribe>;
   /**
-   * Has a picture of one taken, which nothing else does, and waits for it: some seconds at most. Null when it
-   * looks as the one numbered `seen`, or couldn't be taken. Rejects once the test is over.
+   * Has a picture of one taken, which nothing else does, and waits for it: some seconds at most. Too early for
+   * another than the one numbered `seen`, it says so at once, and nothing is taken later for it.
    */
-  picture(test: number, seen: number): Promise<TestPicture | null>;
+  look(test: number, seen: number): Promise<TestLook>;
 }
 
 /**

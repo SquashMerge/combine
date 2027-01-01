@@ -39,6 +39,8 @@ describe('look CSS variables', () => {
 
   // Base UI sets these on what it places: how much room there is, and the width of the button.
   const PLACED = ['--available-width', '--available-height', '--anchor-width'];
+  // The size of the page in an agent's test, which its window sets on the picture.
+  const PAGE_SIZE = ['--test-width', '--test-height'];
 
   it('closes over every var() in CSS outside tokens.css', () => {
     const unknown = cssFiles()
@@ -46,6 +48,7 @@ describe('look CSS variables', () => {
       .flatMap((path) =>
         references(stripComments(read(path)))
           .filter((name) => !allowed.has(name) && !(relativeToWeb(path) === 'src/controls/popup.css' && PLACED.includes(name)))
+          .filter((name) => !(relativeToWeb(path) === 'src/shell/testWindow.css' && PAGE_SIZE.includes(name)))
           .map((name) => `${relativeToWeb(path)}: ${name}`),
       );
     expect(unknown).toEqual([]);

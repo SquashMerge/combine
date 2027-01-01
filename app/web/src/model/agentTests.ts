@@ -22,7 +22,8 @@ export interface AgentTest {
   id: number;
   hostId: HostId;
   space: string;
-  /** The agent's connection to its host: a further check of it is another test of the same agent. */
+  /** The app's connection to the host, and the agent's own within it: a host that starts anew counts from 1 again. */
+  connection: string;
   agent: string;
   terminal: TermId | null;
   agentName: string;
@@ -49,6 +50,17 @@ export interface TestPicture {
   /** What a picture that looks the same has too. */
   number: number;
   jpeg: Uint8Array<ArrayBuffer>;
+}
+
+const LOOKS = ['same', 'picture', 'nothing', 'over'] as const;
+
+/** What came of a look at a test. */
+export interface TestLook {
+  /** `same` also when it is too early, `nothing` when none could be taken, and `over` once the test is. */
+  kind: (typeof LOOKS)[number];
+  /** For how many milliseconds there is no other. */
+  again: number;
+  picture: TestPicture | null;
 }
 
 function text(value: unknown): string {
@@ -78,7 +90,8 @@ function parseTest(value: unknown): AgentTest {
   const test = asRecord(value, 'agent test');
   const page = asRecord(test['page'], 'page of an agent test');
   return {
-    id: number(test['id']), hostId: parseHostId(test['hostId']), space: text(test['space']), agent: text(test['agent']),
+    id: number(test['id']), hostId: parseHostId(test['hostId']), space: text(test['space']),
+    connection: text(test['connection']), agent: text(test['agent']),
     terminal: maybe(test['terminal'], parseTermId), agentName: text(test['agentName']),
     page: oneOf(page['kind'], ['panel', 'app'] as const) === 'app'
       ? { kind: 'app', url: text(page['url']) } : { kind: 'panel', panel: text(page['panel']) },
@@ -98,19 +111,26 @@ export function parseAgentTests(value: unknown): AgentTests {
   return { number: number(list['number']), tests: list['tests'].map(parseTest) };
 }
 
-/** A picture as the app hands it over: its number in four bytes, the highest first, then its JPEG. Null when nothing is new. */
-export function parseTestPicture(bytes: ArrayBuffer): TestPicture | null {
-  if (bytes.byteLength <= 4) return null;
-  return { number: new DataView(bytes).getUint32(0), jpeg: new Uint8Array(bytes, 4) };
+/** As the app hands it over: what came of it in one byte, `again` in four, the highest first, and of a picture its number in four and its JPEG. */
+export function parseTestLook(bytes: ArrayBuffer): TestLook {
+  const view = new DataView(bytes);
+  const kind = bytes.byteLength < 5 ? undefined : LOOKS[view.getUint8(0)];
+  if (kind === undefined || (kind === 'picture') !== bytes.byteLength > 9) throw new ModelError('a look at an agent test has another form');
+  const picture = kind === 'picture' ? { number: view.getUint32(5), jpeg: new Uint8Array(bytes, 9) } : null;
+  return { kind, again: view.getUint32(1), picture };
 }
 
-/** Whether both are tests of one agent: of its connection, or from its terminal, when it has connected anew. */
+/** Whether both are tests of one agent: from its terminal, or where one isn't known of its connection, which only this app's own tells apart. */
 export const ofSameAgent = (a: AgentTest, b: AgentTest): boolean =>
-  a.hostId === b.hostId && (a.agent === b.agent || (a.terminal !== null && a.terminal === b.terminal));
+  a.hostId === b.hostId && (a.terminal !== null && b.terminal !== null
+    ? a.terminal === b.terminal : a.connection === b.connection && a.agent === b.agent);
 
-/** The newest test of the agent that made `test`. */
-export const newestOf = (tests: readonly AgentTest[], test: AgentTest): AgentTest | null =>
-  tests.reduce<AgentTest | null>((newest, each) => (ofSameAgent(each, test) && (newest === null || each.id > newest.id) ? each : newest), null);
+export const newest = (tests: readonly AgentTest[]): AgentTest | null =>
+  tests.reduce<AgentTest | null>((last, each) => (last === null || each.id > last.id ? each : last), null);
+
+/** What the window shows from now on: the chosen test for as long as it lives, and then its agent's newest. */
+export const goesOnWith = (tests: readonly AgentTest[], chosen: AgentTest): AgentTest | null =>
+  tests.find(({ id }) => id === chosen.id) ?? newest(tests.filter((each) => ofSameAgent(each, chosen)));
 
 export const testsIn = (tests: readonly AgentTest[], { hostId, path }: SpaceKey): AgentTest[] =>
   tests.filter((test) => test.hostId === hostId && test.space === path);

@@ -36,7 +36,7 @@ import type { CloseOpener } from './closeQuestion';
 import { moveSpace, sortSpaces } from './order';
 import { useSpaceDrag } from './useSpaceDrag';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
-import { type ActiveTerminals, TerminalList, type Testing, isWatched } from './TerminalList';
+import { type ActiveTerminals, TerminalList, type Testing } from './TerminalList';
 import { TestMark } from './TestMark';
 import { noRepeat } from './trackerParts';
 import { type NameClicks, type NamedRow, useNameClicks } from './useNameClicks';
@@ -377,9 +377,9 @@ function HostSection({
               (actions?.renamed != null && actions.renamed.terminal !== null && sameSpace(actions.renamed.space, space.key)) ||
               (isSelected && !disclosure.closed.has(id)));
           const tested = live && testing !== undefined ? testsIn(testing.tests, space.key) : [];
-          // Each at its agent's terminal where that is in sight, and the rest here: the newest of them.
+          // Each at its agent's terminal where that is in sight, and the rest here.
           const shownBelow = ({ terminal }: AgentTest): boolean => expanded && space.terminals.some(({ id }) => id === terminal);
-          const test = tested.filter((each) => !shownBelow(each)).sort((a, b) => b.id - a.id)[0];
+          const testsHere = tested.filter((each) => !shownBelow(each));
           const dropAt = drag?.target ?? null;
           const drop =
             dropAt === index ? 'before' : dropAt === spaces.length && index === spaces.length - 1 ? 'after' : undefined;
@@ -460,8 +460,8 @@ function HostSection({
                     <span className="visually-hidden">waiting for you in {name}</span>
                   </button>
                 )}
-                {test !== undefined && testing !== undefined && (
-                  <TestMark test={test} at={`${test.agentName} in ${name}`} watched={isWatched(testing, test)} onWatch={testing.onWatch} />
+                {testing !== undefined && testsHere.length > 0 && (
+                  <TestMark tests={testsHere} at={(test) => `${test.agentName} in ${name}`} watched={testing.watched} onWatch={testing.onWatch} />
                 )}
                 {isSelected && addTerminal}
               </div>

@@ -1,10 +1,10 @@
 import type { AgentTestPort } from '../../src/ipc/port';
-import type { AgentTest, AgentTests, TestPicture } from '../../src/model/agentTests';
+import type { AgentTest, AgentTests, TestLook, TestPicture } from '../../src/model/agentTests';
 import type { TermId } from '../../src/model/ids';
 import { HOST_A } from './snapshots';
 
 export const agentTest = (patch: Partial<AgentTest> = {}): AgentTest => ({
-  id: 1, hostId: HOST_A, space: '/src/widgets', agent: '9', terminal: 'term-1' as TermId, agentName: 'builder',
+  id: 1, hostId: HOST_A, space: '/src/widgets', connection: '3', agent: '9', terminal: 'term-1' as TermId, agentName: 'builder',
   page: { kind: 'panel', panel: 'board' }, title: 'Board', width: 400, height: 300, state: 'working', step: null,
   clicked: null, since: 0, ...patch,
 });
@@ -12,7 +12,7 @@ export const agentTest = (patch: Partial<AgentTest> = {}): AgentTest => ({
 /** Says what tests there are, and hands out a picture when the test that runs it does. */
 export class MemoryAgentTestPort implements AgentTestPort {
   /** What was asked for, and how to answer it. */
-  readonly asked: { test: number; seen: number; give: (picture: TestPicture | null) => void; fail: () => void }[] = [];
+  readonly asked: { test: number; seen: number; give: (picture: TestPicture | null) => void; answer: (look: TestLook) => void; fail: () => void }[] = [];
   private now: AgentTests;
   private readonly listeners = new Set<(tests: AgentTests) => void>();
 
@@ -24,8 +24,11 @@ export class MemoryAgentTestPort implements AgentTestPort {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  picture(test: number, seen: number): Promise<TestPicture | null> {
-    return new Promise((give, fail) => this.asked.push({ test, seen, give, fail: () => fail('the test is over') }));
+  look(test: number, seen: number): Promise<TestLook> {
+    return new Promise((answer, fail) => this.asked.push({
+      test, seen, answer, fail: () => fail('no answer'),
+      give: (picture) => answer({ kind: picture === null ? 'same' : 'picture', again: 50, picture }),
+    }));
   }
   push(...tests: AgentTest[]): void {
     this.now = { number: this.now.number + 1, tests };
