@@ -102,7 +102,7 @@ import {
   sessionKey,
 } from '../model/terminalActions';
 import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
-import { guideUrl } from '../model/setup';
+import { guideUrl, RELEASES_URL } from '../model/setup';
 import {
   ManagementFailure, type ManagedSpace, type ManagementTarget, managementTarget, managementTargetIsCurrent, ANOTHER_SPACE, herdrIdsOf, nameTarget, spaceEnd, standsForAnother,
 } from '../model/spaceManagement';
@@ -2106,7 +2106,7 @@ export function App({
   }, [webPages, selected, shownLayout, layout.snapshot]);
   useEffect(() => {
     // A host that hasn't said who it is may be any page's.
-    const hosts = snapshot?.hosts.map((host) => host.hostId) ?? [null];
+    const hosts = snapshot?.hosts.filter(({ connection }) => connection.kind !== 'removed').map((host) => host.hostId) ?? [null];
     if (!hosts.includes(null)) webPages?.keepHosts(new Set(hosts.flatMap((host) => host ?? [])));
   }, [webPages, snapshot]);
   // The question before a quit and About come from the menu, where a page may have the keyboard.
@@ -3791,6 +3791,7 @@ export function App({
         onOpenSettings={openSettings}
         onSetUp={canSetUp ? openSetup : undefined}
         onGuide={openUrlPort === undefined || setupUnknown ? undefined : () => void openUrlPort.openUrl(guideUrl('start'))}
+        onNewerApp={openUrlPort === undefined ? undefined : () => void openUrlPort.openUrl(RELEASES_URL)}
         rails={rails}
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
@@ -4262,6 +4263,11 @@ export function App({
             setSetupOpen(false);
             openManagement('new', host, null);
           }}
+          onPlugins={pluginManagementPort === undefined ? undefined : (host) => {
+            setSetupOpen(false);
+            openPlugins(host, () => pluginsTrigger.current);
+          }}
+          onQuit={quitPort === undefined ? undefined : () => quitPort.quit()}
           onClose={() => setSetupOpen(false)}
         />
       )}

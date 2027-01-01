@@ -2673,6 +2673,8 @@ mod tests {
                 name: "mini".to_string(),
                 host_id: Some(host_id(HOST_A)),
                 connection: ConnectionState::Connected,
+                this_mac: false,
+                combine: None,
                 spaces: Vec::new(),
                 spaces_live: false,
                 connection_number: DecimalU64(1),

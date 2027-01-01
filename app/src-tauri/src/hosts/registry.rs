@@ -6,6 +6,7 @@
 
 use combine_protocol::{HostId, Questions, TrackerItem};
 
+use super::handshake::combine_age;
 use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
     HostsSnapshot, QuestionView, SpaceView, TrackerItemView,
@@ -56,6 +57,10 @@ impl HostRegistry {
     pub fn set_connection(&mut self, name: &str, state: ConnectionState) {
         let state = state.for_display();
         if let Some(host) = self.host_mut(name) {
+            host.combine = match &state {
+                ConnectionState::Failed { message, .. } => combine_age(message),
+                _ => None,
+            };
             if host.connection != state {
                 host.spaces_live = false;
                 if state == ConnectionState::Connected {
@@ -72,6 +77,7 @@ impl HostRegistry {
     pub fn set_removed(&mut self, name: &str) {
         if let Some(host) = self.host_mut(name) {
             host.connection = ConnectionState::Removed;
+            host.combine = None;
             host.spaces = Vec::new();
             host.spaces_live = false;
             host.backend = None;
@@ -238,7 +244,7 @@ mod tests {
     use super::super::failure::SshFailure;
     use super::super::identity::{duplicate_message, mismatch_message};
     use super::super::local::{herdr_core_socket_refusal, SocketGuardEnv};
-    use super::super::model::{AgentView, SpaceKey, TerminalState, TerminalSummary};
+    use super::super::model::{AgentView, CombineAge, SpaceKey, TerminalState, TerminalSummary};
     use super::super::supervisor::store_failure_message;
     use super::super::testing::{host_id, HOST_A, HOST_B};
     use super::*;
@@ -255,6 +261,8 @@ mod tests {
             name: name.to_string(),
             host_id: id.map(host_id),
             connection: ConnectionState::Connecting,
+            this_mac: false,
+            combine: None,
             spaces: Vec::new(),
             spaces_live: false,
             connection_number: DecimalU64(0),
@@ -381,6 +389,31 @@ mod tests {
                 retry_in_ms: 1000
             })
         );
+    }
+
+    #[test]
+    fn a_host_with_another_version_says_which_is_older() {
+        let mut registry = HostRegistry::new(config(None), vec![host("mini", None)]);
+        let mut after = |state| {
+            registry.set_connection("mini", state);
+            registry.snapshot().hosts[0].combine
+        };
+        let failed = |versions: &str| ConnectionState::Failed {
+            message: format!("protocol version mismatch: {versions}"),
+            detail: None,
+        };
+        assert_eq!(
+            after(failed("client 34, daemon 33")),
+            Some(CombineAge::Older)
+        );
+        assert_eq!(after(ConnectionState::Connecting), None);
+        assert_eq!(after(failed("client 34, daemon unknown")), None);
+        assert_eq!(
+            after(failed("client 9, daemon 10")),
+            Some(CombineAge::Newer)
+        );
+        registry.set_removed("mini");
+        assert_eq!(registry.snapshot().hosts[0].combine, None);
     }
 
     #[test]

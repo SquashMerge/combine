@@ -25,6 +25,16 @@ describe('parseHostsSnapshot', () => {
     expect(parseHostsSnapshot(json)).toEqual(parseHostsSnapshot(fixture));
   });
 
+  it('reads that a host is this Mac, was removed, or has another version', () => {
+    const json = clone();
+    json.hosts[1].connection = { kind: 'removed' };
+    json.hosts[2].combine = 'newer';
+    const hosts = parseHostsSnapshot(json).hosts;
+    expect(hosts.map(({ thisMac }) => thisMac)).toEqual([true, undefined, undefined, undefined, undefined]);
+    expect(hosts[1]?.connection).toEqual({ kind: 'removed' });
+    expect(hosts.map(({ combine }) => combine)).toEqual([undefined, undefined, 'newer', undefined, undefined]);
+  });
+
   it('reads the backend, null before the host has named one', () => {
     expect(parseHostsSnapshot(fixture).hosts[0]?.backend).toEqual({
       id: 'herdr-core',
@@ -56,6 +66,7 @@ describe('parseHostsSnapshot', () => {
   it.each([
     ['numeric revision', (j: any) => (j.revision = 1)],
     ['missing config', (j: any) => delete j.config],
+    ['unknown age of Combine', (j: any) => (j.hosts[0].combine = 'odd')],
     ['unknown connection kind', (j: any) => (j.hosts[0].connection.kind = 'asleep')],
     ['non-integer retryInMs', (j: any) => (j.hosts[1].connection.retryInMs = 1.5)],
     ['missing detail', (j: any) => delete j.hosts[1].connection.detail],

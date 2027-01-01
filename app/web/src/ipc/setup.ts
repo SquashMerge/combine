@@ -7,7 +7,7 @@ import type { SetupPort } from './port';
 export function createTauriSetupPort(): SetupPort {
   return {
     state: async () => parseSetupState(await invoke(SETUP_STATE_COMMAND)),
-    look: () => invoke(PLAN_SETUP_COMMAND),
+    look: (look) => invoke(PLAN_SETUP_COMMAND, { look }),
     run: (id) => invoke(RUN_SETUP_COMMAND, { id }),
     onState: (listener, onInvalid) => listen(SETUP_EVENT, (event) => {
       let state: SetupState;

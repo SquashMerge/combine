@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import type { HostView } from '../../src/model/hosts';
 import { spaceKeyId } from '../../src/model/space';
 import { App } from '../../src/shell/App';
 import { SpaceRail } from '../../src/shell/SpaceRail';
@@ -161,6 +162,41 @@ describe('SpaceRail', () => {
     const retries = screen.getAllByRole('button', { name: 'Retry' });
     expect(retries).toHaveLength(1);
     expect(retries[0]?.closest('section')?.getAttribute('aria-label')).toBe('work-mbp');
+  });
+
+  it('says in plain words that a host’s Combine is of another version, with what helps', async () => {
+    const other = (name: string, id: typeof HOST_A, combine: 'older' | 'newer', thisMac = false): HostView => ({
+      ...host(name, id, { kind: 'failed', message: 'protocol version mismatch: client 34, daemon 33', detail: null }), thisMac, combine,
+    });
+    const update = vi.fn();
+    const newerApp = vi.fn();
+    const draw = (hosts: HostView[]) => (
+      <SpaceRail snapshot={snapshot(hosts)} selected={null} port={new MemoryHostsPort(snapshot([]))} onSelect={() => {}}
+        onSetUp={update} onNewerApp={newerApp} />
+    );
+    const { rerender } = render(draw([other('mini', HOST_A, 'older', true), other('laptop', HOST_B, 'older')]));
+    const of = (name: string) => within(screen.getByRole('region', { name }));
+    const buttons = (name: string) => of(name).getAllByRole('button').map((button) => button.textContent);
+    expect(of('mini').getByRole('status').textContent).toBe('Combine on this Mac is older than this app.');
+    expect(of('mini').getByRole('status').querySelector('[data-glyph="bang"]')).not.toBeNull();
+    expect(buttons('mini')).toEqual(['Update this Mac…', 'Retry']);
+    expect(of('laptop').getByRole('status').textContent).toBe('Combine on laptop is older than this app.');
+    expect(buttons('laptop')).toEqual(['Retry']);
+    fireEvent.click(of('mini').getByRole('button', { name: 'Update this Mac…' }));
+    expect(update).toHaveBeenCalledOnce();
+    rerender(draw([other('mini', HOST_A, 'newer', true)]));
+    expect(of('mini').getByRole('status').textContent).toBe('Combine on this Mac is newer than this app.');
+    expect(buttons('mini')).toEqual(['Get the newer app', 'Retry']);
+    fireEvent.click(of('mini').getByRole('button', { name: 'Get the newer app' }));
+    expect(newerApp).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a removed host’s row, with nothing to press', () => {
+    render(<SpaceRail snapshot={snapshot([host('mini', HOST_A, { kind: 'removed' })])} selected={null}
+      port={new MemoryHostsPort(snapshot([]))} onSelect={() => {}} onSetUp={() => {}} />);
+    const row = within(screen.getByRole('region', { name: 'mini' }));
+    expect(row.getByRole('status').textContent).toBe('Removed. It goes when you open Combine again.');
+    expect(row.queryByRole('button')).toBeNull();
   });
 
   it('renders one section per host in hosts.json order', async () => {

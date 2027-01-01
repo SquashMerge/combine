@@ -268,6 +268,8 @@ mod tests {
             name: name.to_string(),
             host_id: Some(host_id(id)),
             connection,
+            this_mac: false,
+            combine: None,
             spaces: vec![SpaceView {
                 key: SpaceKey {
                     host_id: host_id(id),

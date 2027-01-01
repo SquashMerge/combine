@@ -13,7 +13,7 @@
 
 .setup-steps[data-progress="true"] li {
   display: grid;
-  grid-template-columns: 12px 72px 1fr;
+  grid-template-columns: 12px 88px 1fr;
   gap: 8px;
 }
 
@@ -84,6 +84,12 @@
   flex-wrap: wrap;
 }
 
-.setup-actions:empty {
+/* Without a button or a word there is only the place where the next word is read out. */
+.setup-actions:has(> :only-child:empty) {
   display: none;
+}
+
+/* Apart from what goes on with this page. */
+.setup-actions .setup-remove {
+  margin-left: auto;
 }

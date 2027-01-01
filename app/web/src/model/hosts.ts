@@ -18,7 +18,9 @@ export type ConnectionState =
   | { kind: 'connected' }
   | { kind: 'dropped'; reason: string; detail: string | null; retryInMs: number }
   | { kind: 'reconnecting'; attempt: number }
-  | { kind: 'failed'; message: string; detail: string | null };
+  | { kind: 'failed'; message: string; detail: string | null }
+  /** Taken out of the app's list with a removal. */
+  | { kind: 'removed' };
 
 export type AgentState = 'idle' | 'working' | 'done' | 'blocked' | 'error' | 'unknown';
 export type AgentKind = 'permission' | 'question' | 'auth';
@@ -152,6 +154,9 @@ export interface HostView {
   name: string;
   hostId: HostId | null;
   connection: ConnectionState;
+  thisMac?: boolean;
+  /** How the host's Combine is to the app, where that is why it failed. */
+  combine?: 'older' | 'newer';
   spaces: SpaceView[];
   /** The spaces came from a `terminals` snapshot of the current connection. */
   spacesLive: boolean;
@@ -233,6 +238,8 @@ function parseConnection(value: unknown, what: string): ConnectionState {
         message: str(r['message'], `${what}.message`),
         detail: nullableStr(r['detail'], `${what}.detail`),
       };
+    case 'removed':
+      return { kind: 'removed' };
     default:
       throw new ModelError(`${what}.kind is not a known connection state`);
   }
@@ -442,6 +449,8 @@ function parseHost(value: unknown, what: string): HostView {
     name: str(r['name'], `${what}.name`),
     hostId,
     connection: parseConnection(r['connection'], `${what}.connection`),
+    ...(r['thisMac'] === true ? { thisMac: true } : {}),
+    ...(r['combine'] === undefined ? {} : { combine: combineAge(r['combine'], `${what}.combine`) }),
     spaces: array(r['spaces'], `${what}.spaces`).map((s, i) => parseSpace(s, `${what}.spaces[${i}]`)),
     spacesLive: bool(r['spacesLive'], `${what}.spacesLive`),
     connectionNumber: parseDecimalU64(r['connectionNumber']),
@@ -460,6 +469,11 @@ function parseHost(value: unknown, what: string): HostView {
     }
   }
   return host;
+}
+
+function combineAge(value: unknown, what: string): 'older' | 'newer' {
+  if (value === 'older' || value === 'newer') return value;
+  throw new ModelError(`${what} is not older or newer`);
 }
 
 export function parseHostsSnapshot(json: unknown): HostsSnapshot {

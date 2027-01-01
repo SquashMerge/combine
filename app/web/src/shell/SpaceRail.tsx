@@ -30,7 +30,7 @@ import { type ActionSession, type TerminalActionKind, actionSessionOf } from '..
 import type { HostsPort } from '../ipc/port';
 import { BeforeUpdate } from '../panels/BeforeUpdate';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
-import { connectionShape, describeConnection } from './connectionText';
+import { connectionShape, describeHost } from './connectionText';
 import type { CloseOpener } from './closeQuestion';
 import { moveSpace, sortSpaces } from './order';
 import { useSpaceDrag } from './useSpaceDrag';
@@ -45,10 +45,12 @@ interface SpaceRailProps {
   selected: SpaceKey | null;
   port: HostsPort;
   readOnlySpaces?: ReadonlySet<string>;
-  /** Without hosts: opens Set up this Mac, where the app can do that. */
+  /** Opens Set up this Mac, where the app can do that: without hosts, and for an update of this Mac. */
   onSetUp?: (() => void) | undefined;
   /** Without hosts: opens the guide, where the app can't. */
   onGuide?: (() => void) | undefined;
+  /** Opens the place that has the newer app, for a host whose Combine is newer. */
+  onNewerApp?: (() => void) | undefined;
   onSelect: (key: SpaceKey) => void;
   /** Each space's active terminal, keyed by space ID. */
   active?: ActiveTerminals;
@@ -138,6 +140,9 @@ interface HostSectionProps {
   onShowWaiting: SpaceRailProps['onShowWaiting'];
   actions: RailActions | undefined;
   names: NameClicks;
+  /** Opens the window that can update this Mac. */
+  onUpdate: (() => void) | undefined;
+  onNewerApp: (() => void) | undefined;
 }
 
 interface FocusedNumber {
@@ -184,6 +189,8 @@ function HostSection({
   onShowWaiting,
   actions,
   names,
+  onUpdate,
+  onNewerApp,
 }: HostSectionProps) {
   const { connection, hostId } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -310,9 +317,9 @@ function HostSection({
         )}
         <h2>{host.name}</h2>
       </div>
-      <p role="status">
-        <StateGlyph shape={connectionShape(connection.kind)} />
-        {describeConnection(connection)}
+      <p role="status" data-combine={host.combine}>
+        <StateGlyph shape={host.combine === undefined ? connectionShape(connection.kind) : 'bang'} />
+        {describeHost(host)}
       </p>
       {summary.length > 0 && (
         <p className="host-attention">
@@ -322,9 +329,17 @@ function HostSection({
       {detail !== null && <p className="detail">{detail}</p>}
       {connection.kind === 'failed' && (
         <>
-          <button type="button" onClick={retry}>
-            Retry
-          </button>
+          <div className="host-actions">
+            {host.combine === 'older' && host.thisMac === true && onUpdate !== undefined && (
+              <button type="button" onClick={onUpdate}>Update this Mac…</button>
+            )}
+            {host.combine === 'newer' && onNewerApp !== undefined && (
+              <button type="button" onClick={onNewerApp}>Get the newer app</button>
+            )}
+            <button type="button" onClick={retry}>
+              Retry
+            </button>
+          </div>
           {retryError !== null && (
             <p className="detail" role="alert">
               Retry failed: {retryError}
@@ -486,6 +501,7 @@ export function SpaceRail({
   readOnlySpaces = NO_SPACES,
   onSetUp,
   onGuide,
+  onNewerApp,
   onSelect,
   active = NO_ACTIVE,
   onSelectTerminal,
@@ -597,6 +613,8 @@ export function SpaceRail({
             onShowWaiting={onShowWaiting}
             actions={actions}
             names={names}
+            onUpdate={onSetUp}
+            onNewerApp={onNewerApp}
           />
         ))
       )}

@@ -1,4 +1,4 @@
-import type { ConnectionState } from '../model/hosts';
+import type { ConnectionState, HostView } from '../model/hosts';
 import type { GlyphShape } from '../panels/StateGlyph';
 
 export function connectionShape(kind: ConnectionState['kind']): GlyphShape {
@@ -9,6 +9,7 @@ export function connectionShape(kind: ConnectionState['kind']): GlyphShape {
     case 'reconnecting':
       return 'half-ring';
     case 'dropped':
+    case 'removed':
       return 'ring';
     case 'failed':
       return 'cross';
@@ -27,5 +28,13 @@ export function describeConnection(state: ConnectionState): string {
       return `Reconnecting (attempt ${state.attempt})…`;
     case 'failed':
       return state.message;
+    case 'removed':
+      return 'Removed. It goes when you open Combine again.';
   }
+}
+
+/** Its connection, and in plain words where only another version of Combine is in the way. */
+export function describeHost({ name, thisMac, combine, connection }: HostView): string {
+  if (combine === undefined) return describeConnection(connection);
+  return `Combine on ${thisMac === true ? 'this Mac' : name} is ${combine} than this app.`;
 }

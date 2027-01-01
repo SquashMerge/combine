@@ -121,7 +121,8 @@ macro_rules! with_commands {
             setup::plan_setup,
             setup::run_setup,
             quit::set_unsent_comments,
-            quit::answer_quit
+            quit::answer_quit,
+            quit::quit_app
             $($extra)*
         )
     };

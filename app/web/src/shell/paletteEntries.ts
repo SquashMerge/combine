@@ -13,7 +13,7 @@ import {
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, WEB_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
-import { describeConnection } from './connectionText';
+import { describeHost } from './connectionText';
 import { sortSpaces } from './order';
 import type { CloseOpener } from './closeQuestion';
 
@@ -482,7 +482,7 @@ export function buildPaletteEntries(
       id: `retry:${host.name}`,
       group: GROUP_HOST,
       label: `Retry ${host.name}`,
-      ...described(describeConnection(host.connection)),
+      ...described(describeHost(host)),
       action: { kind: 'retry-host', hostName: host.name },
     });
   }
@@ -500,7 +500,7 @@ export function buildPaletteEntries(
       id: 'setup',
       group: GROUP_APP,
       label: 'Set up this Mac',
-      detail: 'Install Combine on this Mac and connect it',
+      detail: 'Install Combine on this Mac, update it or remove it',
       action: { kind: 'open-setup' },
     });
   }
