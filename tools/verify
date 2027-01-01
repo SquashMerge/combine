@@ -131,12 +131,14 @@ python3 -I -B tools/app-copy/test_walls.py
 python3 -I -B tools/app-copy/test_build.py
 python3 -I -B tools/app-copy/test_commands.py
 
-# The third-party notices tools: the generator, the artifact check and the license text. The real
-# artifact check runs in tools/release/build.
+# The third-party notices tools: the generator, the artifact check, the license text and what alone
+# is offered under Apache-2.0. The real artifact check runs in tools/release/build.
 step "tools: notices"
 python3 -I -B tools/notices/test_build_notices.py
 python3 -I -B tools/notices/test_check_dist.py
 python3 -I -B tools/notices/test_license_text.py
+python3 -I -B tools/notices/test_check_apache.py
+python3 -I -B tools/notices/check_apache.py
 
 # The herdr-core that releases carry: its pin, what is taken from its archive, and what install-cli
 # does about it. Stand-ins only: nothing is downloaded, and no real herdr-core is asked or run.
