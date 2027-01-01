@@ -22,8 +22,8 @@ names no site, so Combine shows it without asking. Nothing in a copy is a real a
 `read` says what the app shows. `act` does STEPS, a JSON list as `page_act` takes them, such as
 '[{"do":"click","on":"project"}]'. `do` is `click`, `type` (with `text`, and `clear`), `key` (`key`, also the
 app's own shortcuts, such as Meta+k), `scroll` (`dx`, `dy`), `choose` (`value`) or `wait` (`ms` or `text`).
-A place is `on` (a name), `control` (its number in `read`), or `x` and `y`: `click` and `choose` need one,
-`type` and `scroll` can have one. With --page both commands are for a web page in the app.
+A place is `on` (a name), `control` (its number in `read`), or `x` and `y`: `click` needs one, `type` and
+`scroll` can have one, and `choose` needs `on` or `control`. With --page both commands are for a web page in the app.
 
 `picture` draws the whole window, all its web pages included, into a JPEG file, which goes with the copy. A
 point in it is one that a click takes, unless it is smaller than the window's page: `read` says how large

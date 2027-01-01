@@ -8,7 +8,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSScreen, NSView, NSWindow,
+    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSBox, NSScreen, NSView,
+    NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -172,6 +173,26 @@ fn views() -> Vec<Retained<WKWebView>> {
     found
 }
 
+/// Whether a page is one that a user could see. An agent's test copy of a page is not: it lies at the
+/// bottom of the window, with a plain cover of its size right over it.
+fn is_in_sight(web: &WKWebView) -> bool {
+    if web.isHiddenOrHasHiddenAncestor() {
+        return false;
+    }
+    // SAFETY: a getter of a live view, on the main thread.
+    let Some(parent) = (unsafe { web.superview() }) else {
+        return false;
+    };
+    let beside = parent.subviews().to_vec();
+    let mut over = beside
+        .iter()
+        .skip_while(|view| !std::ptr::eq(&***view, &**web))
+        .skip(1);
+    !over
+        .next()
+        .is_some_and(|view| view.downcast_ref::<NSBox>().is_some() && view.frame() == web.frame())
+}
+
 /// A page and its place in a picture of the window, from that one's lower left corner.
 type Placed = (Retained<WKWebView>, NSRect);
 
@@ -192,7 +213,7 @@ pub fn in_sight() -> Option<(Vec<Placed>, NSSize)> {
         (web, at)
     };
     let mut pages = views();
-    pages.retain(|web| !web.isHiddenOrHasHiddenAncestor());
+    pages.retain(|web| is_in_sight(web));
     let size = NSSize::new(whole.width, whole.height - bar);
     Some((pages.into_iter().map(placed).collect(), size))
 }
@@ -210,7 +231,7 @@ pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
         return Ok(main);
     };
     let mut pages = views();
-    pages.retain(|web| *web != main && !web.isHiddenOrHasHiddenAncestor());
+    pages.retain(|web| *web != main && is_in_sight(web));
     let titles: Vec<_> = pages.iter().map(|web| title(web)).collect();
     let at = the_one(&titles, page)?;
     Ok(pages.swap_remove(at))
@@ -261,7 +282,7 @@ pub const COLORS: [[f64; 3]; 2] = [[220.0, 30.0, 30.0], [30.0, 30.0, 220.0]];
 
 /// Lays one of [`COVERS`] over what is there, in place of the one it laid before. It has a button and
 /// a field. Its place is in points of the window's content, and the button says at which of its own
-/// points it was pressed.
+/// points it was pressed. Another has the page hang.
 pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarker) {
     let title = COVERS[which];
     let [red, green, blue] = COLORS[which];
@@ -279,7 +300,7 @@ pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarke
     let text = format!(
         "<title>{title}</title><style>body {{ margin: 0; background: rgb({red} {green} {blue}) }} button {{ width: 100px; height: 40px; \
          display: block }}</style><button onclick=\"said.textContent += ` pressed at ${{event.clientX}},${{event.clientY}}`\">Press</button>\
-         <input aria-label=Field><p id=said>{title}</p>"
+         <button style=\"position: absolute; top: 0; right: 0\" onclick=\"setTimeout(() => {{ while (true); }}, 300)\">Hang</button><input aria-label=Field><p id=said>{title}</p>"
     );
     // SAFETY: a plain view of WebKit's, made and used on the main thread. The window keeps it.
     unsafe {
@@ -288,6 +309,17 @@ pub fn cover(which: usize, [x, y, width, height]: [f64; 4], mtm: MainThreadMarke
         content.addSubview(&web);
         web.loadHTMLString_baseURL(&NSString::from_str(&text), None);
     }
+}
+
+/// Puts a plain cover over one of [`COVERS`], as an agent's test copy has one.
+pub fn hide(which: usize, mtm: MainThreadMarker) -> Result<(), String> {
+    let web = view_of(Some(COVERS[which]))?;
+    let over = NSBox::new(mtm);
+    over.setFrame(web.frame());
+    // SAFETY: a getter of a live view, on the main thread.
+    let parent = unsafe { web.superview() }.ok_or("it isn't in the window")?;
+    parent.addSubview_positioned_relativeTo(&over, NSWindowOrderingMode::Above, Some(&web));
+    Ok(())
 }
 
 /// Which of `titles` is `wanted`.
