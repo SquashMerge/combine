@@ -4,6 +4,7 @@
 
 mod daemon_support;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{symlink, PermissionsExt as _};
@@ -17,11 +18,13 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     daemon_handshake, read_message, write_message, ClientMessage, DaemonMessage, ErrorCode,
-    ErrorMessage, HostId, Questions, RequestId, Terminals, Tracker,
+    ErrorMessage, HostId, ItemAction, ItemSet, QuestionAnswered, Questions, RequestId, TermId,
+    Terminals, Tracker,
 };
-use combined::core::{ItemFields, TrackerCall};
-use combined::model::ItemStatus;
-use combined::testing::{PanelServer, PanelServerConfig, ShortTempDir, ANSWER_WAIT};
+use combined::core::{DeliveryLimits, ItemFields, TrackerCall};
+use combined::model::{AgentState, AgentStatus, ItemStatus, TermGroup};
+use combined::rpc::ServeOptions;
+use combined::testing::{FakeConfig, PanelServer, PanelServerConfig, ShortTempDir, ANSWER_WAIT};
 use daemon_support::combined_command;
 use serde_json::{from_value, json, Value};
 
@@ -88,7 +91,17 @@ impl Client {
         writeln!(self.stdin.as_mut().unwrap(), "{line}").unwrap();
     }
 
+    /// The next line that is more than a sign of life.
     fn hear(&mut self) -> Value {
+        loop {
+            let line = self.hear_any();
+            if line != json!({"alive": {}}) {
+                return line;
+            }
+        }
+    }
+
+    fn hear_any(&mut self) -> Value {
         let mut line = String::new();
         self.stdout.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("not a line: {line:?}"))
@@ -99,7 +112,7 @@ impl Client {
         drop(self.stdin.take());
         let mut rest = String::new();
         self.stdout.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "");
+        assert_eq!(rest.replace("{\"alive\":{}}\n", ""), "");
         assert_eq!(self.child.0.wait().unwrap().code(), Some(code));
     }
 }
@@ -145,13 +158,41 @@ type StandIn = fn(&UnixStream, &Receiver<Vec<DaemonMessage>>);
 
 /// The stand-in daemon: it welcomes, waits for the watch and sends what it is told to.
 fn serves(stream: &UnixStream, told: &Receiver<Vec<DaemonMessage>>) {
+    begin(stream);
+    for message in told.iter().flatten() {
+        write_message(&mut &*stream, &message).unwrap();
+    }
+}
+
+/// As [`serves`], but before a step with the answer to an act it reads that.
+fn acts(stream: &UnixStream, told: &Receiver<Vec<DaemonMessage>>) {
+    begin(stream);
+    for step in told {
+        let answers = step.iter().find_map(|message| match message {
+            DaemonMessage::ItemSet(set) => Some(set.request),
+            DaemonMessage::QuestionAnswered(answered) => Some(answered.request),
+            DaemonMessage::Error(error) => error.request,
+            _ => None,
+        });
+        if answers.is_some() {
+            let asked = match read_message::<ClientMessage, _>(&mut &*stream).unwrap() {
+                Some(ClientMessage::ActOnItem(act)) => act.request,
+                Some(ClientMessage::AnswerQuestion(answer)) => answer.request,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(answers, Some(asked));
+        }
+        for message in step {
+            write_message(&mut &*stream, &message).unwrap();
+        }
+    }
+}
+
+fn begin(stream: &UnixStream) {
     let host = HostId(HOST.to_owned());
     daemon_handshake(&mut &*stream, &mut &*stream, &host).unwrap();
     let watch = read_message::<ClientMessage, _>(&mut &*stream).unwrap();
     assert!(matches!(watch, Some(ClientMessage::WatchTerminals(_))));
-    for message in told.iter().flatten() {
-        write_message(&mut &*stream, &message).unwrap();
-    }
 }
 
 /// Plays the example `name`: the client says its part, and the host must answer just its own.
@@ -196,7 +237,10 @@ fn play_with(
                     send = None;
                 }
             }
-            let mut heard = client.hear();
+            let mut heard = match wanted.get("alive") {
+                Some(_) => client.hear_any(),
+                None => client.hear(),
+            };
             if wanted["error"]["code"] == "silent" {
                 // The tests don't wait so long as it says there.
                 heard["error"]["say"] = wanted["error"]["say"].clone();
@@ -371,6 +415,144 @@ fn each_error_has_its_own_code() {
     play_with("silent.jsonl", Some(serves), vec![vec![bakery()]], short);
 }
 
+fn item_set(request: u64, item: u64) -> DaemonMessage {
+    let request = RequestId(request);
+    DaemonMessage::ItemSet(ItemSet { request, item })
+}
+
+fn menu(start: Value) -> Value {
+    let fields = json!({"owner": agent("claude", "hc:t1", "here"), "start": start});
+    item(12, BAKERY, "Write the spring menu", "todo", fields)
+}
+
+fn flour(status: &str, more: Value) -> Value {
+    let mut fields = json!({"owner": agent("claude", "hc:t1", "here")});
+    let Value::Object(more) = more else {
+        panic!("no fields");
+    };
+    fields.as_object_mut().unwrap().extend(more);
+    item(14, BAKERY, "May I order the flour?", status, fields)
+}
+
+fn order(delivery: &str) -> Value {
+    thread_of(42, "Yes, 20 kg", T + 9_000, delivery, None)
+}
+
+fn pressed_start() -> Value {
+    thread_of(43, "start item 12", T + 10_000, "queued", Some("busy"))
+}
+
+#[test]
+fn what_the_user_does_has_one_result_after_the_list_that_shows_it() {
+    let asks = flour("waiting_on_operator", json!({"wait": 5}));
+    let fields = json!({"wait": 5, "answer": order("queued"), "answer_to": 5});
+    let answered = flour("waiting_on_operator", fields);
+    let fields = json!({"status_ms": T + 11_000, "answer": order("sent"), "answer_to": 5});
+    let goes_on = flour("in_progress", fields);
+    let done = flour("done", json!({"status_ms": T + 12_000, "done_by": "user"}));
+    let first = vec![
+        tracker(&json!([menu(Value::Null), asks])),
+        questions(1, &json!([rye_or_wheat()])),
+        bakery(),
+    ];
+    let steps = vec![
+        first,
+        vec![
+            tracker(&json!([menu(Value::Null), answered])),
+            item_set(2, 14),
+        ],
+        vec![],
+        vec![
+            tracker(&json!([menu(pressed_start()), answered])),
+            item_set(3, 12),
+        ],
+        vec![],
+        vec![
+            questions(0, &json!([])),
+            DaemonMessage::QuestionAnswered(QuestionAnswered {
+                request: RequestId(4),
+            }),
+        ],
+        vec![],
+        vec![tracker(&json!([menu(pressed_start()), goes_on]))],
+        vec![],
+        vec![
+            tracker(&json!([menu(pressed_start()), done])),
+            item_set(5, 14),
+        ],
+        vec![],
+        vec![DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::InvalidRequest,
+            message: "The item can't be saved".to_owned(),
+            request: Some(RequestId(6)),
+            attachment: None,
+        })],
+        vec![],
+    ];
+    play("acts.jsonl", Some(acts), steps);
+
+    let first = vec![tracker(&json!([menu(pressed_start()), goes_on])), bakery()];
+    let steps = vec![first, vec![item_set(2, 14)], vec![], vec![]];
+    play("acts-again.jsonl", Some(acts), steps);
+}
+
+/// An answer to item 14 as [`flour`] asks it.
+fn answer_line(id: &str, text: &str) -> String {
+    json!({"act": {
+        "id": id, "item": 14, "seen": {"status_since": T, "wait": 5, "postponed_until": null},
+        "do": {"answer": {"terminal": "hc:t1", "text": text}},
+    }})
+    .to_string()
+}
+
+#[test]
+fn a_daemon_that_does_not_answer_is_waited_for_only_so_long() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    // A ninth of this is what the daemon has.
+    let mut client = Client::start_short(&scratch, &socket, 18_000);
+    client.say(HELLO);
+    let daemon = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    begin(&daemon);
+    assert_eq!(client.hear()["welcome"]["version"], 1);
+    client.say(&answer_line("early", "Yes"));
+    assert_eq!(client.hear()["result"]["why"], "busy");
+    let asks = flour("waiting_on_operator", json!({"wait": 5}));
+    write_message(&mut &daemon, &tracker(&json!([asks]))).unwrap();
+    write_message(&mut &daemon, &bakery()).unwrap();
+    assert_eq!(client.hear()["tracker"]["items"][0]["id"], 14);
+
+    // Every byte of the longest text escaped.
+    let line = answer_line("long", "-").replace('-', &"\\u0009".repeat(8_192));
+    let asked = Instant::now();
+    client.say(&line);
+    let told = read_message::<ClientMessage, _>(&mut &daemon).unwrap();
+    let Some(ClientMessage::ActOnItem(act)) = told else {
+        panic!("{told:?}");
+    };
+    let ItemAction::Answer { text, wait, .. } = act.action else {
+        panic!("{:?}", act.action);
+    };
+    assert_eq!((text, wait), ("\t".repeat(8_192), 5));
+    // One after another, as many as may wait.
+    for id in 2..=9 {
+        client.say(&answer_line(&format!("a{id}"), "Yes"));
+    }
+    let ninth = client.hear();
+    assert_eq!(
+        (&ninth["result"]["id"], &ninth["result"]["why"]),
+        (&json!("a9"), &json!("busy"))
+    );
+    write_message(&mut &daemon, &item_set(act.request.0, 14)).unwrap();
+    assert_eq!(
+        client.hear(),
+        json!({"result": {"id": "long", "outcome": "ok"}})
+    );
+    assert_eq!(client.hear()["error"]["code"], "failed");
+    assert!(asked.elapsed() >= Duration::from_secs(2));
+    client.ends(1);
+}
+
 /// The client's first line, and what it is told for it.
 #[track_caller]
 fn refused(line: &str, socket: &Path, scratch: &ShortTempDir, code: &str) {
@@ -387,7 +569,7 @@ fn refused(line: &str, socket: &Path, scratch: &ShortTempDir, code: &str) {
 fn what_comes_first_must_be_a_hello_and_a_daemon_must_answer() {
     let scratch = ShortTempDir::new();
     let nobody = scratch.path().join("none.sock");
-    let long = json!({"hello": {"versions": [1], "name": "x".repeat(16 * 1024)}}).to_string();
+    let long = json!({"hello": {"versions": [1], "name": "x".repeat(64 * 1024)}}).to_string();
     for line in [
         r#"{"act":{}}"#,
         r#"{"hello":1}"#,
@@ -607,7 +789,9 @@ fn reads_slowly(at_a_time: usize) {
         text.extend(few);
     }
     client.stdout.read_until(b'\n', &mut text).unwrap();
-    let told: Value = serde_json::from_slice(&text).unwrap();
+    // A sign of life may have come before it.
+    let last = text.trim_ascii_end().rsplit(|byte| *byte == b'\n').next();
+    let told: Value = serde_json::from_slice(last.unwrap()).unwrap();
     assert_eq!(told["tracker"]["items"][0]["title"], title);
     client.ends(0);
 }
@@ -655,6 +839,9 @@ fn the_example_of_a_later_release_has_every_kind_of_unknown_word() {
         let mut words = words.filter(|word| word.is_string());
         assert!(words.any(|word| !known.contains(word)), "{place}");
     }
+    let results = || host().filter_map(|line| line.get("result"));
+    assert!(results().any(|result| result["why"] == "raining"));
+    assert!(results().any(|result| result["outcome"] == "perhaps"));
     let code = host().find_map(|line| line.pointer("/error/code")).unwrap();
     assert_eq!(code, "tired");
 }
@@ -696,6 +883,184 @@ fn it_follows_the_running_server() {
         (&told["title"], &told["done_by"], &told["counts"]),
         (&json!("It was looked at"), &json!("agent"), &json!(false))
     );
+    client.ends(0);
+}
+
+/// A running server with an agent of `state` that can be typed to.
+fn with_agent(state: AgentState) -> (PanelServer, TermId) {
+    let mut backend = FakeConfig::default();
+    backend.capabilities.agent_state = true;
+    backend.capabilities.prompt_delivery = true;
+    backend.capabilities.submit_guard = true;
+    let options = ServeOptions {
+        delivery: DeliveryLimits {
+            spacing_ms: 0,
+            ..DeliveryLimits::default()
+        },
+        extra_verified_apps: vec!["combinetest".to_owned()],
+        housekeeping: Duration::from_millis(10),
+        ..ServeOptions::default()
+    };
+    let config = PanelServerConfig {
+        options,
+        ..PanelServerConfig::default()
+    };
+    let server = PanelServer::start_with_backend(config, backend);
+    let terminal = server.spawn_terminal();
+    let group = TermGroup {
+        key: terminal.0.clone(),
+        space_name: None,
+        tab_name: None,
+    };
+    server.control.set_group(&terminal, Some(group));
+    server.wait_terminal_in_space(&terminal, &server.space);
+    becomes(&server, &terminal, state);
+    (server, terminal)
+}
+
+/// The agent's new state, once the server has taken it.
+fn becomes(server: &PanelServer, terminal: &TermId, state: AgentState) {
+    let status = AgentStatus {
+        app: Some("combinetest".to_owned()),
+        ..AgentStatus::new(state)
+    };
+    server.control.set_agent(terminal, Some(status));
+    let state = format!("\"{}\"", format!("{state:?}").to_lowercase());
+    server.wait_events(&server.space, |events| {
+        let newest = events.iter().rev().find(|it| it.topic == "agent.status");
+        newest.is_some_and(|event| event.payload.contains(&state))
+    });
+}
+
+fn add(server: &PanelServer, by: &TermId, status: ItemStatus) -> u64 {
+    let fields = ItemFields {
+        title: Some("May I?".to_owned()),
+        status: Some(status),
+        ..ItemFields::default()
+    };
+    let call = TrackerCall::Add { key: None, fields };
+    let added = server.panels.tracker(&server.space, Some(by.clone()), call);
+    added.unwrap().unwrap().item.id
+}
+
+/// A client of the running server, and the one item as it is told it first.
+fn phone(scratch: &ShortTempDir, server: &PanelServer) -> (Client, Value) {
+    let mut client = Client::start(scratch, &server.socket);
+    client.say(HELLO);
+    assert_eq!(client.hear()["welcome"]["version"], 1);
+    let item = client.hear()["tracker"]["items"][0].clone();
+    (client, item)
+}
+
+/// The same press as `what` on the item as `seen`.
+fn press(seen: &Value, what: &Value, repeat: bool) -> String {
+    let fields = ["status_since", "wait", "postponed_until"];
+    let shown: BTreeMap<_, _> = fields.iter().map(|name| (name, &seen[name])).collect();
+    json!({"act": {
+        "id": "p1", "repeat": repeat, "item": seen["id"], "seen": shown, "do": what,
+    }})
+    .to_string()
+}
+
+/// What comes of it, and the item as it was told last before that.
+fn result(client: &mut Client) -> (Value, Option<Value>) {
+    let mut item = None;
+    loop {
+        let mut line = client.hear();
+        if let Some(result) = line.get_mut("result") {
+            return (result.take(), item);
+        }
+        item = Some(line["tracker"]["items"][0].clone());
+    }
+}
+
+/// The line drops before the client has read the result.
+#[test]
+fn an_answer_that_is_sent_again_is_typed_once() {
+    let (mut server, terminal) = with_agent(AgentState::Idle);
+    let scratch = ShortTempDir::new();
+    add(&server, &terminal, ItemStatus::WaitingOnOperator);
+    let (mut client, seen) = phone(&scratch, &server);
+    server.wall.advance(1);
+    let yes = json!({"answer": {"terminal": terminal.0, "text": "Yes"}});
+    client.say(&press(&seen, &yes, false));
+    server.wait_prompts(1);
+    drop(client);
+
+    let ok = json!({"id": "p1", "outcome": "ok"});
+    let (mut client, _) = phone(&scratch, &server);
+    client.say(&press(&seen, &yes, true));
+    assert_eq!(result(&mut client).0, ok);
+    // Another text was not the one that it has.
+    let no = json!({"answer": {"terminal": terminal.0, "text": "No"}});
+    client.say(&press(&seen, &no, true));
+    assert_eq!(result(&mut client).0["outcome"], "unsure");
+    client.say(&press(&seen, &no, false));
+    assert_eq!(result(&mut client).0["why"], "changed");
+    drop(client);
+
+    server.restart();
+    let (mut client, _) = phone(&scratch, &server);
+    client.say(&press(&seen, &yes, true));
+    assert_eq!(result(&mut client).0, ok);
+    thread::sleep(Duration::from_millis(300));
+    let prompts = server.control.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].text.contains("\nYes\n"));
+    client.ends(0);
+}
+
+#[test]
+fn a_start_from_two_clients_is_typed_once() {
+    let (server, terminal) = with_agent(AgentState::Blocked);
+    let scratch = ShortTempDir::new();
+    add(&server, &terminal, ItemStatus::Todo);
+    let (mut one, seen) = phone(&scratch, &server);
+    let (mut other, _) = phone(&scratch, &server);
+    let start = json!({"start": {"terminal": terminal.0, "start": null}});
+    one.say(&press(&seen, &start, false));
+    other.say(&press(&seen, &start, false));
+    let mut done = 0;
+    for client in [&mut one, &mut other] {
+        let (result, item) = result(client);
+        done += u32::from(result["outcome"] == "ok");
+        assert!(
+            result["outcome"] == "ok" || result["why"] == "changed",
+            "{result}"
+        );
+        // The list before the result shows the Start.
+        assert!(item.unwrap()["start"]["pressed"].is_u64());
+    }
+    assert!(done > 0);
+    becomes(&server, &terminal, AgentState::Idle);
+    server.wait_prompts(1);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.control.prompts().len(), 1);
+}
+
+#[test]
+fn an_item_is_done_reopened_and_postponed_from_outside() {
+    let (server, terminal) = with_agent(AgentState::Idle);
+    let scratch = ShortTempDir::new();
+    add(&server, &terminal, ItemStatus::WaitingOnOperator);
+    let (mut client, mut seen) = phone(&scratch, &server);
+    let until = T + 86_400_000;
+    for (what, field, value) in [
+        (json!({"done": {}}), "done_by", json!("user")),
+        (json!({"reopen": {}}), "done_by", Value::Null),
+        (
+            json!({"postpone": {"until": until}}),
+            "postponed_until",
+            json!(until),
+        ),
+        (json!({"bring_back": {}}), "postponed_until", Value::Null),
+    ] {
+        client.say(&press(&seen, &what, false));
+        let (result, item) = result(&mut client);
+        assert_eq!(result["outcome"], "ok", "{what}: {result}");
+        seen = item.unwrap();
+        assert_eq!(seen[field], value, "{what}");
+    }
     client.ends(0);
 }
 

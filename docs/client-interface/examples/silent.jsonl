@@ -1,6 +1,7 @@
 {"client":{"hello":{"versions":[1]}}}
-{"host":{"welcome":{"version":1,"host_id":"0b6f3c52-7d1e-4a8b-9c34-5e2f1a7d8c90","combine":"0.3.0","features":["tracker"]}}}
+{"host":{"welcome":{"version":1,"host_id":"0b6f3c52-7d1e-4a8b-9c34-5e2f1a7d8c90","combine":"0.3.0","features":["tracker","tracker_acts","alive"]}}}
 {"host":{"tracker":{"items":[],"questions":[],"questions_total":0}}}
 {"client":{"alive":{}}}
 {"client":{"alive":{}}}
+{"host":{"alive":{}}}
 {"host":{"error":{"code":"silent","say":"The client said nothing for 90 seconds"}}}

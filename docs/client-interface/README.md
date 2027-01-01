@@ -3,6 +3,8 @@
 Only these files, also under Apache-2.0; everything else of Combine's own in this repository stays under BUSL-1.1:
 
 - `interface.md`
+- `examples/acts-again.jsonl`
+- `examples/acts.jsonl`
 - `examples/bad-request.jsonl`
 - `examples/closed.jsonl`
 - `examples/failed.jsonl`

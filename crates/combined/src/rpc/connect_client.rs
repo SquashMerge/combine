@@ -1,17 +1,19 @@
 //! `combined connect-client`: what a client on another device starts through its SSH login. It
 //! speaks this release's exact protocol with the daemon and a small one with a version of its own
 //! on stdin and stdout, one JSON object a line (SPEC.md, "The interface for outside clients").
-//! So far it only tells.
+//! It tells the Tracker and takes what the user does to it.
 
+mod acts;
 mod lines;
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,15 +26,25 @@ use mio::{Events, Interest, Poll, Token};
 use serde_json::{Map, Value};
 
 use super::connection::{too_large, TERMINALS};
+use acts::{Act, Outcome};
 use lines::{Code, Lists, VERSIONS};
 
-/// The most bytes of a line from the client, without its line feed.
-const CLIENT_LINE_MAX: usize = 16 * 1024;
+/// The most bytes of a line from the client, without its line feed: a text of the user may take six
+/// times its own with every character escaped.
+const CLIENT_LINE_MAX: usize = 64 * 1024;
 /// How long the client has for its first line, and the daemon for its first answer.
 const FIRST: Duration = Duration::from_secs(10);
 /// How long the client may say nothing after its hello, or take nothing of what is written to it.
 /// Three of its signs of life may come in that time.
 pub const SILENCE: Duration = Duration::from_secs(90);
+/// How often the host says something at least, as a part of [`SILENCE`].
+const ALIVE_PART: u32 = 7;
+/// How long the daemon has for what it is asked to do, as a part of [`SILENCE`].
+const ANSWER_PART: u32 = 9;
+/// The most acts that the daemon hasn't answered.
+const ACTS_MAX: usize = 8;
+/// The most results that the client hasn't taken.
+const RESULTS_MAX: usize = 64;
 /// How much is written at a time while there is room. An output with room takes this much at once.
 const PIECE: usize = 512;
 /// How long the last line may take to be written.
@@ -104,14 +116,15 @@ fn serve(
         Ok(socket) => socket,
         Err(why) => return Some((Code::Failed, why)),
     };
-    let out = Arc::clone(outbox);
+    let desk = Arc::new(Desk::new(Arc::clone(outbox)));
+    let daemon = Arc::clone(&desk);
     // Beside this, so that the client is heard while the daemon takes its time.
     thread::spawn(move || {
         let failure = connect(&socket).map_or_else(
             |failure| failure,
             |(stream, host)| {
-                out.put(lines::welcome(*version, &host.0));
-                follow(stream, &out)
+                daemon.outbox.put(lines::welcome(*version, &host.0));
+                daemon.follow(stream)
             },
         );
         let _ = events.send(Event::Failed(failure));
@@ -123,8 +136,15 @@ fn serve(
     let mut heard = Instant::now();
     loop {
         match inbox.recv_timeout((silence / 10).min(Duration::from_secs(1))) {
-            // No line after the hello has a meaning yet, but that the client is there.
-            Ok(Event::Line(_)) => heard = Instant::now(),
+            Ok(Event::Line(mut line)) => {
+                heard = Instant::now();
+                // Any other line only says that the client is there.
+                if let Some(act) = line.remove("act") {
+                    if let Err(failure) = desk.act(act) {
+                        return Some(failure);
+                    }
+                }
+            }
             Ok(Event::Failed(failure)) => return Some(failure),
             Ok(Event::Left) | Err(RecvTimeoutError::Disconnected) => return None,
             Err(RecvTimeoutError::Timeout) => {}
@@ -135,6 +155,11 @@ fn serve(
         if outbox.is_stuck(silence) {
             return silent("read nothing");
         }
+        if desk.waits_for(silence / ANSWER_PART) {
+            let say = "The daemon didn't answer in time what it was asked to do";
+            return Some((Code::Failed, say.to_owned()));
+        }
+        outbox.keep_alive(silence / ALIVE_PART);
     }
 }
 
@@ -217,36 +242,124 @@ fn closed() -> Failure {
     (Code::Closed, "The daemon ended the connection".to_owned())
 }
 
-/// Puts each new state of the lists out, until the daemon's connection ends. It never waits for
-/// the client, since the daemon drops a connection that isn't read.
-fn follow(stream: UnixStream, outbox: &Outbox) -> Failure {
-    let watch = ClientMessage::WatchTerminals(WatchTerminals { request: WATCH });
-    if write_message(&mut &stream, &watch).is_err() {
-        return closed();
+/// What the daemon said and is asked. One lock holds all of it, so that a result goes out after
+/// the list that it is about.
+struct Desk {
+    outbox: Arc<Outbox>,
+    state: Mutex<DeskState>,
+}
+
+#[derive(Default)]
+struct DeskState {
+    lists: Lists,
+    daemon: Option<UnixStream>,
+    last: u64,
+    /// What the daemon hasn't answered, by the number it was asked with.
+    asked: BTreeMap<RequestId, (Act, Instant)>,
+}
+
+impl Desk {
+    fn new(outbox: Arc<Outbox>) -> Desk {
+        let state = Mutex::default();
+        Desk { outbox, state }
     }
-    let mut lists = Lists::default();
-    let unnamed = too_large(TERMINALS);
-    let mut stream = BufReader::new(stream);
-    loop {
-        match read_message(&mut stream) {
+
+    fn state(&self) -> MutexGuard<'_, DeskState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the daemon for what the client wants done, or says why not.
+    fn act(&self, act: Value) -> Result<(), Failure> {
+        let bad = |say: &str| (Code::BadRequest, say.to_owned());
+        let act = Act::read(act).ok_or_else(|| bad("An act isn't made as it should be"))?;
+        if self.outbox.results() >= RESULTS_MAX {
+            return Err(bad("The client takes no results"));
+        }
+        let mut state = self.state();
+        let state = &mut *state;
+        let request = RequestId(WATCH.0 + state.last + 1);
+        let call = match &state.daemon {
+            Some(daemon) if state.lists.is_begun() && state.asked.len() < ACTS_MAX => {
+                act.call(&state.lists, request).map(|call| (daemon, call))
+            }
+            _ => Err(act.busy("Combine isn't ready for this now. Try again in a moment.")),
+        };
+        match call {
+            Ok((mut daemon, call)) => {
+                write_message(&mut daemon, &call).map_err(|_| closed())?;
+                state.last += 1;
+                state.asked.insert(request, (act, Instant::now()));
+            }
+            Err(outcome) => self.outbox.put_result(lines::result(&act.id, outcome)),
+        }
+        Ok(())
+    }
+
+    /// Whether the daemon has left something unanswered for so long.
+    fn waits_for(&self, limit: Duration) -> bool {
+        let state = self.state();
+        let mut asked = state.asked.values();
+        asked.any(|(_, since)| since.elapsed() >= limit)
+    }
+
+    /// Puts each new state of the lists out, until the daemon's connection ends. It never waits for
+    /// the client, since the daemon drops a connection that isn't read.
+    fn follow(&self, stream: UnixStream) -> Failure {
+        let watch = ClientMessage::WatchTerminals(WatchTerminals { request: WATCH });
+        if write_message(&mut &stream, &watch).is_err() {
+            return closed();
+        }
+        match stream.try_clone() {
+            Ok(daemon) => self.state().daemon = Some(daemon),
+            Err(error) => return (Code::Failed, error.to_string()),
+        }
+        let mut stream = BufReader::new(stream);
+        loop {
+            match read_message(&mut stream) {
+                Ok(Some(message)) => {
+                    if let Err(failure) = self.take(message) {
+                        return failure;
+                    }
+                }
+                Ok(None) | Err(ReadError::Io(_)) => return closed(),
+                Err(ReadError::Decode(error)) => return (Code::Failed, error.to_string()),
+            }
+        }
+    }
+
+    fn take(&self, message: DaemonMessage) -> Result<(), Failure> {
+        let mut state = self.state();
+        let state = &mut *state;
+        let (request, error) = match message {
+            DaemonMessage::ItemSet(set) => (Some(set.request), None),
+            DaemonMessage::QuestionAnswered(answered) => (Some(answered.request), None),
             // In the place of a list of terminals. Of that only the spaces' names are used.
-            Ok(Some(DaemonMessage::Error(error)))
-                if error.code == ErrorCode::Internal && error.message == unnamed =>
+            DaemonMessage::Error(error)
+                if error.code == ErrorCode::Internal && error.message == too_large(TERMINALS) =>
             {
-                if let Some(line) = lists.unname() {
-                    outbox.put_list(line);
+                if let Some(line) = state.lists.unname() {
+                    self.outbox.put_list(line);
                 }
+                return Ok(());
             }
-            Ok(Some(DaemonMessage::Error(error))) => {
-                return (Code::Failed, error.trimmed_message().to_owned());
-            }
-            Ok(Some(message)) => {
-                if let Some(line) = lists.take(message) {
-                    outbox.put_list(line);
+            DaemonMessage::Error(error) => (error.request, Some(error)),
+            message => {
+                if let Some(line) = state.lists.take(message) {
+                    self.outbox.put_list(line);
                 }
+                return Ok(());
             }
-            Ok(None) | Err(ReadError::Io(_)) => return closed(),
-            Err(ReadError::Decode(error)) => return (Code::Failed, error.to_string()),
+        };
+        let asked = request.and_then(|request| state.asked.remove(&request));
+        match (asked, error) {
+            // The daemon sends the lists that have changed before its answer.
+            (Some((act, _)), error) => {
+                let outcome = error.map_or(Outcome::Ok, |error| act.refusal(&state.lists, &error));
+                self.outbox.put_result(lines::result(&act.id, outcome));
+                Ok(())
+            }
+            (None, Some(error)) => Err((Code::Failed, error.trimmed_message().to_owned())),
+            (None, None) => Ok(()),
         }
     }
 }
@@ -276,10 +389,45 @@ struct Outbox {
 struct Waiting {
     line: Option<String>,
     list: Option<String>,
+    /// How many lists there were, and which one was written last.
+    lists: u64,
+    told: u64,
+    /// What came of the acts, each with the list that has to be written before it.
+    results: VecDeque<(u64, String)>,
+    alive: bool,
     last: Option<String>,
     written: bool,
+    /// When the last line was written, once there was one.
+    said: Option<Instant>,
     /// Since when the client has taken nothing of what it has to take.
     writing: Option<Instant>,
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.line.is_none()
+            && self.list.is_none()
+            && self.results.is_empty()
+            && !self.alive
+            && self.last.is_none()
+    }
+
+    /// The next line but the last one. A result whose list was written goes before a newer list, so
+    /// that lists that come fast don't keep it back.
+    fn next(&mut self) -> Option<String> {
+        if let Some(line) = self.line.take() {
+            return Some(line);
+        }
+        let told = self.told;
+        if let Some((_, result)) = self.results.pop_front_if(|(list, _)| *list <= told) {
+            return Some(result);
+        }
+        if let Some(list) = self.list.take() {
+            self.told = self.lists;
+            return Some(list);
+        }
+        std::mem::take(&mut self.alive).then(lines::alive)
+    }
 }
 
 impl Outbox {
@@ -293,7 +441,27 @@ impl Outbox {
     }
 
     fn put_list(&self, line: String) {
-        self.change(|waiting| waiting.list = Some(line));
+        self.change(|waiting| {
+            waiting.list = Some(line);
+            waiting.lists += 1;
+        });
+    }
+
+    /// After the newest list there is now.
+    fn put_result(&self, line: String) {
+        self.change(|waiting| waiting.results.push_back((waiting.lists, line)));
+    }
+
+    fn results(&self) -> usize {
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.results.len()
+    }
+
+    /// Lets the client know that the host is there, when it has said nothing for so long.
+    fn keep_alive(&self, limit: Duration) {
+        self.change(|waiting| {
+            waiting.alive |= waiting.said.is_some_and(|said| said.elapsed() >= limit);
+        });
     }
 
     /// Has `line` written after all others, and waits for that a while.
@@ -316,15 +484,12 @@ impl Outbox {
     fn write_to(&self, out: &mut impl Write, has_room: impl Fn() -> bool) -> io::Result<()> {
         loop {
             let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            let nothing = |waiting: &mut Waiting| {
-                waiting.line.is_none() && waiting.list.is_none() && waiting.last.is_none()
-            };
+            let nothing = |waiting: &mut Waiting| waiting.is_empty();
             let mut waiting = self
                 .changed
                 .wait_while(waiting, nothing)
                 .unwrap_or_else(PoisonError::into_inner);
-            let line = waiting.line.take().or_else(|| waiting.list.take());
-            let (is_last, line) = match line {
+            let (is_last, line) = match waiting.next() {
                 Some(line) => (false, line),
                 None => (true, waiting.last.take().unwrap_or_default()),
             };
@@ -339,7 +504,11 @@ impl Outbox {
                 written = out.write_all(piece).and_then(|()| out.flush());
                 rest = later;
             }
-            self.change(|waiting| waiting.writing = None);
+            self.change(|waiting| {
+                waiting.writing = None;
+                waiting.said = Some(Instant::now());
+                waiting.alive = false;
+            });
             if is_last || written.is_err() {
                 self.change(|waiting| waiting.written = true);
                 return written;
@@ -388,6 +557,23 @@ mod tests {
     }
 
     #[test]
+    fn a_result_goes_after_its_own_list_and_before_a_newer_one() {
+        let outbox = Outbox::default();
+        let next = || outbox.waiting.lock().unwrap().next();
+        outbox.put_result("none".to_owned());
+        outbox.put_list("first".to_owned());
+        outbox.put_result("of the first".to_owned());
+        assert_eq!(next().unwrap(), "none");
+        assert_eq!(next().unwrap(), "first");
+        outbox.put_list("second".to_owned());
+        outbox.put_result("of the second".to_owned());
+        for line in ["of the first", "second", "of the second"] {
+            assert_eq!(next().unwrap(), line);
+        }
+        assert!(next().is_none());
+    }
+
+    #[test]
     fn a_daemon_that_has_closed_already_is_told_as_that() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         drop(theirs);
@@ -402,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_may_be_16_kib_and_must_be_an_object() {
+    fn a_line_has_a_limit_and_must_be_an_object() {
         let line = |len: usize| {
             let filler = "x".repeat(len - r#"{"a":""}"#.len());
             format!("{{\"a\":\"{filler}\"}}\n")
