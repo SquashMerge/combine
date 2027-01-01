@@ -123,16 +123,11 @@ fn decide(mac: &Places, holding: bool) -> Plan {
     let mut notes = Vec::new();
     for (dir, name) in NOTES {
         let path = mac.home.join(dir).join(name);
-        let noted = match name {
-            CLIENT_NOTE => client_note(&path).ok(),
-            _ => update::version_noted(&path)
-                .ok()
-                .and_then(|_| file_hash(&path).ok()),
-        };
-        match noted {
-            Some(None) => {}
-            Some(Some(hash)) => notes.push(Note { name, hash }),
-            None => {
+        let is_ours = name == CLIENT_NOTE || update::version_noted(&path).is_ok();
+        match note_hash(&path, name) {
+            Ok(None) => {}
+            Ok(Some(hash)) if is_ours => notes.push(Note { name, hash }),
+            _ => {
                 let text = format!("{} isn't a note of Combine's", path.display());
                 found.push(Finding::new("note", text));
             }
@@ -229,6 +224,14 @@ fn folder_problems(mac: &Places) -> Vec<Finding> {
 struct ClientNote {
     version: u32,
     program: String,
+}
+
+/// The hash of the note `name` at `path`, if one is there.
+fn note_hash(path: &Path, name: &str) -> io::Result<Option<String>> {
+    match name {
+        CLIENT_NOTE => client_note(path),
+        _ => file_hash(path),
+    }
 }
 
 /// The hash of the daemon's note for outside clients at `path`, if one is there. The folder is the
@@ -436,18 +439,22 @@ pub(super) fn delete_programs(mac: &Places, removal: &Removal) -> Result<(), Str
     sync(&bin)?;
     for (dir, name) in NOTES {
         let path = mac.home.join(dir).join(name);
-        let state = match file_hash(&path) {
-            Ok(None) => State::Missing,
-            Ok(Some(hash)) => match removal.notes.contains(&Note { name, hash }) {
-                true => State::Same,
-                false => State::Other,
-            },
-            Err(_) => State::Other,
-        };
-        delete(&path, state)?;
+        delete(&path, note_state(&path, name, &removal.notes))?;
     }
     sync(&mac.home.join(APP_DATA))?;
     sync(&mac.home.join(CONFIG))
+}
+
+/// The note `name` at `path` compared with those of the plan.
+fn note_state(path: &Path, name: &'static str, notes: &[Note]) -> State {
+    match note_hash(path, name) {
+        Ok(None) => State::Missing,
+        Ok(Some(hash)) => match notes.contains(&Note { name, hash }) {
+            true => State::Same,
+            false => State::Other,
+        },
+        Err(_) => State::Other,
+    }
 }
 
 /// The starters get another name first, so that half of them never stand in their place.
@@ -463,4 +470,28 @@ fn delete_starters(bin: &Path, old: Option<&str>) -> Result<(), String> {
         .ok_or_else(|| format!("too much is left in {}", bin.display()))?;
     update::take_away(&place, &aside, old)?;
     fs::remove_dir_all(&aside).map_err(|error| failed(&aside, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use combined::testing::ShortTempDir;
+
+    use super::*;
+
+    /// Another file may have come there since the plan. It is read no further than a note can be,
+    /// so one that is longer is never the plan's, though its hash is.
+    #[test]
+    fn the_last_look_reads_no_more_than_a_note() {
+        let scratch = ShortTempDir::new();
+        let path = scratch.path().join(CLIENT_NOTE);
+        let state = |len: usize| {
+            let rest = len - r#"{"version":1,"program":"/"}"#.len();
+            let text = format!(r#"{{"version":1,"program":"/{}"}}"#, "x".repeat(rest));
+            fs::write(&path, &text).unwrap();
+            let (name, hash) = (CLIENT_NOTE, hash_of(text.as_bytes()));
+            note_state(&path, name, &[Note { name, hash }])
+        };
+        assert!(matches!(state(4096), State::Same));
+        assert!(matches!(state(4097), State::Other));
+    }
 }

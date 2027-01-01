@@ -229,9 +229,7 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
             if !matches!(message, DaemonMessage::SpaceManagementResult(_)) =>
         {
             let (what, request) = match message {
-                DaemonMessage::Terminals(terminals) => {
-                    ("the terminal list".to_string(), terminals.request)
-                }
+                DaemonMessage::Terminals(terminals) => (TERMINALS.to_owned(), terminals.request),
                 DaemonMessage::Templates(templates) => {
                     ("the template list".to_string(), Some(templates.request))
                 }
@@ -267,7 +265,7 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 out,
                 &DaemonMessage::Error(ErrorMessage {
                     code: ErrorCode::Internal,
-                    message: format!("{what} is larger than one frame"),
+                    message: too_large(&what),
                     request,
                     attachment: None,
                 }),
@@ -275,6 +273,14 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
         }
         other => other,
     }
+}
+
+/// What the list in `terminals` is called when it doesn't fit.
+pub(super) const TERMINALS: &str = "the terminal list";
+
+/// The `internal` error in the place of a message that doesn't fit a frame.
+pub(super) fn too_large(what: &str) -> String {
+    format!("{what} is larger than one frame")
 }
 
 fn write_side(
