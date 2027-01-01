@@ -87,7 +87,9 @@ pub fn main() -> ! {
     end_with_the_caller();
     if let Some(port) = std::env::var_os(DECOY) {
         let port = port.to_str().and_then(|port| port.parse().ok());
-        decoy::ask(port.unwrap_or_else(|| end(REFUSED, "COPY_DECOY is no port")));
+        let port = port.unwrap_or_else(|| end(REFUSED, "COPY_DECOY is no port"));
+        let (root, _) = folder().unwrap_or_else(|why| end(REFUSED, &why));
+        decoy::ask(&root, port);
     }
     let (root, daemon) = folder().unwrap_or_else(|why| end(REFUSED, &why));
     let for_test = std::env::var_os(FOR_TEST).is_some();

@@ -126,9 +126,10 @@ step "tools: a private copy's start and end"
 python3 -I -B tools/app-copy/test_lifetime.py
 
 # With macOS's own programs and stand-ins. tools/verify-app-copy has the real daemon and herdr-core.
-step "tools: a private copy's walls and build"
+step "tools: a private copy's walls, build and commands"
 python3 -I -B tools/app-copy/test_walls.py
 python3 -I -B tools/app-copy/test_build.py
+python3 -I -B tools/app-copy/test_commands.py
 
 # The third-party notices tools: the generator, the artifact check and the license text. The real
 # artifact check runs in tools/release/build.
