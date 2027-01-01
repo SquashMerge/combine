@@ -106,9 +106,12 @@ def check_release(root=ROOT):
     for path, data in sorted(verify_head(root).items()):
         tree.update(f"{path}\0{len(data)}\0".encode("ascii") + data)
     source = git(root, "cat-file", "blob", f"HEAD:{RELEASED}").decode()
-    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
     known = re.search(r"^pub const STARTERS_OF_RELEASES: \[&str; [0-9]+\] = \[$(.*?)^\];$", source, re.M | re.S)
-    members = [] if known is None else re.findall(r'^    "([0-9a-f]{64})",$', known[1], re.M)
+    body = "" if known is None else re.sub(r"//[^\n]*", "", known[1])
+    # Anything else in the list isn't read, but refused.
+    if not re.fullmatch(r'\s*("[0-9a-f]{64}"\s*,\s*)+', body):
+        raise ValueError(f"STARTERS_OF_RELEASES in {RELEASED} isn't a plain list of hashes, each with a comma")
+    members = re.findall(r'"([0-9a-f]{64})"', body)
     if tree.hexdigest() not in members:
         raise ValueError(f"add this release's starters to STARTERS_OF_RELEASES in {RELEASED}: {tree.hexdigest()}")
 

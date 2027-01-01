@@ -92,16 +92,19 @@ class StarterInventory(unittest.TestCase):
         known.write_text(released.format(f'    "{other}",\n    "{digest}",\n'))
         self.commit()
         starter.check_release(self.root)
-        for text in (
-            released.format(f'    "{other}",\n'),
-            f'// "{digest}"\n' + released.format(f'    "{other}",\n') + f'const OLD: &str = "{digest}";\n',
-            released.format(f'    "{other}",\n    // "{digest}",\n'),
-            released.format(f'    "{other}",\n    /*\n    "{digest}",\n    */\n'),
-            f'    "{digest}",\n',
+        absent = "add this release's starters.*: [0-9a-f]{64}$"
+        odd = "isn't a plain list"
+        for text, why in (
+            (released.format(f'    "{other}",\n'), absent),
+            (f'// "{digest}"\n' + released.format(f'    "{other}",\n') + f'const OLD: &str = "{digest}";\n', absent),
+            (released.format(f'    "{other}",\n    // "{digest}",\n'), absent),
+            (released.format(f'    "{other}",\n    /* "{digest}", */\n'), odd),
+            (released.format(f'    "{other}",\n    /* /* */\n    "{digest}",\n    */\n'), odd),
+            (f'    "{digest}",\n', odd),
         ):
             known.write_text(text)
             self.commit()
-            with self.subTest(text), self.assertRaisesRegex(ValueError, "STARTERS_OF_RELEASES.*: [0-9a-f]{64}$"):
+            with self.subTest(text), self.assertRaisesRegex(ValueError, why):
                 starter.check_release(self.root)
 
     def test_release_and_each_digest_come_from_file_bytes(self):
