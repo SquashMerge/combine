@@ -5,8 +5,10 @@
 #
 # It isn't in ./tools/verify, since it needs `hc` (COMBINE_HC_BIN, else the one on PATH) and the account
 # logged in at the Mac's screen, though its window is off every screen. Its herdr-core is its own, under
-# /tmp/chc.XXXXXX. The default one is never asked for anything. A change to tools/app-copy, or to what
-# `combined` or `combine` do as they start, should pass it. It starts the app over 20 times.
+# /tmp/chc.XXXXXX. The default one is never asked for anything. A change to tools/app-copy or
+# app/src-tauri/tests/app_copy, or to what `combined` or `combine` do as they start, should pass it. It
+# starts the app over 20 times. It runs the checkout's own code, so only use it in one you trust, and not
+# beside another copy or a full check.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
