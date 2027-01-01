@@ -8,7 +8,7 @@
 import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { PromptPort } from '../ipc/port';
 import { PROMPT_MAX_BYTES, utf8Bytes } from '../model/commentPrompt';
-import type { DecimalU64 } from '../model/ids';
+import type { DecimalU64, HostId } from '../model/ids';
 import {
   ADDRESS_TEXT, type CommentPlace, type DiffAnchor, type DiffSubject, linesFixed, linesLabel, type PassageAnchor, type PickedBy,
   type PopupAnchor, REQUEST_MAX_BYTES, sameAnchor, type ThreadChoice, type ThreadSpace,
@@ -155,6 +155,11 @@ export class DetailCommentStore {
 
   /** Of every space, with what is in a box and what is being sent. */
   unsentInAll = (): number => [...this.entries.values()].reduce((sum, { entry }) => sum + unsent(entry), 0);
+
+  /** As `unsentInAll`, of the spaces on these hosts. */
+  unsentOn(hosts: readonly HostId[]): number {
+    return [...this.entries.values()].reduce((sum, { key, entry }) => sum + (hosts.includes(key.space.hostId) ? unsent(entry) : 0), 0);
+  }
 
   unsureInAll = (): boolean => [...this.entries.values()].some(({ entry }) => entry.unsure !== null);
 
