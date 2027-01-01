@@ -82,15 +82,13 @@ impl<R: Runtime> ThisMac for HostsMac<R> {
         self.hosts().may_add_this_mac().map_err(why)
     }
 
-    fn is_host(&self, host: &Host) -> bool {
+    fn name(&self, host: &Host) -> Option<String> {
         let id = HostId(host.id.clone());
-        self.hosts().name_of_this_mac(&host.socket, &id).is_some()
+        self.hosts().name_of_this_mac(&host.socket, &id)
     }
 
     fn connect_again(&self, host: &Host) -> Option<Result<Joined, String>> {
-        let id = HostId(host.id.clone());
-        let name = self.hosts().name_of_this_mac(&host.socket, &id)?;
-        Some(self.retry(name))
+        Some(self.retry(self.name(host)?))
     }
 
     fn add(&self, host: &Host) -> Result<Joined, String> {
@@ -420,7 +418,7 @@ mod tests {
             self.store.may_write().map_err(|e| e.to_string())
         }
 
-        fn is_host(&self, _: &Host) -> bool {
+        fn name(&self, _: &Host) -> Option<String> {
             unreachable!("only an update asks")
         }
 

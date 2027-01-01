@@ -63,8 +63,8 @@ impl ThisMac for Mac {
         self.0.refuses.lock().unwrap().clone().map_or(Ok(()), Err)
     }
 
-    fn is_host(&self, _: &Host) -> bool {
-        !self.0.entries.lock().unwrap().names.is_empty()
+    fn name(&self, _: &Host) -> Option<String> {
+        self.0.entries.lock().unwrap().names.first().cloned()
     }
 
     fn entries(&self, socket: &str, id: Option<&str>) -> Result<Entries, String> {
@@ -88,7 +88,7 @@ impl ThisMac for Mac {
     }
 
     fn connect_again(&self, host: &Host) -> Option<Result<Joined, String>> {
-        self.is_host(host).then(|| {
+        self.name(host).map(|_| {
             Ok(Joined {
                 name: "Studio".to_owned(),
                 already: true,
@@ -973,6 +973,7 @@ fn asks_when_connected() {
     *f.hosts.refuses.lock().unwrap() = Some("it changed".to_owned());
     let now = f.look_for(Look::ThisMac);
     assert_eq!(planned(&now), (Kind::Update, false, vec![]));
+    assert!(matches!(&now, Now::Planned { plan, .. } if plan.entries == names(&["Studio"])));
     assert_eq!(f.task(), Task::Update);
     assert_eq!(f.calls(), ["setup plan --update"]);
     let expected = Now::Updated {
@@ -1077,7 +1078,10 @@ fn an_update_of_a_mac_that_is_no_host_adds_it() {
     let now = f.look_for(Look::ThisMac);
     assert_eq!(planned(&now), (Kind::Stop, false, vec!["hosts_file"]));
     *f.hosts.refuses.lock().unwrap() = None;
-    f.look_for(Look::ThisMac);
+    let Now::Planned { plan, .. } = f.look_for(Look::ThisMac) else {
+        panic!("a plan");
+    };
+    assert_eq!(plan.entries, names(&[]));
     assert!(matches!(f.run(), Now::Updated { .. }));
     assert_eq!(f.added(), [host()]);
 
