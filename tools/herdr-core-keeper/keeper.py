@@ -141,11 +141,11 @@ def remove(folder, noted):
     return not os.path.lexists(folder)
 
 
-def ask(line, method, limit):
+def ask(line, method, limit, params=None):
     """The core's answer to one call on an open connection. OSError or ValueError when it gives none in
     `limit` seconds, whatever else it sends."""
     deadline = time.monotonic() + limit
-    call = {"jsonrpc": "2.0", "id": method, "method": method, "params": {}}
+    call = {"jsonrpc": "2.0", "id": method, "method": method, "params": params or {}}
     line.settimeout(limit)
     line.sendall(json.dumps(call).encode() + b"\n")
     got = b""

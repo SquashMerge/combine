@@ -3,10 +3,10 @@
 #
 #   sh tools/verify-app-copy
 #
-# It isn't in ./tools/verify, since it needs `hc` (COMBINE_HC_BIN, else the one on PATH). Its herdr-core is
-# its own, under /tmp/chc.XXXXXX. The default one is never asked for anything. A change to
-# tools/app-copy, or to what `combined` or `combine` do as they start, should pass it. It takes about 20 s
-# once built.
+# It isn't in ./tools/verify, since it needs `hc` (COMBINE_HC_BIN, else the one on PATH) and the account
+# logged in at the Mac's screen, though its window is off every screen. Its herdr-core is its own, under
+# /tmp/chc.XXXXXX. The default one is never asked for anything. A change to tools/app-copy, or to what
+# `combined` or `combine` do as they start, should pass it. It starts the app over 20 times.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,4 +26,4 @@ COMBINE_HC_BIN=$hc
 export COMBINE_HC_BIN
 
 python3 -I -B tools/app-copy/build.py
-python3 -I -B tools/app-copy/test_real.py
+python3 -I -B tools/app-copy/test_real.py "$@"

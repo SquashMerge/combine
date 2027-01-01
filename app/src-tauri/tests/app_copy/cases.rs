@@ -3,6 +3,7 @@
 use std::cell::OnceCell;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,9 @@ use combined::testing::ShortTempDir;
 use serde_json::{json, Value};
 
 use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
-use super::copy::{ALIVE, DAEMON, EARLY, FOR_TEST, HUNG, ON_SCREEN, REFUSED, ROOT};
+use super::copy::{
+    ALIVE, DAEMON, DECOY, EARLY, FOR_TEST, HUNG, ON_SCREEN, REFUSED, ROOT, SCHEME, SIZE,
+};
 use super::page_files::{is_as_tauri_packs_it, SMALL};
 use super::place::picks_one_page_and_knows_a_screen;
 use super::program::{asked, print_result, run};
@@ -24,7 +27,7 @@ use super::wall;
 const IDENTIFIER: &str = "com.squashmerge.combine-copy-test";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const CASES: [(&str, fn()); 13] = [
+const CASES: [(&str, fn()); 15] = [
     ("a_page_is_as_tauri_packs_it", is_as_tauri_packs_it),
     (
         "one_page_is_picked_and_a_screen_known",
@@ -48,6 +51,11 @@ const CASES: [(&str, fn()); 13] = [
     ),
     ("a_host_added_later_ends_it", a_host_added_later_ends_it),
     ("it_runs_behind_its_wall", it_runs_behind_its_wall),
+    (
+        "a_page_reaches_a_port_only_without_a_wall",
+        a_page_reaches_a_port_only_without_a_wall,
+    ),
+    ("it_looks_as_it_was_asked", it_looks_as_it_was_asked),
     ("it_ends_with_its_caller", it_ends_with_its_caller),
     ("it_ends_though_it_hangs", it_ends_though_it_hangs),
 ];
@@ -328,6 +336,99 @@ fn it_runs_behind_its_wall() {
     ]);
     drop(copy.life.take());
     assert_eq!(copy.ended(), Some(0), "{}", copy.log());
+}
+
+/// What `decoy.rs` asks for comes in, but for the wall. So a decoy nobody came to means something.
+fn a_page_reaches_a_port_only_without_a_wall() {
+    let (port, asked) = decoy();
+    for walled in [false, true] {
+        let mut copy = start(&Start {
+            walled,
+            but: &|app, _| {
+                app.env(DECOY, port.to_string());
+            },
+            ..USUAL
+        });
+        assert_eq!(copy.ended(), Some(0), "{}", copy.log());
+        assert!(!copy.root.join("drive.sock").exists(), "it was a copy");
+        // What came last may still be read.
+        thread::sleep(Duration::from_millis(500));
+        let asked: Vec<_> = asked.try_iter().collect();
+        if walled {
+            assert_eq!(asked, Vec::<String>::new());
+            continue;
+        }
+        let ways = ["fetch", "image", "socket", "beacon", "frame", "page"];
+        for (host, way) in ["127.0.0.1", "[::1]"]
+            .iter()
+            .flat_map(|host| ways.map(|way| (host, way)))
+        {
+            let wanted = format!("{host}:{port} /{way}");
+            assert!(asked.contains(&wanted), "no {wanted} in {asked:?}");
+        }
+    }
+}
+
+/// A port on both of this Mac's own addresses, and what is asked for there: the host and the path, or
+/// nothing for a connection that asks for nothing.
+fn decoy() -> (u16, Receiver<String>) {
+    let (one, other) = (0..20)
+        .find_map(|_| {
+            let one = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+            let port = one.local_addr().ok()?.port();
+            Some((one, TcpListener::bind(("::1", port)).ok()?))
+        })
+        .expect("a port that is free on both");
+    let port = one.local_addr().expect("its address").port();
+    let (tell, asked) = mpsc::channel();
+    for listener in [one, other] {
+        let tell = tell.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tell = tell.clone();
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(PATIENCE));
+                    let (mut path, mut host) = (String::new(), String::new());
+                    for line in BufReader::new(&stream).lines().map_while(Result::ok) {
+                        if path.is_empty() {
+                            path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                        } else if let Some(name) = line.strip_prefix("Host: ") {
+                            name.clone_into(&mut host);
+                        } else if line.is_empty() {
+                            break;
+                        }
+                    }
+                    let _ = tell.send(format!("{host} {path}"));
+                    let answer =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = (&stream).write_all(answer.as_bytes());
+                });
+            }
+        });
+    }
+    (port, asked)
+}
+
+fn it_looks_as_it_was_asked() {
+    for scheme in ["light", "dark"] {
+        let mut copy = start(&Start {
+            but: &|app, _| {
+                app.env(SIZE, "900x700").env(SCHEME, scheme);
+            },
+            ..USUAL
+        });
+        copy.is_ready();
+        let facts = copy.is_out_of_sight();
+        assert_eq!(facts["place"][2], json!(900.0), "{facts}");
+        copy.act(&[click("Colours"), waits_for(&format!("It is {scheme}"))]);
+    }
+    let mut copy = start(&Start {
+        but: &|app, _| {
+            app.env(SIZE, "wide");
+        },
+        ..USUAL
+    });
+    assert_eq!(copy.ended(), Some(REFUSED), "{}", copy.log());
 }
 
 /// Also when something asks for the front as soon as there is a window.
