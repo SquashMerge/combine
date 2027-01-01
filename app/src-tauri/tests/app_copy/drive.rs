@@ -169,7 +169,8 @@ impl Copy {
             "hide" if self.given.for_test => {
                 let which = place::COVERS.iter().position(|it| asked["title"] == *it);
                 let which = which.ok_or("the test has no such page")?;
-                self.on_main(move |_, mtm| place::hide(which, mtm))??;
+                let is_clear = asked["clear"] == true;
+                self.on_main(move |_, mtm| place::hide(which, is_clear, mtm))??;
                 Ok(json!({}))
             }
             // The main thread does nothing for longer than the copy waits for it.
