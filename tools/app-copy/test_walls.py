@@ -108,8 +108,8 @@ class WallTest(unittest.TestCase):
         of_app = {it[len("app: "):] for it in found if it.startswith("app: ")}
         of_core = {it[len("core: "):] for it in found if it.startswith("core: ")}
         self.assertEqual(of_app - of_core, {"it could run an hc", "it could make a terminal"})
-        self.assertEqual(len(of_core), 23)
-        self.assertEqual(found.count("a connection reached a port of this Mac"), 2)
+        self.assertEqual(len(of_core), 25)
+        self.assertEqual(found.count("a connection reached a port of this Mac"), 1)
 
     def test_a_hole_in_a_wall_is_noticed(self):
         for hole, seen in (
@@ -117,6 +117,8 @@ class WallTest(unittest.TestCase):
             ("(deny file-write*)", "change a file outside"),
             ("(deny signal)", "signal a process outside"),
             ("(deny user-preference-write)", "write preferences"),
+            ("(deny lsopen)", "open a link"),
+            ("(deny appleevent-send)", "send an Apple event"),
             ("(deny file-read-data (subpath \"/dev\"))", "read another's terminal"),
             ("(deny mach-lookup", "reach the service com.apple.SecurityServer"),
         ):
@@ -174,10 +176,10 @@ class WallTest(unittest.TestCase):
         for answer, error in ((1, PermissionError), (0, None), (-1, OSError)):
             with self.subTest(answer), mock.patch.object(tries.ctypes, "CDLL", lambda _, answer=answer: System(answer)):
                 if error is None:
-                    tries.ask_to_write_preferences()
+                    tries.ask_for(b"lsopen")
                     continue
                 with self.assertRaises(error) as raised:
-                    tries.ask_to_write_preferences()
+                    tries.ask_for(b"lsopen")
                 self.assertEqual(raised.exception.errno, errno.EPERM if answer == 1 else None)
 
     def test_every_notification_service_of_this_macos_is_refused(self):
@@ -282,6 +284,7 @@ class WallTest(unittest.TestCase):
                 (parts / name).write_text("#!/bin/sh\nenv >%s/parts/%s.env\n%s\n" % (real, role, line))
             (parts / "combine").write_text("")
             (parts / "page").mkdir()
+            (parts / "page-text").write_text("project\n")
             for path in parts.iterdir():
                 path.chmod(0o755)
             made = pack.plan(root, number, {name: str(parts / name) for name in ("hc", "combined", "combine", "app", "page")})

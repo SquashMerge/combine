@@ -4,9 +4,11 @@
 
 `app_copy.start` runs this in a session of its own, with the plan in ROOT/plan.json. It outlives that
 call and answers on ROOT/control.sock. It tests the walls first. Then it starts, in this order, the keeper
-with the copy's herdr-core (tools/herdr-core-keeper), the daemon on its leash, and the app, and asks macOS
-whether each of them has a wall and answers for itself. When it is asked to, when one of them ends or when a limit is
-reached, it ends them: calls under way first, then the app, then the daemon.
+with the copy's herdr-core (tools/herdr-core-keeper), the daemon on its leash, the terminals and the app, and
+asks macOS whether each of the three has a wall and answers for itself. Meanwhile a page in the app's program asks for a
+port of this Mac, and no page of Combine is loaded before that is known to be refused. The copy is ready once
+Combine lists the terminals' space. When it is asked to, when a part ends or when a limit is reached, it
+ends them: calls under way first, then the app, then the daemon.
 Closing ROOT/alive then lets the keeper stop the core, remove ROOT and clear the slot.
 
 If this one is killed, the app and the leash see the end of their input and the keeper that of the pipe,
@@ -37,7 +39,8 @@ import walls  # noqa: E402
 
 POLL = 0.05
 LIMITS = {
-    "ready": 60,  # each of core, daemon and app, to be there
+    "ready": 60,  # each of core, daemon, app and its space, to be there
+    "core": 10,  # one call to the herdr-core
     "step": 120,  # one call to the app
     "idle": 600,  # without a call
     "total": 3600,
@@ -78,6 +81,7 @@ class Supervisor:
         self.changed = threading.Condition()
         self.one_call = threading.Lock()
         self.keeper = self.daemon = self.app = self.core = None
+        self.asks = self.decoy = None
 
     def path(self, *names):
         return os.path.join(self.root, *names)
@@ -132,6 +136,73 @@ class Supervisor:
                 stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
             )
         self.wait_for(self.plan["daemon"]["ready"], "its daemon")
+
+    def ask_core(self, *calls):
+        """The core's answers to these calls, each with its method and what goes with it."""
+        limit = self.limits["core"]
+        with keeper.connect(self.core_socket, self.root, self.identity, limit) as line:
+            if keeper.status(line)[0] != self.pin:
+                raise ValueError("another core answers there")
+            return [keeper.ask(line, method, limit, more) for method, more in calls]
+
+    def start_terminals(self):
+        for terminal in self.plan.get("terminals", ()):
+            try:
+                self.ask_core(("terminal.run", terminal))
+            except (OSError, ValueError) as error:
+                raise Ends("its terminal %s didn't start: %s" % (terminal["name"], error)) from error
+
+    def terminals(self):
+        """What is on the screen of each terminal. The page only draws that, and has no text of it."""
+        try:
+            (listed,) = self.ask_core(("terminal.list", {}))
+            names = [terminal.get("name") or terminal["address"] for terminal in listed["terminals"]]
+            screens = self.ask_core(*(("terminal.read", {"terminal": name}) for name in names)) if names else []
+            return [{"name": name, "text": screen["text"]} for name, screen in zip(names, screens)]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return {"problem": "its herdr-core doesn't say what they show: %s" % error}
+
+    def start_asking(self):
+        """Has a page ask for a port of this Mac in every way it can: in the app's own program, behind the
+        app's wall, and before there is an app."""
+        self.decoy = walls.Decoy()
+        env = {**self.plan["app"]["env"], "COPY_ALIVE": str(self.alive), "COPY_DECOY": str(self.decoy.port)}
+        with self.log("decoy.log") as log:
+            self.asks = subprocess.Popen(
+                self.plan["app"]["run"], env=env, cwd=self.root,
+                stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=(self.alive,),
+            )
+
+    def wait_for_refusal(self):
+        end = time.monotonic() + self.limits["ready"]
+        while True:
+            # First, so that nobody came before it ended.
+            has_ended = self.asks.poll() is not None
+            if self.decoy.was_reached():
+                raise Ends("a page in it could reach a port of this Mac")
+            if has_ended:
+                break
+            self.look()
+            if time.monotonic() >= end:
+                raise Ends("the test of what a page can reach took more than %d s" % self.limits["ready"])
+            time.sleep(POLL)
+        if self.asks.returncode:
+            raise Ends("the test of what a page can reach failed (%d)" % self.asks.returncode)
+        self.decoy.close()
+
+    def wait_for_space(self):
+        """Until Combine's own page lists the space. A key that is sent sooner may be lost."""
+        space = self.plan.get("space")
+        end = time.monotonic() + self.limits["ready"]
+        while space is not None:
+            self.look()
+            said = self.ask_app({"op": "read"})
+            view = (said.get("answer") or {}).get("view") or {}
+            if space in (line.strip() for line in str(view.get("text")).splitlines()):
+                return
+            if time.monotonic() >= end:
+                raise Ends("Combine didn't list its space in %d s: %s" % (self.limits["ready"], json.dumps(said)[-500:]))
+            time.sleep(POLL)
 
     def start_app(self):
         env = {**self.plan["app"]["env"], "COPY_ALIVE": str(self.alive)}
@@ -261,7 +332,10 @@ class Supervisor:
             with self.one_call:
                 if self.why is not None:
                     return self.about()  # It waited for another, and the end came first.
-                return self.ask_app(call)
+                said = self.ask_app(call)
+                if "answer" in said and call.get("op") == "read" and call.get("terminals"):
+                    said["terminals"] = self.terminals()
+                return said
         finally:
             with self.changed:
                 self.calls -= 1
@@ -313,11 +387,16 @@ class Supervisor:
         try:
             if self.plan["walled"]:
                 self.test_walls()
+                self.start_asking()
             self.start_keeper()
             self.start_daemon()
+            self.start_terminals()
+            if self.plan["walled"]:
+                self.wait_for_refusal()
             self.start_app()
             if self.plan["walled"]:
                 self.test_parts()
+            self.wait_for_space()
             with self.changed:
                 self.state, self.used = "ready", time.monotonic()
                 self.changed.notify_all()
@@ -335,14 +414,16 @@ class Supervisor:
     def finish(self):
         print("it ends: %s" % self.why, flush=True)
         self.end_calls()
-        if self.app is not None:
-            self.let_go(self.app)
+        for program in (self.asks, self.app):
+            if program is None:
+                continue
+            self.let_go(program)
             try:
-                self.app.wait(self.limits["quit"])
+                program.wait(self.limits["quit"])
             except subprocess.TimeoutExpired:
-                self.app.kill()
+                program.kill()
             # As long as it takes: what isn't reaped may still use the core.
-            self.app.wait()
+            program.wait()
         if self.daemon is not None:
             self.let_go(self.daemon)
             self.daemon.wait()

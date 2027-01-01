@@ -12,8 +12,9 @@ IDENTIFIER = "com.squashmerge.combine-copy-%s"
 FOLDERS = ("app", "config", "config/herdr-core", "daemon", "home", "project", "run", "state", "tmp", "zdot")
 
 
-def plan(root, number, parts):
-    """`parts` has the paths of `hc`, `combined`, `combine` and `app` (programs) and of `page` (a folder)."""
+def plan(root, number, parts, size=None, scheme=None):
+    """`parts` has the paths of `hc`, `combined`, `combine` and `app` (programs) and of `page` (a folder).
+    `size` and `scheme` are the window's, where they aren't the app's and the Mac's own."""
     # As macOS calls it: /tmp is a link, and the app takes no path with one.
     root = os.path.realpath(root)
     identifier = IDENTIFIER % number
@@ -42,6 +43,8 @@ def plan(root, number, parts):
     app = bundle(root, identifier, parts["app"])
 
     known = {**environment(root), "HC_SESSION": session}
+    looks = {name: value for name, value in (("COPY_SIZE", size), ("COPY_SCHEME", scheme)) if value is not None}
+    project = os.path.join(root, "project")
     return {
         "hc": os.path.join(root, "hc"),
         "daemon": {
@@ -52,8 +55,11 @@ def plan(root, number, parts):
         },
         "app": {
             "run": walls.behind(root, walls.APP, [app]),
-            "env": {**environment(root), "COPY_ROOT": root, "COPY_DAEMON": wire},
+            "env": {**environment(root), "COPY_ROOT": root, "COPY_DAEMON": wire, **looks},
         },
+        # Never an agent. The space is the folder they are in.
+        "terminals": [{"name": "shell", "argv": ["/bin/zsh"], "cwd": project}],
+        "space": os.path.basename(project),
     }
 
 

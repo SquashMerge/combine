@@ -3,7 +3,7 @@
 
 A test copies it into a folder of its own. `hc server start` is all it knows as `hc`. The core is a
 detached process that holds the session's socket, as launchd's is: no signal to its starter reaches it.
-It answers `server.status` and `server.stop`, one JSON object a line, and stops only on a connection that
+It answers `server.status`, `server.stop` and three calls about terminals, one JSON object a line, and stops only on a connection that
 asked for its status before. Files beside the script steer it:
 start-delay (seconds before the core is up), next-id (the id it gives), mute (it answers nothing), all-end (it ends).
 calls.log has a line for each start and stop, with the socket, and each core's process.
@@ -17,6 +17,7 @@ import threading
 import time
 
 here = os.path.dirname(os.path.abspath(__file__))
+RAN = []  # the names of its terminals, which are only noted
 path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "herdr-core", os.environ["HC_SESSION"] + ".sock")
 
 
@@ -50,6 +51,14 @@ def serve(client):
                 log("stop " + path)
                 os.unlink(path)
                 result = {"stopped": True}
+            elif call["method"] == "terminal.run":
+                log("terminal %s" % call["params"]["name"])
+                RAN.append(call["params"]["name"])
+                result = {}
+            elif call["method"] == "terminal.list":
+                result = {"terminals": [{"name": name, "address": "t1"} for name in RAN]}
+            elif call["method"] == "terminal.read":
+                result = {"text": "the screen of " + call["params"]["terminal"]}
             else:
                 result = {"core": {"id": read("next-id", "a" * 32), "name": "stand-in"}, "pid": os.getpid()}
             both.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}) + "\n")

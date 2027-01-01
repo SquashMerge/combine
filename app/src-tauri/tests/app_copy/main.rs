@@ -25,6 +25,8 @@ mod console;
 #[cfg(target_os = "macos")]
 mod copy;
 #[cfg(target_os = "macos")]
+mod decoy;
+#[cfg(target_os = "macos")]
 mod drive;
 #[cfg(target_os = "macos")]
 mod guards;

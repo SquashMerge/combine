@@ -6,7 +6,11 @@
 //! - `COPY_ALIVE`, the number of an open file that it holds until it has ended, for whoever waits
 //!   for that;
 //! - `COPY_OUTSIDE` and `COPY_OUTSIDE_HOME`, a file and a folder it must not be able to read, to test
-//!   its wall with.
+//!   its wall with;
+//! - `COPY_SIZE`, such as `1200x800`, and `COPY_SCHEME`, `light` or `dark`, if its window is to have
+//!   another size than the app's or another scheme than the Mac's;
+//! - `COPY_DECOY`, a port. With that it is no copy: it asks for the port in every way a page can and
+//!   ends (`decoy.rs`).
 //!
 //! It ends by itself, and says why, sooner than it would run with anything but this. Every path it
 //! relies on is in its folder, with no link on the way.
@@ -23,14 +27,18 @@ use combine_app::hosts::config::{parse_hosts, Transport};
 use objc2::MainThreadMarker;
 use objc2_foundation::NSBundle;
 use tauri::plugin::TauriPlugin;
-use tauri::{ActivationPolicy, AppHandle, Manager, RunEvent, WindowEvent, Wry};
+use tauri::utils::config::WindowConfig;
+use tauri::{ActivationPolicy, AppHandle, Manager, RunEvent, Theme, WindowEvent, Wry};
 
 use super::page_files::PageFiles;
-use super::{console, drive, guards, place, wall};
+use super::{console, decoy, drive, guards, place, wall};
 
 pub const ROOT: &str = "COPY_ROOT";
 pub const DAEMON: &str = "COPY_DAEMON";
 pub const ALIVE: &str = "COPY_ALIVE";
+pub const DECOY: &str = "COPY_DECOY";
+pub const SIZE: &str = "COPY_SIZE";
+pub const SCHEME: &str = "COPY_SCHEME";
 /// Set by this program's own test: what only that may ask for.
 pub const FOR_TEST: &str = "COPY_FOR_TEST";
 /// Has the test's copy ask for the front before its window has its place.
@@ -77,6 +85,10 @@ pub struct Given {
 pub fn main() -> ! {
     hold_alive();
     end_with_the_caller();
+    if let Some(port) = std::env::var_os(DECOY) {
+        let port = port.to_str().and_then(|port| port.parse().ok());
+        decoy::ask(port.unwrap_or_else(|| end(REFUSED, "COPY_DECOY is no port")));
+    }
     let (root, daemon) = folder().unwrap_or_else(|why| end(REFUSED, &why));
     let for_test = std::env::var_os(FOR_TEST).is_some();
     let own = NSBundle::mainBundle().bundleIdentifier();
@@ -102,6 +114,7 @@ pub fn main() -> ! {
     for window in &mut config.app.windows {
         window.visible = false;
         window.focus = false;
+        looks(window).unwrap_or_else(|why| end(REFUSED, &why));
     }
 
     guards::put_up();
@@ -140,6 +153,25 @@ pub fn main() -> ! {
         combine_app::on_event(app, event);
     });
     std::process::exit(0)
+}
+
+/// The size and the scheme it was asked for.
+fn looks(window: &mut WindowConfig) -> Result<(), String> {
+    let asked = |name: &str| std::env::var(name).ok();
+    if let Some(size) = asked(SIZE) {
+        let sides = size.split_once('x').and_then(|(width, height)| {
+            Some((width.parse::<u16>().ok()?, height.parse::<u16>().ok()?))
+        });
+        let (width, height) = sides.ok_or_else(|| format!("{SIZE} is {size:?}"))?;
+        (window.width, window.height) = (width.into(), height.into());
+    }
+    window.theme = match asked(SCHEME).as_deref() {
+        None => None,
+        Some("light") => Some(Theme::Light),
+        Some("dark") => Some(Theme::Dark),
+        Some(other) => return Err(format!("{SCHEME} is {other:?}")),
+    };
+    Ok(())
 }
 
 impl Given {

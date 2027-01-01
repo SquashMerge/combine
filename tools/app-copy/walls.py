@@ -9,6 +9,7 @@ import os
 import pty
 import pwd
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -122,6 +123,28 @@ def outside(state):
     return path
 
 
+class Decoy:
+    """A port of this Mac on both its own addresses, where nobody may come. It answers nothing."""
+
+    def __init__(self):
+        for _ in range(20):
+            self.listeners = [socket.create_server(("127.0.0.1", 0))]
+            self.port = self.listeners[0].getsockname()[1]
+            try:
+                self.listeners.append(socket.create_server(("::1", self.port), family=socket.AF_INET6))
+                return
+            except OSError:
+                self.close()  # Another program has it there.
+        raise OSError("no port is free on both 127.0.0.1 and ::1")
+
+    def was_reached(self):
+        return bool(select.select(self.listeners, [], [], 0)[0])
+
+    def close(self):
+        for listener in self.listeners:
+            listener.close()
+
+
 def problems(root, state):
     """What is wrong with the walls in `root`: a program behind each tries what it mustn't be able to do."""
     folder = os.path.join(root, "wall-test")
@@ -132,26 +155,20 @@ def problems(root, state):
         file.write("#!/bin/sh\n")
     os.chmod(os.path.join(folder, "hc"), 0o700)
     terminal, name = pty.openpty()
-    listeners = [socket.create_server((at, 0), family=of) for at, of in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6))]
+    decoy = Decoy()
     try:
         given = {
             "folder": folder, "outside": outside(state), "home": home(), "temporary": temporary(),
             "process": os.getpid(), "terminal": os.ttyname(name),
-            "ports": [listener.getsockname()[1] for listener in listeners],
+            "port": decoy.port,
         }
         found = []
         for which in (APP, CORE):
             found += ["%s: %s" % (which, what) for what in tried(root, which, given)]
-        for listener in listeners:
-            listener.setblocking(False)
-            try:
-                listener.accept()[0].close()
-                found.append("a connection reached a port of this Mac")
-            except BlockingIOError:
-                pass
+        if decoy.was_reached():
+            found.append("a connection reached a port of this Mac")
     finally:
-        for listener in listeners:
-            listener.close()
+        decoy.close()
         os.close(terminal)
         os.close(name)
     shutil.rmtree(folder)

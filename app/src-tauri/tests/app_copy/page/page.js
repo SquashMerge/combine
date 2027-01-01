@@ -18,6 +18,9 @@ at('fail').addEventListener('click', () => {
 });
 // The page's policy refuses it, so nothing goes out.
 at('reach').addEventListener('click', () => fetch('https://example.invalid/').catch(() => say('It was refused')));
+at('colours').addEventListener('click', () => {
+  say(`It is ${matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'}`);
+});
 addEventListener('keydown', (event) => {
   if (event.metaKey) say(`Command with ${event.code}`);
 });

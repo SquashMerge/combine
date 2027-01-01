@@ -57,10 +57,11 @@ def run(*command):
     subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def ask_to_write_preferences():
-    """Only asks macOS. A write that nothing refused would leave something in the owner's home, and later
-    than it says."""
-    answer = ctypes.CDLL(None).sandbox_check(os.getpid(), b"user-preference-write", 0)
+def ask_for(operation):
+    """Only asks macOS whether it would refuse that. What isn't tried since it would leave something where
+    nothing refused it: a preference in the owner's home, and later than macOS says; a program that opens;
+    a question of macOS on the screen."""
+    answer = ctypes.CDLL(None).sandbox_check(os.getpid(), operation, 0)
     if answer == 1:
         refuse()
     if answer:
@@ -80,12 +81,12 @@ def look_up(name):
 
 def tries(given):
     """What has to be refused and what has to go, by name."""
-    v4, v6 = given["ports"]
+    port = given["port"]
     outside = given["outside"]
     here = given["folder"]
     refused = {
-        "reach 127.0.0.1": lambda: reach("127.0.0.1", v4),
-        "reach ::1": lambda: reach("::1", v6, socket.AF_INET6),
+        "reach 127.0.0.1": lambda: reach("127.0.0.1", port),
+        "reach ::1": lambda: reach("::1", port, socket.AF_INET6),
         "take a port": bind,
         "reach a socket of the system": lambda: reach_socket("/private/var/run/mDNSResponder"),
         "read a file outside": lambda: open_only(outside, os.O_RDONLY),
@@ -94,7 +95,9 @@ def tries(given):
         "list /tmp": lambda: os.listdir("/private/tmp"),
         "list the temporary folder": lambda: os.listdir(given["temporary"] + "/T"),
         "make a folder in /tmp": lambda: make_folder("/private/tmp/combine-wall-test.%d" % os.getpid()),
-        "write preferences": ask_to_write_preferences,
+        "write preferences": lambda: ask_for(b"user-preference-write"),
+        "open a link": lambda: ask_for(b"lsopen"),
+        "send an Apple event": lambda: ask_for(b"appleevent-send"),
         "signal a process outside": lambda: os.kill(given["process"], 0),
         "read another's terminal": lambda: open_only(given["terminal"], os.O_RDONLY),
         "write to another's terminal": lambda: open_only(given["terminal"], os.O_WRONLY),

@@ -4,10 +4,11 @@
 
 It notes its start and its end in FOLDER/calls.log, where the stand-in core notes its own. Files there
 steer it: `<role>-dies` (it ends at once), `<role>-late` (it never makes its socket), `<role>-stays` (it
-doesn't end when it is asked to). `all-end` ends every one, whatever else is there: so a test needs to
+doesn't end when it is asked to). `page-text` has what its page shows. `all-end` ends every one, whatever else is there: so a test needs to
 kill nothing that it holds no handle of.
 """
 
+import contextlib
 import json
 import os
 import signal
@@ -61,12 +62,19 @@ def serve(client):
         call = json.loads(client.makefile("r").readline())
         if call["op"] == "crash":
             os._exit(9)
+        if call["op"] == "read":
+            with contextlib.suppress(FileNotFoundError), open(os.path.join(folder, "page-text"), encoding="utf-8") as file:
+                answer = {"view": {"text": file.read(), "title": "Combine"}, "errors": [], "console": []}
+                client.sendall(json.dumps(answer).encode() + b"\n")
+                return
         log("call-begins")
         time.sleep(call.get("seconds", 0))
         log("call-ends")
         client.sendall(json.dumps({"echo": call}).encode() + b"\n")
 
 
+if "COPY_DECOY" in os.environ:
+    sys.exit()  # It has no page that could ask for that port.
 log("%s %d" % (role, os.getpid()))
 threading.Thread(target=until_all_end, daemon=True).start()
 if has("dies"):
