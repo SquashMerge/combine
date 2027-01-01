@@ -131,13 +131,15 @@ class RealTest(unittest.TestCase):
         return next(terminal["text"] for terminal in self.read()["terminals"] if terminal["name"] == name)
 
     def test_the_five_flows(self):
+        """Combine calls a terminal by its program, whatever its name in herdr-core is."""
         self.start(stand_ins=["agent-asks"])
         question = agent.QUESTION
-        self.act({"do": "click", "on": "project"})
 
         with self.subTest("the palette opens a terminal"):
-            self.act({"do": "key", "key": "Meta+k"}, {"do": "type", "text": "shell"}, {"do": "wait", "ms": 300}, {"do": "key", "key": "Enter"})
+            self.assertEqual(self.controls("Terminal"), [])
+            self.act({"do": "key", "key": "Meta+k"}, {"do": "type", "text": "zsh"}, {"do": "wait", "text": "/bin/zsh"}, {"do": "key", "key": "Enter"})
             self.until(lambda: self.controls("Terminal"), "no terminal is open")
+            self.assertEqual(self.controls("Search spaces, terminals and panels"), [])
 
         with self.subTest("a command in it"):
             place = self.controls("Terminal")[0]
@@ -147,22 +149,26 @@ class RealTest(unittest.TestCase):
             self.until(lambda: "\nit-is-42\n" in self.screen("shell"), "the command didn't run")
 
         with self.subTest("a menu renames it"):
-            self.act({"do": "click", "on": "Actions: shell"}, {"do": "click", "on": "Rename…"}, {"do": "wait", "ms": 300})
+            self.act({"do": "click", "on": "Actions: zsh"}, {"do": "click", "on": "Rename…"})
+            self.until(lambda: self.controls("Terminal name"), "there is no field for its name")
             self.act({"do": "type", "text": "renamed", "clear": True}, {"do": "key", "key": "Enter"})
-            self.until(lambda: any(it["name"] == "renamed" for it in self.read()["terminals"]), "it has its old name")
+            self.until(lambda: self.controls("Actions: renamed") and not self.controls("Actions: zsh"), "it has its old name")
 
         with self.subTest("an agent's question is answered"):
             self.until(lambda: question in self.read()["text"], "the question isn't there", 40)
-            self.act({"do": "click", "on": question}, {"do": "type", "text": "a dark red", "on": "Your answer to: " + question})
-            self.act({"do": "click", "on": "Send answer"})
+            self.act({"do": "click", "on": question})
+            self.until(lambda: "antigravity, idle" in self.read()["text"], "Combine doesn't know who asks")
+            self.act({"do": "type", "text": "a dark red", "on": "Your answer to: " + question}, {"do": "click", "on": "Send answer"})
             self.until(lambda: "a dark red" in self.screen("agent-asks"), "the agent didn't get it")
             self.act({"do": "key", "key": "Escape"})
 
         with self.subTest("a tile is split and closed"):
-            self.act({"do": "click", "on": "Split right"}, {"do": "wait", "ms": 300}, {"do": "click", "on": "Cancel"})
+            self.act({"do": "click", "on": "Split right"})
+            self.until(lambda: self.controls("Cancel"), "it doesn't ask what to add")
+            self.act({"do": "click", "on": "Cancel"})
             tiles = self.until(lambda: len(it := self.controls("Close tile")) == 2 and it, "there is no second tile")
             self.act({"do": "click", "control": max(tiles, key=lambda it: it["x"])["control"]})
-            self.until(lambda: len(self.controls("Split right")) == 1, "the second tile is still there")
+            self.until(lambda: len(self.controls("Close tile")) == 1, "the second tile is still there")
         self.stop()
 
     # What ends by itself.
@@ -195,9 +201,10 @@ class RealTest(unittest.TestCase):
                     self.nothing_is_left([*programs.values(), *helpers])
                     if in_step:
                         step.join()
-                        self.assertEqual(said["state"], "ended", said)
-                        # Nobody is left to keep the logs when the supervisor is killed.
-                        self.assertEqual("logs" in said, what != "supervisor", said)
+                        self.assertIn(said["state"], ("ending", "ended"), said)
+                        # Nobody is left to say why, or to keep the logs, when the supervisor is killed.
+                        self.assertEqual("why" in said, what != "supervisor", said)
+                        self.assertEqual(os.path.exists(os.path.join(self.state, self.copy, "why")), what != "supervisor")
 
     def nothing_is_left(self, processes, seconds=120):
         end = time.monotonic() + seconds

@@ -19,8 +19,9 @@ STAND_INS = ("screen", "agent", "agent-asks")  # agent.py
 def plan(root, number, parts, size=None, scheme=None, stand_ins=()):
     """`parts` has the paths of `hc`, `combined`, `combine` and `app` (programs) and of `page` (a folder).
     `size` and `scheme` are the window's, where they aren't the app's and the Mac's own. Each of `stand_ins` gets a terminal."""
-    # As macOS calls it: /tmp is a link, and the app takes no path with one.
-    root = os.path.realpath(root)
+    # As macOS calls it: /tmp is a link, and the app takes no path with one. The core's socket is the exception:
+    # its terminals name it as it was started, and the daemon knows a caller's terminal only by the same spelling.
+    given, root = root, os.path.realpath(root)
     identifier = IDENTIFIER % number
     session = "c" + root.rsplit(".", 1)[1]
     for name in FOLDERS:
@@ -36,7 +37,7 @@ def plan(root, number, parts, size=None, scheme=None, stand_ins=()):
     wire = os.path.join(root, "daemon", "wire.sock")
     write(root, "daemon/daemon.json", json.dumps({
         "version": 1, "backend": "herdr-core",
-        "herdr_core_socket": os.path.join(root, "run", "herdr-core", session + ".sock"),
+        "herdr_core_socket": os.path.join(given, "run", "herdr-core", session + ".sock"),
         "data_dir": os.path.join(root, "daemon", "data"), "socket": wire,
     }))
 

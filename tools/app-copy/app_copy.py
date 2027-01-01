@@ -404,8 +404,10 @@ def act(copy, state, asked, page=None):
     counts = {name: shown.pop(name) for name in ("steps_done", "by_page") if name in shown}
     if page is None:
         # What its page has logged since it was loaded, so also of earlier steps.
-        errors = call(copy, state, {"op": "read", "text": False}).get("answer") or {}
-        shown["errors"] = errors.get("errors")
+        after = call(copy, state, {"op": "read", "text": False})
+        shown["errors"] = (after.get("answer") or {}).get("errors")
+        # A copy that ends lets a step come to its end. So what went wrong may be that it ends, which the app doesn't know.
+        counts.update({name: after[name] for name in ("state", "why", "logs") if "state" in after and name in after})
     return answered(copy, counts, shown, counts.get("steps_done") != len(asked), "not all steps were done")
 
 
@@ -469,12 +471,12 @@ def main(args):
         "recover": lambda: recover(asked.copy, state),
     }[asked.command]()
     print(json.dumps(said, indent=2, ensure_ascii=False))
-    if asked.command in ("read", "act") and "from_app" not in said:
-        return 1
     return exit_code(said, asked.command)
 
 
 def exit_code(said, command):
+    if command in ("read", "act"):
+        return int("problem" in said or "from_app" not in said)
     if "problem" in said or command == "start" and said["state"] == "ended":
         return 1
     return {"ended": 0, "ready": 0, CANNOT: 75, NOT_HERE: 75, NOT_NOW: 75}.get(said.get("state", "ended"), 1)

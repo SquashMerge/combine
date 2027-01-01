@@ -73,7 +73,10 @@ def serve(client):
                 client.sendall(json.dumps({"listed": call["space"] in file.read().splitlines()}).encode() + b"\n")
                 return
         log("call-begins")
-        time.sleep(call.get("seconds", 0))
+        seconds = call.get("seconds", 0)
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(folder, "step-takes"), encoding="utf-8") as file:
+            seconds = float(file.read())
+        time.sleep(seconds)
         log("call-ends")
         client.sendall(json.dumps({"echo": call}).encode() + b"\n")
 

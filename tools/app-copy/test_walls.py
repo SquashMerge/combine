@@ -354,6 +354,9 @@ class WallTest(unittest.TestCase):
         self.assertEqual(said["state"], "ready", said)
         root, copy = Path(said["root"]), said["copy"]
         self.assertEqual(app_copy.ask(slots.find(self.state, copy)[1], "call", call={"op": "hello"})["answer"], {"echo": {"op": "hello"}})
+        # The daemon knows an agent's terminal only by the socket's name that the core itself has.
+        (started,) = [line[len("start "):] for line in (root / "parts/calls.log").read_text().splitlines() if line.startswith("start ")]
+        self.assertEqual(json.loads((root / "daemon/daemon.json").read_text())["herdr_core_socket"], started)
         for role in ("daemon", "app"):
             env = (root / "parts" / (role + ".env")).read_text()
             self.assertIn("HOME=%s/home\n" % os.path.realpath(root), env)
