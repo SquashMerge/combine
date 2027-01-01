@@ -1,8 +1,9 @@
-"""Opens the first terminal of a new Mac through its combined socket: terminal.py <socket> <folder>.
+"""Uses a terminal through a combined socket: terminal.py <socket> <folder or terminal> [protocol] [command].
 
-It does what the app does: New space in the folder, which starts a shell, attach, type, and read
-what the shell printed.
-The wire's encoding and its protocol number are tools/latency/echo_latency.py's.
+It does what the app does: New space in the folder, which starts a shell, or the terminal that is
+there, as hc:t1; then attach, type, and read what the shell printed. The command is typed first.
+The wire's encoding is tools/latency/echo_latency.py's, and so is the protocol number, unless an
+older daemon needs another.
 """
 
 from pathlib import Path
@@ -45,27 +46,33 @@ class Daemon:
         sys.exit(f"terminal: no {wanted} within {LIMIT_S} s")
 
 
-def main(path, folder):
+def main(path, place, protocol=wire.PROTOCOL_VERSION, command="true"):
     daemon = Daemon(path)
-    daemon.send(type="hello", protocol_version=wire.PROTOCOL_VERSION)
+    daemon.send(type="hello", protocol_version=int(protocol))
     host = daemon.read("welcome")["host_id"]
     daemon.send(type="watch_terminals", request=1)
     instance = daemon.read("terminals")["backend"]["instance"]
-    create = {"type": "create", "folder": folder, "name": "First"}
-    daemon.send(type="space_management", request=2, host_id=host, instance=instance, op=create)
-    result = daemon.read("space_management_result")["result"]
-    if result["type"] != "created":
-        sys.exit(f"terminal: no space: {result}")
-    terminal = result["terminal"]
+    terminal = place
+    if not place.startswith("hc:"):
+        create = {"type": "create", "folder": place, "name": "First"}
+        daemon.send(type="space_management", request=2, host_id=host, instance=instance, op=create)
+        result = daemon.read("space_management_result")["result"]
+        if result["type"] != "created":
+            sys.exit(f"terminal: no space: {result}")
+        terminal = result["terminal"]
     options = {"cols": 80, "rows": 24, "display": wire.DISPLAY, "observe": False, "history": 0}
     daemon.send(type="attach", request=3, terminal=terminal, options=options)
     attachment = daemon.read("attached")["attachment"]
     daemon.read("started")
     daemon.send(type="request_ownership", attachment=attachment)
     # Not what was typed, which a terminal shows too, but what the shell made of it.
-    daemon.socket.sendall(wire.encode_input(attachment, b"echo combine-$((6*7))-works\r"))
+    # A number of this run's own, since an old terminal still shows what was printed before.
+    number = time.time_ns() // 1000 % 1000000
+    answer = f"combine-{number * 7}-works".encode()
+    typed = f"{command}; echo combine-$(({number}*7))-works\r"
+    daemon.socket.sendall(wire.encode_input(attachment, typed.encode()))
     seen = b""
-    while b"combine-42-works" not in seen:
+    while answer not in seen:
         message = daemon.read("data")
         seen += message["bytes"]
         daemon.send(type="ack", cursor=message["cursor"])

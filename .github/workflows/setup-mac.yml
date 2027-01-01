@@ -1,5 +1,7 @@
 # Sets up a new Mac from this commit's daemon archive, and another with its Combine.app, with the
-# real herdr-core and launchd (SPEC.md, "Setting up a Mac from the app"). It is started by hand, and must have passed before a release.
+# real herdr-core and launchd; on a third, that app updates a published Combine, removes it and sets
+# it up again (SPEC.md, "Setting up a Mac from the app"). It is started by hand, and must have
+# passed before a release.
 #
 # It installs programs and a service, so it runs only on GitHub's own throwaway Macs. Never give a
 # job here another label: the repository's self-hosted runner is somebody's Mac. The first step of
@@ -121,5 +123,38 @@ jobs:
         if: always()
         with:
           name: app-${{ matrix.runner }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+  # From a published release, which it downloads: the last one of an older protocol.
+  update:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Refuse any runner that isn't GitHub's
+        if: runner.environment != 'github-hosted'
+        run: exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+          path: ${{ runner.temp }}/app
+
+      - name: Update, remove and set up again
+        run: bash tools/setup-mac/update.sh "$(echo "$RUNNER_TEMP"/app/Combine-*.app.zip)" 0.2.1 "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: update-${{ matrix.runner }}
           path: ${{ runner.temp }}/out/
           retention-days: 7
