@@ -626,6 +626,7 @@ mod tests {
 
     use combine_protocol::StreamEnd;
 
+    use super::super::listen::{free_port, is_free, until_free};
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -668,7 +669,7 @@ mod tests {
 
     /// Ports nobody has. Another test may take one in between, which a test then sees fail.
     fn free<const N: usize>() -> [u16; N] {
-        [(); N].map(|()| super::super::listen::free_port())
+        [(); N].map(|()| free_port())
     }
 
     /// Waits for the end of a connection, whose port stays open. A timeout isn't one.
@@ -681,12 +682,6 @@ mod tests {
                 if [ConnectionReset, ConnectionAborted, BrokenPipe].contains(&error.kind()) => {}
             other => panic!("the connection didn't end: {other:?}"),
         }
-    }
-
-    fn is_free(port: u16) -> bool {
-        ["127.0.0.1", "::1"]
-            .iter()
-            .all(|address| TcpStream::connect((*address, port)).is_err())
     }
 
     impl Rig {
@@ -768,14 +763,6 @@ mod tests {
                 ClientMessage::OpenStream(_) | ClientMessage::StreamData(_)
             )));
         }
-
-        fn until_free(&self, port: u16) {
-            let end = Instant::now() + WAIT;
-            while !is_free(port) {
-                assert!(Instant::now() < end, "port {port} is still open");
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
     }
 
     #[test]
@@ -813,8 +800,8 @@ mod tests {
         );
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
         rig.close(second);
-        rig.until_free(port);
-        rig.until_free(api);
+        until_free(port);
+        until_free(api);
     }
 
     #[test]
@@ -872,13 +859,14 @@ mod tests {
             stays: false,
         };
         assert_eq!(rig.said(), (second, Way::Blocked(other)));
-        rig.until_free(further);
+        until_free(further);
         let ClientMessage::StopForward(stop) = rig.sent() else {
             panic!("the host still holds the forward");
         };
         assert_eq!(stop.forward, request);
         // Once the first is closed, the other can have it.
         rig.close(first);
+        until_free(port);
         rig.opened("b", &app);
     }
 
@@ -900,8 +888,7 @@ mod tests {
         assert!(by.is_some() || cfg!(not(target_os = "macos")));
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
         drop(theirs);
-        // A program that another test starts just then has it for a moment longer.
-        rig.until_free(port);
+        until_free(port);
         rig.opened("a", &app);
     }
 
@@ -924,7 +911,7 @@ mod tests {
             // Another program could have the port while the page is still there.
             rig.nothing_goes_through(port);
             rig.service.left(way);
-            rig.until_free(port);
+            until_free(port);
         }
     }
 
@@ -963,7 +950,7 @@ mod tests {
         rig.close(way);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
         rig.close(again);
-        rig.until_free(port);
+        until_free(port);
         rig.opened("b", &app);
     }
 
@@ -977,7 +964,7 @@ mod tests {
         assert_eq!(rig.said(), (way, Way::Waiting));
         rig.nothing_goes_through(port);
         rig.service.left(way);
-        rig.until_free(port);
+        until_free(port);
         rig.reports.send(&host("a"), 2, FromHost::Connected);
         let new = rig.asked("a");
         assert_eq!(rig.said(), (way, Way::Waiting));
@@ -1039,7 +1026,7 @@ mod tests {
         done.store(true, Ordering::SeqCst);
         assert!(other.join().unwrap(), "the port was free for a moment");
         rig.close(way);
-        rig.until_free(port);
+        until_free(port);
     }
 
     #[test]
@@ -1113,7 +1100,7 @@ mod tests {
         stopped(again);
         rig.nothing_goes_through(port);
         rig.service.left(third);
-        rig.until_free(port);
+        until_free(port);
         rig.opened("here", &app);
     }
 
@@ -1260,7 +1247,7 @@ mod tests {
         rig.close(second);
         rig.close(third);
         assert_eq!(tab.read(&mut [0; 1]).unwrap_or(0), 0);
-        rig.until_free(port);
+        until_free(port);
         assert!(rig.said.try_recv().is_err());
     }
 
@@ -1271,6 +1258,9 @@ mod tests {
         let [port, api] = free();
         rig.opened("a", &app(port, &[api]));
         rig.service.stop();
-        assert!(is_free(port) && is_free(api));
+        // The thread that had them is gone by now.
+        assert_eq!(rig.said.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        until_free(port);
+        until_free(api);
     }
 }
