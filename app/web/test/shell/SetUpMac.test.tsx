@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/shell/App';
+import { DetailCommentStore } from '../../src/shell/useDetailComments';
 import type { ConnectionState, HostView } from '../../src/model/hosts';
 import type { Finding, PlanKind, SetupNow, SetupPlan, SetupStep, SetupTask, StepState } from '../../src/model/setup';
 import { MemoryAboutPort } from '../support/memoryAboutPort';
@@ -9,11 +10,13 @@ import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
+import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemoryQuitPort } from '../support/memoryQuitPort';
 import { MemorySetupPort, PLAN } from '../support/memorySetupPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
-import { HOST_A, host, snapshot } from '../support/snapshots';
+import { HOST_A, HOST_B, host, snapshot } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
 
 const GUIDE = 'https://github.com/SquashMerge/combine/blob/main/docs/install.md';
@@ -609,6 +612,21 @@ describe('a removal', () => {
     await press('Remove from this Mac…');
     await press(RED);
     expect(setup.asked).toEqual(['look', 'look removal', 'look', 'look removal', 'run plan-1']);
+  });
+
+  it('names the comments on this Mac that weren’t sent', async () => {
+    const unsentOn = vi.spyOn(DetailCommentStore.prototype, 'unsentOn').mockReturnValue(3);
+    const other = host('builder', HOST_B, connected);
+    const { setup } = await openWith({ kind: 'is_set_up' }, [thisMac(connected), other], 'set_up', {
+      panelPort: new MemoryPanelPort(), promptPort: new MemoryPromptPort(),
+    });
+    setup.finds = removal();
+    await press('Remove from this Mac…');
+    expect(unsentOn).toHaveBeenLastCalledWith([HOST_A]);
+    expect(shown()).toContain('You have 3 unsent comments on this Mac. Send them first: once Combine is removed you can’t.');
+    unsentOn.mockReturnValue(0);
+    say(setup, removal());
+    expect(shown()).not.toContain('unsent');
   });
 
   it('has nothing to press where it can’t remove or nothing is there, and looks again for a removal', async () => {

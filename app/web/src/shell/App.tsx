@@ -4278,6 +4278,7 @@ export function App({
             setSetupOpen(false);
             openPlugins(host, () => pluginsTrigger.current);
           }}
+          unsentOn={(ids) => detailComments?.store.unsentOn(ids) ?? 0}
           onQuit={quitPort === undefined ? undefined : () => quitPort.quit()}
           onClose={() => setSetupOpen(false)}
         />

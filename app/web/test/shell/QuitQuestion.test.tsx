@@ -58,6 +58,8 @@ it('76: tells the app each count, of every space, with the box and a send that i
   await comment(app, BETA, 3);
   await pick(app, BETA, 8, 'Half a thought');
   expect(app.port.counts).toEqual([1, 2, 3]);
+  expect(app.store.unsentOn([ALPHA.space.hostId])).toBe(3);
+  expect(app.store.unsentOn(['host-2' as HostId])).toBe(0);
   app.prompts.defer();
   await run(() => void app.store.send(BETA, SPACE));
   expect(app.port.counts).toEqual([1, 2, 3]);

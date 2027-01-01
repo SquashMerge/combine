@@ -12,6 +12,7 @@ import { StateGlyph } from '../panels/StateGlyph';
 import { moveTab } from './ApproveSheet';
 import { describeHost } from './connectionText';
 import { useBackdropPress } from './useBackdropPress';
+import { countUnsent } from './useDetailComments';
 import type { Setup } from './useSetup';
 import './about.css';
 import './setUpMac.css';
@@ -29,6 +30,8 @@ interface SetUpMacProps {
   onNewSpace?: ((host: HostId) => void) | undefined;
   /** Opens Plugins… on this host, in place of this page. */
   onPlugins?: ((host: HostId) => void) | undefined;
+  /** How many comments on these hosts weren't sent. */
+  unsentOn?: ((hosts: readonly HostId[]) => number) | undefined;
   onQuit?: (() => Promise<void>) | undefined;
   onClose: () => void;
 }
@@ -158,7 +161,7 @@ const FAILED: Record<SetupStep, string> = {
  * What the app would do on this Mac, how it goes, and how it ended. The app does all of it, and goes
  * on when this is closed. Opened again, it shows what is going on or how it ended, or else looks again.
  */
-export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRetryHost, onNewSpace, onPlugins, onQuit, onClose }: SetUpMacProps) {
+export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRetryHost, onNewSpace, onPlugins, unsentOn, onQuit, onClose }: SetUpMacProps) {
   const id = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -260,7 +263,13 @@ export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRe
     body = (
       <>
         {press !== undefined && (
-          <Plan plan={plan} task={task} hostsPath={hostsPath} onLicense={() => setShowsLicense(true)} />
+          <Plan
+            plan={plan}
+            task={task}
+            hostsPath={hostsPath}
+            unsent={unsentOn?.(hosts.flatMap(({ name, hostId }) => (plan.entries.includes(name) ? hostId ?? [] : []))) ?? 0}
+            onLicense={() => setShowsLicense(true)}
+          />
         )}
         <Found found={plan.found} onCopy={copy} />
         <Log label="The background service’s last messages" lines={plan.log} />
@@ -456,8 +465,8 @@ export function SetUpMac({ setup, hosts, hostsPath, aboutPort, openUrlPort, onRe
   );
 }
 
-function Plan({ plan, task, hostsPath, onLicense }: {
-  plan: SetupPlan; task: SetupTask; hostsPath: string; onLicense: () => void;
+function Plan({ plan, task, hostsPath, unsent, onLicense }: {
+  plan: SetupPlan; task: SetupTask; hostsPath: string; unsent: number; onLicense: () => void;
 }) {
   const id = useId();
   const core = plan.herdrCore;
@@ -497,6 +506,9 @@ function Plan({ plan, task, hostsPath, onLicense }: {
           </ul>
         </section>
         <p>Other computers can’t use Combine on this Mac any more.</p>
+        {unsent > 0 && (
+          <p>You have {countUnsent(unsent)} on this Mac. Send {unsent === 1 ? 'it' : 'them'} first: once Combine is removed you can’t.</p>
+        )}
       </>
     );
   }
