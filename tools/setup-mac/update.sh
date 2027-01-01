@@ -34,22 +34,28 @@ install_app() { # <zip>
 }
 pid() { launchctl print "gui/$(id -u)/$label" 2>/dev/null | sed -n 's/^[[:space:]]pid = //p'; }
 # What neither an update nor a removal touches, by its hash: the daemon's data, its settings, the
-# app's, the project, a shell file and herdr-core's programs. Locks, sockets and hosts.json aren't in it.
+# app's, the project, a shell file and herdr-core's programs. Locks, sockets and hosts.json aren't in it,
+# and neither is ids.json: each start of a daemon takes the next numbers there.
 kept() { # <name>
   (
     cd "$HOME" || exit
     find "Library/Application Support/com.squashmerge.combined" "Library/Application Support/com.squashmerge.combine" \
       .config/combine first .zprofile .local/share/herdr-core -type f \
-      ! -name '*.lock' ! -name hosts.json ! -name license-notice.json ! -path '*/com.squashmerge.combined/scratch/*' \
+      ! -name '*.lock' ! -name hosts.json ! -name ids.json ! -name license-notice.json ! -path '*/com.squashmerge.combined/scratch/*' \
       -exec shasum -a 256 {} + | sort -k 2
     readlink .local/bin/herdr-core .local/bin/hc
   ) >"$out/kept-$1.txt"
   wc -l <"$out/kept-$1.txt"
 }
 same() { # <name> <name>
-  diff "$out/kept-$1.txt" "$out/kept-$2.txt" && diff "$out/terminals-$1.txt" "$out/terminals-$2.txt"
+  [ "$(cat "$out/ids-$1.txt")" -le "$(cat "$out/ids-$2.txt")" ] &&
+    diff "$out/kept-$1.txt" "$out/kept-$2.txt" && diff "$out/terminals-$1.txt" "$out/terminals-$2.txt"
 }
-look() { terminals >"$out/terminals-$1.txt"; kept "$1"; } # <name>
+look() { # <name>
+  terminals >"$out/terminals-$1.txt"
+  sed -n 's/.*"ids_reserved_through": \([0-9]*\).*/\1/p' "$daemon/ids.json" >"$out/ids-$1.txt"
+  kept "$1"
+}
 # This Mac is in the app's list `$1` times, by its daemon's socket and ID, and the other machine's
 # entry is as it was written.
 listed() {
