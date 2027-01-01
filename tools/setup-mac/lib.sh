@@ -68,5 +68,23 @@ for terminal in json.loads(replies.readline())["result"]["terminals"]:
     print(terminal["address"], terminal["pid"], began.stdout.strip())
 PY
 }
-open_app() { open --stdout "$out/$name-output.txt" --stderr "$out/$name-output.txt" "$app"; }
+# The layout that the herdr app writes at its first start, without a space yet. Before 0.3.0 Combine
+# made no space without one.
+first_layout() {
+  python3 -I - "$HOME/.local/state/herdr-core/default/default.sock" <<'PY'
+import json, socket, sys
+core = socket.socket(socket.AF_UNIX)
+core.settimeout(10)
+core.connect(sys.argv[1])
+core.sendall(b'{"jsonrpc":"2.0","id":0,"method":"hello","params":{"generation":1}}\n'
+             b'{"jsonrpc":"2.0","id":1,"method":"doc.set","params":'
+             b'{"name":"herdr-app","version":0,"value":{"spaces":[]}}}\n')
+replies = core.makefile()
+replies.readline()
+reply = json.loads(replies.readline())
+if reply.get("result", {}).get("version") != 1:
+    sys.exit(f"no first layout: {reply}")
+PY
+}
+open_app() { open--stdout "$out/$name-output.txt" --stderr "$out/$name-output.txt" "$app"; }
 quit_app() { window menu "Quit Combine" && within 20 eval '! pgrep -x combine-app >/dev/null'; }
