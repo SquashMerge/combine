@@ -27,6 +27,7 @@ pub enum Code {
     Updating,
     Closed,
     BadRequest,
+    Silent,
     Failed,
 }
 
@@ -191,6 +192,12 @@ impl Lists {
             _ => return None,
         }
         self.begun.then(|| self.line())
+    }
+
+    /// The `tracker` line, though the daemon can't name its spaces. They are called by their folders.
+    pub fn begin(&mut self) -> String {
+        self.begun = true;
+        self.line()
     }
 
     /// The questions give way first: their texts, then the newest of them. Items that don't fit

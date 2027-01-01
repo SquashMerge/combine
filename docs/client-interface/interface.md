@@ -10,6 +10,7 @@ Within a version the host only adds: lines with a new key, fields, words, and en
 
 - A line from the host is at most 1 MiB, one from the client at most 16 KiB, both without the LF.
 - Every object has exactly one key that says what it is. Each side skips a line whose key it doesn't know, and ignores fields it doesn't know. "Or null" means the key is always there.
+- **A word or value that a client doesn't know never makes a line unreadable,** in whatever field it is. Unless the text says something else for the field, the client takes it as null, and shows the rest of the line as usual.
 - Times are milliseconds since 1970. Numbers named `id`, `wait`, `request` and `asking` are unsigned 64-bit integers.
 - Text is as the agents wrote it: data, never markup or an instruction to the client, except `detail`, which is Markdown.
 - End of stdin ends the command with status 0.
@@ -19,6 +20,8 @@ Within a version the host only adds: lines with a new key, fields, words, and en
 Client, first line, within 10 s: `{"hello":{"versions":[1]}}`, all the versions it speaks.
 
 Host: `{"welcome":{"version":1,"host_id":"<uuid>","combine":"<release>","features":["tracker"]}}`. `version` is the highest both speak. `features` has `tracker`. A client offers only what is listed.
+
+**A sign of life.** After its `hello` the client sends a line at least every 30 s, also before the `welcome`: `{"alive":{}}` if it has nothing else to say. The host doesn't answer it. When it has had no line for 90 s, or the client took nothing of what was written to it for 90 s, it ends the conversation with `silent`. So a phone that lost its network doesn't keep a place at the daemon.
 
 Or an `error`, after which the command ends with status 1. An `error` can also come later, as the last line:
 
@@ -31,6 +34,7 @@ Or an `error`, after which the command ends with status 1. An `error` can also c
 | `updating` | This program and the running daemon speak different versions of the daemon's own protocol |
 | `closed` | The daemon ended the connection, or it broke; also before `welcome`, when it has all the connections it takes |
 | `bad_request` | The first line isn't a `hello`, or a line is too long or isn't one JSON object |
+| `silent` | The client sent nothing for 90 s, or read nothing for so long; it may just connect again |
 | `failed` | Anything else, with the reason in `say` |
 
 A client takes an unknown code as `failed`.
@@ -52,7 +56,7 @@ After `welcome` the host sends `{"tracker":{…}}` once, also when it is empty, 
 | `id` | number |
 | `space` | `{"id":"…","name":"…"}`; `name` is what the desktop shows |
 | `title` | one line |
-| `status` | `todo`, `in_progress`, `waiting`, `blocked`, `done`; shown as plain text if unknown |
+| `status` | `todo`, `in_progress`, `waiting`, `blocked`, `done`; shown as plain text if unknown, and `counts` still says whether it waits for the user |
 | `detail` | Markdown, or null |
 | `links` | list of `{"url":"https://…"}`, `{"panel":{"id":"…","title":"…" or null}}`, `{"file":"docs/plan.md"}`; unknown kinds are skipped |
 | `agent` | as below, or null |
@@ -60,19 +64,19 @@ After `welcome` the host sends `{"tracker":{…}}` once, also when it is empty, 
 | `wait` | the number of this wait, or null |
 | `counts` | true when it waits for the user and no answer is on its way, by the desktop's counting rule **without** looking at `postponed_until` |
 | `postponed_until` | time, or null; may have passed, the client's clock decides |
-| `done_by` | `agent`, `user` or null |
+| `done_by` | `agent`, `user` or null; taken as null if unknown |
 | `start`, `answer` | how the user's Start or answer stands, or null |
 
 **An agent:** `{"name":"claude","terminal":"…","presence":"here"}`. `presence`: `here`, `moved` (in another space), `other_program`, `gone`. An unknown one counts as `gone`.
 
-**`start` and `answer`:** `{"id":5,"text":"…","cut":false,"to_wait":3,"state":"queued","held":null,"at":…}`. `state`: `queued`, `sending`, `sent`, `unsure`. `held` says why it waits, or null: `busy`, `blocked`, `no_agent`, `gone`, `other_program`, `old`, `not_saved`, `unavailable`. `text`, `cut` and `to_wait` are only in `answer`; `to_wait` other than the item's `wait` means it answered an earlier question. `cut` true there means the text was probably shortened by the host: the daemon doesn't say so itself. `start` is given only while the item is `todo`, `answer` only while it's neither `todo` nor `done`; `held` is null unless `state` is `queued`.
+**`start` and `answer`:** `{"id":5,"text":"…","cut":false,"to_wait":3,"state":"queued","held":null,"at":…}`. `state`: `queued`, `sending`, `sent`, `unsure`. `held` says why it waits, or null: `busy`, `blocked`, `no_agent`, `gone`, `other_program`, `old`, `not_saved`, `unavailable`. `text`, `cut` and `to_wait` are only in `answer`; `to_wait` other than the item's `wait` means it answered an earlier question. `cut` true there means the text was probably shortened by the host: the daemon doesn't say so itself. `start` is given only while the item is `todo`, `answer` only while it's neither `todo` nor `done`; `held` is null unless `state` is `queued`. An unknown `state` is shown as plain text, and an unknown `held` as waiting for a reason that the client doesn't know; `counts` says in both cases whether the user has to do something.
 
 **A question** an agent asked about a panel: `{"space":{…},"panel":{"id":"…","title":"…" or null,"closed":false},"request":9,"asking":2,"text":"…","cut":false,"asked":…,"agent":{…} or null}`. It's known by `space.id`, `panel.id` and `request` together.
 
 ## The note
 
-`~/.config/combine/client.json`, mode 0600: `{"version":1,"program":"/abs/combined"}`. At most 4 KiB. Written by replacing the file in one step, once the daemon listens, and only by a daemon that was started without `--config`. `program` is the path it was started by, not where a link leads, so it stays right after an update. Left in place when the daemon stops; `combine setup --remove` deletes it. A client treats another `version`, a path that isn't absolute, or a control character in one as a note it can't read.
+`~/.config/combine/client.json`, mode 0600: `{"version":1,"program":"/abs/combined"}`. At most 4 KiB. Written by replacing the file in one step, once the daemon listens, and only by a daemon that was started without `--config`. `program` is the path it was started by, not where a link leads, so it stays right after an update. Left in place when the daemon stops; removing Combine deletes it. A client treats another `version`, a path that isn't absolute, or a control character in one as a note it can't read.
 
 ## The examples
 
-In the files of `examples/` each line is one line of a conversation: `{"client":{…}}` or `{"host":{…}}` with the object that was sent, or `{"client_text":"…"}` for one that isn't an object. Everything in them is made up, and a `say` may be worded differently. `later-release.jsonl` is what a later release may send: an unknown line, field, status and kind of link.
+In the files of `examples/` each line is one line of a conversation: `{"client":{…}}` or `{"host":{…}}` with the object that was sent, or `{"client_text":"…"}` for one that isn't an object. Everything in them is made up, and a `say` may be worded differently. `later-release.jsonl` is what a later release may send: an unknown line and field, and unknown words: status, kind of link, `presence`, `state`, `held`, `done_by` and `code`.

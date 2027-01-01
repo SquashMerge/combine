@@ -111,12 +111,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub(super) fn hash_of(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
 /// The hash of a regular file, or `None` if nothing is there.
 pub(super) fn file_hash(path: &Path) -> io::Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
-        Ok(meta) if meta.is_file() => Ok(Some(hex(&Sha256::digest(fs::read(path)?)))),
+        Ok(meta) if meta.is_file() => Ok(Some(hash_of(&fs::read(path)?))),
         Ok(_) => Err(io::Error::other("it isn't a regular file")),
     }
 }

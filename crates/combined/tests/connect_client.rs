@@ -11,12 +11,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     daemon_handshake, read_message, write_message, ClientMessage, DaemonMessage, ErrorCode,
-    ErrorMessage, HostId, Questions, Terminals, Tracker,
+    ErrorMessage, HostId, Questions, RequestId, Terminals, Tracker,
 };
 use combined::core::{ItemFields, TrackerCall};
 use combined::model::ItemStatus;
@@ -29,6 +30,14 @@ const T: u64 = 1_798_800_000_000;
 
 /// Killed when the test ends.
 struct Running(Child);
+
+/// Programs are started one after another: on macOS a new pipe can get into a program that another
+/// test starts at that moment, and then it stays open until that one ends.
+fn alone<T>(start: impl FnOnce() -> T) -> T {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    start()
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -46,12 +55,28 @@ struct Client {
 impl Client {
     /// Starts the command for the daemon at `socket`.
     fn start(scratch: &ShortTempDir, socket: &Path) -> Client {
+        Client::start_with(scratch, socket, |_| {})
+    }
+
+    /// One that may be silent for `millis` only.
+    fn start_short(scratch: &ShortTempDir, socket: &Path, millis: u64) -> Client {
+        Client::start_with(scratch, socket, |command| {
+            command.env("COMBINE_TEST_CLIENT_SILENCE_MS", millis.to_string());
+        })
+    }
+
+    fn start_with(
+        scratch: &ShortTempDir,
+        socket: &Path,
+        more: impl FnOnce(&mut Command),
+    ) -> Client {
         let config = scratch.path().join("client.daemon.json");
         fs::write(&config, json!({"version": 1, "socket": socket}).to_string()).unwrap();
         let mut command = combined_command(scratch);
         command.args(["connect-client", "--config"]).arg(config);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = Running(command.spawn().unwrap());
+        more(&mut command);
+        let mut child = Running(alone(|| command.spawn()).unwrap());
         Client {
             stdin: child.0.stdin.take(),
             stdout: BufReader::new(child.0.stdout.take().unwrap()),
@@ -326,7 +351,7 @@ fn each_error_has_its_own_code() {
     play("updating.jsonl", Some(other), vec![]);
     play("closed.jsonl", Some(serves), vec![vec![bakery()]]);
     play("bad-request.jsonl", Some(serves), vec![vec![bakery()]]);
-    let refusal = error(ErrorCode::Internal, "the list can't\nbe read");
+    let refusal = error(ErrorCode::Malformed, "the list can't\nbe read");
     play("failed.jsonl", Some(serves), vec![vec![refusal]]);
 }
 
@@ -376,6 +401,199 @@ fn what_comes_first_must_be_a_hello_and_a_daemon_must_answer() {
     refused(hello, &left, &scratch, "not_running");
     // A client that goes before it said anything.
     Client::start(&scratch, &nobody).ends(0);
+}
+
+const HELLO: &str = r#"{"hello":{"versions":[1]}}"#;
+
+/// A stand-in daemon that says nothing. The receiver has its connection, which is open as long as
+/// the test keeps it.
+fn mute(scratch: &ShortTempDir) -> (PathBuf, Receiver<UnixStream>) {
+    let socket = scratch.path().join("mute.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (send, connections) = channel();
+    thread::spawn(move || send.send(listener.accept().unwrap().0));
+    (socket, connections)
+}
+
+#[test]
+fn a_client_may_leave_while_the_daemon_has_not_answered() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    let mut client = Client::start(&scratch, &socket);
+    client.say(HELLO);
+    let _open = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    let left = Instant::now();
+    client.ends(0);
+    assert!(
+        left.elapsed() < Duration::from_secs(5),
+        "it waited for the daemon"
+    );
+}
+
+#[test]
+fn what_a_client_says_before_the_daemon_answers_is_not_kept() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    let mut client = Client::start(&scratch, &socket);
+    client.say(HELLO);
+    let _open = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    let line = json!({"later": "x".repeat(16_000)}).to_string();
+    for _ in 0..6_000 {
+        client.say(&line);
+    }
+    // All but a pipe's worth of the 96 MB was read.
+    let pid = client.child.0.id().to_string();
+    let mut ps = Command::new("ps");
+    let ps = alone(|| ps.args(["-o", "rss=", "-p", &pid]).output()).unwrap();
+    let kilobytes: u64 = String::from_utf8(ps.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(kilobytes < 60_000, "it holds {kilobytes} KB");
+    client.ends(0);
+}
+
+/// The daemon puts an error in the place of a list of terminals that doesn't fit a frame.
+#[test]
+fn too_many_terminals_do_not_end_the_tracker() {
+    let scratch = ShortTempDir::new();
+    let socket = scratch.path().join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (send, told) = channel();
+    thread::spawn(move || serves(&listener.accept().unwrap().0, &told));
+    let too_large = |request| {
+        DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::Internal,
+            message: "the terminal list is larger than one frame".to_owned(),
+            request,
+            attachment: None,
+        })
+    };
+    let items = |title: &str| tracker(&json!([item(1, BAKERY, title, "blocked", json!({}))]));
+    let mut client = Client::start(&scratch, &socket);
+    client.say(HELLO);
+    assert_eq!(client.hear()["welcome"]["version"], 1);
+    send.send(vec![items("One"), too_large(Some(RequestId(1)))])
+        .unwrap();
+    let told = client.hear();
+    let told = &told["tracker"]["items"][0];
+    assert_eq!(
+        (&told["title"], &told["space"]["name"]),
+        (&json!("One"), &json!("bakery"))
+    );
+    // It may be so again later, or fit.
+    send.send(vec![too_large(None), items("Two")]).unwrap();
+    assert_eq!(client.hear()["tracker"]["items"][0]["title"], "Two");
+    send.send(vec![bakery()]).unwrap();
+    assert_eq!(
+        client.hear()["tracker"]["items"][0]["space"]["name"],
+        "Bakery"
+    );
+    client.ends(0);
+}
+
+/// Waits until the daemon at the other end of `stream` was let go of.
+fn is_let_go(stream: &UnixStream) {
+    let _ = stream.set_read_timeout(Some(ANSWER_WAIT));
+    let mut rest = Vec::new();
+    (&*stream)
+        .read_to_end(&mut rest)
+        .expect("its connection was kept");
+}
+
+#[test]
+fn a_client_that_says_nothing_is_let_go() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    let mut client = Client::start_short(&scratch, &socket, 1_500);
+    client.say(HELLO);
+    let daemon = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    daemon_handshake(&mut &daemon, &mut &daemon, &HostId(HOST.to_owned())).unwrap();
+    write_message(&mut &daemon, &bakery()).unwrap();
+    assert_eq!(client.hear()["welcome"]["version"], 1);
+    assert_eq!(client.hear()["tracker"]["items"], json!([]));
+    // Signs of life keep it for longer than it may be silent.
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(300));
+        client.say(r#"{"alive":{}}"#);
+    }
+    assert!(client.child.0.try_wait().unwrap().is_none());
+    assert_eq!(client.hear()["error"]["code"], "silent");
+    is_let_go(&daemon);
+    client.ends(1);
+}
+
+#[test]
+fn a_client_that_reads_nothing_is_let_go() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    let mut client = Client::start_short(&scratch, &socket, 1_500);
+    client.say(HELLO);
+    let daemon = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    daemon_handshake(&mut &daemon, &mut &daemon, &HostId(HOST.to_owned())).unwrap();
+    // More than a pipe holds.
+    let long = item(1, BAKERY, &"x".repeat(500_000), "blocked", json!({}));
+    write_message(&mut &daemon, &tracker(&json!([long]))).unwrap();
+    write_message(&mut &daemon, &bakery()).unwrap();
+    let begun = Instant::now();
+    let mut stdin = client.stdin.take().unwrap();
+    // It says that it is there all the time.
+    while client.child.0.try_wait().unwrap().is_none() {
+        assert!(begun.elapsed() < ANSWER_WAIT * 2, "its connection was kept");
+        let _ = writeln!(stdin, r#"{{"alive":{{}}}}"#);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(begun.elapsed() >= Duration::from_millis(1_500));
+    assert_eq!(client.child.0.wait().unwrap().code(), Some(1));
+    is_let_go(&daemon);
+}
+
+/// The example for clients of what a later release may send has an unknown word wherever the host
+/// has words, and is made as all others are.
+#[test]
+fn the_example_of_a_later_release_has_every_kind_of_unknown_word() {
+    let lines = example("later-release.jsonl");
+    let host = || lines.iter().filter_map(|line| line.get("host"));
+    let tracker = host().find_map(|line| line.get("tracker")).unwrap();
+    let items = tracker["items"].as_array().unwrap();
+    let known = json!([
+        "todo",
+        "in_progress",
+        "waiting",
+        "blocked",
+        "done",
+        "here",
+        "moved",
+        "other_program",
+        "gone",
+        "queued",
+        "sending",
+        "sent",
+        "unsure",
+        "busy",
+        "no_agent",
+        "old",
+        "not_saved",
+        "unavailable",
+        "agent",
+        "user",
+    ]);
+    let known = known.as_array().unwrap();
+    for place in [
+        "/status",
+        "/agent/presence",
+        "/start/state",
+        "/start/held",
+        "/answer/held",
+        "/done_by",
+    ] {
+        let words = items.iter().filter_map(|item| item.pointer(place));
+        let mut words = words.filter(|word| word.is_string());
+        assert!(words.any(|word| !known.contains(word)), "{place}");
+    }
+    let code = host().find_map(|line| line.pointer("/error/code")).unwrap();
+    assert_eq!(code, "tired");
 }
 
 /// Against the whole daemon.
@@ -430,7 +648,7 @@ fn serve(scratch: &ShortTempDir, program: &Path, args: &[&str]) -> (Running, Pat
     let mut command = Command::new(program);
     command.env_clear().env("HOME", scratch.path().join("home"));
     command.arg("serve").args(args).stdin(Stdio::null());
-    let daemon = Running(command.spawn().unwrap());
+    let daemon = Running(alone(|| command.spawn()).unwrap());
     let deadline = Instant::now() + ANSWER_WAIT;
     while UnixStream::connect(&socket).is_err() {
         assert!(Instant::now() < deadline, "the daemon did not serve");

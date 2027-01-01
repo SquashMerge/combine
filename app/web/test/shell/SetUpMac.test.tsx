@@ -611,6 +611,7 @@ describe('a removal', () => {
     expect(document.activeElement).toBe(within(dialog()!).getByRole('heading', { name: RED }));
     const items = within(dialog()!).getAllByRole('listitem').map((item) => item.textContent);
     expect(items[0]).toBe('Take “studio” and “home” out of this app’s list.');
+    expect(items[2]).toContain('the note that tells phone apps where Combine is, ~/.config/combine/client.json');
     expect(items).toHaveLength(7);
     expect(shown()).toContain('It leaves as they are');
     expect(within(dialog()!).getByRole('button', { name: RED }).className).toBe('button-danger');
