@@ -6,6 +6,7 @@
 mod lines;
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,8 +19,11 @@ use combine_protocol::{
     client_handshake, read_message, write_message, ClientMessage, DaemonMessage, ErrorCode,
     HandshakeError, HostId, ReadError, RequestId, WatchTerminals,
 };
+use mio::unix::SourceFd;
+use mio::{Events, Interest, Poll, Token};
 use serde_json::{Map, Value};
 
+use super::connection::{too_large, TERMINALS};
 use lines::{Code, Lists, VERSIONS};
 
 /// The most bytes of a line from the client, without its line feed.
@@ -29,8 +33,8 @@ const FIRST: Duration = Duration::from_secs(10);
 /// How long the client may say nothing after its hello, or take nothing of what is written to it.
 /// Three of its signs of life may come in that time.
 pub const SILENCE: Duration = Duration::from_secs(90);
-/// How much is written at a time: what the client took is known by that.
-const PIECE: usize = 4096;
+/// How much is written at a time while there is room. An output with room takes this much at once.
+const PIECE: usize = 512;
 /// How long the last line may take to be written.
 const LAST: Duration = Duration::from_secs(5);
 const WATCH: RequestId = RequestId(1);
@@ -72,7 +76,9 @@ fn serve(
     let writer = Arc::clone(outbox);
     let gone = events.clone();
     thread::spawn(move || {
-        if writer.write_to(&mut io::stdout()).is_err() {
+        let out = io::stdout();
+        let has_room = || has_room(out.as_fd());
+        if writer.write_to(&mut out.lock(), has_room).is_err() {
             let _ = gone.send(Event::Left);
         }
     });
@@ -219,13 +225,16 @@ fn follow(stream: UnixStream, outbox: &Outbox) -> Failure {
         return closed();
     }
     let mut lists = Lists::default();
+    let unnamed = too_large(TERMINALS);
     let mut stream = BufReader::new(stream);
     loop {
         match read_message(&mut stream) {
-            // The list of the terminals didn't fit a frame. Of that only the spaces' names are used.
-            Ok(Some(DaemonMessage::Error(error))) if error.code == ErrorCode::Internal => {
-                if error.request == Some(WATCH) {
-                    outbox.put_list(lists.begin());
+            // In the place of a list of terminals. Of that only the spaces' names are used.
+            Ok(Some(DaemonMessage::Error(error)))
+                if error.code == ErrorCode::Internal && error.message == unnamed =>
+            {
+                if let Some(line) = lists.unname() {
+                    outbox.put_list(line);
                 }
             }
             Ok(Some(DaemonMessage::Error(error))) => {
@@ -242,6 +251,20 @@ fn follow(stream: UnixStream, outbox: &Outbox) -> Failure {
     }
 }
 
+/// Whether `out` takes a whole [`PIECE`] without waiting. What can't be asked, as a file, does.
+fn has_room(out: BorrowedFd<'_>) -> bool {
+    let ask = || {
+        let mut poll = Poll::new()?;
+        let fd = out.as_raw_fd();
+        let registry = poll.registry();
+        registry.register(&mut SourceFd(&fd), Token(0), Interest::WRITABLE)?;
+        let mut events = Events::with_capacity(1);
+        poll.poll(&mut events, Some(Duration::ZERO))?;
+        Ok::<_, io::Error>(!events.is_empty())
+    };
+    ask().unwrap_or(true)
+}
+
 /// What is still to be written. Only the newest list is kept for a slow client.
 #[derive(Default)]
 struct Outbox {
@@ -255,7 +278,7 @@ struct Waiting {
     list: Option<String>,
     last: Option<String>,
     written: bool,
-    /// Since when the client has had a piece to take.
+    /// Since when the client has taken nothing of what it has to take.
     writing: Option<Instant>,
 }
 
@@ -288,8 +311,9 @@ impl Outbox {
             .is_some_and(|since| since.elapsed() >= limit)
     }
 
-    /// Writes the lines as they come, until the last one is written.
-    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+    /// Writes the lines as they come, until the last one is written. Without room it writes byte by
+    /// byte, so that a client that takes only a few is seen to.
+    fn write_to(&self, out: &mut impl Write, has_room: impl Fn() -> bool) -> io::Result<()> {
         loop {
             let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
             let nothing = |waiting: &mut Waiting| {
@@ -305,14 +329,16 @@ impl Outbox {
                 None => (true, waiting.last.take().unwrap_or_default()),
             };
             drop(waiting);
-            let written = (line + "\n")
-                .as_bytes()
-                .chunks(PIECE)
-                .try_for_each(|piece| {
-                    self.change(|waiting| waiting.writing = Some(Instant::now()));
-                    out.write_all(piece)?;
-                    out.flush()
-                });
+            let line = line + "\n";
+            let mut rest = line.as_bytes();
+            let mut written = Ok(());
+            while !rest.is_empty() && written.is_ok() {
+                self.change(|waiting| waiting.writing = Some(Instant::now()));
+                let most = if has_room() { PIECE } else { 1 };
+                let (piece, later) = rest.split_at(most.min(rest.len()));
+                written = out.write_all(piece).and_then(|()| out.flush());
+                rest = later;
+            }
             self.change(|waiting| waiting.writing = None);
             if is_last || written.is_err() {
                 self.change(|waiting| waiting.written = true);
@@ -353,7 +379,8 @@ mod tests {
         outbox.put_list("old".to_owned());
         outbox.put_list("new".to_owned());
         let writer = Arc::clone(&outbox);
-        let written = thread::spawn(move || writer.write_to(&mut Slow(wait, tell)).is_ok());
+        let written =
+            thread::spawn(move || writer.write_to(&mut Slow(wait, tell), || true).is_ok());
         drop(go);
         outbox.close("error".to_owned());
         assert!(written.join().unwrap());

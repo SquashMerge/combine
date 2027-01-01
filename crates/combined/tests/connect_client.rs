@@ -158,6 +158,15 @@ fn serves(stream: &UnixStream, told: &Receiver<Vec<DaemonMessage>>) {
 /// Before each list and error the `daemon`, if there is one, sends the next of `steps`. It ends
 /// the connection before the error `closed`.
 fn play(name: &str, daemon: Option<StandIn>, steps: Steps) {
+    play_with(name, daemon, steps, Client::start);
+}
+
+fn play_with(
+    name: &str,
+    daemon: Option<StandIn>,
+    steps: Steps,
+    start: impl FnOnce(&ShortTempDir, &Path) -> Client,
+) {
     let scratch = ShortTempDir::new();
     let socket = scratch.path().join("d.sock");
     let (send, told) = channel();
@@ -167,7 +176,7 @@ fn play(name: &str, daemon: Option<StandIn>, steps: Steps) {
         thread::spawn(move || daemon(&listener.accept().unwrap().0, &told));
     }
     let mut steps = steps.into_iter();
-    let mut client = Client::start(&scratch, &socket);
+    let mut client = start(&scratch, &socket);
     let mut code = 0;
     for line in example(name) {
         if let Some(said) = line.get("client") {
@@ -187,7 +196,12 @@ fn play(name: &str, daemon: Option<StandIn>, steps: Steps) {
                     send = None;
                 }
             }
-            assert_eq!(client.hear(), wanted, "{name}");
+            let mut heard = client.hear();
+            if wanted["error"]["code"] == "silent" {
+                // The tests don't wait so long as it says there.
+                heard["error"]["say"] = wanted["error"]["say"].clone();
+            }
+            assert_eq!(heard, wanted, "{name}");
         }
     }
     assert!(steps.next().is_none());
@@ -351,8 +365,10 @@ fn each_error_has_its_own_code() {
     play("updating.jsonl", Some(other), vec![]);
     play("closed.jsonl", Some(serves), vec![vec![bakery()]]);
     play("bad-request.jsonl", Some(serves), vec![vec![bakery()]]);
-    let refusal = error(ErrorCode::Malformed, "the list can't\nbe read");
+    let refusal = error(ErrorCode::Internal, "the list can't\nbe read");
     play("failed.jsonl", Some(serves), vec![vec![refusal]]);
+    let short = |scratch: &ShortTempDir, socket: &Path| Client::start_short(scratch, socket, 1_500);
+    play_with("silent.jsonl", Some(serves), vec![vec![bakery()]], short);
 }
 
 /// The client's first line, and what it is told for it.
@@ -482,15 +498,19 @@ fn too_many_terminals_do_not_end_the_tracker() {
         (&told["title"], &told["space"]["name"]),
         (&json!("One"), &json!("bakery"))
     );
-    // It may be so again later, or fit.
+    // It may fit later, or be so again: then no old name is left.
+    for (now, name) in [(bakery(), "Bakery"), (too_large(None), "bakery")] {
+        send.send(vec![now]).unwrap();
+        let told = client.hear();
+        assert_eq!(told["tracker"]["items"][0]["space"]["name"], name);
+    }
     send.send(vec![too_large(None), items("Two")]).unwrap();
     assert_eq!(client.hear()["tracker"]["items"][0]["title"], "Two");
-    send.send(vec![bakery()]).unwrap();
-    assert_eq!(
-        client.hear()["tracker"]["items"][0]["space"]["name"],
-        "Bakery"
-    );
-    client.ends(0);
+    // No other error of that code is passed over.
+    send.send(vec![error(ErrorCode::Internal, "the count is larger")])
+        .unwrap();
+    assert_eq!(client.hear()["error"]["code"], "failed");
+    client.ends(1);
 }
 
 /// Waits until the daemon at the other end of `stream` was let go of.
@@ -547,6 +567,37 @@ fn a_client_that_reads_nothing_is_let_go() {
     assert!(begun.elapsed() >= Duration::from_millis(1_500));
     assert_eq!(client.child.0.wait().unwrap().code(), Some(1));
     is_let_go(&daemon);
+}
+
+/// It takes less in all than is written at a time, and never nothing for as long as it may.
+#[test]
+fn a_client_that_reads_slowly_is_kept() {
+    let scratch = ShortTempDir::new();
+    let (socket, connections) = mute(&scratch);
+    let mut client = Client::start_short(&scratch, &socket, 1_500);
+    client.say(HELLO);
+    let daemon = connections.recv_timeout(ANSWER_WAIT).unwrap();
+    daemon_handshake(&mut &daemon, &mut &daemon, &HostId(HOST.to_owned())).unwrap();
+    let title = "x".repeat(200_000);
+    let long = item(1, BAKERY, &title, "blocked", json!({}));
+    write_message(&mut &daemon, &tracker(&json!([long]))).unwrap();
+    write_message(&mut &daemon, &bakery()).unwrap();
+    assert_eq!(client.hear()["welcome"]["version"], 1);
+    // Past what was read ahead here, so that each byte is one that the host can write on for.
+    let ahead = client.stdout.buffer().len();
+    let mut text = vec![0; ahead];
+    client.stdout.read_exact(&mut text).unwrap();
+    for _ in 0..25 {
+        thread::sleep(Duration::from_millis(200));
+        client.say(r#"{"alive":{}}"#);
+        let mut few = [0; 16];
+        client.stdout.get_mut().read_exact(&mut few).unwrap();
+        text.extend(few);
+    }
+    client.stdout.read_until(b'\n', &mut text).unwrap();
+    let told: Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(told["tracker"]["items"][0]["title"], title);
+    client.ends(0);
 }
 
 /// The example for clients of what a later release may send has an unknown word wherever the host

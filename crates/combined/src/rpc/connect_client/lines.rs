@@ -194,10 +194,13 @@ impl Lists {
         self.begun.then(|| self.line())
     }
 
-    /// The `tracker` line, though the daemon can't name its spaces. They are called by their folders.
-    pub fn begin(&mut self) -> String {
+    /// The daemon can't name its spaces now, so they are called by their folders. Gives the new
+    /// `tracker` line if that changes it, or if it is the first.
+    pub fn unname(&mut self) -> Option<String> {
+        let changes = !self.begun || !self.names.is_empty();
+        self.names.clear();
         self.begun = true;
-        self.line()
+        changes.then(|| self.line())
     }
 
     /// The questions give way first: their texts, then the newest of them. Items that don't fit

@@ -16,8 +16,9 @@ async-trait = "=0.1.92"
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 # File/descriptor flags and the executable's platform shims.
 libc = "=0.2.192"
-# Only for the stream runner's stdout: a pipe read through a poll a waker can interrupt. Already
-# in the tree through tokio's `net`, at this version and with these features.
+# For the stream runner's stdout, a pipe read through a poll a waker can interrupt, and to ask if
+# `connect-client`'s own has room. Already in the tree through tokio's `net`, at this version and
+# with these features.
 mio = { version = "=1.2.6", features = ["os-poll", "os-ext"] }
 notify = "=9.0.1"
 # Markdown, for the links a panel's text holds (model/panel_links.rs only).
