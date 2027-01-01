@@ -10,6 +10,7 @@ the screen.
 import json
 import os
 import pty
+import re
 import shutil
 import signal
 import struct
@@ -205,7 +206,12 @@ class RealTest(unittest.TestCase):
         said = app_copy.picture(self.copy, self.state)
         self.assertEqual(app_copy.exit_code(said, "picture"), 0, said)
         shown = self.read()
-        self.assertEqual((said["from_app"]["width"], said["from_app"]["height"]), (shown["width"], shown["height"]))
+        size = shown["width"], shown["height"]
+        self.assertEqual((said["from_app"]["width"], said["from_app"]["height"]), size)
+        # What the file itself has, whatever the answer says.
+        ask = ["/usr/bin/sips", "-g", "format", "-g", "pixelWidth", "-g", "pixelHeight", said["picture"]]
+        facts = dict(re.findall(r"^  (\w+): (\w+)$", subprocess.run(ask, check=True, capture_output=True, text=True).stdout, re.M))
+        self.assertEqual(facts, {"format": "jpeg", "pixelWidth": str(size[0]), "pixelHeight": str(size[1])})
         keep = os.environ.get("APP_COPY_PICTURES")
         if keep:
             shutil.copy(said["picture"], os.path.join(keep, name + ".jpg"))
