@@ -323,7 +323,8 @@ def recover(copy, state):
 
 def uses(root):
     """Whether a process of this account has `root` in its command or its environment, as all of a
-    copy's have."""
+    copy's have. macOS doesn't show the environment of its own programs, so a shell of a terminal, which
+    has it only there, isn't seen; what holds the terminals is."""
     seen = subprocess.run(["/bin/ps", "-axEww", "-o", "command="], stdout=subprocess.PIPE, check=True)
     return root.encode() in seen.stdout
 
@@ -402,12 +403,12 @@ def act(copy, state, asked, page=None):
     shown = dict(said["answer"])
     # Numbers of our own driver.
     counts = {name: shown.pop(name) for name in ("steps_done", "by_page") if name in shown}
+    after = call(copy, state, {"op": "read", "text": False})
     if page is None:
         # What its page has logged since it was loaded, so also of earlier steps.
-        after = call(copy, state, {"op": "read", "text": False})
         shown["errors"] = (after.get("answer") or {}).get("errors")
-        # A copy that ends lets a step come to its end. So what went wrong may be that it ends, which the app doesn't know.
-        counts.update({name: after[name] for name in ("state", "why", "logs") if "state" in after and name in after})
+    # A copy that ends lets a step come to its end. So what went wrong may be that it ends, which the app doesn't know.
+    counts.update({name: after[name] for name in ("state", "why", "logs") if "state" in after and name in after})
     return answered(copy, counts, shown, counts.get("steps_done") != len(asked), "not all steps were done")
 
 
