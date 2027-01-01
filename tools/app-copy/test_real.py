@@ -12,6 +12,7 @@ import os
 import pty
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,107 @@ class RealTest(unittest.TestCase):
             self.act(*self.a_command("echo still-$((6*8))"))
             self.until(lambda: "\nstill-48\n" in self.screen("shell"), "the first tile's terminal takes no command")
         self.stop()
+
+    def picture(self, name):
+        """One of the whole window, kept for a look by eye where APP_COPY_PICTURES names a folder."""
+        said = app_copy.picture(self.copy, self.state)
+        self.assertEqual(app_copy.exit_code(said, "picture"), 0, said)
+        shown = self.read()
+        self.assertEqual((said["from_app"]["width"], said["from_app"]["height"]), (shown["width"], shown["height"]))
+        keep = os.environ.get("APP_COPY_PICTURES")
+        if keep:
+            shutil.copy(said["picture"], os.path.join(keep, name + ".jpg"))
+        return said["picture"]
+
+    def colors(self, picture, points):
+        """The colour of a picture at each point: (red, green, blue)."""
+        plain = self.dir / "plain.bmp"
+        subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", picture, "--out", str(plain)], check=True, capture_output=True)
+        data = plain.read_bytes()
+        start, (width, height), depth = struct.unpack_from("<I", data, 10)[0], struct.unpack_from("<ii", data, 18), struct.unpack_from("<H", data, 28)[0]
+        row = (width * depth + 31) // 32 * 4
+        found = []
+        for x, y in points:
+            # From the lowest row up, unless the height is negative.
+            at = start + (y if height < 0 else height - 1 - y) * row + x * depth // 8
+            blue, green, red = data[at:at + 3]
+            found.append((red, green, blue))
+        return found
+
+    def test_a_web_page_and_what_lies_over_it(self):
+        self.start(stand_ins=["web-page"], scheme="light")
+        self.act({"do": "click", "on": "project"})
+        page = "Stand-in page"
+        self.until(lambda: "from_app" in (said := app_copy.read(self.copy, self.state, page=page)) and "problem" not in said, "it isn't shown", 40)
+        said = app_copy.act(self.copy, self.state, steps.steps([{"do": "click", "on": "Press"}]), page)
+        self.assertEqual(app_copy.exit_code(said, "act"), 0, said)
+        self.assertIn("pressed", self.read(page=page)["text"].split("\n"))
+
+        def is_red(color):
+            # Also where the palette dims it.
+            return color[0] > 60 and color[0] > 2 * max(color[1:])
+
+        # Two points of the page: under the palette, and beside it.
+        shown = self.read()
+        points = (shown["width"] // 2 + 150, 140), (shown["width"] - 40, shown["height"] - 120)
+        alone = self.colors(self.picture("page"), points)
+        self.assertEqual([is_red(color) for color in alone], [True, True], alone)
+        self.act({"do": "key", "key": "Meta+k"})
+        self.until(lambda: self.controls("Search spaces, terminals and panels"), "no palette")
+        covered = self.colors(self.picture("page-under-the-palette"), points)
+        self.assertEqual([is_red(color) for color in covered], [False, True], covered)
+        self.act({"do": "key", "key": "Escape"})
+        self.stop()
+
+    def test_panels_of_a_stand_in(self):
+        self.start(stand_ins=["diagram", "records"])
+        self.act({"do": "click", "on": "project"})
+        self.until(lambda: {"row one", "row two"} <= set(self.read()["text"].split("\n")), "no records", 40)
+        self.picture("records")
+        # The diagram's words are there already, behind that window.
+        self.act({"do": "click", "on": "Close"})
+        self.until(lambda: "row one" not in self.read()["text"], "the records stay")
+        self.until(lambda: {"Begin", "End"} <= set(self.read()["text"].split("\n")), "no diagram", 40)
+        self.picture("diagram")
+        self.stop()
+
+    def test_two_copies_share_nothing(self):
+        """Each is used while the other is there, and the end of one is none of the other's."""
+        self.start(scheme="light")
+        one = self.copy, self.root
+        self.start(scheme="dark")
+        other = self.copy, self.root
+        third = app_copy.start_app(self.state)
+        self.assertEqual(third["state"], "busy", third)
+        self.assertIn(one[0], json.dumps(third))
+        for (self.copy, self.root), word in ((one, "first"), (other, "second")):
+            self.open_terminal()
+            self.act(*self.a_command("echo %s-$((6*7))" % word))
+            self.until(lambda word=word: "\n%s-42\n" % word in self.screen("shell"), "the command didn't run")
+        self.assertNotIn("first-42", self.screen("shell"))
+        # A crash of one leaves the other, and a new one takes the free slot. The old name reaches none.
+        self.copy, self.root = one
+        programs = self.programs()
+        counted = self.counted(programs)
+        os.kill(programs["app"], signal.SIGKILL)
+        end = time.monotonic() + 60
+        while slots.find(self.state, one[0]) is not None:
+            self.assertLess(time.monotonic(), end, "its slot stays")
+            time.sleep(0.1)
+        self.assertEqual({pid for pid, _ in counted} & {pid for pid, _ in self.all_running()}, set())
+        self.copy, self.root = other
+        self.act(*self.a_command("echo still-$((6*7))"))
+        self.until(lambda: "\nstill-42\n" in self.screen("shell"), "the other one went too")
+        self.start()
+        new = self.copy, self.root
+        self.assertEqual(app_copy.stop(one[0], self.state)["state"], "ended")
+        self.assertEqual(app_copy.act(one[0], self.state, [{"type": "wait", "ms": 1}])["state"], "ended")
+        for self.copy, self.root in (new, other):
+            self.assertIn("project", self.read()["text"].split("\n"))
+        for self.copy, self.root in (new, other):
+            self.assertEqual(app_copy.stop(self.copy, self.state)["state"], "ended")
+            self.assertFalse(self.root.exists())
+        self.assertEqual(self.taken(), [])
 
     # What ends by itself.
 

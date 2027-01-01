@@ -21,14 +21,15 @@ use super::copy::{
 };
 use super::decoy;
 use super::page_files::{is_as_tauri_packs_it, SMALL};
-use super::place::picks_one_page_and_knows_a_screen;
+use super::picture::looked_at;
+use super::place::{picks_one_page_and_knows_a_screen, COLORS};
 use super::program::{asked, print_result, run};
 use super::wall;
 
 const IDENTIFIER: &str = "com.squashmerge.combine-copy-test";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const CASES: [(&str, fn()); 15] = [
+const CASES: [(&str, fn()); 16] = [
     ("a_page_is_as_tauri_packs_it", is_as_tauri_packs_it),
     (
         "one_page_is_picked_and_a_screen_known",
@@ -39,6 +40,10 @@ const CASES: [(&str, fn()); 15] = [
     (
         "a_point_goes_to_what_is_on_top",
         a_point_goes_to_what_is_on_top,
+    ),
+    (
+        "a_picture_has_every_page_as_it_lies",
+        a_picture_has_every_page_as_it_lies,
     ),
     (
         "the_quit_question_shows_nothing",
@@ -603,6 +608,62 @@ fn a_point_goes_to_what_is_on_top() {
         (fields(None), fields(Some("Lower")), fields(Some("Upper"))),
         (1, 0, 1)
     );
+    copy.is_out_of_sight();
+}
+
+/// Each page of the test has a colour of its own. Combine's page is the small one, without any.
+fn a_picture_has_every_page_as_it_lies() {
+    let mut copy = start(&USUAL);
+    copy.is_ready();
+    let (lower, upper) = ([300, 200, 300, 200], [350, 260, 300, 200]);
+    for (page, place) in [("Lower", lower), ("Upper", upper)] {
+        copy.ask(&json!({ "op": "cover", "title": page, "place": place }));
+        let here = json!({ "op": "act", "page": page, "steps": [waits_for(page)] });
+        let end = Instant::now() + PATIENCE;
+        while copy.ask(&here)["steps_done"] != 1 {
+            assert!(Instant::now() < end, "{page} isn't there");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let window = copy.facts()["place"].clone();
+    let own = copy.ask(&json!({ "op": "read" }))["view"].clone();
+    let bar = (window[3].as_f64().expect("a height") - own["height"].as_f64().expect("a height"))
+        as isize;
+    assert!(bar > 0, "nothing covers the page's top, so this shows less");
+
+    let said = copy.ask(&json!({ "op": "picture", "name": 7 }));
+    assert_eq!(said["missing"], json!([]), "{said}");
+    assert_eq!(
+        (&said["width"], &said["height"]),
+        (&own["width"], &own["height"]),
+        "{said}"
+    );
+    // In points of Combine's page: each page's corners, and where the upper one covers the lower one.
+    let points = [
+        (290, 250),
+        (305, 390),
+        (340, 390),
+        (360, 390),
+        (640, 450),
+        (655, 450),
+    ];
+    let points = points.map(|(x, y)| (x, y - bar));
+    let (size, colors) = looked_at(&copy.root.join("pictures/7.jpg"), &points);
+    assert_eq!(
+        json!([size.0, size.1]),
+        json!([said["width"], said["height"]])
+    );
+    let near = |color: [f64; 3], wanted: [f64; 3]| {
+        // Two colour spaces and a JPEG lie between them.
+        color.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 60.0)
+    };
+    let [red, blue] = COLORS;
+    let wanted = [None, Some(red), Some(red), Some(blue), Some(blue), None];
+    for ((color, wanted), at) in colors.into_iter().zip(wanted).zip(points) {
+        let is = [red, blue].into_iter().find(|it| near(color, *it));
+        assert_eq!(is, wanted, "{at:?} is {color:?}");
+    }
+    assert!(copy.ask(&json!({ "op": "picture", "name": "../x" }))["problem"].is_string());
     copy.is_out_of_sight();
 }
 

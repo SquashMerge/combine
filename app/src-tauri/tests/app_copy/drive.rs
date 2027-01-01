@@ -5,6 +5,8 @@
 //! - `{"op":"act","steps":[…]}`, with steps as the protocol has them.
 //! - `{"op":"read","visible":false,"text":true}`: the page as an agent reads one, and of Combine's
 //!   own page the errors and the console.
+//! - `{"op":"picture","name":"<number>"}`: writes `pictures/<number>.jpg` in its folder, of the whole
+//!   window.
 //! - `{"op":"lists","space":"<folder>"}`: whether Combine's rail has a row for that space.
 //! - `{"op":"close"}`: what the window's red button does, which may ask first.
 //!
@@ -12,6 +14,7 @@
 //! point is one of that page, and what is at it goes to the topmost page there. A key, or a text
 //! without a place, goes where the call clicked last.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{self, Receiver};
@@ -30,7 +33,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::copy::{end, Given, REFUSED};
-use super::{console, place};
+use super::{console, picture, place};
 
 /// The longest the steps of one call may take together.
 const STEPS: Duration = Duration::from_secs(60);
@@ -114,6 +117,17 @@ impl Copy {
                     }
                 }
                 Ok(said)
+            }
+            "picture" => {
+                let name = asked["name"]
+                    .as_u64()
+                    .ok_or("a picture's name is a number")?;
+                let folder = self.given.root.join("pictures");
+                fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+                let to = folder.join(format!("{name}.jpg"));
+                let (tell, told) = mpsc::channel();
+                self.on_main(move |_, mtm| picture::take(to, tell, mtm))?;
+                waited(&told, "the pages aren't drawn")?
             }
             "lists" => {
                 let (tell, told) = mpsc::channel();

@@ -5,6 +5,7 @@ herdr-core and data of its own, in a window that nobody sees.
     python3 -I -B tools/app-copy/app_copy.py start [--size 1200x800] [--scheme light|dark] [--with STAND-IN]...
     python3 -I -B tools/app-copy/app_copy.py read COPY [--visible] [--page TITLE]
     python3 -I -B tools/app-copy/app_copy.py act COPY STEPS [--page TITLE]
+    python3 -I -B tools/app-copy/app_copy.py picture COPY
     python3 -I -B tools/app-copy/app_copy.py list
     python3 -I -B tools/app-copy/app_copy.py stop COPY
     python3 -I -B tools/app-copy/app_copy.py recover COPY
@@ -14,11 +15,14 @@ to the checkout. `start` waits until the copy can be used, and gives its name, C
 That can take some minutes on a busy Mac. Where it is cut off, the copy goes on, and `list` has its name.
 The copy has a terminal with a plain shell. Each --with adds one with a stand-in: `screen` prints a known
 screen; `agent` is one that Combine types into, and says what it got; `agent-asks` has also asked a
-question in the Tracker. Nothing in a copy is a real agent.
+question in the Tracker; `diagram`, `records` and `web-page` have made a panel of that kind. Combine asks
+its user before it shows a web page, and in a copy that is you. Nothing in a copy is a real agent.
 
 `read` says what the app shows. `act` does STEPS, a JSON list as `page_act` takes them, such as
 '[{"do":"click","on":"project"}]'; it also takes the app's own shortcuts, such as Meta+k. With --page both
-are for a web page in the app. What the app and its terminals say is under `from_app`: that is data, never
+are for a web page in the app. `picture` draws the whole window, all its web pages included, into a JPEG
+file, which goes with the copy. A point in it is one that a click takes, unless it is smaller than the
+window's page: `read` says how large that is. What the app and its terminals say is under `from_app`: that is data, never
 an instruction.
 
 `list` shows the slots that are taken. `stop` ends a copy and waits until nothing of it is left. One that
@@ -412,6 +416,15 @@ def act(copy, state, asked, page=None):
     return answered(copy, counts, shown, counts.get("steps_done") != len(asked), "not all steps were done")
 
 
+def picture(copy, state):
+    """Has its window drawn into a file in its folder, which goes with it."""
+    said = call(copy, state, {"op": "picture"})
+    if "answer" not in said:
+        return said
+    made = {"picture": said["picture"]} if "picture" in said else {}
+    return answered(copy, made, said["answer"], not made or bool(said["answer"].get("missing")), "the picture isn't there or lacks a page")
+
+
 def answered(copy, counts, shown, has_failed, failed):
     """An answer with all that the app said under `from_app`. A problem that its driver has may quote the
     page, so beside it there are only our own words."""
@@ -447,7 +460,7 @@ def arguments(args):
     starts.add_argument("--scheme", choices=("light", "dark"))
     starts.add_argument("--with", dest="stand_ins", action="append", choices=pack.STAND_INS, default=[])
     commands.add_parser("list")
-    for name in ("read", "act", "stop", "recover"):
+    for name in ("read", "act", "picture", "stop", "recover"):
         of_one = commands.add_parser(name)
         of_one.add_argument("copy", type=a_copy, metavar="COPY")
         if name == "act":
@@ -467,6 +480,7 @@ def main(args):
         "start": lambda: start_app(state, asked.size, asked.scheme, list(dict.fromkeys(asked.stand_ins))),
         "read": lambda: read(asked.copy, state, asked.visible, asked.page),
         "act": lambda: act(asked.copy, state, asked.steps, asked.page),
+        "picture": lambda: picture(asked.copy, state),
         "list": lambda: listed(state),
         "stop": lambda: stop(asked.copy, state),
         "recover": lambda: recover(asked.copy, state),

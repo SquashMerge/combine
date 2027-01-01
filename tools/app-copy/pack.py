@@ -13,7 +13,7 @@ IDENTIFIER = "com.squashmerge.combine-copy-%s"
 FOLDERS = ("app", "config", "config/herdr-core", "daemon", "home", "project", "run", "state", "tmp", "zdot")
 
 
-STAND_INS = ("screen", "agent", "agent-asks")  # agent.py
+STAND_INS = ("screen", "agent", "agent-asks", "diagram", "records", "web-page")  # agent.py
 
 
 def plan(root, number, parts, size=None, scheme=None, stand_ins=()):

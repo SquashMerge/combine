@@ -51,6 +51,7 @@ LIMITS = {
 }
 LAST_LOOK = 5  # seconds for what the page shows when it isn't as it has to be
 LOGS_KEPT = 5
+PICTURES_KEPT = 20
 RECORD = "copy.json"  # in a folder with logs
 SOL_LOCAL, LOCAL_PEERPID = 0, 2  # sys/un.h
 
@@ -80,6 +81,7 @@ class Supervisor:
         self.why, self.asked, self.now = None, False, False
         self.told = False
         self.calls = 0
+        self.pictures = 0  # taken so far, and the name of the last
         self.changed = threading.Condition()
         self.one_call = threading.Lock()
         self.keeper = self.daemon = self.app = self.core = None
@@ -379,6 +381,8 @@ class Supervisor:
             with self.one_call:
                 if self.why is not None:
                     return self.about()  # It waited for another, and the end came first.
+                if call.get("op") == "picture":
+                    return self.picture()
                 said = self.ask_app(call)
                 if "answer" in said and call.get("op") == "read" and call.get("terminals"):
                     said["terminals"] = self.terminals()
@@ -388,6 +392,18 @@ class Supervisor:
                 self.calls -= 1
                 self.used = time.monotonic()
                 self.changed.notify_all()
+
+    def picture(self):
+        """Has the app write one, of its whole window, and says where. Only the newest stay."""
+        self.pictures += 1
+        folder = self.path("pictures")
+        said = self.ask_app({"op": "picture", "name": self.pictures})
+        made = os.path.join(folder, "%d.jpg" % self.pictures)
+        if "answer" in said and "problem" not in said["answer"] and os.path.isfile(made):
+            said["picture"] = made
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(folder, "%d.jpg" % (self.pictures - PICTURES_KEPT)))
+        return said
 
     def ask_app(self, call, limit=None):
         limit = self.limits["step"] if limit is None else limit
@@ -504,6 +520,9 @@ class Supervisor:
         state = self.state_folder
         kept = os.path.join(state, self.copy)
         shutil.copytree(self.path("logs"), kept)
+        # The last thing that somebody saw of it.
+        with contextlib.suppress(FileNotFoundError):
+            shutil.copyfile(self.path("pictures", "%d.jpg" % self.pictures), os.path.join(kept, "last.jpg"))
         with open(os.path.join(kept, "why"), "w", encoding="utf-8") as file:
             file.write(self.why + "\n")
         with open(os.path.join(kept, RECORD), "w", encoding="utf-8") as file:
