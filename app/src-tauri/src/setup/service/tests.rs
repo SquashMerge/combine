@@ -1169,6 +1169,23 @@ fn a_click_is_for_the_hosts_that_were_shown() {
     assert_eq!(f.hosts.entries.lock().unwrap().names.len(), 1);
 }
 
+#[test]
+fn an_entry_that_was_left_is_named() {
+    let mut nothing = removal();
+    nothing["plan"] = json!("not_installed");
+    nothing["steps"] = json!([]);
+    let f = to_remove(&["Studio"]);
+    f.write("plan--remove", &nothing.to_string());
+    let now = f.look_for(Look::Removal);
+    assert_eq!(
+        planned(&now),
+        (Kind::NotInstalled, false, vec!["still_listed"])
+    );
+    f.entries(&[]);
+    let now = f.look_for(Look::Removal);
+    assert_eq!(planned(&now), (Kind::NotInstalled, false, vec![]));
+}
+
 /// Then nothing at all is done.
 #[test]
 fn hosts_file_changed() {

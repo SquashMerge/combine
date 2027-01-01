@@ -179,23 +179,26 @@ fn decide(mac: &Places, holding: bool) -> Plan {
             ..stop("still_ending", &text)
         };
     }
+    let removal = Some(Removal {
+        socket,
+        files,
+        service_loaded,
+        service_file,
+        notes,
+        still_runs,
+    });
     if steps.len() == 1 {
+        // With it the app finds an entry that was left in its list.
         return Plan {
             host,
+            removal,
             ..Plan::new(mac, Kind::NotInstalled, Vec::new(), left(mac))
         };
     }
     Plan {
         host,
         installed,
-        removal: Some(Removal {
-            socket,
-            files,
-            service_loaded,
-            service_file,
-            notes,
-            still_runs,
-        }),
+        removal,
         ..Plan::new(mac, Kind::Remove, steps, Vec::new())
     }
 }

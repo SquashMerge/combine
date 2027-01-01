@@ -1618,7 +1618,7 @@ mod tests {
         retry(&f.service, "mini").expect("it had failed");
         wait_for_snapshot(&f.snapshots, |s| {
             matches!(connection_of(s, "mini"), Some(ConnectionState::Failed { message, .. })
-                if message.contains("taken out"))
+                if message.contains("removed from Combine"))
         });
         assert_eq!(parse_hosts(&f.bytes()).expect("valid").hosts, left);
 

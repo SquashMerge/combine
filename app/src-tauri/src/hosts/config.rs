@@ -305,7 +305,7 @@ impl fmt::Display for StoreError {
                 f.write_str("this Mac's entries in hosts.json changed meanwhile; look again")
             }
             StoreError::TakenOut => f.write_str(
-                "it is this Mac, which was taken out of hosts.json; set up this Mac again, or quit \
+                "it is this Mac, which was removed from Combine; set up this Mac again, or quit \
                  Combine and open it again",
             ),
             StoreError::WouldBeInvalid(error) => {
@@ -736,6 +736,10 @@ pub(super) fn same_file(a: &str, b: &str) -> bool {
 fn real(path: &str) -> Option<PathBuf> {
     fs::canonicalize(path).ok().or_else(|| {
         let path = Path::new(path);
+        // The socket's own name can be a link too.
+        let path = path
+            .parent()?
+            .join(fs::read_link(path).unwrap_or_else(|_| path.to_owned()));
         Some(
             fs::canonicalize(path.parent()?)
                 .ok()?
@@ -1793,13 +1797,14 @@ mod tests {
         let real = dir.0.join("real");
         fs::create_dir(&real).expect("folder");
         symlink(&real, dir.0.join("link")).expect("link");
+        symlink(real.join("a.sock"), dir.0.join("mine.sock")).expect("link");
         let at = |folder: &str, name: &str| {
             let path = dir.0.join(folder).join(name);
             path.to_str().expect("UTF-8").to_owned()
         };
-        let entries = |id_of: Option<&str>| {
+        let entries = |socket: String, id_of: Option<&str>| {
             let id_of = id_of.map_or(json!(null), |id| json!(id));
-            let mine = json!({"name": "mine", "socket": at("link", "a.sock"), "host_id": id_of});
+            let mine = json!({"name": "mine", "socket": socket, "host_id": id_of});
             let other = json!({"name": "other", "socket": at("link", "b.sock")});
             let text = json!({"version": 1, "hosts": [mine, other]}).to_string();
             let store = store_with(&dir, &text);
@@ -1809,12 +1814,13 @@ mod tests {
             names: vec!["mine".to_string()],
             unsure: Vec::new(),
         };
-        assert_eq!(entries(None), Ok(mine));
+        assert_eq!(entries(at("link", "a.sock"), None), Ok(mine.clone()));
+        assert_eq!(entries(at("", "mine.sock"), None), Ok(mine));
         let conflict = StoreError::OtherId {
             name: "mine".to_string(),
             recorded: id(ID_B),
         };
-        assert_eq!(entries(Some(ID_B)), Err(conflict));
+        assert_eq!(entries(at("link", "a.sock"), Some(ID_B)), Err(conflict));
     }
 
     /// Whatever connects right after the write: no other entry gets this Mac's ID.

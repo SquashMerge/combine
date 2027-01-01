@@ -414,6 +414,9 @@ impl Inner {
                 };
             }
         }
+        if plan.plan == Kind::NotInstalled {
+            self.name_left_entries(&mut plan);
+        }
         plan.seal();
         self.shown().unpacked = Some(unpacked);
         Now::Planned { plan, changed }
@@ -444,6 +447,22 @@ impl Inner {
             Finding::new("unsure_host", text)
         }));
         Ok(())
+    }
+
+    /// With Combine gone from this Mac, says which hosts in the list are still for it.
+    fn name_left_entries(&self, plan: &mut Plan) {
+        let Ok(entries) =
+            place(plan).and_then(|(socket, id)| self.mac.entries(&socket, id.as_deref()))
+        else {
+            return;
+        };
+        plan.found.extend(entries.names.iter().map(|name| {
+            let text = format!(
+                "The host \"{name}\" is still in this app's list, but can't connect. Set up this Mac \
+                 again, or take its entry out of hosts.json"
+            );
+            Finding::new("still_listed", text)
+        }));
     }
 
     /// Takes this Mac out of the hosts, as the plan says, while the helper waits. After an error the
