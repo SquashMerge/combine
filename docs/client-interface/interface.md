@@ -21,7 +21,7 @@ Client, first line, within 10 s: `{"hello":{"versions":[1]}}`, all the versions 
 
 Host: `{"welcome":{"version":1,"host_id":"<uuid>","combine":"<release>","features":["tracker"]}}`. `version` is the highest both speak. `features` has `tracker`. A client offers only what is listed.
 
-**A sign of life.** After its `hello` the client sends a line at least every 30 s, also before the `welcome`: `{"alive":{}}` if it has nothing else to say. The host doesn't answer it. When it has had no line for 90 s, or the client took nothing of what was written to it for 90 s, it ends the conversation with `silent`, which a client that doesn't read may not get. So a phone that lost its network doesn't keep a place at the daemon.
+**A sign of life.** After its `hello` the client sends a line at least every 30 s, also before the `welcome`: `{"alive":{}}` if it has nothing else to say. The host doesn't answer it. When it has had no line for 90 s, or the client took nothing of what was written to it for 90 s, it ends the conversation with `silent`, which a client that doesn't read may not get. The second time begins again whenever the host's output takes something more, which on a Linux host needs about 4 KiB to be read. So a phone that lost its network doesn't keep a place at the daemon.
 
 Or an `error`, after which the command ends with status 1. An `error` can also come later, as the last line:
 

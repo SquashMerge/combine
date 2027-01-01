@@ -569,9 +569,21 @@ fn a_client_that_reads_nothing_is_let_go() {
     is_let_go(&daemon);
 }
 
-/// It takes less in all than is written at a time, and never nothing for as long as it may.
+/// It needs longer in all than it may take nothing for. A full pipe on Linux has no room again
+/// before a page of 4 KiB was read.
 #[test]
 fn a_client_that_reads_slowly_is_kept() {
+    reads_slowly(5_000);
+}
+
+/// It takes less in all than is written at a time.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_client_that_reads_a_few_bytes_at_a_time_is_kept() {
+    reads_slowly(16);
+}
+
+fn reads_slowly(at_a_time: usize) {
     let scratch = ShortTempDir::new();
     let (socket, connections) = mute(&scratch);
     let mut client = Client::start_short(&scratch, &socket, 1_500);
@@ -590,7 +602,7 @@ fn a_client_that_reads_slowly_is_kept() {
     for _ in 0..25 {
         thread::sleep(Duration::from_millis(200));
         client.say(r#"{"alive":{}}"#);
-        let mut few = [0; 16];
+        let mut few = vec![0; at_a_time];
         client.stdout.get_mut().read_exact(&mut few).unwrap();
         text.extend(few);
     }
