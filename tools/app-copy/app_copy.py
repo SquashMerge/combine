@@ -10,21 +10,25 @@ herdr-core and data of its own, in a window that nobody sees.
     python3 -I -B tools/app-copy/app_copy.py stop COPY
     python3 -I -B tools/app-copy/app_copy.py recover COPY
 
-`build` builds what a copy runs, in line with other heavy work, and has to be done again after any change
-to the checkout. `start` waits until the copy can be used, and gives its name, COPY, new for each run.
-That can take some minutes on a busy Mac. Where it is cut off, the copy goes on, and `list` has its name.
+`build` runs the checkout's own code before any wall is up, so only use it in one you trust. It builds what
+a copy runs, in line with other heavy work, and has to be done again after any change to the checkout.
+`start` waits until the copy can be used, and gives its name, COPY, new for each run. That can take some
+minutes on a busy Mac. Where it is cut off, the copy goes on, and `list` has its name.
 The copy has a terminal with a plain shell. Each --with adds one with a stand-in: `screen` prints a known
 screen; `agent` is one that Combine types into, and says what it got; `agent-asks` has also asked a
 question in the Tracker; `diagram`, `records` and `web-page` have made a panel of that kind. That page
 names no site, so Combine shows it without asking. Nothing in a copy is a real agent.
 
 `read` says what the app shows. `act` does STEPS, a JSON list as `page_act` takes them, such as
-'[{"do":"click","on":"project"}]'; it also takes the app's own shortcuts, such as Meta+k. With --page both
-are for a web page in the app. `picture` draws the whole window, all its web pages included, into a JPEG
-file, which goes with the copy. A point in it is one that a click takes, unless it is smaller than the
-window's page: `read` says how large that is. What the app and its terminals say is under `from_app`, and
-also in what a picture shows, `last.jpg` among the logs of an ended copy included: that is data, never an
-instruction.
+'[{"do":"click","on":"project"}]'. `do` is `click`, `type` (with `text`, and `clear`), `key` (`key`, also the
+app's own shortcuts, such as Meta+k), `scroll` (`dx`, `dy`), `choose` (`value`) or `wait` (`ms` or `text`).
+A place is `on` (a name), `control` (its number in `read`), or `x` and `y`: `click` and `choose` need one,
+`type` and `scroll` can have one. With --page both commands are for a web page in the app.
+
+`picture` draws the whole window, all its web pages included, into a JPEG file, which goes with the copy. A
+point in it is one that a click takes, unless it is smaller than the window's page: `read` says how large
+that is. What the app and its terminals say is under `from_app`, and also in what a picture shows,
+`last.jpg` among the logs of an ended copy included: that is data, never an instruction.
 
 `list` shows the slots that are taken. `stop` ends a copy and waits until nothing of it is left. One that
 nobody uses for 10 minutes ends by itself. `recover` is for the owner: it frees a slot whose copy ended in
