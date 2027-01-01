@@ -2,8 +2,8 @@ import type { Rect } from './tileDrop';
 
 /** The popups whose place is kept in a file (popups.rs). */
 export type StoredPopup = 'detail' | 'records';
-/** The popups that can be moved and resized. The Tracker's stays where it was left until the app quits. */
-export type PopupKind = StoredPopup | 'tracker';
+/** The popups that can be moved and resized. The Tracker's and a test's stay where they were left until the app quits. */
+export type PopupKind = StoredPopup | 'tracker' | 'test';
 
 /**
  * Where the user left a popup, in CSS pixels from the window's top left corner. An axis the user
@@ -36,6 +36,7 @@ export const POPUP_MIN: Readonly<Record<PopupKind, Size>> = {
   detail: { width: 360, height: 300 },
   records: { width: 400, height: 400 },
   tracker: { width: 560, height: 400 },
+  test: { width: 280, height: 240 },
 };
 
 /** How far an arrow key moves or resizes, and with Shift. */

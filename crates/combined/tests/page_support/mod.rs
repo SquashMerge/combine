@@ -122,13 +122,30 @@ impl PageRig {
     }
 
     pub fn agent(&self, project: &Project) -> McpWire {
-        let caller = McpCaller {
+        self.agent_of(McpCaller {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(project.space.0.clone()),
             agent_socket: None,
             agent_program: None,
-        };
+        })
+    }
+
+    /// An agent in the first project's terminal, which the daemon knows it by.
+    pub fn agent_in_its_terminal(&self) -> McpWire {
+        let socket = self.server.socket.to_str().unwrap();
+        self.server.callers.set_socket(Some(socket));
+        let id = self.terminal.0.strip_prefix("fake:").unwrap();
+        self.agent_of(McpCaller {
+            terminal_id: Some(id.to_owned()),
+            terminal_socket: Some(socket.to_owned()),
+            cwd: None,
+            agent_socket: None,
+            agent_program: None,
+        })
+    }
+
+    fn agent_of(&self, caller: McpCaller) -> McpWire {
         let mut wire = McpWire::open(&self.server, caller, Era::Modern);
         wire.wait_loaded();
         wire
@@ -336,7 +353,7 @@ impl App {
     /// The next run an agent asks this app for.
     pub fn asked(&mut self) -> DrivePage {
         match self.drive() {
-            DaemonMessage::DrivePage(ask) => ask,
+            DaemonMessage::DrivePage(ask) => *ask,
             other => panic!("{other:?}"),
         }
     }

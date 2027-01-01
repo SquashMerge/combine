@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 
 use combine_protocol::{
     AppAddress, AppUrl, DaemonMessage, DrivePage, DrivenPage, PageAgentGone, PageDriven, PagePart,
-    PagePartArrived, PageTarget, PageTask, Renderer, StopPageDrive,
+    PagePartArrived, PageTarget, PageTask, Renderer, StopPageDrive, TermId,
 };
 
 use super::{ConnectionId, PanelOut, Server};
@@ -235,24 +235,31 @@ impl Server {
                 self.tell_app_agent_gone(before, call.agent);
             }
         }
-        let agent_name = self.agent_name(call.agent);
+        let terminal = self.agent_terminal(call.agent).cloned();
+        let agent_name = self.agent_name(terminal.as_ref());
         self.drive_lane.waiting.insert(run, call.reply);
         let ask = DrivePage {
             run,
             agent: call.agent.0,
             agent_name,
+            terminal,
             space: call.space.0,
             page: driven,
             what: call.task,
         };
-        self.queue_panel_out(app, PanelOut::Answer(DaemonMessage::DrivePage(ask)));
+        self.queue_panel_out(
+            app,
+            PanelOut::Answer(DaemonMessage::DrivePage(Box::new(ask))),
+        );
+    }
+
+    fn agent_terminal(&self, agent: ConnectionId) -> Option<&TermId> {
+        self.conns.get(&agent)?.mcp.as_ref()?.follows()
     }
 
     /// What the user knows the agent by: its terminal's name.
-    fn agent_name(&self, agent: ConnectionId) -> String {
-        let conn = self.conns.get(&agent);
-        let link = conn.and_then(|conn| conn.mcp.as_ref());
-        let name = link.and_then(|link| self.terminals.name_of(link.follows()?));
+    fn agent_name(&self, terminal: Option<&TermId>) -> String {
+        let name = terminal.and_then(|terminal| self.terminals.name_of(terminal));
         name.unwrap_or_else(|| "An agent".to_owned())
     }
 

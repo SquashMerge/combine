@@ -20,10 +20,11 @@ fn daemon(json: &str, message: DaemonMessage) {
 fn the_daemons_asks_round_trip() {
     daemon(
         r#"{"type":"drive_page","run":3,"agent":9,"agent_name":"builder","space":"/work","page":{"type":"panel","panel":"map","version":"v","key":"k","hosts":["api.example.com"]},"what":{"type":"check","width":420,"height":800,"scheme":"dark"}}"#,
-        DaemonMessage::DrivePage(DrivePage {
+        DaemonMessage::DrivePage(Box::new(DrivePage {
             run: 3,
             agent: 9,
             agent_name: "builder".to_owned(),
+            terminal: None,
             space: "/work".to_owned(),
             page: DrivenPage::Panel {
                 panel: "map".to_owned(),
@@ -37,7 +38,7 @@ fn the_daemons_asks_round_trip() {
                 height: 800,
                 scheme: PageScheme::Dark,
             },
-        }),
+        })),
     );
     daemon(
         r#"{"type":"stop_page_drive","run":3}"#,
@@ -196,14 +197,15 @@ fn steps_and_what_they_found_round_trip() {
 #[test]
 fn an_apps_page_round_trips() {
     let ask = |page, what| {
-        DaemonMessage::DrivePage(DrivePage {
+        DaemonMessage::DrivePage(Box::new(DrivePage {
             run: 3,
             agent: 9,
             agent_name: "builder".to_owned(),
+            terminal: None,
             space: "/work".to_owned(),
             page,
             what,
-        })
+        }))
     };
     let app = |ports: &[u16], path: Option<&str>| DrivenPage::App {
         url: "http://localhost:3000/".to_owned(),

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use combine_protocol::{
     AppUrl, DrivePage, DrivenPage, HostId, PageChanged, PageDriven, PageHosts as Sites, PageLine,
     PageOutcome, PagePart, PagePicture, PageRefusal, PageReport, PageScheme, PageTarget, PageTask,
-    PAGE_ADDRESS_MAX_BYTES, PAGE_LINES_MAX, PAGE_LINE_MAX_BYTES, PAGE_TITLE_MAX_BYTES,
+    TermId, PAGE_ADDRESS_MAX_BYTES, PAGE_LINES_MAX, PAGE_LINE_MAX_BYTES, PAGE_TITLE_MAX_BYTES,
 };
 
 use super::address::{PageRef, Record};
@@ -31,9 +31,11 @@ use super::service::{
 };
 
 mod sends;
+pub mod watch;
 mod work;
 
 use sends::{Answer, Sends};
+use watch::{Glance, Over, Seen, Test, TestPage, TestState, Tests};
 use work::{Does, Work, Worked};
 
 /// The most test copies there are at a time.
@@ -187,6 +189,10 @@ struct Copy {
     hangs: bool,
     title: Option<String>,
     console: Console,
+    /// Its agent's terminal and name, for who watches.
+    terminal: Option<TermId>,
+    agent_name: String,
+    glance: Arc<Glance>,
 }
 
 /// An agent's use of the page the user has open.
@@ -225,6 +231,10 @@ struct Inner {
     shown: OnceLock<PagesHandle>,
     times: OnceLock<Times>,
     state: Mutex<State>,
+    /// Hears of the copies whenever one changes.
+    watched: OnceLock<Box<dyn Fn(Tests) + Send + Sync>>,
+    /// What it heard last.
+    told: Mutex<Tests>,
 }
 
 /// The agents' runs in this app. Made before the hosts' connections, which report to it.
@@ -241,6 +251,8 @@ impl Default for Drives {
             shown: OnceLock::new(),
             times: OnceLock::new(),
             state: Mutex::default(),
+            watched: OnceLock::new(),
+            told: Mutex::default(),
         }))
     }
 }
@@ -313,6 +325,78 @@ impl Drives {
         if let Err(error) = started {
             eprintln!("agents can't use web pages: {error}");
         }
+    }
+
+    /// Has `hears` told of the copies there are, on the drives' thread, whenever one changes.
+    pub fn watched_by(&self, hears: impl Fn(Tests) + Send + Sync + 'static) {
+        let _ = self.0.watched.set(Box::new(hears));
+    }
+
+    /// The copies there are, as they were told last.
+    pub fn tests(&self) -> Tests {
+        let told = self.0.told.lock();
+        told.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn tell_tests(&self) {
+        let of = |copy: &Copy| Test {
+            id: copy.opened,
+            host_id: copy.page.host.clone(),
+            space: copy.page.space.clone(),
+            agent: copy.agent.to_string(),
+            terminal: copy.terminal.clone(),
+            agent_name: copy.agent_name.clone(),
+            page: match &copy.app {
+                Some(app) => TestPage::App {
+                    url: app.url.clone(),
+                },
+                None => TestPage::Panel {
+                    panel: copy.page.panel.clone(),
+                },
+            },
+            title: copy
+                .title
+                .clone()
+                .map(|title| cut(title, PAGE_TITLE_MAX_BYTES)),
+            width: side(copy.place.width),
+            height: side(copy.place.height),
+            doing: copy.glance.doing(),
+        };
+        let tests: Vec<Test> = self.state().copies.iter().flatten().map(of).collect();
+        let mut told = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
+        if told.tests == tests {
+            return;
+        }
+        *told = Tests {
+            number: told.number.wrapping_add(1),
+            tests,
+        };
+        let now = told.clone();
+        drop(told);
+        if let Some(hears) = self.0.watched.get() {
+            hears(now);
+        }
+    }
+
+    /// Waits for a picture of the test copy `test`, for who watches it: one is taken for this alone.
+    /// None when it looks as the one numbered `seen` does, or none could be taken. It may take some
+    /// seconds.
+    pub fn look_at(&self, test: u32, seen: u32) -> Result<Option<Seen>, Over> {
+        let (at, page, of_app, glance) = {
+            let state = self.state();
+            let mut copies = state.copies.iter().enumerate();
+            let found = copies.find_map(|(at, copy)| {
+                let copy = copy.as_ref().filter(|copy| copy.opened == test)?;
+                let glance = Arc::clone(&copy.glance);
+                Some((at, copy.page.clone(), copy.app.is_some(), glance))
+            });
+            found.ok_or(Over)?
+        };
+        let slot = self.slots().get(at).ok_or(Over)?;
+        glance.picture(seen, |taken| match &slot.apps {
+            Some(apps) if of_app => apps.picture(page, test, taken),
+            _ => slot.service.picture(page, test, taken),
+        })
     }
 
     /// How Combine looks, for the copies made from now on.
@@ -394,6 +478,7 @@ impl Drives {
             run,
             agent,
             agent_name,
+            terminal,
             space,
             page: driven,
             what,
@@ -566,6 +651,9 @@ impl Drives {
             hangs: false,
             title: None,
             console: Console::default(),
+            terminal,
+            agent_name,
+            glance: Glance::new(),
         });
         self.later(Later::Look);
     }
@@ -595,6 +683,7 @@ impl Drives {
             taken_back,
             ..
         } = &mut *state;
+        let mut glance = None;
         let pages = match target {
             PageTarget::Test => {
                 let its = |copy: &Copy| copy.page == page && copy.agent == agent;
@@ -608,6 +697,11 @@ impl Drives {
                 copy.work = Some((run, Arc::clone(&hold)));
                 // A run ends well before that by itself.
                 copy.stage = Stage::Used(now + times.steps + times.steps);
+                copy.glance.goes_on(match &does {
+                    Does::Read { .. } => TestState::Reading,
+                    Does::Act(_) => TestState::Working,
+                });
+                glance = Some((Arc::clone(&copy.glance), self.clone()));
                 match (&copy.app, &slot.apps) {
                     (Some(_), Some(apps)) => apps.handle(),
                     _ => slot.service.handle(),
@@ -639,7 +733,9 @@ impl Drives {
             does,
             shown_for: (target == PageTarget::Shown).then_some((agent_name, times.leave_alone)),
             times,
+            glance,
         };
+        self.later(Later::Look);
         work.start(self.clone());
         Ok(())
     }
@@ -696,6 +792,7 @@ impl Drives {
             } else if let Some(copy) = &mut copies[at] {
                 copy.work = None;
                 copy.stage = self.idle(copy, link);
+                copy.glance.waits();
             }
         }
         // It may have been over just before the host gave it up.
@@ -767,6 +864,8 @@ impl Drives {
         if let Some(slot) = self.slots().get(at) {
             slot.end(&copy);
         }
+        copy.glance.ends();
+        self.later(Later::Look);
         Some(copy)
     }
 
@@ -841,6 +940,7 @@ impl Drives {
                 send(&mut sends, link, out);
             }
             sends.go(Instant::now(), link);
+            self.tell_tests();
         }
     }
 
@@ -995,6 +1095,7 @@ impl Drives {
             return None;
         }
         copy.stage = self.idle(copy, link);
+        copy.glance.waits();
         let mut problem = (!copy.loaded).then(|| "it hadn't finished loading in time".to_owned());
         if picture.is_none() {
             problem.get_or_insert_with(|| "no picture could be taken of it".to_owned());
@@ -1040,6 +1141,13 @@ impl Drives {
             }
         }
     }
+}
+
+/// A side of a copy, in whole points.
+fn side(points: f64) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let side = points.max(0.0) as u32;
+    side
 }
 
 /// Has an answer sent. One without anything of the page goes at once.
@@ -1322,6 +1430,81 @@ mod tests {
         assert!(report.loaded);
         assert_eq!(report.console[0].level, "info");
         report.console[0].text.clone()
+    }
+
+    /// A copy of agent 9's, checked, and what was told of the tests while that went on.
+    fn watched_copy() -> (DriveRig, ViewId, mpsc::Receiver<Tests>) {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        let (tell, told) = mpsc::channel();
+        rig.hosts.drives.watched_by(move |tests| {
+            let _ = tell.send(tests);
+        });
+        rig.ask(1, 9, TEXT, &[]);
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Loaded);
+        rig.wants_picture(0)(picture(100));
+        rig.report(1);
+        (rig, view, told)
+    }
+
+    /// What was told last, once it is as `right` has it.
+    fn told_of(told: &mpsc::Receiver<Tests>, right: impl Fn(&[Test]) -> bool) -> Tests {
+        loop {
+            let tests = told.recv_timeout(Duration::from_secs(10)).expect("told");
+            if right(&tests.tests) {
+                return tests;
+            }
+        }
+    }
+
+    #[test]
+    fn no_picture_is_taken_that_nobody_asks_to_see() {
+        let (rig, _, told) = watched_copy();
+        let tests = told_of(&told, |tests| {
+            tests
+                .iter()
+                .any(|test| test.doing.state == TestState::Waiting)
+        });
+        assert_eq!(rig.hosts.drives.tests(), tests);
+        let [test] = &tests.tests[..] else {
+            panic!("{tests:?}");
+        };
+        assert_eq!(
+            (test.agent.as_str(), test.width, test.height),
+            ("9", 400, 300)
+        );
+        assert_eq!(test.agent_name, "agent 9");
+        // The agent had its own, and there is no other, however long that lasts.
+        let long = Duration::from_millis(1_500);
+        assert!(rig.slots[0].no_picture(long));
+
+        // One for each time somebody asks, and none after it.
+        let look = |seen: u32| {
+            let (drives, id) = (rig.hosts.drives.clone(), test.id);
+            std::thread::spawn(move || drives.look_at(id, seen))
+        };
+        let looks = look(0);
+        rig.wants_picture(0)(picture(50));
+        let (number, jpeg) = looks.join().unwrap().unwrap().unwrap();
+        assert_eq!((number, jpeg.len()), (1, 50));
+        assert!(rig.slots[0].no_picture(long));
+        let looks = look(number);
+        rig.wants_picture(0)(picture(50));
+        assert!(looks.join().unwrap().unwrap().is_none());
+    }
+
+    #[test]
+    fn who_looks_at_a_copy_that_ends_is_told_so() {
+        let (rig, _, told) = watched_copy();
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        let drives = rig.hosts.drives.clone();
+        let looks = std::thread::spawn(move || drives.look_at(id, 0));
+        let taken = rig.wants_picture(0);
+        rig.hosts.drives.agent_gone(&page("p").host, 9);
+        assert_eq!(looks.join().unwrap(), Err(Over));
+        drop(taken);
+        told_of(&told, <[Test]>::is_empty);
+        assert_eq!(rig.hosts.drives.look_at(id, 0), Err(Over));
     }
 
     #[test]
@@ -1772,6 +1955,9 @@ mod tests {
                 hangs: false,
                 title: None,
                 console: Console::default(),
+                terminal: None,
+                agent_name: String::new(),
+                glance: Glance::new(),
             };
             let until = rig.hosts.drives.idle(&copy, &Ports(ports)).until();
             // To the minute: the rest is what this took.

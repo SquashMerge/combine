@@ -633,7 +633,7 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PageChanged(change) => {
                             page_traffic(PageTraffic::Changed(change));
                         }
-                        DaemonMessage::DrivePage(ask) => page_traffic(PageTraffic::Drive(ask)),
+                        DaemonMessage::DrivePage(ask) => page_traffic(PageTraffic::Drive(*ask)),
                         DaemonMessage::StopPageDrive(stop) => {
                             page_traffic(PageTraffic::StopDrive(stop.run));
                         }

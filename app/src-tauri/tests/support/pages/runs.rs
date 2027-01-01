@@ -176,6 +176,7 @@ pub fn ask_for(rig: &Rig<impl Turns>, run: u64, agent: u64, panel: &str, what: P
         run,
         agent,
         agent_name: format!("agent {agent}"),
+        terminal: None,
         space: page_ref(panel).space,
         page: DrivenPage::Panel {
             panel: panel.to_owned(),

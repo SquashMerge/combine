@@ -103,6 +103,8 @@ fn a_test_copy_is_used_where_the_check_made_it() {
     };
     assert_eq!(ask.what, all);
     assert!(!ask.agent_name.is_empty());
+    // This agent is in no terminal that the daemon knows.
+    assert_eq!(ask.terminal, None);
     other.refuse(ask.run, PageRefusal::NotShown);
     assert_eq!(code(&mut agent, id), "not_shown");
     // Using the user's page didn't move the agent's copy.
@@ -112,6 +114,22 @@ fn a_test_copy_is_used_where_the_check_made_it() {
     let mut second = rig.agent(&project);
     let id = read(&mut second, "test");
     assert_eq!(code(&mut second, id), "no_copy");
+}
+
+#[test]
+fn the_app_is_told_the_terminal_of_the_agent() {
+    let rig = PageRig::new();
+    let mut agent = rig.agent_in_its_terminal();
+    let mut app = rig.app(&rig.project());
+    ok(create(&mut agent, &[]));
+    app.opens();
+    let id = agent.send_call("page_check", json!({"panel": PAGE}));
+    let ask = app.asked();
+    assert_eq!(ask.terminal.as_ref(), Some(&rig.terminal));
+    app.answer(ask.run, done(), &[]);
+    value(&mut agent, id);
+    read(&mut agent, "test");
+    assert_eq!(app.asked().terminal.as_ref(), Some(&rig.terminal));
 }
 
 #[test]

@@ -771,6 +771,11 @@ impl SlotEnd {
         self.news.try_recv().is_err() && self.selections.try_recv().is_err()
     }
 
+    /// Whether no picture of its copy is asked for within `time`.
+    pub fn no_picture(&self, time: Duration) -> bool {
+        self.pictures.recv_timeout(time).is_err()
+    }
+
     /// What its engine is asked within this time, if anything.
     pub fn next_call(&self, within: Duration) -> Option<Call> {
         self.calls.recv_timeout(within).ok().map(|(call, _)| call)
@@ -971,6 +976,7 @@ impl DriveRig {
             run,
             agent,
             agent_name: format!("agent {agent}"),
+            terminal: None,
             space: of.space,
             page: driven,
             what,

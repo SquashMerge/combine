@@ -518,7 +518,7 @@ impl sealed::Sealed for DaemonMessage {
                     "page_data_saved" => Self::PageDataSaved(parse::<PageDataSaved>(text)?),
                     "page_data_arrived" => Self::PageDataArrived(parse::<PageDataArrived>(text)?),
                     "page_changed" => Self::PageChanged(parse::<PageChanged>(text)?),
-                    "drive_page" => Self::DrivePage(parse::<DrivePage>(text)?),
+                    "drive_page" => Self::DrivePage(Box::new(parse::<DrivePage>(text)?)),
                     "stop_page_drive" => Self::StopPageDrive(parse::<StopPageDrive>(text)?),
                     "page_agent_gone" => Self::PageAgentGone(parse::<PageAgentGone>(text)?),
                     "page_part_arrived" => Self::PagePartArrived(parse::<PagePartArrived>(text)?),

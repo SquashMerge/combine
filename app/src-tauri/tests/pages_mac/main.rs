@@ -50,6 +50,8 @@ mod support;
 #[cfg(target_os = "macos")]
 mod through;
 #[cfg(target_os = "macos")]
+mod watch;
+#[cfg(target_os = "macos")]
 mod whole_way;
 #[cfg(target_os = "macos")]
 mod window;
@@ -70,8 +72,8 @@ mod harness {
     use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
     use super::pages::program::{asked, print_result, run};
     use super::{
-        apps, cases, drives, hidden_apps, own, own_view, plugin, reach, steps, through, whole_way,
-        window,
+        apps, cases, drives, hidden_apps, own, own_view, plugin, reach, steps, through, watch,
+        whole_way, window,
     };
 
     /// What makes this program an app of its own to macOS, and one without a Dock icon.
@@ -82,7 +84,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 62] = [
+    const CASES: [(&str, Case); 63] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -140,6 +142,10 @@ mod harness {
         (
             "a_copys_picture_is_its_page",
             drives::a_copys_picture_is_its_page,
+        ),
+        (
+            "a_watched_test_is_seen_as_it_is",
+            watch::a_watched_test_is_seen_as_it_is,
         ),
         (
             "a_copy_never_takes_the_keyboard",

@@ -18,7 +18,8 @@ use super::super::console::cut;
 use super::super::engine::Picture;
 use super::super::hold::{Hold, HoldEnd};
 use super::super::needs::{Approved, NoUse, PagesHandle, Used};
-use super::super::steps::{CommandKeys, Held, Trouble, BY_PAGE};
+use super::super::steps::{CommandKeys, Held, Signs, Trouble, BY_PAGE};
+use super::watch::Glance;
 use super::{wire_console, wire_picture, Drives, Later, Times};
 
 const LOOK: Duration = Duration::from_millis(20);
@@ -50,6 +51,8 @@ pub(super) struct Work {
     /// The agent's name, when it uses the page the user has open, whose tile then says so.
     pub shown_for: Option<(String, Duration)>,
     pub times: Times,
+    /// Who may look on at a test copy, and the word that it changed.
+    pub glance: Option<(Arc<Glance>, Drives)>,
 }
 
 /// How a run went.
@@ -129,6 +132,13 @@ impl Work {
             until: self.began + self.times.steps,
             in_vain: Cell::default(),
             commands: CommandKeys::default(),
+            signs: self.glance.clone().map(|(glance, drives)| {
+                let signs: Signs = Box::new(move |sign| {
+                    glance.hears(sign);
+                    drives.later(Later::Look);
+                });
+                signs
+            }),
         };
         let mut report = PageReport {
             version: used.version.clone(),
@@ -255,7 +265,12 @@ impl Work {
         };
         let mut waited = Duration::ZERO;
         report.steps_done = Some(0);
+        let of = u32::try_from(steps.len()).unwrap_or(u32::MAX);
         for (step, done) in steps.iter().zip(1..) {
+            if let Some((glance, drives)) = &self.glance {
+                glance.begins(step, done, of);
+                drives.later(Later::Look);
+            }
             let by_page = held
                 .act(step, &mut waited)
                 .map_err(|trouble| match trouble {

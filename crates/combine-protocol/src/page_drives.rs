@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ids::TermId;
+
 /// The most bytes of a picture of a page.
 pub const PAGE_PICTURE_MAX: usize = 500_000;
 /// The most bytes of what a page says in one answer, as JSON.
@@ -44,6 +46,10 @@ pub struct DrivePage {
     pub agent: u64,
     /// Its terminal's name, to show the user who uses their page.
     pub agent_name: String,
+    /// That terminal, for the mark at its row that the agent tries a page (version 36). None when the
+    /// daemon doesn't know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TermId>,
     pub space: String,
     pub page: DrivenPage,
     pub what: PageTask,

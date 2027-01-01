@@ -18,7 +18,7 @@ _SPEC.loader.exec_module(el)
 
 class Encoding(unittest.TestCase):
     def test_hello_frame(self):
-        payload = b'{"type":"hello","protocol_version":35}'
+        payload = b'{"type":"hello","protocol_version":36}'
         self.assertEqual(
             el.encode_control({"type": "hello", "protocol_version": el.PROTOCOL_VERSION}),
             (len(payload) + 1).to_bytes(4, "big") + b"\x01" + payload,

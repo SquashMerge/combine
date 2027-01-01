@@ -1,0 +1,34 @@
+import type { AgentTestPort } from '../../src/ipc/port';
+import type { AgentTest, AgentTests, TestPicture } from '../../src/model/agentTests';
+import type { TermId } from '../../src/model/ids';
+import { HOST_A } from './snapshots';
+
+export const agentTest = (patch: Partial<AgentTest> = {}): AgentTest => ({
+  id: 1, hostId: HOST_A, space: '/src/widgets', agent: '9', terminal: 'term-1' as TermId, agentName: 'builder',
+  page: { kind: 'panel', panel: 'board' }, title: 'Board', width: 400, height: 300, state: 'working', step: null,
+  clicked: null, since: 0, ...patch,
+});
+
+/** Says what tests there are, and hands out a picture when the test that runs it does. */
+export class MemoryAgentTestPort implements AgentTestPort {
+  /** What was asked for, and how to answer it. */
+  readonly asked: { test: number; seen: number; give: (picture: TestPicture | null) => void; fail: () => void }[] = [];
+  private now: AgentTests;
+  private readonly listeners = new Set<(tests: AgentTests) => void>();
+
+  constructor(tests: readonly AgentTest[] = []) {
+    this.now = { number: 0, tests };
+  }
+  async tests(): Promise<AgentTests> { return this.now; }
+  async onTests(listener: (tests: AgentTests) => void): Promise<() => void> {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  picture(test: number, seen: number): Promise<TestPicture | null> {
+    return new Promise((give, fail) => this.asked.push({ test, seen, give, fail: () => fail('the test is over') }));
+  }
+  push(...tests: AgentTest[]): void {
+    this.now = { number: this.now.number + 1, tests };
+    for (const listener of this.listeners) listener(this.now);
+  }
+}

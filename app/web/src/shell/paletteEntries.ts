@@ -10,6 +10,7 @@ import {
   actionSessionOf,
   sessionKey,
 } from '../model/terminalActions';
+import { type AgentTest, pageName } from '../model/agentTests';
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB, WEB_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
@@ -26,6 +27,7 @@ export type PaletteAction =
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
   | { kind: 'show-fields'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
+  | { kind: 'watch-test'; test: AgentTest }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
   | { kind: 'show-tracker'; space: SpaceKey; tile: string }
   | { kind: 'show-web'; space: SpaceKey; tile: string }
@@ -60,6 +62,8 @@ export interface PaletteEntry extends Searchable {
 export interface PaletteHandlers {
   onSelectSpace: (space: SpaceKey) => void;
   onSelectTerminal: (space: SpaceKey, terminalId: TermId) => void;
+  /** Shows an agent's test of a page in its window, or closes that. */
+  onWatchTest?: (test: AgentTest) => void;
   onRetryHost: (hostName: string) => void;
   onShowPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onClosePanel?: (space: SpaceKey, panel: string, opener: CloseOpener) => void;
@@ -410,6 +414,7 @@ export function buildPaletteEntries(
   includeSetup = false,
   closeSpace: { space: SpaceKey; label: string; reason: string | null } | null = null,
   renameSpace: { space: SpaceKey; reason: string | null } | null = null,
+  tests: readonly AgentTest[] = [],
 ): PaletteEntry[] {
   const ordered = (host: HostView): SpaceView[] =>
     sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
@@ -439,6 +444,15 @@ export function buildPaletteEntries(
       label: closeSpace.label,
       ...refusable(closeSpace),
       action: { kind: 'close-space', space: closeSpace.space },
+    });
+  }
+  for (const test of tests) {
+    entries.push({
+      id: `watch-test:${test.id}`,
+      group: GROUP_PANEL_ACTION,
+      label: `Watch the test of ${test.agentName}`,
+      ...described([{ code: pageName(test) }]),
+      action: { kind: 'watch-test', test },
     });
   }
   for (const host of snapshot.hosts) {
@@ -528,6 +542,9 @@ export function runPaletteAction(
       return;
     case 'focus-terminal':
       handlers.onSelectTerminal(action.space, action.terminalId);
+      return;
+    case 'watch-test':
+      handlers.onWatchTest?.(action.test);
       return;
     case 'retry-host':
       handlers.onRetryHost(action.hostName);

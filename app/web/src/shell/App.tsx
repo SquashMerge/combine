@@ -37,6 +37,7 @@ import type {
   SpawnPort,
   TerminalActionPort,
   AppUrlPort,
+  AgentTestPort,
   WebPagePort,
 } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
@@ -207,6 +208,8 @@ import { usePinWhenListed } from './usePinWhenListed';
 import { usePopupPlacements } from './usePopupPlacements';
 import { useTrackerAnswers } from './useTrackerAnswers';
 import { useTrackerPopup } from './useTrackerPopup';
+import { TestWindow } from './TestWindow';
+import { useAgentTests } from './useAgentTests';
 import { useTrackerView } from './useTrackerView';
 import './shell.css';
 
@@ -228,6 +231,8 @@ interface AppProps {
   setupPort?: SetupPort;
   /** Without it the app can't show web pages. */
   webPagePort?: WebPagePort;
+  /** Without it no agent's test can be watched. */
+  agentTestPort?: AgentTestPort;
   appUrlPort?: AppUrlPort;
   terminalPort: TerminalPort;
   createAdapter?: XtermAdapterFactory;
@@ -615,6 +620,7 @@ export function App({
   aboutPort,
   setupPort,
   webPagePort,
+  agentTestPort,
   appUrlPort,
   terminalPort,
   createAdapter,
@@ -624,6 +630,7 @@ export function App({
 }: AppProps) {
   const { snapshot, error, currentSnapshot: currentHosts } = useHostsSnapshot(port);
   const popupPlacements = usePopupPlacements(clientStatePort);
+  const agentTests = useAgentTests(agentTestPort);
   const [managementView, setManagementView] = useState<ManagementView | null>(null);
   const managementViewRef = useRef<ManagementView | null>(null);
   const managementTrigger = useRef<HTMLButtonElement>(null);
@@ -3810,6 +3817,7 @@ export function App({
         tracker={hasTracker ? (
           <TrackerSection {...trackerProps} space={selected} onOpen={trackerPopup.openFromRail} state={trackerRail} onState={setTrackerRail} />
         ) : undefined}
+        testing={{ tests: agentTests.tests, watched: agentTests.watched?.test ?? null, onWatch: agentTests.watch }}
         waitingIn={hasTracker ? trackerView.waitingIn : undefined}
         onShowWaiting={(space, opener) => {
           // As the palette does: they look at what waits, so no terminal takes the focus.
@@ -3992,6 +4000,8 @@ export function App({
         }}
         onSelectSpace={selectSpaceFromPalette}
         onSelectTerminal={openAndView}
+        tests={agentTests.tests}
+        onWatchTest={agentTests.watch}
         onRetryHost={retry}
         onGoToTab={(_space, tab) => switchLayoutTab(tab, 'palette')}
         onNewTab={() => addLayoutTab('palette')}
@@ -4289,6 +4299,9 @@ export function App({
             <p key={message}>{message}</p>
           ))}
         </div>
+      )}
+      {agentTests.watched !== null && agentTestPort !== undefined && (
+        <TestWindow {...agentTests.watched} port={agentTestPort} placement={popupPlacements.test} now={now} onClose={agentTests.close} />
       )}
     </div>
     {managementView !== null && managementPort !== undefined && (
