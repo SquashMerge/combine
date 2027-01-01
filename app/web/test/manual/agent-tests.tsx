@@ -56,10 +56,13 @@ const shown: AgentTest = agentTest({
   clicked: { x: width - 84, y: 106 }, since: Date.now() - 8_000, state: QUERY.has('waits') ? 'waiting' : 'working',
 });
 const other = agentTest({ id: 2, space: '/home/ann/projects/flour', agent: '4', terminal: 't9' as TermId, agentName: 'codex' });
-const tests = new MemoryAgentTestPort([shown, other]);
-tests.picture = async (_test, seen) => {
+const second = { ...shown, id: 3, title: 'Order 12', step: null, clicked: null, state: 'reading' as const };
+const all = QUERY.has('two') ? [shown, second, other] : [shown, other];
+const tests = new MemoryAgentTestPort(all);
+tests.look = async (test, seen) => {
+  if (QUERY.has('fails') || (QUERY.has('next') && test === second.id)) return { kind: 'nothing', again: 2_000, picture: null };
   if (seen === 1) return new Promise(() => undefined);
-  return jpeg();
+  return { kind: 'picture', again: 500, picture: await jpeg() };
 };
 
 if (QUERY.has('light')) applyLookToRoot(document.documentElement, resolveLook({
@@ -86,9 +89,10 @@ createRoot(document.getElementById('root')!).render(
 
 const wait = (ms: number) => new Promise((done) => { setTimeout(done, ms); });
 if (!QUERY.has('closed')) {
-  await wait(600);
+  await wait(1_500);
   document.querySelector<HTMLElement>('[data-term-id] .test-mark')!.click();
   await wait(600);
+  if (QUERY.has('next')) tests.push(second, other);
   if (QUERY.has('ended')) tests.push(other);
 }
 document.title = 'ready';

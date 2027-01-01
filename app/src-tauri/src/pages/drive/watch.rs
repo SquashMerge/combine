@@ -12,9 +12,9 @@ use serde::Serialize;
 
 use super::super::console::cut;
 use super::super::engine::{Picture, PictureTaken};
-use super::super::steps::Sign;
+use super::super::steps::{is_open, Sign};
 
-/// The most bytes of a step's text, and of the name of what it is done to.
+/// The most bytes of a step's text, and of each name but the page's title.
 const WORDS_MAX: usize = 80;
 /// The least time between two pictures of a copy that an agent uses, and of one that waits for it.
 const BETWEEN: Duration = Duration::from_millis(500);
@@ -23,7 +23,7 @@ const BETWEEN_IDLE: Duration = Duration::from_secs(2);
 const IDLE_AFTER: Duration = Duration::from_secs(10);
 /// How many times as long as a picture took nothing is taken: watching costs a tenth of that time.
 const REST: u32 = 9;
-/// The longest that is, and the longest somebody waits for a picture.
+/// The longest that is, and the longest somebody waits for a picture that is under way.
 const REST_MAX: Duration = Duration::from_secs(8);
 const WAITS: Duration = Duration::from_secs(10);
 
@@ -43,7 +43,9 @@ pub struct Test {
     pub id: u32,
     pub host_id: HostId,
     pub space: String,
-    /// The agent's connection to its host. A further check of it is another test of the same agent.
+    /// This app's connection to the host, and the agent's own within it. A host that starts anew counts its
+    /// agents from 1 again.
+    pub connection: String,
     pub agent: String,
     /// The agent's terminal, where the host knows it.
     pub terminal: Option<TermId>,
@@ -121,19 +123,14 @@ pub struct TestStep {
     /// What it is done to, as the agent or the page calls it.
     pub on: Option<String>,
     /// What is typed, chosen, pressed or waited for, or where it goes. None for what may be a secret:
-    /// a text or a value until the page has said that its field isn't for one, and a key that writes.
+    /// a text or a value until the page has said that its field wasn't for one, and a key that writes.
     pub text: Option<String>,
     /// How many characters are typed.
     pub characters: Option<u32>,
 }
 
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     cut(text.to_owned(), WORDS_MAX)
-}
-
-/// Whether a key writes a character, which may be one of a secret.
-fn writes(key: &str) -> bool {
-    key.strip_prefix("Shift+").unwrap_or(key).chars().count() == 1
 }
 
 impl TestStep {
@@ -146,7 +143,7 @@ impl TestStep {
             PageStep::Click { at } => (StepKind::Click, named(at), None),
             PageStep::Type { at, .. } => (StepKind::Type, at.as_ref().and_then(named), None),
             PageStep::Key { key } => {
-                let key = (!writes(key)).then(|| short(key));
+                let key = is_open(key).then(|| short(key));
                 (StepKind::Key, None, key)
             }
             PageStep::Scroll { at, .. } => (StepKind::Scroll, at.as_ref().and_then(named), None),
@@ -176,6 +173,23 @@ pub struct Over;
 /// A picture of a copy, by a number that only a picture that looks the same has too.
 pub type Seen = (u32, Arc<Vec<u8>>);
 
+/// What came of a look at a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Looked {
+    /// It looks as before, or it is too early for another picture.
+    Same,
+    Picture(Seen),
+    /// None could be taken.
+    Nothing,
+}
+
+/// That, and for how long there is no other. Who looks waits by itself: once it is gone nothing is taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub what: Looked,
+    pub again: Duration,
+}
+
 #[derive(Default)]
 struct Glanced {
     doing: Doing,
@@ -185,6 +199,8 @@ struct Glanced {
     taking: Option<Instant>,
     /// How many tries are over, and when the last was and how long it took.
     tries: u64,
+    /// Whether the last one gave a picture.
+    has_come: bool,
     last: Option<(Instant, Duration)>,
     /// The newest picture's number and what tells it from another. The picture itself is here only
     /// until those who wait have it.
@@ -249,8 +265,6 @@ impl Glance {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
         now.changed = Some(Instant::now());
-        // The next picture may be due sooner now.
-        self.news.notify_all();
     }
 
     /// The agent begins to read the page, or to do steps in it.
@@ -303,6 +317,7 @@ impl Glance {
         let began = now.taking.take().unwrap_or(at);
         now.last = Some((at, at.saturating_duration_since(began)));
         now.tries += 1;
+        now.has_come = picture.is_some();
         if let Some(Picture { jpeg, .. }) = picture.filter(|_| !now.over) {
             let mut hasher = DefaultHasher::new();
             hasher.write(&jpeg);
@@ -316,63 +331,60 @@ impl Glance {
         self.news.notify_all();
     }
 
-    /// Waits for a picture that is taken from now on, by `take`. None when there came none, or one
-    /// that looks as the picture numbered `seen` does.
-    pub fn picture(
+    /// Has a picture taken by `take` and waits for it, or for the one that is under way. Before the next
+    /// one is due, it says so at once. `seen` is the number of the picture that whoever looks has.
+    pub fn look(
         self: &Arc<Self>,
         seen: u32,
         take: impl FnOnce(PictureTaken),
-    ) -> Result<Option<Seen>, Over> {
-        let until = Instant::now() + WAITS;
-        let mut take = Some(take);
+    ) -> Result<Look, Over> {
         let mut now = self.now();
+        let began = Instant::now();
+        if now.over {
+            return Err(Over);
+        }
+        if now.taking.is_none() && began < now.due(began) {
+            let what = match now.has_come {
+                true => Looked::Same,
+                false => Looked::Nothing,
+            };
+            return Ok(Look {
+                what,
+                again: now.due(began) - began,
+            });
+        }
         let before = now.tries;
         now.waiting += 1;
-        let came = loop {
-            if now.over {
-                break Err(Over);
-            }
-            if now.tries > before {
-                break Ok(());
-            }
-            let at = Instant::now();
-            if at >= until {
-                break Ok(());
-            }
-            let due = now.due(at);
-            let mut wake = until;
-            if now.taking.is_none() {
-                if at >= due {
-                    // Taken once: what another took meanwhile is as new.
-                    if let Some(take) = take.take() {
-                        now.taking = Some(at);
-                        drop(now);
-                        let mut waits = Try(Arc::clone(self), None);
-                        take(Box::new(move |picture| {
-                            waits.1 = picture;
-                            drop(waits);
-                        }));
-                        now = self.now();
-                        continue;
-                    }
-                } else {
-                    wake = wake.min(due);
-                }
-            }
-            let left = wake.saturating_duration_since(at);
-            let waited = self.news.wait_timeout(now, left);
-            now = waited.unwrap_or_else(PoisonError::into_inner).0;
-        };
+        if now.taking.is_none() {
+            now.taking = Some(began);
+            drop(now);
+            let mut waits = Try(Arc::clone(self), None);
+            take(Box::new(move |picture| {
+                waits.1 = picture;
+                drop(waits);
+            }));
+            now = self.now();
+        }
+        let waited = self
+            .news
+            .wait_timeout_while(now, WAITS, |now| !now.over && now.tries == before);
+        now = waited.unwrap_or_else(PoisonError::into_inner).0;
         now.waiting -= 1;
-        let newest = now
-            .newest
-            .clone()
-            .filter(|_| now.number != seen && now.tries > before);
-        let number = now.number;
+        let newest = now.newest.clone();
         if now.waiting == 0 {
             now.newest = None;
         }
-        came.map(|()| newest.map(|jpeg| (number, jpeg)))
+        if now.over {
+            return Err(Over);
+        }
+        let what = match newest {
+            _ if now.tries == before || !now.has_come => Looked::Nothing,
+            Some(jpeg) if now.number != seen => Looked::Picture((now.number, jpeg)),
+            _ => Looked::Same,
+        };
+        let at = Instant::now();
+        let again = now.due(at).saturating_duration_since(at).max(BETWEEN);
+        Ok(Look { what, again })
     }
 }
 
@@ -395,46 +407,40 @@ mod tests {
         TestStep::of(&serde_json::from_str(json).unwrap(), 1, 2)
     }
 
+    /// A look at a time when one is due.
+    fn looked(glance: &Arc<Glance>, seen: u32, take: impl FnOnce(PictureTaken)) -> Looked {
+        glance.now().last = None;
+        glance.look(seen, take).unwrap().what
+    }
+
     #[test]
     fn a_picture_is_numbered_by_what_it_shows_and_kept_by_nobody() {
         let glance = Glance::new();
-        let first = glance.picture(0, |taken| taken(picture("a"))).unwrap();
-        assert_eq!(
-            first.map(|(number, jpeg)| (number, jpeg.to_vec())),
-            Some((1, b"a".to_vec()))
-        );
+        let numbered =
+            |number, text: &str| Looked::Picture((number, Arc::new(text.as_bytes().to_vec())));
+        let gives = |text: &'static str| move |taken: PictureTaken| taken(picture(text));
+        assert_eq!(looked(&glance, 0, gives("a")), numbered(1, "a"));
         assert!(glance.now().newest.is_none());
         // The same again is nothing new to who has it, and is to who hasn't.
-        assert!(glance
-            .picture(1, |taken| taken(picture("a")))
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            glance
-                .picture(0, |taken| taken(picture("a")))
-                .unwrap()
-                .unwrap()
-                .0,
-            1
-        );
-        assert_eq!(
-            glance
-                .picture(1, |taken| taken(picture("b")))
-                .unwrap()
-                .unwrap()
-                .0,
-            2
-        );
-        // One that couldn't be taken, or whose taker went without a word.
-        assert!(glance.picture(2, |taken| taken(None)).unwrap().is_none());
-        assert!(glance.picture(2, drop).unwrap().is_none());
+        assert_eq!(looked(&glance, 1, gives("a")), Looked::Same);
+        assert_eq!(looked(&glance, 0, gives("a")), numbered(1, "a"));
+        assert_eq!(looked(&glance, 1, gives("b")), numbered(2, "b"));
+        // One that couldn't be taken, or whose taker went without a word, is none, and not the same.
+        assert_eq!(looked(&glance, 2, |taken| taken(None)), Looked::Nothing);
+        assert_eq!(looked(&glance, 2, drop), Looked::Nothing);
         glance.ends();
-        assert_eq!(
-            glance
-                .picture(0, |_| panic!("nothing is taken"))
-                .unwrap_err(),
-            Over
-        );
+        let over = glance.look(0, |_| panic!("nothing is taken"));
+        assert_eq!(over, Err(Over));
+    }
+
+    #[test]
+    fn who_looks_too_early_hears_when_and_has_nothing_taken() {
+        let glance = Glance::new();
+        let first = glance.look(0, |taken| taken(picture("a"))).unwrap();
+        assert!(first.again >= BETWEEN && first.again <= REST_MAX);
+        let early = glance.look(1, |_| panic!("nothing is taken")).unwrap();
+        assert_eq!(early.what, Looked::Same);
+        assert!(!early.again.is_zero() && early.again <= first.again);
     }
 
     #[test]
@@ -467,7 +473,7 @@ mod tests {
         let (tell, taken) = mpsc::channel();
         let watch = |glance: &Arc<Glance>| {
             let (glance, tell) = (Arc::clone(glance), tell.clone());
-            thread::spawn(move || glance.picture(0, move |taken| drop(tell.send(taken))))
+            thread::spawn(move || glance.look(0, move |taken| drop(tell.send(taken))))
         };
         let (one, other) = (watch(&glance), watch(&glance));
         let taken_once: PictureTaken = taken.recv_timeout(WAITS).unwrap();
@@ -476,9 +482,12 @@ mod tests {
         }
         assert!(taken.recv_timeout(Duration::from_millis(50)).is_err());
         taken_once(picture("a"));
-        assert_eq!(one.join().unwrap().unwrap().unwrap().0, 1);
-        assert_eq!(other.join().unwrap().unwrap().unwrap().0, 1);
+        let one = one.join().unwrap().unwrap().what;
+        assert!(matches!(one, Looked::Picture((1, _))), "{one:?}");
+        let other = other.join().unwrap().unwrap().what;
+        assert!(matches!(other, Looked::Picture((1, _))), "{other:?}");
 
+        glance.now().last = None;
         let waits = watch(&glance);
         let never = taken.recv_timeout(WAITS).unwrap();
         let another = watch(&glance);
@@ -498,10 +507,32 @@ mod tests {
             step(r#"{"type":"type","text":"hunter2","at":{"text":"Password"},"clear":false}"#);
         assert_eq!((typed.text, typed.characters), (None, Some(7)));
         assert_eq!(typed.on.as_deref(), Some("Password"));
-        assert_eq!(step(r#"{"type":"key","key":"h"}"#).text, None);
-        assert_eq!(step(r#"{"type":"key","key":"Shift+h"}"#).text, None);
-        let enter = step(r#"{"type":"key","key":"Enter"}"#);
-        assert_eq!(enter.text.as_deref(), Some("Enter"));
+        let pressed = |key: &str| {
+            let key = key.to_owned();
+            TestStep::of(&PageStep::Key { key }, 1, 1).text
+        };
+        for writes in [
+            "h",
+            "H",
+            "+",
+            "Shift+h",
+            "Alt+h",
+            "Shift+Alt+h",
+            "Alt+Shift+h",
+            "Shift+Shift+h",
+            "Control+h",
+            "Control+Alt++",
+            "Space",
+            "Alt+Space",
+            "é",
+            "Meta+h",
+            "hunter2",
+        ] {
+            assert_eq!(pressed(writes), None, "{writes}");
+        }
+        for named in ["Enter", "Shift+Tab", "Alt+ArrowLeft", "Control+Shift+End"] {
+            assert_eq!(pressed(named).as_deref(), Some(named));
+        }
         let chosen = step(r#"{"type":"choose","at":{"text":"Colour"},"value":"red"}"#);
         assert_eq!(chosen.text, None);
 

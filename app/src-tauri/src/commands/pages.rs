@@ -18,7 +18,7 @@ use crate::hosts::service::HostsService;
 use crate::hosts::web_pages::PageTraffic;
 use crate::pages::address::{PageRef, Record};
 use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
-use crate::pages::drive::watch::{Over, Seen, Tests};
+use crate::pages::drive::watch::{Look, Looked, Over, Tests};
 use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
 use crate::pages::engine::{AppEngine, Go, NoEngine, Place, ViewId};
 use crate::pages::fetch::Ask;
@@ -666,10 +666,10 @@ pub fn agent_tests(drives: State<'_, Drives>) -> Tests {
     drives.tests()
 }
 
-/// Waits for a picture of an agent's test copy, for the window that shows it. Nothing else has one
-/// taken to be shown, so without that window there is none. The answer is the picture's number, four
-/// bytes with the highest first, and its JPEG; it is empty when nothing looks different from the
-/// picture numbered `seen`. It fails once the copy is gone.
+/// Has a picture of an agent's test copy taken, for the window that shows it, and waits for it. Nothing
+/// else has one taken to be shown, so without that window there is none. The answer begins with what
+/// came of it, one byte ([`LookedAt`]), and for how many milliseconds there is no other, four bytes with
+/// the highest first. A picture's number follows, four bytes too, and its JPEG.
 #[tauri::command]
 pub async fn look_at_test(
     drives: State<'_, Drives>,
@@ -678,16 +678,37 @@ pub async fn look_at_test(
 ) -> Result<Response, String> {
     let drives = drives.inner().clone();
     let looked = tauri::async_runtime::spawn_blocking(move || drives.look_at(test, seen));
-    let looked = looked.await.map_err(|err| err.to_string())?;
     looked
-        .map(|picture| Response::new(framed(picture)))
-        .map_err(|Over| "the test is over".to_owned())
+        .await
+        .map(|look| Response::new(framed(look)))
+        .map_err(|err| err.to_string())
 }
 
-fn framed(picture: Option<Seen>) -> Vec<u8> {
-    picture.map_or_else(Vec::new, |(number, jpeg)| {
-        [&number.to_be_bytes(), jpeg.as_slice()].concat()
-    })
+#[repr(u8)]
+enum LookedAt {
+    Same,
+    Picture,
+    Nothing,
+    Over,
+}
+
+fn framed(look: Result<Look, Over>) -> Vec<u8> {
+    let Ok(Look { what, again }) = look else {
+        return vec![LookedAt::Over as u8, 0, 0, 0, 0];
+    };
+    let again = u32::try_from(again.as_micros().div_ceil(1000)).unwrap_or(u32::MAX);
+    let kind = match what {
+        Looked::Same => LookedAt::Same,
+        Looked::Picture(_) => LookedAt::Picture,
+        Looked::Nothing => LookedAt::Nothing,
+    };
+    let mut bytes = vec![kind as u8];
+    bytes.extend(again.to_be_bytes());
+    if let Looked::Picture((number, jpeg)) = what {
+        bytes.extend(number.to_be_bytes());
+        bytes.extend(jpeg.iter());
+    }
+    bytes
 }
 
 /// Sends the host what the user decided about a page. A `decided` event answers it.
@@ -896,6 +917,7 @@ mod tests {
             id: 7,
             host_id: host_id(),
             space: "/work".to_owned(),
+            connection: 3.to_string(),
             agent: 9.to_string(),
             terminal: Some(TermId("hc:t3k".to_owned())),
             agent_name: "builder".to_owned(),
@@ -923,6 +945,7 @@ mod tests {
             id: 8,
             host_id: host_id(),
             space: "/work".to_owned(),
+            connection: u64::MAX.to_string(),
             agent: u64::MAX.to_string(),
             terminal: None,
             agent_name: "an agent".to_owned(),
@@ -948,10 +971,16 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_has_its_number_before_it() {
-        assert!(framed(None).is_empty());
-        let picture = (258, std::sync::Arc::new(vec![7, 8]));
-        assert_eq!(framed(Some(picture)), [0, 0, 1, 2, 7, 8]);
+    fn what_came_of_a_look_goes_before_the_picture() {
+        let look = |what| {
+            let again = std::time::Duration::from_millis(900);
+            framed(Ok(Look { what, again }))
+        };
+        assert_eq!(look(Looked::Same), [0, 0, 0, 3, 132]);
+        let picture = Looked::Picture((258, std::sync::Arc::new(vec![7, 8])));
+        assert_eq!(look(picture), [1, 0, 0, 3, 132, 0, 0, 1, 2, 7, 8]);
+        assert_eq!(look(Looked::Nothing), [2, 0, 0, 3, 132]);
+        assert_eq!(framed(Err(Over)), [3, 0, 0, 0, 0]);
     }
 
     #[test]

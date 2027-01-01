@@ -24,6 +24,17 @@ const passes = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsy
 const shown = () => screen.queryByRole('region', { name: /^\w+ tests / });
 const mark = (name = /watch/) => screen.getByRole('button', { name });
 const says = () => shown()!.querySelector('.test-says')!.textContent;
+const title = () => shown()!.querySelector('h2')!.textContent;
+const isGrey = () => shown()!.querySelector('.test-body')!.hasAttribute('data-dimmed');
+const change = () => screen.queryByRole('button', { name: /^Test \d of \d/ });
+/** Opens the palette's entry with this name. */
+async function choose(name: string) {
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  const search = within(screen.getByRole('dialog')).getByRole('combobox');
+  fireEvent.change(search, { target: { value: name } });
+  fireEvent.keyDown(search, { key: 'Enter' });
+  await settle();
+}
 
 /** A press as the mouse makes it: the focus moves unless the mousedown was refused. */
 function press(element: HTMLElement): void {
@@ -121,13 +132,14 @@ it('asks for a picture only while it is open and the app can be seen', async () 
   expect(port.asked.map(({ seen }) => seen)).toEqual([0, 6]);
   // While the app is hidden there is no other.
   hidden = true;
-  port.asked[1]!.give(null);
+  await gives(1, 9);
   await passes(5_000);
   expect(port.asked).toHaveLength(2);
+  expect(drawImage).toHaveBeenCalledOnce();
   hidden = false;
   fireEvent(document, new Event('visibilitychange'));
   await settle();
-  expect(port.asked).toHaveLength(3);
+  expect(port.asked.map(({ seen }) => seen)).toEqual([0, 6, 6]);
   press(mark());
   await gives(2, 7);
   await passes(5_000);
@@ -142,7 +154,7 @@ it('keeps the last picture when the test is over, and goes on with that agent’
   await settle();
   await gives(0, 1);
   act(() => port.push(agentTest({ ...there, id: 2 })));
-  port.asked.at(-1)!.fail();
+  port.asked.at(-1)!.answer({ kind: 'over', again: 0, picture: null });
   await passes(5_000);
   expect(says()).toBe('The test ended');
   expect(shown()!.querySelector('canvas')!.closest('[hidden]')).toBeNull();
@@ -157,11 +169,7 @@ it('keeps the last picture when the test is over, and goes on with that agent’
 it('stands at the space while its terminals are folded, and opens from the palette too', async () => {
   const { typed } = await mount({ ...there, id: 2 });
   expect(mark(/watch helper in other/).closest('[data-term-id]')).toBeNull();
-  fireEvent.keyDown(window, { key: 'k', metaKey: true });
-  const search = within(screen.getByRole('dialog')).getByRole('combobox');
-  fireEvent.change(search, { target: { value: 'Watch the test' } });
-  fireEvent.keyDown(search, { key: 'Enter' });
-  await settle();
+  await choose('Watch the test');
   expect(shown()?.textContent).toContain('helper tests Board');
   expect(document.activeElement).toBe(typed);
 });
@@ -177,4 +185,157 @@ it('closes on Escape from within, and gives the keyboard back', async () => {
   fireEvent.keyDown(close, { key: 'Escape' });
   expect(shown()).toBeNull();
   expect(document.activeElement).toBe(typed);
+});
+
+it.each([
+  ['closing it', () => press(mark())],
+  ['hiding the app', () => { hidden = true; fireEvent(document, new Event('visibilitychange')); }],
+  ['another test', () => act(() => port.push(agentTest({ ...there, id: 2 })))],
+])('asks for nothing more of a test after %s, while it waits for the next picture to be due', async (_, stops) => {
+  await mount({});
+  press(mark());
+  await settle();
+  port.asked[0]!.answer({ kind: 'picture', again: 4_000, picture: { number: 1, jpeg: new Uint8Array([1]) } });
+  await passes(3_000);
+  stops();
+  await passes(20_000);
+  expect(port.asked).toHaveLength(1);
+});
+
+it('draws no picture that is ready only once the app is hidden', async () => {
+  let ready = (_: unknown) => {};
+  vi.stubGlobal('createImageBitmap', () => new Promise((done) => { ready = done; }));
+  await mount({});
+  press(mark());
+  await settle();
+  await gives(0, 1);
+  hidden = true;
+  ready({ width: 4, height: 3, close: () => undefined });
+  await settle();
+  expect(drawImage).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['a folded space', { ...there, id: 2, terminal: null, title: 'Old' }, { ...there, id: 3, terminal: null, agent: '5', title: 'New' }, /watch helper in other/],
+  ['one terminal', { id: 2, title: 'Old' }, { id: 3, agent: '5', title: 'New' }, /watch build/],
+])('reaches both tests of %s: the newest from the eye, and the other by the switch', async (_, old, young, name) => {
+  await mount(old, young);
+  press(mark(name));
+  await settle();
+  expect(title()).toContain('tests New');
+  expect(change()?.textContent).toBe('2 of 2');
+  press(change()!);
+  await settle();
+  expect(title()).toContain('tests Old');
+  expect(change()?.textContent).toBe('1 of 2');
+  expect(port.asked.map(({ test }) => test)).toEqual([3, 2]);
+  // It stays while it lives, whatever comes, and the eye closes it.
+  act(() => port.push(agentTest(old), agentTest(young), agentTest({ ...young, id: 4, title: 'Newer' })));
+  expect(title()).toContain('tests Old');
+  act(() => port.push(agentTest(old)));
+  expect(change()).toBeNull();
+  expect(title()).toContain('tests Old');
+  press(mark(name));
+  expect(shown()).toBeNull();
+});
+
+it('opens the very test that was chosen in the palette', async () => {
+  await mount({ id: 2, title: 'Old' }, { id: 3, title: 'New' });
+  await choose('Watch the test Old');
+  expect(title()).toBe('builder tests Old');
+  expect(mark(/watch build/).getAttribute('aria-pressed')).toBe('true');
+});
+
+it('doesn’t go on with another agent that has the number of the last one', async () => {
+  await mount({ terminal: null });
+  press(mark());
+  await settle();
+  act(() => port.push(agentTest({ id: 2, terminal: null, connection: '4' })));
+  expect(says()).toBe('The test ended');
+  act(() => port.push(agentTest({ id: 3, terminal: null })));
+  expect(says()).toBe('Works in the page');
+});
+
+it('greys the picture of the last test until the next one has its own', async () => {
+  await mount({ clicked: { x: 1, y: 1 } });
+  press(mark());
+  await settle();
+  await gives(0, 1);
+  expect(isGrey()).toBe(false);
+  act(() => port.push(agentTest({ id: 2, title: 'Cart', width: 90, height: 60, clicked: { x: 1, y: 1 } })));
+  await settle();
+  const picture = shown()!.querySelector<HTMLElement>('.test-picture')!;
+  expect(title()).toBe('builder tests Cart');
+  expect([isGrey(), picture.style.getPropertyValue('--test-width'), within(picture).getByRole('img').getAttribute('aria-label')]).toEqual([true, '400', 'Picture of Board']);
+  expect(shown()!.querySelector('.test-ring')).toBeNull();
+  await gives(port.asked.length - 1, 2);
+  expect([isGrey(), picture.style.getPropertyValue('--test-width'), within(picture).getByRole('img').getAttribute('aria-label')]).toEqual([false, '90', 'Picture of Cart']);
+  expect(shown()!.querySelector('.test-ring')).not.toBeNull();
+});
+
+it('says when there is no picture, and tries again when the next one is due', async () => {
+  vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+  await mount({});
+  press(mark());
+  await settle();
+  const body = () => shown()!.querySelector('.test-body > p')?.textContent;
+  expect(body()).toBe('Waiting for the first picture…');
+  port.asked[0]!.answer({ kind: 'nothing', again: 1_500, picture: null });
+  await settle();
+  expect(body()).toBe('No picture right now');
+  await passes(1_400);
+  expect(port.asked).toHaveLength(1);
+  await passes(200);
+  expect(port.asked).toHaveLength(2);
+  // No answer at all, and a picture that can't be read.
+  port.asked[1]!.fail();
+  await passes(2_000);
+  expect([body(), port.asked.length]).toEqual(['No picture right now', 3]);
+  vi.mocked(createImageBitmap).mockRejectedValueOnce(new Error('no JPEG'));
+  await gives(2, 1);
+  expect(body()).toBe('No picture right now');
+  await passes(100);
+  expect(port.asked[3]).toMatchObject({ test: 1, seen: 0 });
+  await gives(3, 1);
+  expect([body(), says()]).toEqual([undefined, 'Works in the page']);
+  await passes(100);
+  port.asked[4]!.answer({ kind: 'nothing', again: 50, picture: null });
+  await settle();
+  expect(says()).toBe('Works in the pageNo picture right now');
+});
+
+it('tells a screen reader of each state and step that stays, and not of the seconds', async () => {
+  await mount({});
+  press(mark());
+  const spoken = () => within(shown()!).getByRole('status').textContent;
+  const step = (number: number) => ({ number, of: 3, kind: 'click' as const, on: 'Save', text: null, characters: null });
+  await passes(1_000);
+  expect(spoken()).toBe('Works in the page');
+  act(() => port.push(agentTest({ step: step(1) })));
+  await passes(200);
+  act(() => port.push(agentTest({ step: step(2) })));
+  await passes(900);
+  expect(spoken()).toBe('Works in the page');
+  await passes(100);
+  expect(spoken()).toBe('Works in the page. Step 2 of 3: clicks “Save”');
+  act(() => port.push(agentTest({ state: 'waiting', since: 2_000 })));
+  await passes(1_000);
+  expect(says()).toMatch(/^Waits for the agent, \d+ s$/);
+  expect(spoken()).toBe('Waits for the agent');
+});
+
+it('leaves the keyboard at the row when a mark goes that had it, and in the window when its switch does', async () => {
+  await mount({}, { ...there, id: 2 }, { ...there, id: 3 });
+  const row = mark(/watch build/).closest('li')!.querySelector('.terminal-entry');
+  act(() => mark(/watch build/).focus());
+  act(() => port.push(agentTest({ ...there, id: 2 }), agentTest({ ...there, id: 3 })));
+  expect(document.activeElement).toBe(row);
+  const other = mark(/watch helper/).closest('li')!.querySelector('.space-button');
+  press(mark(/watch helper/));
+  act(() => change()!.focus());
+  act(() => port.push(agentTest({ ...there, id: 3 })));
+  expect(document.activeElement).toBe(within(shown()!).getByRole('button', { name: 'Close' }));
+  act(() => mark(/watch helper/).focus());
+  act(() => port.push());
+  expect(document.activeElement).toBe(other);
 });

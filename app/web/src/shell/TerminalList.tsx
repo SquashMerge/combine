@@ -18,7 +18,7 @@ import {
   sessionKey,
   terminalActionFor,
 } from '../model/terminalActions';
-import { type AgentTest, newestOf, ofSameAgent } from '../model/agentTests';
+import type { AgentTest } from '../model/agentTests';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
 import type { CloseOpener } from './closeQuestion';
 import { type RailActions, type RailEntry, RailMenu, RailNameFault, RailNameField, sameRow } from './RailMenu';
@@ -34,8 +34,6 @@ export interface Testing {
   watched: AgentTest | null;
   onWatch: (test: AgentTest) => void;
 }
-
-export const isWatched = ({ watched }: Testing, test: AgentTest): boolean => watched !== null && ofSameAgent(watched, test);
 
 interface TerminalListProps {
   host: HostView;
@@ -184,8 +182,7 @@ export function TerminalList({
         const delivery = live ? terminal.subscribed : null;
         const marked = delivery !== null;
         const markId = `${markIds}-${terminal.id}`;
-        const known = live ? testing?.tests.find((each) => each.terminal === terminal.id) : undefined;
-        const test = known === undefined || testing === undefined ? null : newestOf(testing.tests, known);
+        const tests = !live || testing === undefined ? [] : testing.tests.filter((each) => each.hostId === host.hostId && each.terminal === terminal.id);
         const row: NamedRow = { space: space.key, terminal: terminal.id, session: actionSessionOf(host), herdr: '' };
         const parts = (named: ReactNode) => (
           <>
@@ -212,7 +209,7 @@ export function TerminalList({
             data-dimmed={dimmed}
             aria-current={isActive ? 'true' : undefined}
             data-actionable={action === null ? undefined : 'true'}
-            data-marked={marked || test !== null ? 'true' : undefined}
+            data-marked={marked || tests.length > 0 ? 'true' : undefined}
           >
             {actions !== undefined && sameRow(actions.renamed, space.key, terminal.id) ? (
               <div className="terminal-entry" data-agent={badge?.state}>
@@ -241,8 +238,8 @@ export function TerminalList({
             )}
             {actions !== undefined && <RailMenu label={terminal.name} session={actionSessionOf(host)} entries={(opened) => entriesOf(terminal, opened)} />}
             {delivery !== null && <EventsMark id={markId} delivery={delivery} />}
-            {test !== null && testing !== undefined && (
-              <TestMark test={test} at={terminal.name} watched={isWatched(testing, test)} onWatch={testing.onWatch} />
+            {testing !== undefined && tests.length > 0 && (
+              <TestMark tests={tests} at={() => terminal.name} watched={testing.watched} onWatch={testing.onWatch} />
             )}
             {action !== null && wording !== null && session !== null && (
               <button

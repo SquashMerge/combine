@@ -33,6 +33,14 @@
   white-space: nowrap;
 }
 
+.test-switch {
+  min-height: 24px;
+  margin-left: auto;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .test-body {
   container-type: size;
   display: flex;
