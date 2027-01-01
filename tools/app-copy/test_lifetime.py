@@ -476,11 +476,37 @@ class CopyTest(unittest.TestCase):
             said = app_copy.picture(copy, self.state)
         last = 3 + supervisor.PICTURES_KEPT
         self.assertEqual(sorted(os.listdir(root + "/pictures")), sorted("%d.jpg" % number for number in range(4, last + 1)))
-        # The last one stays with the logs of a copy that ended by itself.
+        kept = {"%d.jpg" % number for number in range(4, last + 1)}
+
+        def makes_none():
+            said = app_copy.picture(copy, self.state)
+            self.assertNotIn("picture", said)
+            self.assertEqual(app_copy.exit_code(said, "picture"), 1, said)
+
+        # A file that isn't the copy's is no picture, whatever the app says: behind a link, or in such a folder.
+        outside = self.dir / "outside"
+        outside.mkdir()
+        (outside / "file").write_text("not the copy's")
+        pictures = Path(root, "pictures")
+        (pictures / ("%d.jpg" % (last + 1))).symlink_to(outside / "file")
+        makes_none()
+        pictures.rename(self.dir / "aside")
+        pictures.symlink_to(outside)
+        makes_none()
+        pictures.unlink()
+        (self.dir / "aside").rename(pictures)
+        # Nor is one that the app doesn't speak of. Tries that make none take none away.
+        (self.dir / "draws").unlink()
+        (pictures / ("%d.jpg" % (last + 3))).symlink_to(outside / "file")
+        for _ in range(supervisor.PICTURES_KEPT):
+            makes_none()
+        self.assertLessEqual(kept, set(os.listdir(pictures)))
+        # The last one that was made stays with the logs of a copy that ended by itself.
         self.ask(copy, "call", call={"op": "crash"})
         self.gone(copy)
         said = app_copy.picture(copy, self.state)
-        self.assertEqual(said["state"], "ended")
+        self.assertEqual((said["state"], app_copy.exit_code(said, "picture")), ("ended", 1))
+        self.assertIn("last.jpg", said["note"])
         self.assertEqual(Path(said["logs"], "last.jpg").read_text(), "number %d" % last)
 
     def test_the_stand_in_makes_panels(self):
