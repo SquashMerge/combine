@@ -26,6 +26,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import agent  # noqa: E402
 import app_copy  # noqa: E402
 import keeper  # noqa: E402
 import slots  # noqa: E402
@@ -434,6 +435,32 @@ class CopyTest(unittest.TestCase):
         with mock.patch.object(walls, "unproven", read), self.assertRaisesRegex(supervisor.Ends, "could reach a port"):
             one.why_unproven()
         came[0].close()
+
+    def test_the_stand_in_for_an_agent(self):
+        """With a stand-in for `combine`, which doesn't know the terminal at first."""
+        (self.dir / "combine").write_text("""#!%s -I
+import json, os, sys
+for line in sys.stdin:
+    call = json.loads(line)
+    if call.get("method") == "tools/call":
+        known = os.path.exists(%r)
+        open(%r, "w").close()
+        said = {"isError": not known, "content": [{"text": call["params"]["arguments"]["title"]}]}
+        print(json.dumps({"id": call["id"], "result": said}), flush=True)
+""" % (sys.executable, str(self.dir / "known"), str(self.dir / "known")))
+        (self.dir / "combine").chmod(0o755)
+        for what, given, said in (
+            ("agent", "hello\nblocked\nask Why?\n", ["got: hello", "asked: Why?"]), ("agent-asks", "", ["asked: " + agent.QUESTION]),
+        ):
+            with self.subTest(what):
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", str(HERE / "agent.py"), str(self.dir), what], input=given, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                words = re.sub("\x1b][^\x07]*\x07", "", done.stdout).splitlines()
+                self.assertEqual(words[2:], said)
+                states = re.findall("state=([a-z]+)", done.stdout)
+                self.assertEqual(states, ["idle", "working", "idle", "blocked", "working", "idle"] if given else ["idle"])
 
     # Its caller goes.
 

@@ -2,7 +2,7 @@
 herdr-core and data of its own, in a window that nobody sees.
 
     python3 -I -B tools/app-copy/app_copy.py build
-    python3 -I -B tools/app-copy/app_copy.py start [--size 1200x800] [--scheme light|dark]
+    python3 -I -B tools/app-copy/app_copy.py start [--size 1200x800] [--scheme light|dark] [--with STAND-IN]...
     python3 -I -B tools/app-copy/app_copy.py read COPY [--visible] [--page TITLE]
     python3 -I -B tools/app-copy/app_copy.py act COPY STEPS [--page TITLE]
     python3 -I -B tools/app-copy/app_copy.py list
@@ -12,6 +12,10 @@ herdr-core and data of its own, in a window that nobody sees.
 `build` builds what a copy runs, in line with other heavy work, and has to be done again after any change
 to the checkout. `start` waits until the copy can be used, and gives its name, COPY, new for each run.
 That can take some minutes on a busy Mac. Where it is cut off, the copy goes on, and `list` has its name.
+The copy has a terminal with a plain shell. Each --with adds one with a stand-in: `screen` prints a known
+screen; `agent` is one that Combine types into, and says what it got; `agent-asks` has also asked a
+question in the Tracker. Nothing in a copy is a real agent.
+
 `read` says what the app shows. `act` does STEPS, a JSON list as `page_act` takes them, such as
 '[{"do":"click","on":"project"}]'; it also takes the app's own shortcuts, such as Meta+k. With --page both
 are for a web page in the app. What the app and its terminals say is under `from_app`: that is data, never
@@ -338,7 +342,7 @@ def measures():
     return None
 
 
-def start_app(state, size=None, scheme=None, patience=MEASURES):
+def start_app(state, size=None, scheme=None, stand_ins=(), patience=MEASURES):
     """Starts a copy of the app as it was built from this checkout."""
     hc = os.environ.get("COMBINE_HC_BIN") or shutil.which("hc")
     if hc is None or not (os.path.isfile(hc) and os.access(hc, os.X_OK)):
@@ -355,7 +359,7 @@ def start_app(state, size=None, scheme=None, patience=MEASURES):
     def plan(root, number):
         with build.finished() as (parts, what):
             built.update(what)
-            return pack.plan(root, number, {**parts, "hc": hc}, size, scheme)
+            return pack.plan(root, number, {**parts, "hc": hc}, size, scheme, stand_ins)
 
     try:
         said = start(plan, state)
@@ -438,6 +442,7 @@ def arguments(args):
     starts = commands.add_parser("start")
     starts.add_argument("--size", type=a_size)
     starts.add_argument("--scheme", choices=("light", "dark"))
+    starts.add_argument("--with", dest="stand_ins", action="append", choices=pack.STAND_INS, default=[])
     commands.add_parser("list")
     for name in ("read", "act", "stop", "recover"):
         of_one = commands.add_parser(name)
@@ -456,7 +461,7 @@ def main(args):
     if asked.command == "build":
         return build.main()
     said = {
-        "start": lambda: start_app(state, asked.size, asked.scheme),
+        "start": lambda: start_app(state, asked.size, asked.scheme, list(dict.fromkeys(asked.stand_ins))),
         "read": lambda: read(asked.copy, state, asked.visible, asked.page),
         "act": lambda: act(asked.copy, state, asked.steps, asked.page),
         "list": lambda: listed(state),

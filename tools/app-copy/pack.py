@@ -8,13 +8,17 @@ import subprocess
 
 import walls
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 IDENTIFIER = "com.squashmerge.combine-copy-%s"
 FOLDERS = ("app", "config", "config/herdr-core", "daemon", "home", "project", "run", "state", "tmp", "zdot")
 
 
-def plan(root, number, parts, size=None, scheme=None):
+STAND_INS = ("screen", "agent", "agent-asks")  # agent.py
+
+
+def plan(root, number, parts, size=None, scheme=None, stand_ins=()):
     """`parts` has the paths of `hc`, `combined`, `combine` and `app` (programs) and of `page` (a folder).
-    `size` and `scheme` are the window's, where they aren't the app's and the Mac's own."""
+    `size` and `scheme` are the window's, where they aren't the app's and the Mac's own. Each of `stand_ins` gets a terminal."""
     # As macOS calls it: /tmp is a link, and the app takes no path with one.
     root = os.path.realpath(root)
     identifier = IDENTIFIER % number
@@ -45,6 +49,12 @@ def plan(root, number, parts, size=None, scheme=None):
     known = {**environment(root), "HC_SESSION": session}
     looks = {name: value for name, value in (("COPY_SIZE", size), ("COPY_SCHEME", scheme)) if value is not None}
     project = os.path.join(root, "project")
+    terminals = [{"name": "shell", "argv": ["/bin/zsh"], "cwd": project}]
+    if stand_ins:
+        clone(os.path.join(HERE, "agent.py"), os.path.join(root, "agent.py"))
+    for name in stand_ins:
+        run = [walls.PYTHON, "-I", "-B", os.path.join(root, "agent.py"), root, name]
+        terminals.append({"name": name, "argv": run, "cwd": project})
     return {
         "hc": os.path.join(root, "hc"),
         "daemon": {
@@ -58,7 +68,7 @@ def plan(root, number, parts, size=None, scheme=None):
             "env": {**environment(root), "COPY_ROOT": root, "COPY_DAEMON": wire, **looks},
         },
         # Never an agent. The folder they are in is the space.
-        "terminals": [{"name": "shell", "argv": ["/bin/zsh"], "cwd": project}],
+        "terminals": terminals,
         "space": project,
     }
 

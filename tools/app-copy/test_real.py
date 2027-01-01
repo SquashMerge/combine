@@ -11,9 +11,11 @@ import json
 import os
 import pty
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -21,9 +23,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import agent  # noqa: E402
 import app_copy  # noqa: E402
+import keeper  # noqa: E402
+import own  # noqa: E402
 import slots  # noqa: E402
 import steps  # noqa: E402
+import supervisor  # noqa: E402
 import walls  # noqa: E402
 
 STARTS = 20
@@ -107,6 +113,124 @@ class RealTest(unittest.TestCase):
         self.assertEqual(internet.stdout, "")
         self.stop()
         self.assertEqual(app_copy.read(self.copy, self.state)["state"], "ended")
+
+    # As an agent would use it.
+
+    def until(self, what, why, seconds=20):
+        end = time.monotonic() + seconds
+        while not (found := what()):
+            if time.monotonic() >= end:
+                self.fail("%s\n%s" % (why, json.dumps(self.read(), ensure_ascii=False)[:6000]))
+            time.sleep(0.1)
+        return found
+
+    def controls(self, name):
+        return [control for control in self.read()["controls"] if control["name"] == name]
+
+    def screen(self, name):
+        return next(terminal["text"] for terminal in self.read()["terminals"] if terminal["name"] == name)
+
+    def test_the_five_flows(self):
+        self.start(stand_ins=["agent-asks"])
+        question = agent.QUESTION
+        self.act({"do": "click", "on": "project"})
+
+        with self.subTest("the palette opens a terminal"):
+            self.act({"do": "key", "key": "Meta+k"}, {"do": "type", "text": "shell"}, {"do": "wait", "ms": 300}, {"do": "key", "key": "Enter"})
+            self.until(lambda: self.controls("Terminal"), "no terminal is open")
+
+        with self.subTest("a command in it"):
+            place = self.controls("Terminal")[0]
+            self.act(
+                {"do": "click", "x": place["x"] + 100, "y": place["y"] + 100}, {"do": "type", "text": "echo it-is-$((6*7))"}, {"do": "key", "key": "Enter"},
+            )
+            self.until(lambda: "\nit-is-42\n" in self.screen("shell"), "the command didn't run")
+
+        with self.subTest("a menu renames it"):
+            self.act({"do": "click", "on": "Actions: shell"}, {"do": "click", "on": "Rename…"}, {"do": "wait", "ms": 300})
+            self.act({"do": "type", "text": "renamed", "clear": True}, {"do": "key", "key": "Enter"})
+            self.until(lambda: any(it["name"] == "renamed" for it in self.read()["terminals"]), "it has its old name")
+
+        with self.subTest("an agent's question is answered"):
+            self.until(lambda: question in self.read()["text"], "the question isn't there", 40)
+            self.act({"do": "click", "on": question}, {"do": "type", "text": "a dark red", "on": "Your answer to: " + question})
+            self.act({"do": "click", "on": "Send answer"})
+            self.until(lambda: "a dark red" in self.screen("agent-asks"), "the agent didn't get it")
+            self.act({"do": "key", "key": "Escape"})
+
+        with self.subTest("a tile is split and closed"):
+            self.act({"do": "click", "on": "Split right"}, {"do": "wait", "ms": 300}, {"do": "click", "on": "Cancel"})
+            tiles = self.until(lambda: len(it := self.controls("Close tile")) == 2 and it, "there is no second tile")
+            self.act({"do": "click", "control": max(tiles, key=lambda it: it["x"])["control"]})
+            self.until(lambda: len(self.controls("Split right")) == 1, "the second tile is still there")
+        self.stop()
+
+    # What ends by itself.
+
+    def programs(self):
+        """The processes of the copy by name, and WebKit's for it, which macOS counts under its app."""
+        found = app_copy.ask(slots.find(self.state, self.copy)[1], "about", 10)["processes"]
+        root, known = str(self.root), keeper.identity(self.root)
+        found["daemon"] = supervisor.listens(root + "/daemon/wire.sock", root, known)
+        status = json.loads(self.hc("server", "status", "--json"))
+        self.assertEqual(status["core"]["id"], (self.root / "pin").read_text().strip())
+        found["core"] = status["pid"]
+        of_all = subprocess.run(["/bin/ps", "-axo", "pid="], capture_output=True, text=True).stdout.split()
+        helpers = [int(pid) for pid in of_all if int(pid) != found["app"] and own.responsible(int(pid)) == found["app"]]
+        self.assertGreater(len(helpers), 1)
+        return found, helpers
+
+    def test_a_kill_leaves_nothing(self):
+        for what in ("app", "supervisor", "daemon", "core"):
+            for in_step in (False, True):
+                with self.subTest(what, in_step=in_step):
+                    self.start()
+                    programs, helpers = self.programs()
+                    said = {}
+                    step = threading.Thread(target=lambda said=said: said.update(app_copy.act(self.copy, self.state, [{"type": "wait", "ms": 20000, "text": "never there"}])))
+                    if in_step:
+                        step.start()
+                        time.sleep(1)
+                    os.kill(programs[what], signal.SIGKILL)
+                    self.nothing_is_left([*programs.values(), *helpers])
+                    if in_step:
+                        step.join()
+                        self.assertEqual(said["state"], "ended", said)
+                        # Nobody is left to keep the logs when the supervisor is killed.
+                        self.assertEqual("logs" in said, what != "supervisor", said)
+
+    def nothing_is_left(self, processes, seconds=120):
+        end = time.monotonic() + seconds
+
+        def left():
+            there = subprocess.run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(map(str, processes))], capture_output=True, text=True).stdout
+            return slots.find(self.state, self.copy) is not None or self.root.exists() or there
+
+        while it := left():
+            self.assertLess(time.monotonic(), end, "left: %s\n%s" % (it, app_copy.listed(self.state)))
+            time.sleep(0.1)
+        self.assertFalse(app_copy.uses(str(self.root)[len("/private"):]))
+
+    def test_it_outlives_the_shell_that_started_it(self):
+        home = self.dir / "home"
+        home.mkdir()
+        self.state = str(home / ".local/state/combine/app-copy")
+        out = self.dir / "said"
+        run = "%s -I -B %s start >%s.part; mv %s.part %s; sleep 300" % (sys.executable, HERE / "app_copy.py", out, out, out)
+        shell = subprocess.Popen(["/bin/sh", "-c", run], env={**os.environ, "HOME": str(home)}, start_new_session=True)
+        try:
+            while not out.exists():
+                self.assertIsNone(shell.poll())
+                time.sleep(0.1)
+            said = json.loads(out.read_text())
+            self.assertEqual(said["state"], "ready", said)
+            self.copy, self.root = said["copy"], Path(os.path.realpath(said["root"]))
+            self.addCleanup(app_copy.stop, self.copy, self.state)
+        finally:
+            os.killpg(shell.pid, signal.SIGKILL)
+            shell.wait()
+        self.assertIn("project", self.read()["text"].split("\n"))
+        self.stop()
 
     def test_it_starts_every_time(self):
         """Once in about 70 starts of the trial the app was never ready, and nothing said why."""
