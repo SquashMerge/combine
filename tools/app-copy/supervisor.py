@@ -85,7 +85,7 @@ class Supervisor:
         self.keeper = self.daemon = self.app = self.core = None
         self.asks = self.decoy = None
         self.waited = None  # seconds that the start took longer for the test of what a page can reach
-        self.seen = None  # what the app answered last, when that is why it ends
+        self.seen = None  # what the app or the core answered last, when that is why it ends
 
     def path(self, *names):
         return os.path.join(self.root, *names)
@@ -155,6 +155,9 @@ class Supervisor:
             try:
                 with self.asking_core() as ask:
                     ask("terminal.run", terminal)
+            except keeper.Refused as error:
+                self.seen = {"herdr_core": error.error}
+                raise Ends("its herdr-core refused its terminal %s" % terminal["name"]) from error
             except (OSError, ValueError) as error:
                 raise Ends("its terminal %s didn't start: %s" % (terminal["name"], error)) from error
 
@@ -171,7 +174,8 @@ class Supervisor:
                         if error.kind != "not_found":  # It has gone since.
                             raise
         except (OSError, ValueError, KeyError, TypeError) as error:
-            return {"problem": "its herdr-core doesn't say what they show: %s" % error}
+            more = {"herdr_core": error.error} if isinstance(error, keeper.Refused) else {}
+            return {"problem": "its herdr-core doesn't say what they show: %s" % error, **more}
         return shown
 
     def start_asking(self):

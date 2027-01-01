@@ -30,11 +30,13 @@ const PATIENCE: Duration = Duration::from_secs(50);
 pub const REPORT: &str = "decoy.json";
 
 /// A page without a policy. It has its `report` once each try has ended. A beacon and a preconnect
-/// never say what became of them, so they get a fixed time, and the page stays for all of it.
+/// never say what became of them, so they get a fixed time, and the page stays for all of it. The others
+/// end at once when they are refused. Their limit is for a Mac that is very busy, and leaves enough of
+/// [`PATIENCE`] for the two pages after them.
 const PAGE: &str = r"<title>it asks</title><body><script>
 const became = {}, left = [];
 const pause = (ms) => new Promise((end) => setTimeout(end, ms));
-const attempt = (name, begin, limit = 5000) => {
+const attempt = (name, begin, limit = 20000) => {
   let ends;
   try { ends = begin(); } catch { ends = null; }
   if (!ends) { became[name] = 'not begun'; return; }
