@@ -6,7 +6,7 @@ import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import type { TerminalActionPort } from '../ipc/port';
 import { REQUEST_MAX_BYTES } from '../model/panelThreads';
 import { TerminalActionError } from '../model/terminalActions';
-import { type TrackerEntry, type TrackerView, asSeen, askedNow, isGone, isQuestion, sameWords } from '../model/tracker';
+import { type TrackerEntry, type TrackerView, asSeen, askedNow, isGone, isQuestion, sameWords, sentPress } from '../model/tracker';
 
 export interface AnswerDraft {
   text: string;
@@ -75,9 +75,10 @@ class AnswerStore implements TrackerAnswers {
       call = port.answerQuestion(row.hostId, space, panel, request, asking, agent.terminal, text, session);
     } else {
       const seen = asSeen(row.item);
-      const { wait } = row.item;
+      const { wait, answer, answerPress } = row.item;
       if (seen === null || wait === null) return;
-      call = port.actOnItem(row.hostId, row.item.id, { type: 'answer', ...seen, wait, text }, session);
+      const replaces = sentPress(answer, answerPress);
+      call = port.actOnItem(row.hostId, row.item.id, { type: 'answer', ...seen, wait, text, ...(replaces && { replaces }) }, session);
     }
     const asked = askedNow(row);
     this.change(row, { out: true, error: null, asked, lost: null });

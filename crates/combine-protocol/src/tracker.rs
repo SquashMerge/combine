@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PanelThread, RequestId, TermId};
+use crate::{PanelThread, RequestId, TermId, ThreadDelivery};
 
 /// Every item of the host, sent whole to each connection that watches terminals: before its
 /// `terminals` answer when there is something to tell, then at each change.
@@ -55,6 +55,13 @@ pub struct TrackerItem {
     /// The `wait` that `answer` is for: another than the item's once the item has asked anew.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub answer_to: Option<u64>,
+    /// Which press `start` is of, and `answer` (version 36). Each press has another, larger one,
+    /// whatever the clock says, and none is ever used again. Absent without one, to leave the list
+    /// room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_press: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_press: Option<u64>,
 }
 
 /// The questions agents of the host have asked the user about panels and that wait for an answer,
@@ -147,21 +154,60 @@ pub enum ItemDoneBy {
 pub struct ActOnItem {
     pub request: RequestId,
     pub item: u64,
+    /// The item as the user saw it (version 36). When it is another by now, the answer is
+    /// `item_changed`, unless it is as `action` wants it already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<ItemSeen>,
+    /// The client's own name of this press, of 1 to 64 bytes and never used again (version 36). It
+    /// is kept with the Start or the answer, so that the same press made again does nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub action: ItemAction,
+}
+
+/// What tells an item from what it was before (version 36).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSeen {
+    pub written_ms: u64,
+    pub status_ms: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub wait: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub postponed_until_ms: Option<u64>,
+}
+
+/// A Start or an answer as the user saw it (version 36): its request, the press it was last sent
+/// with, and how it stood. An action on one that isn't so any more is answered `item_changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentPress {
+    pub request: u64,
+    pub press: u64,
+    pub delivery: ThreadDelivery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", try_from = "FlatAction")]
 pub enum ItemAction {
-    /// Tells the owner, whose terminal the user saw as `terminal`, to start the item.
+    /// Tells the owner, whose terminal the user saw as `terminal`, to start the item. For one that
+    /// has no Start yet.
     Start {
         terminal: TermId,
         /// The item's `postponed_until_ms` as the user saw it.
         #[serde(skip_serializing_if = "Option::is_none")]
         postponed_until_ms: Option<u64>,
     },
-    /// Withdraws a Start that still waits.
-    DropStart,
+    /// Has the Start `sent` sent again (version 36).
+    StartAgain {
+        terminal: TermId,
+        sent: SentPress,
+        /// The item's `postponed_until_ms` as the user saw it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        postponed_until_ms: Option<u64>,
+    },
+    /// Withdraws the Start `sent`, and no other one. What was typed stays typed.
+    DropStart {
+        sent: SentPress,
+    },
     Done,
     /// Gives a done item the status it had before.
     Reopen,
@@ -178,22 +224,24 @@ pub enum ItemAction {
         /// The item's `wait` as the user saw it. Refused when the item has asked anew since.
         wait: u64,
         text: String,
+        /// The answer that this one takes the place of (version 36).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaces: Option<SentPress>,
         /// The item's `postponed_until_ms` as the user saw it.
         #[serde(skip_serializing_if = "Option::is_none")]
         postponed_until_ms: Option<u64>,
     },
-    /// Has the answer whose request is `answer` sent again, which only waits or may have been sent.
-    /// Refused once it is gone.
+    /// Has the answer `sent` sent again, which only waits or may have been sent.
     SendAnswerAgain {
         terminal: TermId,
-        answer: u64,
+        sent: SentPress,
         /// The item's `postponed_until_ms` as the user saw it.
         #[serde(skip_serializing_if = "Option::is_none")]
         postponed_until_ms: Option<u64>,
     },
-    /// Withdraws the answer whose request is `answer`, and no other one.
+    /// Withdraws the answer `sent`, and no other one.
     DropAnswer {
-        answer: u64,
+        sent: SentPress,
     },
 }
 
@@ -201,6 +249,7 @@ pub enum ItemAction {
 #[serde(rename_all = "snake_case")]
 enum ActionTag {
     Start,
+    StartAgain,
     DropStart,
     Done,
     Reopen,
@@ -219,7 +268,8 @@ struct FlatAction {
     tag: ActionTag,
     terminal: Option<TermId>,
     wait: Option<u64>,
-    answer: Option<u64>,
+    sent: Option<SentPress>,
+    replaces: Option<SentPress>,
     text: Option<String>,
     until_ms: Option<u64>,
     postponed_until_ms: Option<u64>,
@@ -243,7 +293,14 @@ impl TryFrom<FlatAction> for ItemAction {
                 terminal: flat.terminal.ok_or("missing field `terminal`")?,
                 postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
             },
-            ActionTag::DropStart => ItemAction::DropStart,
+            ActionTag::StartAgain => ItemAction::StartAgain {
+                terminal: flat.terminal.ok_or("missing field `terminal`")?,
+                sent: flat.sent.ok_or("missing field `sent`")?,
+                postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
+            },
+            ActionTag::DropStart => ItemAction::DropStart {
+                sent: flat.sent.ok_or("missing field `sent`")?,
+            },
             ActionTag::Done => ItemAction::Done,
             ActionTag::Reopen => ItemAction::Reopen,
             ActionTag::Postpone => ItemAction::Postpone {
@@ -254,15 +311,16 @@ impl TryFrom<FlatAction> for ItemAction {
                 terminal: flat.terminal.ok_or("missing field `terminal`")?,
                 wait: flat.wait.ok_or("missing field `wait`")?,
                 text: flat.text.ok_or("missing field `text`")?,
+                replaces: flat.replaces,
                 postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
             },
             ActionTag::SendAnswerAgain => ItemAction::SendAnswerAgain {
                 terminal: flat.terminal.ok_or("missing field `terminal`")?,
-                answer: flat.answer.ok_or("missing field `answer`")?,
+                sent: flat.sent.ok_or("missing field `sent`")?,
                 postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
             },
             ActionTag::DropAnswer => ItemAction::DropAnswer {
-                answer: flat.answer.ok_or("missing field `answer`")?,
+                sent: flat.sent.ok_or("missing field `sent`")?,
             },
         })
     }

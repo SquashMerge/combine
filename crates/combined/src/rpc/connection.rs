@@ -405,6 +405,8 @@ mod tests {
             start: None,
             answer: None,
             answer_to: None,
+            start_press: None,
+            answer_press: None,
         };
         let list = |items| DaemonMessage::Tracker(Tracker { items });
         assert_eq!(written(list(Some(vec![item]))), list(None));

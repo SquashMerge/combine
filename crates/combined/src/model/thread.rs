@@ -29,6 +29,12 @@ pub struct Thread {
     /// Of the user's answer to a Tracker item: the item's `wait` it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<u64>,
+    /// Of a Tracker item's Start or answer that was sent again: which press that was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<u64>,
+    /// The client's own name of the last press, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed_as: Option<String>,
 }
 
 impl Thread {
@@ -42,7 +48,14 @@ impl Thread {
             hidden_ms: None,
             title: None,
             wait: None,
+            press: None,
+            pressed_as: None,
         }
+    }
+
+    /// Which press a Tracker item's Start or answer was last sent with. Its first is its request.
+    pub fn last_press(&self) -> Option<u64> {
+        Some(self.press.unwrap_or(self.requests.first()?.id))
     }
 }
 

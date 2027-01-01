@@ -106,13 +106,13 @@ struct Agent<'a> {
 
 /// How a message of the user to an item's agent stands.
 #[derive(Serialize)]
-pub struct Sent {
-    pub id: u64,
-    pub state: &'static str,
+struct Sent {
+    id: u64,
+    state: &'static str,
     held: Option<&'static str>,
     at: u64,
-    /// When the user last had it sent: another time for each press, where `id` stays.
-    pub pressed: u64,
+    /// Which press it was last sent with, where `id` stays.
+    press: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -289,7 +289,7 @@ impl Lists {
         let start = item.start.as_ref().filter(|_| item.status == Todo);
         let answer = item.answer.as_ref();
         let answer = answer.filter(|_| !matches!(item.status, Todo | Done));
-        let answer = answer.and_then(sent);
+        let answer = answer.and_then(|answer| sent(answer, item.answer_press));
         let counts = item.status == WaitingOnOperator
             && !answer.as_ref().is_some_and(|(sent, _)| sent.is_underway());
         Item {
@@ -316,7 +316,7 @@ impl Lists {
                 wire::ItemDoneBy::Agent => "agent",
                 wire::ItemDoneBy::User => "user",
             }),
-            start: start.and_then(sent).map(|(sent, _)| sent),
+            start: start.and_then(|start| Some(sent(start, item.start_press)?.0)),
             answer: answer.map(|(sent, text)| Answer {
                 sent,
                 text,
@@ -376,13 +376,13 @@ fn agent(owner: &wire::ItemOwner) -> Agent<'_> {
 }
 
 /// An item's thread has one request with one message, the user's. Gives that and its words.
-pub fn sent(thread: &wire::PanelThread) -> Option<(Sent, &str)> {
+fn sent(thread: &wire::PanelThread, press: Option<u64>) -> Option<(Sent, &str)> {
     let request = thread.requests.last()?;
     let wire::ThreadMessage::User {
         text,
         at_ms,
-        queued_ms,
         delivery,
+        ..
     } = request.messages.last()?
     else {
         return None;
@@ -409,7 +409,7 @@ pub fn sent(thread: &wire::PanelThread) -> Option<(Sent, &str)> {
         state,
         held: other.or(held).filter(|_| state == "queued"),
         at: *at_ms,
-        pressed: *queued_ms,
+        press,
     };
     Some((sent, text))
 }
@@ -443,7 +443,7 @@ mod tests {
             "id": 1, "space": "/", "title": title, "status": "waiting_on_operator", "detail": null,
             "links": [], "owner": null, "written_ms": 1, "checked_ms": 1, "status_ms": 1,
             "wait": 1, "done_by": null, "postponed_until_ms": null, "start": null,
-            "answer": answer, "answer_to": 1,
+            "answer": answer, "answer_to": 1, "start_press": null, "answer_press": 1,
         })
     }
 

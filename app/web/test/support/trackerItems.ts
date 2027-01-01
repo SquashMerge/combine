@@ -29,6 +29,8 @@ export function item(id: number, patch: Partial<TrackerItem> = {}): TrackerItem 
     start: null,
     answer: null,
     answerTo: patch.answer === undefined || patch.answer === null ? null : patch.wait ?? ('77' as DecimalU64),
+    startPress: patch.start?.requests[0]?.id ?? null,
+    answerPress: patch.answer?.requests[0]?.id ?? null,
     ...patch,
   };
 }

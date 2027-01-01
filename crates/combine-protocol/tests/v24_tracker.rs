@@ -8,8 +8,6 @@ use common::{client_detail, control_frame, daemon_detail, decode_client, decode_
 
 const START: &str =
     r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"start","terminal":"hc:t8"}}"#;
-const DROP_START: &str =
-    r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"drop_start"}}"#;
 const DONE: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"done"}}"#;
 const REOPEN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"reopen"}}"#;
 const START_SEEN: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"start","terminal":"hc:t8","postponed_until_ms":8640000000000000}}"#;
@@ -66,6 +64,8 @@ fn list() -> DaemonMessage {
         }),
         answer: None,
         answer_to: None,
+        start_press: None,
+        answer_press: None,
     };
     let second = TrackerItem {
         id: 42,
@@ -98,7 +98,6 @@ fn the_client_messages_round_trip() {
                 postponed_until_ms: None,
             },
         ),
-        (DROP_START, ItemAction::DropStart),
         (DONE, ItemAction::Done),
         (REOPEN, ItemAction::Reopen),
         (
@@ -114,6 +113,8 @@ fn the_client_messages_round_trip() {
         let message = ClientMessage::ActOnItem(ActOnItem {
             request: RequestId(7),
             item: 41,
+            seen: None,
+            name: None,
             action,
         });
         assert_eq!(message.encode().unwrap(), control_frame(json));

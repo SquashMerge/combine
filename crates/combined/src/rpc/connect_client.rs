@@ -26,6 +26,7 @@ use mio::{Events, Interest, Poll, Token};
 use serde_json::{Map, Value};
 
 use super::connection::{too_large, TERMINALS};
+use crate::ports::WallClock;
 use acts::{Act, Outcome};
 use lines::{Code, Lists, VERSIONS};
 
@@ -43,7 +44,7 @@ const ALIVE_PART: u32 = 7;
 const ANSWER_PART: u32 = 9;
 /// The most acts that the daemon hasn't answered.
 const ACTS_MAX: usize = 8;
-/// The most results that the client hasn't taken.
+/// The most results that the client hasn't taken, with those still to come.
 const RESULTS_MAX: usize = 64;
 /// How much is written at a time while there is room. An output with room takes this much at once.
 const PIECE: usize = 512;
@@ -63,13 +64,17 @@ enum Event {
 
 /// Serves the client on stdin and stdout from the daemon at `socket`, or says why there is none.
 /// It exits 0 once the client has gone, and 1 after an `error` line. `silence` is [`SILENCE`].
-pub fn run(socket: Result<PathBuf, String>, silence: Duration) -> ExitCode {
+pub fn run(
+    socket: Result<PathBuf, String>,
+    silence: Duration,
+    wall: Arc<dyn WallClock>,
+) -> ExitCode {
     // Small, so that a client that says much is read no faster than it is heard.
     let (events, inbox) = sync_channel(1);
     let from_client = events.clone();
     thread::spawn(move || read_client(&mut BufReader::new(io::stdin()), &from_client));
     let outbox = Arc::new(Outbox::default());
-    let Some((code, say)) = serve(socket, &inbox, events, &outbox, silence) else {
+    let Some((code, say)) = serve(socket, &inbox, events, &outbox, silence, wall) else {
         // A line that is still being written has nobody to read it.
         return ExitCode::SUCCESS;
     };
@@ -84,6 +89,7 @@ fn serve(
     events: SyncSender<Event>,
     outbox: &Arc<Outbox>,
     silence: Duration,
+    wall: Arc<dyn WallClock>,
 ) -> Option<Failure> {
     let writer = Arc::clone(outbox);
     let gone = events.clone();
@@ -116,7 +122,7 @@ fn serve(
         Ok(socket) => socket,
         Err(why) => return Some((Code::Failed, why)),
     };
-    let desk = Arc::new(Desk::new(Arc::clone(outbox)));
+    let desk = Arc::new(Desk::new(Arc::clone(outbox), wall));
     let daemon = Arc::clone(&desk);
     // Beside this, so that the client is heard while the daemon takes its time.
     thread::spawn(move || {
@@ -246,6 +252,7 @@ fn closed() -> Failure {
 /// the list that it is about.
 struct Desk {
     outbox: Arc<Outbox>,
+    wall: Arc<dyn WallClock>,
     state: Mutex<DeskState>,
 }
 
@@ -259,9 +266,13 @@ struct DeskState {
 }
 
 impl Desk {
-    fn new(outbox: Arc<Outbox>) -> Desk {
+    fn new(outbox: Arc<Outbox>, wall: Arc<dyn WallClock>) -> Desk {
         let state = Mutex::default();
-        Desk { outbox, state }
+        Desk {
+            outbox,
+            wall,
+            state,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, DeskState> {
@@ -272,17 +283,19 @@ impl Desk {
     fn act(&self, act: Value) -> Result<(), Failure> {
         let bad = |say: &str| (Code::BadRequest, say.to_owned());
         let act = Act::read(act).ok_or_else(|| bad("An act isn't made as it should be"))?;
-        if self.outbox.results() >= RESULTS_MAX {
-            return Err(bad("The client takes no results"));
-        }
         let mut state = self.state();
         let state = &mut *state;
+        // Each act that the daemon hasn't answered has its place among them.
+        if self.outbox.results() + state.asked.len() >= RESULTS_MAX {
+            return Err(bad("The client takes no results"));
+        }
         let request = RequestId(WATCH.0 + state.last + 1);
         let call = match &state.daemon {
             Some(daemon) if state.lists.is_begun() && state.asked.len() < ACTS_MAX => {
-                act.call(&state.lists, request).map(|call| (daemon, call))
+                let now_ms = self.wall.now_unix_ms();
+                act.call(request, now_ms).map(|call| (daemon, call))
             }
-            _ => Err(act.busy("Combine isn't ready for this now. Try again in a moment.")),
+            _ => Err(act.busy()),
         };
         match call {
             Ok((mut daemon, call)) => {
@@ -394,6 +407,8 @@ struct Waiting {
     told: u64,
     /// What came of the acts, each with the list that has to be written before it.
     results: VecDeque<(u64, String)>,
+    /// One of them is being written.
+    result_goes: bool,
     alive: bool,
     last: Option<String>,
     written: bool,
@@ -420,6 +435,7 @@ impl Waiting {
         }
         let told = self.told;
         if let Some((_, result)) = self.results.pop_front_if(|(list, _)| *list <= told) {
+            self.result_goes = true;
             return Some(result);
         }
         if let Some(list) = self.list.take() {
@@ -454,7 +470,7 @@ impl Outbox {
 
     fn results(&self) -> usize {
         let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        waiting.results.len()
+        waiting.results.len() + usize::from(waiting.result_goes)
     }
 
     /// Lets the client know that the host is there, when it has said nothing for so long.
@@ -506,6 +522,7 @@ impl Outbox {
             }
             self.change(|waiting| {
                 waiting.writing = None;
+                waiting.result_goes = false;
                 waiting.said = Some(Instant::now());
                 waiting.alive = false;
             });

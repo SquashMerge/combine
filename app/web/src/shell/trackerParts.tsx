@@ -3,7 +3,7 @@ import { type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject, us
 import type { GlyphShape } from '../model/glyphs';
 import { POSTPONE_CHOICES, fieldRange, typedUntil } from '../model/postpone';
 import type { ItemAction } from '../model/terminalActions';
-import { type GroupKey, type ItemLinkView, type TrackerRow, asSeen } from '../model/tracker';
+import { type GroupKey, type ItemLinkView, type TrackerRow, asSeen, sentPress } from '../model/tracker';
 import type { ItemPress } from './trackerPresses';
 
 export const STATUS_GLYPHS: Readonly<Record<GroupKey, GlyphShape>> = {
@@ -88,11 +88,12 @@ export function ItemControls({ row, press, answering = false, onAct, onFollow, n
         if (name === 'postpone' || name === 'answer') return;
         const keyed = event.detail === 0;
         const seen = asSeen(item);
-        if (name === 'send_answer_again' || name === 'drop_answer') {
-          if (row.answered === null) return;
-          const { request: answer } = row.answered;
-          if (name === 'drop_answer') onAct({ type: name, answer }, keyed);
-          else if (seen !== null) onAct({ type: name, ...seen, answer }, keyed);
+        if (name === 'send_answer_again' || name === 'drop_answer' || name === 'start_again' || name === 'drop_start') {
+          const ofStart = name === 'start_again' || name === 'drop_start';
+          const sent = ofStart ? sentPress(item.start, item.startPress) : sentPress(item.answer, item.answerPress);
+          if (sent === null) return;
+          if (name === 'drop_answer' || name === 'drop_start') onAct({ type: name, sent }, keyed);
+          else if (seen !== null) onAct({ type: name, ...seen, sent }, keyed);
         } else if (name !== 'start') onAct({ type: name }, keyed);
         else if (seen !== null) onAct({ type: name, ...seen }, keyed);
       }}

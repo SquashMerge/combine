@@ -31,6 +31,8 @@ function item(id: string, patch: Partial<TrackerItem> = {}): TrackerItem {
     start: null,
     answer: null,
     answerTo: null,
+    startPress: null,
+    answerPress: null,
     ...patch,
   };
 }
@@ -266,10 +268,10 @@ describe('once it was started', () => {
     expect(shown(start('unsure'))).toEqual([
       'May not have arrived',
       "Check the agent's terminal first: it may have been typed",
-      ['start', 'drop_start'],
+      ['start_again', 'drop_start'],
       false,
     ]);
-    expect(shown(start('queued', 'old'))).toEqual(['Not sent', 'Written over a day ago', ['start', 'drop_start'], false]);
+    expect(shown(start('queued', 'old'))).toEqual(['Not sent', 'Written over a day ago', ['start_again', 'drop_start'], false]);
   });
 
   it('is only sent again to an agent that is there, and offers no other one', () => {

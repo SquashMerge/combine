@@ -19,6 +19,7 @@ import '../../src/shell/shell.css';
 import { SETTINGS_DEFAULTS } from '../../src/model/appSettings';
 import { defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { HostView, TrackerItem } from '../../src/model/hosts';
+import type { DecimalU64 } from '../../src/model/ids';
 import type { LayoutNode } from '../../src/model/layout';
 import { resolveLook } from '../../src/model/look';
 import { ACTIVE_TERMINAL_TAB, TRACKER_TAB } from '../../src/model/terminalTabs';
@@ -403,7 +404,12 @@ function live(name: string): void {
           if (action.type === 'reopen') return { ...each, status: 'waiting_on_operator', doneBy: null, statusMs: NOW + 1 };
           if (action.type === 'postpone') return { ...each, postponedUntilMs: action.until_ms };
           if (action.type === 'bring_back') return { ...each, postponedUntilMs: null };
-          return { ...each, start: action.type === 'start' ? startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) : null };
+          const starts = action.type === 'start' || action.type === 'start_again';
+          return {
+            ...each,
+            start: starts ? startOf({}, { hold: 'blocked', agent: { terminal: AGENT, app: 'Claude' } }) : null,
+            startPress: starts ? '1' as DecimalU64 : null,
+          };
         }));
         answer();
       }, 20));

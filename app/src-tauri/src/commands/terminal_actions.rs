@@ -220,15 +220,21 @@ fn end_subscription_message(
     }
 }
 
-/// An action as the webview gives it: as the daemon takes it, but for `wait` and `answer`, which
-/// are decimal strings there.
+/// An action as the webview gives it: as the daemon takes it, but for the numbers of waits, requests
+/// and presses, which are decimal strings there.
 pub struct WebItemAction(ItemAction);
 
 impl<'de> Deserialize<'de> for WebItemAction {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut action = Value::deserialize(deserializer)?;
-        for name in ["wait", "answer"] {
-            if let Some(number) = action.get_mut(name) {
+        for place in [
+            "/wait",
+            "/sent/request",
+            "/sent/press",
+            "/replaces/request",
+            "/replaces/press",
+        ] {
+            if let Some(number) = action.pointer_mut(place) {
                 let DecimalU64(id) =
                     serde_json::from_value(number.take()).map_err(D::Error::custom)?;
                 *number = id.into();
@@ -247,6 +253,8 @@ fn item_message(
         ClientMessage::ActOnItem(ActOnItem {
             request,
             item: item.0,
+            seen: None,
+            name: None,
             action,
         })
     }
@@ -420,8 +428,8 @@ mod tests {
     use std::sync::Arc;
 
     use combine_protocol::{
-        ImagePasted, ItemSet, PromptSent, QuestionAnswered, RequestId, SubscriptionEnded,
-        TerminalEnded, TerminalRemoved, TerminalRenamed,
+        ImagePasted, ItemSet, PromptSent, QuestionAnswered, RequestId, SentPress,
+        SubscriptionEnded, TerminalEnded, TerminalRemoved, TerminalRenamed, ThreadDelivery,
     };
     use serde_json::json;
 
@@ -714,8 +722,16 @@ mod tests {
             ClientMessage::ActOnItem(ActOnItem {
                 request: RequestId(7),
                 item: 41,
+                seen: None,
+                name: None,
                 action,
             })
+        };
+        let shown = json!({ "request": "9007199254740993", "press": "9007199254740995", "delivery": "unsure" });
+        let sent = SentPress {
+            request: 9_007_199_254_740_993,
+            press: 9_007_199_254_740_995,
+            delivery: ThreadDelivery::Unsure,
         };
         assert_eq!(
             build(json!({ "type": "start", "terminal": "hc:t8" })),
@@ -732,8 +748,16 @@ mod tests {
             })
         );
         assert_eq!(
-            build(json!({ "type": "drop_start" })),
-            expected(ItemAction::DropStart)
+            build(json!({ "type": "drop_start", "sent": shown })),
+            expected(ItemAction::DropStart { sent: sent.clone() })
+        );
+        assert_eq!(
+            build(json!({ "type": "start_again", "terminal": "hc:t8", "sent": shown })),
+            expected(ItemAction::StartAgain {
+                terminal: TermId("hc:t8".to_string()),
+                sent: sent.clone(),
+                postponed_until_ms: None,
+            })
         );
         assert_eq!(build(json!({ "type": "done" })), expected(ItemAction::Done));
         assert_eq!(
@@ -748,35 +772,34 @@ mod tests {
             build(json!({ "type": "bring_back" })),
             expected(ItemAction::BringBack)
         );
-        let answer = json!({ "type": "answer", "terminal": "hc:t8", "wait": "9007199254740993", "text": "Five.\nThen stop.", "postponed_until_ms": 7 });
+        let answer = json!({ "type": "answer", "terminal": "hc:t8", "wait": "9007199254740993", "text": "Five.\nThen stop.", "replaces": shown, "postponed_until_ms": 7 });
         assert_eq!(
             build(answer),
             expected(ItemAction::Answer {
                 terminal: TermId("hc:t8".to_string()),
                 wait: 9_007_199_254_740_993,
                 text: "Five.\nThen stop.".to_string(),
+                replaces: Some(sent.clone()),
                 postponed_until_ms: Some(7),
             })
         );
         assert_eq!(
             build(
-                json!({ "type": "send_answer_again", "terminal": "hc:t8", "answer": "9007199254740993", "postponed_until_ms": 7 })
+                json!({ "type": "send_answer_again", "terminal": "hc:t8", "sent": shown, "postponed_until_ms": 7 })
             ),
             expected(ItemAction::SendAnswerAgain {
                 terminal: TermId("hc:t8".to_string()),
-                answer: 9_007_199_254_740_993,
+                sent: sent.clone(),
                 postponed_until_ms: Some(7),
             })
         );
         assert_eq!(
-            build(json!({ "type": "drop_answer", "answer": "9007199254740993" })),
-            expected(ItemAction::DropAnswer {
-                answer: 9_007_199_254_740_993
-            })
+            build(json!({ "type": "drop_answer", "sent": shown })),
+            expected(ItemAction::DropAnswer { sent })
         );
         for number in [
             json!({ "type": "answer", "terminal": "hc:t8", "wait": 43, "text": "Five" }),
-            json!({ "type": "drop_answer", "answer": 43 }),
+            json!({ "type": "drop_answer", "sent": { "request": 43, "press": 43, "delivery": "sent" } }),
         ] {
             assert!(serde_json::from_value::<WebItemAction>(number).is_err());
         }

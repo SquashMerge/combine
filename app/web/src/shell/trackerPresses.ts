@@ -32,7 +32,7 @@ interface Newest {
   page: number;
 }
 
-const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.wait, item.start, item.answer, item.postponedUntilMs]);
+const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.wait, item.start, item.startPress, item.answer, item.answerPress, item.postponedUntilMs]);
 
 /** The same map if it holds nothing but `keys`. */
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlyMap<string, unknown>): ReadonlyMap<string, T> =>

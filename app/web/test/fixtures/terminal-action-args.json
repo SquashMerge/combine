@@ -47,7 +47,8 @@
       "args": {
         "hostId": "host-1",
         "item": "9007199254740993",
-        "action": { "type": "answer", "terminal": "hc:t12", "wait": "9007199254740995", "text": "Five times." },
+        "action": { "type": "answer", "terminal": "hc:t12", "wait": "9007199254740995", "text": "Five times.",
+                    "replaces": { "request": "9007199254740997", "press": "9007199254740999", "delivery": "unsure" } },
         "expected": { "connectionNumber": "5", "instance": "core-a" }
       }
     },

@@ -268,7 +268,7 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
     for older in [
-        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
     ] {
         let mut bridge = BridgeClient::spawn(&scratch, &socket);
         bridge.send(&ClientMessage::Hello(combine_protocol::Hello {

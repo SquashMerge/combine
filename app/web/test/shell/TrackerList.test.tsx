@@ -100,7 +100,10 @@ describe('start says what happens', () => {
     expect(row('Item 1').textContent).toContain('May not have arrived');
     click(button('Item 1', 'Send again'));
     await settle();
-    expect(actions.itemCalls.map((call) => call.action)).toEqual([{ type: 'drop_start' }, { type: 'start', terminal: AGENT }]);
+    expect(actions.itemCalls.map((call) => call.action)).toEqual([
+      { type: 'drop_start', sent: { request: '1', press: '1', delivery: 'queued' } },
+      { type: 'start_again', terminal: AGENT, sent: { request: '1', press: '1', delivery: 'unsure' } },
+    ]);
   });
 
   it('says why it was refused, in the row, until the next press', async () => {
