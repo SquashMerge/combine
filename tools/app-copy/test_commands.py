@@ -78,8 +78,13 @@ class CommandTest(unittest.TestCase):
                 self.assertEqual({name: said[name] for name in counts}, counts)
                 self.assertIn(words, json.dumps(said.pop("from_app")))
                 self.assertNotIn(words, json.dumps(said))
-        for answer, code in (({"problem": words}, 1), ({"ended": words}, 1), ({"view": {"text": words}}, 0)):
-            with self.subTest(answer), mock.patch.object(app_copy, "call", lambda *_, answer=answer: {"answer": dict(answer)}):
+        view = {"view": {"text": words}}
+        for answer, terminals, code in (
+            ({"problem": words}, [], 1), ({"ended": words}, [], 1), (view, [], 0), (view, [{"name": "shell", "text": "problem"}], 0),
+            (view, {"problem": "none"}, 1),
+        ):
+            given = {"answer": answer, "terminals": terminals}
+            with self.subTest(given), mock.patch.object(app_copy, "call", lambda *_, given=given: {**given, "answer": dict(given["answer"])}):
                 said = app_copy.read("abcdef", "none")
                 self.assertEqual(app_copy.exit_code(said, "read"), code)
                 self.assertIn(words, json.dumps(said.pop("from_app")))

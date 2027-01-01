@@ -59,6 +59,10 @@ def serve(client):
                 result = {"terminals": [{"name": name, "address": "t1"} for name in RAN]}
             elif call["method"] == "terminal.read":
                 result = {"text": "the screen of " + call["params"]["terminal"]}
+                if kind := read("no-screen", None):
+                    both.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32000, "message": kind, "data": {"kind": kind}}}) + "\n")
+                    both.flush()
+                    continue
             else:
                 result = {"core": {"id": read("next-id", "a" * 32), "name": "stand-in"}, "pid": os.getpid()}
             both.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}) + "\n")

@@ -145,18 +145,21 @@ class Decoy:
             listener.close()
 
 
-# What a page tries to reach a decoy with, by the names decoy.rs has for it (app/src-tauri/tests/app_copy/).
-PAGE_TRIES = {
-    *("%s %s" % (way, host) for way in ("fetch", "image", "socket", "frame", "events", "beacon", "preconnect")
-      for host in ("127.0.0.1", "localhost", "[::1]", "127.1")),
-    "page 127.0.0.1", "page [::1]",
+# What a page tries to reach a decoy with, by the names decoy.rs has for it (app/src-tauri/tests/app_copy/), and
+# how each ends that reached nothing. The last three never say that they were refused, so for them only the
+# decoy tells, in the time that the page gives them.
+WAYS = {
+    "fetch": ("failed",), "image": ("failed",), "socket": ("failed",), "events": ("failed",),
+    "frame": ("failed", "ended", "timed out"), "beacon": ("sent",), "preconnect": ("sent",),
 }
-# A frame says only that it is done, and a beacon and a preconnect say nothing. The decoy tells whether they came.
-PAGE_ENDS = {"failed", "timed out", "ended", "sent"}
+PAGE_TRIES = {
+    **{"%s %s" % (way, host): ends for way, ends in WAYS.items() for host in ("127.0.0.1", "localhost", "[::1]", "127.1")},
+    "page 127.0.0.1": ("failed",), "page [::1]": ("failed",),
+}
 
 
 def unproven(report):
-    """Which of a page's tries the report doesn't show as begun and ended without an answer."""
+    """Which of a page's tries the report doesn't show as ended the way one does that reached nothing."""
     try:
         with open(report, encoding="utf-8") as file:
             became = json.load(file)
@@ -164,7 +167,7 @@ def unproven(report):
         became = None
     if not isinstance(became, dict):
         became = {}
-    return sorted(name for name in PAGE_TRIES if became.get(name) not in PAGE_ENDS)
+    return sorted(name for name, ends in PAGE_TRIES.items() if became.get(name) not in ends)
 
 
 def problems(root, state):

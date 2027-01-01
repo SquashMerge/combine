@@ -388,7 +388,9 @@ def read(copy, state, visible=False, page=None):
     shown = {**(answer.pop("view", None) or {}), **answer}
     if "terminals" in said:
         shown["terminals"] = said["terminals"]
-    return answered(copy, {}, shown, "problem" in shown or "ended" in shown, "it couldn't be read")
+    if "problem" in shown or "ended" in shown:
+        return answered(copy, {}, shown, True, "it couldn't be read")
+    return answered(copy, {}, shown, "problem" in said.get("terminals", ()), "its terminals couldn't be read")
 
 
 def act(copy, state, asked, page=None):
