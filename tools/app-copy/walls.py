@@ -170,6 +170,12 @@ def unproven(report):
     return sorted(name for name, ends in PAGE_TRIES.items() if became.get(name) not in ends)
 
 
+def is_at_the_screen():
+    """Whether this account is the one logged in at the Mac's screen. For others macOS may not have the services
+    that it runs for each account, the clipboard's among them."""
+    return os.stat("/dev/console").st_uid == os.getuid()
+
+
 def problems(root, state):
     """What is wrong with the walls in `root`: a program behind each tries what it mustn't be able to do."""
     folder = os.path.join(root, "wall-test")
