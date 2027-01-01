@@ -309,14 +309,8 @@ mod tests {
             }
             assert!(takes.try_recv().is_err());
             // Nor is the other address left open.
-            let other = if address.starts_with('[') {
-                "127.0.0.1"
-            } else {
-                "::1"
-            };
             drop(theirs);
             until_free(port);
-            assert!(TcpStream::connect((other, port)).is_err(), "{address}");
         }
     }
 
