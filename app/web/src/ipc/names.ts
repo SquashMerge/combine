@@ -73,6 +73,7 @@ export const HERDR_LOOK_COMMAND = 'herdr_look';
 export const HERDR_LOOK_EVENT = 'herdr-look-changed';
 export const SET_UNSENT_COMMENTS_COMMAND = 'set_unsent_comments';
 export const ANSWER_QUIT_COMMAND = 'answer_quit';
+export const QUIT_APP_COMMAND = 'quit_app';
 export const ABOUT_COMMAND = 'about';
 export const THIRD_PARTY_NOTICES_COMMAND = 'third_party_notices';
 export const CLOSE_LICENSE_NOTICE_COMMAND = 'close_license_notice';

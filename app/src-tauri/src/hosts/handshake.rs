@@ -3,6 +3,7 @@
 //! `text` is always Combine's wording. Anything the daemon or the OS said goes to `detail`,
 //! which the registry trims.
 
+use std::cmp::Ordering;
 use std::io::{Read, Write};
 
 use combine_protocol::{
@@ -11,6 +12,7 @@ use combine_protocol::{
 };
 
 use super::link::FailureText;
+use super::model::CombineAge;
 use super::text::display_text;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,16 @@ fn version_mismatch_text(message: &str) -> Option<VersionMismatch> {
         client: number(client)?,
         daemon: number(daemon)?,
     })
+}
+
+/// How the host's Combine is to the app, by the text of a failure. None if another thing is in the way.
+pub fn combine_age(message: &str) -> Option<CombineAge> {
+    let versions = version_mismatch_text(message)?;
+    match versions.daemon.cmp(&versions.client) {
+        Ordering::Less => Some(CombineAge::Older),
+        Ordering::Greater => Some(CombineAge::Newer),
+        Ordering::Equal => None,
+    }
 }
 
 fn code_name(code: ErrorCode) -> &'static str {

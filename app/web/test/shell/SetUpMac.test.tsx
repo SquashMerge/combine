@@ -1,13 +1,16 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/shell/App';
 import type { ConnectionState, HostView } from '../../src/model/hosts';
-import type { Finding, PlanKind, SetupNow, SetupStep, StepState } from '../../src/model/setup';
+import type { Finding, PlanKind, SetupNow, SetupPlan, SetupStep, SetupTask, StepState } from '../../src/model/setup';
 import { MemoryAboutPort } from '../support/memoryAboutPort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
+import { MemoryQuitPort } from '../support/memoryQuitPort';
 import { MemorySetupPort, PLAN } from '../support/memorySetupPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot } from '../support/snapshots';
@@ -18,7 +21,7 @@ const COMBINE = '/Users/me/.local/bin/combine';
 const connected: ConnectionState = { kind: 'connected' };
 const thisMac = (state: ConnectionState): HostView => host('studio', HOST_A, state);
 
-async function mount(setup: MemorySetupPort | null, hosts: HostView[] = [], about = new MemoryAboutPort()) {
+async function mount(setup: MemorySetupPort | null, hosts: HostView[] = [], about = new MemoryAboutPort(), more: Partial<AppProps> = {}) {
   const hostsPort = new MemoryHostsPort(snapshot(hosts));
   const openUrl = new MemoryOpenUrlPort();
   render(
@@ -33,6 +36,7 @@ async function mount(setup: MemorySetupPort | null, hosts: HostView[] = [], abou
         openUrlPort={openUrl}
         spaceManagementPort={{ request: () => new Promise<never>(() => {}), hostsChanged: () => {} }}
         {...(setup === null ? {} : { setupPort: setup })}
+        {...more}
       />
     </>,
   );
@@ -41,7 +45,10 @@ async function mount(setup: MemorySetupPort | null, hosts: HostView[] = [], abou
   return { hostsPort, openUrl };
 }
 
-const dialog = () => screen.queryByRole('dialog', { name: 'Set up this Mac' });
+type AppProps = ComponentProps<typeof App>;
+const TITLE = /^(Set up this Mac|Update this Mac|Remove Combine from this Mac)$/;
+const dialog = () => screen.queryByRole('dialog', { name: TITLE });
+const title = () => within(dialog()!).getByRole('heading', { level: 2 }).textContent;
 const shown = () => dialog()!.textContent;
 const buttons = () => within(dialog()!).getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? button.textContent);
 const press = async (name: string, where: HTMLElement = dialog()!) => {
@@ -52,10 +59,11 @@ const say = (setup: MemorySetupPort, now: SetupNow, revision?: number) => act(()
 const planned = (kind: PlanKind, steps: SetupStep[] = [], found: Finding[] = [], changed = false): SetupNow => ({
   kind: 'planned', changed, plan: { ...PLAN, plan: kind, steps, found, herdrCore: null },
 });
-async function openWith(finds: SetupNow, hosts: HostView[] = []) {
+async function openWith(finds: SetupNow, hosts: HostView[] = [], task: SetupTask = 'set_up', more: Partial<AppProps> = {}) {
   const setup = new MemorySetupPort();
   setup.finds = finds;
-  const ports = await mount(setup, hosts);
+  setup.task = task;
+  const ports = await mount(setup, hosts, undefined, more);
   if (hosts.length === 0) await press('Set up this Mac', screen.getByRole('navigation', { name: 'Spaces' }));
   else await fromPalette();
   return { setup, ...ports };
@@ -153,7 +161,7 @@ describe('what was found', () => {
   it('is_set_up: says so, with the guide’s part about agents', async () => {
     const { openUrl } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)]);
     expect(shown()).toContain('This Mac is set up.');
-    expect(buttons()).toEqual(['Close', 'How your agents use Combine']);
+    expect(buttons()).toEqual(['Close', 'How your agents use Combine', 'Remove from this Mac…']);
     await press('How your agents use Combine');
     expect(openUrl.urls).toEqual([`${GUIDE}#register-the-mcp-server`]);
   });
@@ -163,7 +171,7 @@ describe('what was found', () => {
     const { setup, openUrl } = await openWith(planned('other_protocol', [], [{ code: 'other_protocol', text, command: null }]));
     expect(shown()).toContain('in another version than this app');
     expect(shown()).toContain(text);
-    expect(buttons()).toEqual(['Close', 'Look again', 'Open the guide']);
+    expect(buttons()).toEqual(['Close', 'Look again', 'Open the guide', 'Remove from this Mac…']);
     await press('Open the guide');
     expect(openUrl.urls).toEqual([`${GUIDE}#upgrading`]);
     expect(setup.asked).toEqual(['look']);
@@ -290,8 +298,9 @@ describe('what was found', () => {
     ['silent', 'silent', ''],
   ] as const)('%s (%s) runs nothing: what was found, another look and the guide', async (kind, code, part) => {
     const { setup, openUrl } = await openWith(planned(kind, [], [{ code, text: 'This was found', command: 'rmdir lock' }]));
-    expect(shown()).toContain('This was found');
-    expect(buttons()).toEqual(['Close', 'Copy this command', 'Look again', 'Open the guide']);
+    expect(shown()).toContain('This was found.');
+    const more = kind === 'silent' || code === 'switched_off' ? ['Remove from this Mac…'] : [];
+    expect(buttons()).toEqual(['Close', 'Copy this command', 'Look again', 'Open the guide', ...more]);
     await press('Open the guide');
     expect(openUrl.urls).toEqual([`${GUIDE}${part}`]);
     await press('Look again');
@@ -473,5 +482,213 @@ describe('the run and its end', () => {
     expect(shown()).not.toContain('What was done');
     expect([...document.querySelectorAll('.setup-step-state')].map((each) => each.textContent)).toEqual(steps.map(() => 'Not started'));
     expect(buttons()).toEqual(['Close', 'Look again', 'Open the guide']);
+  });
+});
+
+describe('an update of this Mac', () => {
+  const UPDATE: SetupPlan = {
+    ...PLAN, plan: 'update', installed: '0.3.0', steps: ['replace', 'restart'], herdrCore: { path: '/opt/hc', version: '0.1.25' },
+  };
+  const update = (plan: Partial<SetupPlan> = {}): SetupNow => ({ kind: 'planned', changed: false, plan: { ...UPDATE, ...plan } });
+  const old = (): HostView => ({
+    ...thisMac({ kind: 'failed', message: 'protocol version mismatch: client 34, daemon 33', detail: null }), thisMac: true, combine: 'older',
+  });
+
+  it('opens from the rail, says what it does and what it means, and runs that plan', async () => {
+    const setup = new MemorySetupPort();
+    setup.finds = update();
+    setup.task = 'update';
+    const about = new MemoryAboutPort({ noticeDue: true });
+    await mount(setup, [old()], about);
+    await press('Update this Mac…', screen.getByRole('navigation', { name: 'Spaces' }));
+    expect(title()).toBe('Update this Mac');
+    expect(document.activeElement).toBe(within(dialog()!).getByRole('heading', { name: 'Update this Mac' }));
+    expect(shown()).toContain('Combine on this Mac is 0.3.0. This app brings 0.4.0.');
+    expect(within(dialog()!).getAllByRole('listitem')).toHaveLength(2);
+    expect(shown()).toContain('in the herdr-core you have (0.1.25)');
+    expect(shown()).toContain('lose the Combine tools until you restart them');
+    expect(shown()).toContain('You can’t go back to 0.3.0.');
+    expect(shown()).not.toContain('License');
+    expect(buttons()).toEqual(['Close', 'Update this Mac', 'Remove from this Mac…']);
+    await press('Update this Mac');
+    expect(setup.asked).toEqual(['look', 'run plan-1']);
+    // This page doesn't show the license.
+    expect(screen.queryByRole('region', { name: 'Combine’s license' })).not.toBeNull();
+  });
+
+  it('up_to_date: has nothing to do, and offers the removal', async () => {
+    await openWith(update({ plan: 'up_to_date', installed: '0.4.0', steps: [] }), [thisMac(connected)], 'update');
+    expect(title()).toBe('Set up this Mac');
+    expect(shown()).toContain('This Mac is set up. Combine here is 0.4.0, as this app.');
+    expect(buttons()).toEqual(['Close', 'How your agents use Combine', 'Remove from this Mac…']);
+  });
+
+  it.each([
+    ['0.5.0', 'Combine on this Mac is 0.5.0, newer than this app (0.4.0).'],
+    // The number is of the older of its two programs.
+    ['0.3.0', 'Combine on this Mac is newer than this app (0.4.0).'],
+    [null, 'Combine on this Mac is newer than this app (0.4.0).'],
+  ])('newer_here (%s): has the way to the newer app', async (installed, text) => {
+    const { setup, openUrl } = await openWith(update({ plan: 'newer', installed, steps: [] }), [thisMac(connected)], 'update');
+    expect(title()).toBe('Update this Mac');
+    expect(shown()).toContain(text);
+    expect(buttons()).toEqual(['Close', 'Get the newer app', 'Remove from this Mac…']);
+    await press('Get the newer app');
+    expect(openUrl.urls).toEqual(['https://github.com/SquashMerge/combine/releases']);
+    expect(setup.asked).toEqual(['look']);
+  });
+
+  it.each([
+    [{ plan: 'finish_update', steps: ['restart'] }, 'An update of this Mac to 0.4.0 began and didn’t get to its end.', 'Finish the update'],
+    [{ installed: '0.4.0', steps: ['restart'] }, 'Combine’s programs on this Mac are 0.4.0, but an older one still runs.', 'Update this Mac'],
+  ] as const)('says what is left to do', async (plan, text, label) => {
+    const { setup } = await openWith(update({ ...plan, steps: [...plan.steps] }), [old()], 'update');
+    expect(shown()).toContain(text);
+    expect(shown().includes('You can’t go back')).toBe('plan' in plan);
+    await press(label);
+    expect(setup.asked).toEqual(['look', 'run plan-1']);
+  });
+
+  it('says where it stopped, with the reason, and that the setup’s words are not its own', async () => {
+    const { setup, openUrl } = await openWith({ kind: 'running', plan: UPDATE, steps: [{ step: 'replace', state: 'running' }], output: [] }, [old()], 'update');
+    expect(within(dialog()!).getByRole('status').textContent).toBe('Updating this Mac: step 1 of 2');
+    expect(shown()).toContain('it goes on by itself too');
+    say(setup, {
+      kind: 'failed', during: 'run', step: 'restart', log: [], steps: [{ step: 'replace', state: 'done' }, { step: 'restart', state: 'failed' }],
+      found: [{ code: 'failed', text: 'The new daemon doesn’t answer yet', command: null }],
+    });
+    expect(title()).toBe('Update this Mac');
+    expect(shown()).toContain('The new programs are in place, but the update stopped at the restart');
+    expect(shown()).toContain('The new daemon doesn’t answer yet.');
+    await press('Open the guide');
+    expect(openUrl.urls).toEqual([`${GUIDE}#upgrading`]);
+  });
+
+  it('is updated only once the app is connected, then has the way to the plugins', async () => {
+    const done: SetupNow = { kind: 'updated', name: 'studio', version: '0.4.0', found: [] };
+    const plugins = new MemoryPluginManagementPort();
+    const { hostsPort } = await openWith(done, [thisMac({ kind: 'connecting' })], 'update', { pluginManagementPort: plugins });
+    expect(shown()).toContain('The new version runs on this Mac, but it isn’t connected yet. Connecting…');
+    expect(buttons()).toEqual(['Close']);
+    act(() => hostsPort.push(snapshot([thisMac(connected)], '2')));
+    expect(shown()).toContain('This Mac is updated to 0.4.0.');
+    expect(shown()).toContain('get the Combine tools back when you restart them');
+    expect(buttons()).toEqual(['Close', 'Plugins…', 'Remove from this Mac…']);
+    await press('Plugins…');
+    expect(dialog()).toBeNull();
+    expect(screen.getByRole('dialog').textContent).toContain('Plugins');
+  });
+});
+
+describe('a removal', () => {
+  const REMOVAL: SetupPlan = {
+    ...PLAN, plan: 'remove', installed: '0.4.0', herdrCore: null, steps: ['host', 'remove_service', 'remove_programs'], entries: ['studio', 'home'],
+  };
+  const removal = (plan: Partial<SetupPlan> = {}): SetupNow => ({ kind: 'planned', changed: false, plan: { ...REMOVAL, ...plan } });
+  const removed = (...found: Finding[]): SetupNow => ({ kind: 'removed', entries: ['studio'], found });
+  const RED = 'Remove Combine from this Mac';
+
+  it('shows first what goes and what stays, with the focus on the title, and has a way back', async () => {
+    const { setup } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)]);
+    within(dialog()!).getByRole('button', { name: 'Remove from this Mac…' }).focus();
+    setup.finds = removal();
+    await press('Remove from this Mac…');
+    expect(setup.asked).toEqual(['look', 'look removal']);
+    expect(title()).toBe(RED);
+    expect(document.activeElement).toBe(within(dialog()!).getByRole('heading', { name: RED }));
+    const items = within(dialog()!).getAllByRole('listitem').map((item) => item.textContent);
+    expect(items[0]).toBe('Take “studio” and “home” out of this app’s list.');
+    expect(items).toHaveLength(7);
+    expect(shown()).toContain('It leaves as they are');
+    expect(within(dialog()!).getByRole('button', { name: RED }).className).toBe('button-danger');
+    expect(buttons()).toEqual(['Close', RED, 'Back']);
+    setup.finds = { kind: 'is_set_up' };
+    await press('Back');
+    expect(title()).toBe('Set up this Mac');
+    setup.finds = removal();
+    await press('Remove from this Mac…');
+    await press(RED);
+    expect(setup.asked).toEqual(['look', 'look removal', 'look', 'look removal', 'run plan-1']);
+  });
+
+  it('has nothing to press where it can’t remove or nothing is there, and looks again for a removal', async () => {
+    const { setup, openUrl } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)]);
+    setup.finds = removal({ plan: 'stop', steps: [], entries: [], found: [{ code: 'not_ours', text: 'combine isn’t a release’s', command: null }] });
+    await press('Remove from this Mac…');
+    expect(shown()).toContain('Combine can’t remove itself from this Mac as things are, so it changes nothing.');
+    expect(shown()).toContain('combine isn’t a release’s.');
+    expect(buttons()).toEqual(['Close', 'Look again', 'Open the guide', 'Back']);
+    await press('Open the guide');
+    expect(openUrl.urls).toEqual([`${GUIDE}#remove-combine-from-a-mac`]);
+    setup.finds = removal({ plan: 'not_installed', steps: [], entries: [], found: [{ code: 'still_listed', text: 'It is still listed', command: null }] });
+    await press('Look again');
+    expect(setup.asked).toEqual(['look', 'look removal', 'look removal']);
+    expect(shown()).toContain('Combine isn’t installed on this Mac.');
+    expect(shown()).toContain('It is still listed.');
+  });
+
+  it.each([
+    ['nothing began', null, ['not_started', 'not_started', 'not_started'], 'The removal stopped before its first step.', false],
+    ['the list refused', 'host', ['failed', 'not_started', 'not_started'], 'couldn’t be taken out of this app’s list, so nothing was removed.', false],
+    ['the service stayed', 'remove_service', ['done', 'failed', 'not_started'], 'The background service couldn’t be removed.', true],
+  ] as const)('says where it stopped: %s', async (_, step, states, text, isOut) => {
+    const { setup } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)]);
+    setup.finds = removal();
+    await press('Remove from this Mac…');
+    say(setup, {
+      kind: 'failed', during: 'run', step, log: [], steps: REMOVAL.steps.map((each, index) => ({ step: each, state: states[index]! })),
+      found: [{ code: 'hosts_file', text: 'hosts.json changed', command: null }],
+    });
+    expect(shown()).toContain(text);
+    expect(shown()).toContain('hosts.json changed.');
+    expect(shown().includes('Combine is still on it')).toBe(isOut);
+    await press('Look again');
+    expect(setup.asked.at(-1)).toBe('look removal');
+  });
+
+  /** The plan had no step of the list, and an entry came meanwhile. */
+  it('shows a refusal at a step that the plan didn’t have', async () => {
+    const { setup } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)]);
+    setup.finds = removal({ steps: ['remove_service', 'remove_programs'], entries: [] });
+    await press('Remove from this Mac…');
+    say(setup, {
+      kind: 'failed', during: 'run', step: 'host', log: [],
+      steps: [{ step: 'remove_service', state: 'not_started' }, { step: 'remove_programs', state: 'not_started' }],
+      found: [{ code: 'hosts_file', text: 'this Mac’s entries in hosts.json changed meanwhile', command: null }],
+    });
+    expect(shown()).toContain('The removal stopped before its first step.');
+    expect(shown()).toContain('changed meanwhile.');
+    expect(shown()).not.toContain('What was done');
+  });
+
+  it('way_back: leaves the rest to the user, and can set this Mac up again', async () => {
+    const quit = new MemoryQuitPort();
+    const { setup, openUrl } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)], 'set_up', { quitPort: quit });
+    setup.finds = removal();
+    await press('Remove from this Mac…');
+    say(setup, removed());
+    expect(shown()).toContain('Combine is removed from this Mac.');
+    for (const text of ['claude mcp remove --scope user combine', 'opencode.json', '~/.zprofile', 'to the Trash', '“studio” goes from the list']) {
+      expect(shown()).toContain(text);
+    }
+    await press('How to delete your data');
+    expect(openUrl.urls).toEqual([`${GUIDE}#delete-your-data-too`]);
+    await press('Quit Combine');
+    expect(quit.quits).toBe(1);
+    setup.finds = { kind: 'planned', plan: PLAN, changed: false };
+    await press('Set up this Mac again…');
+    expect(setup.asked.at(-1)).toBe('look');
+    expect(title()).toBe('Set up this Mac');
+  });
+
+  it('way_back: with settings of its own this Mac is set up only by hand', async () => {
+    const { setup, openUrl } = await openWith({ kind: 'is_set_up' }, [thisMac(connected)]);
+    setup.finds = removal();
+    await press('Remove from this Mac…');
+    say(setup, removed({ code: 'daemon_config', text: 'daemon.json stays', command: null }));
+    expect(shown()).toContain('daemon.json stays.');
+    expect(buttons()).not.toContain('Set up this Mac again…');
+    await press('How to set it up by hand');
+    expect(openUrl.urls).toEqual([`${GUIDE}#1-install-combined-and-combine`]);
   });
 });

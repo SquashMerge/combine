@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
-import { agentCommands, GUIDE_PARTS, guideFor, guideUrl, pathLine } from '../../src/model/setup';
+import { AGENT_REMOVALS, agentCommands, GUIDE_PARTS, guideFor, guideUrl, isAbove, pathLine } from '../../src/model/setup';
 
 const guide = readFileSync(resolve(import.meta.dirname, '../../../../docs/install.md'), 'utf8');
 
@@ -20,6 +20,10 @@ it('finds the part of the guide for what was found', () => {
   expect(guideFor(found('unclear', 'core_too_old', 'hosts_file'))).toBe('herdrCore');
   expect(guideFor(found('toString'))).toBe('start');
   expect(guideFor([])).toBe('start');
+  expect(guideFor([], 'update')).toBe('upgrade');
+  expect(guideFor(found('hosts_file'), 'update')).toBe('hosts');
+  // Its part on a removal has every step by hand.
+  expect(guideFor(found('hosts_file'), 'remove')).toBe('remove');
 });
 
 it('gives the guide’s own commands, with the whole path of combine', () => {
@@ -30,6 +34,16 @@ it('gives the guide’s own commands, with the whole path of combine', () => {
     expect(guide).toContain(command.replace('/Users/me/.local/bin/combine', 'combine'));
   }
   expect(pathLine('/Users/me/.local/bin/combine')).toBe('export PATH=/Users/me/.local/bin:"$PATH"');
+});
+
+it('takes combine out of the agents’ settings as the guide does', () => {
+  for (const { command } of AGENT_REMOVALS) expect(guide).toContain(command);
+});
+
+it('compares versions by their numbers', () => {
+  expect(isAbove('0.10.0', '0.9.9')).toBe(true);
+  expect(isAbove('0.4.0', '0.4.0')).toBe(false);
+  expect(isAbove('0.3.12', '0.4.0')).toBe(false);
 });
 
 it('quotes a folder that a shell would take apart', () => {

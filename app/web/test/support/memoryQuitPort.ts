@@ -30,6 +30,13 @@ export class MemoryQuitPort implements QuitPort {
     return Promise.resolve(() => void this.listeners.delete(listener));
   }
 
+  quits = 0;
+
+  quit(): Promise<void> {
+    this.quits += 1;
+    return this.failing ? Promise.reject(new Error('refused')) : Promise.resolve();
+  }
+
   request(leave: Leaving): void {
     for (const listener of this.listeners) listener(leave);
   }

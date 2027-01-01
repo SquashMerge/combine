@@ -124,12 +124,26 @@ pub struct ConfigStatus {
     pub error: Option<String>,
 }
 
+/// How a host's Combine is to the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombineAge {
+    Older,
+    Newer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostView {
     pub name: String,
     pub host_id: Option<HostId>,
     pub connection: ConnectionState,
+    /// It is the Mac that the app runs on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this_mac: bool,
+    /// Set where the connection failed because the versions don't fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combine: Option<CombineAge>,
     pub spaces: Vec<SpaceView>,
     /// The spaces came from a `terminals` snapshot of the current connection.
     pub spaces_live: bool,
@@ -603,6 +617,8 @@ mod tests {
             name: name.to_string(),
             host_id: host_id.map(id),
             connection,
+            this_mac: false,
+            combine: None,
             spaces,
             spaces_live,
             connection_number: DecimalU64(connection_number),
@@ -883,6 +899,7 @@ mod tests {
         };
         snapshot.hosts[0].tracker = sample_tracker();
         snapshot.hosts[0].tracker_unsent = true;
+        snapshot.hosts[0].this_mac = true;
         snapshot.hosts[0].questions = sample_questions();
         snapshot.hosts[0].questions_total = 101;
         let file = fixture("hosts-snapshot.json");

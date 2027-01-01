@@ -454,8 +454,15 @@ nav[aria-label="Spaces"] section[data-connection="failed"] > [role="status"],
   color: var(--chrome-danger);
 }
 
-nav[aria-label="Spaces"] section[data-connection] > button {
-  align-self: flex-start;
+/* An update is all it needs: like what waits for the user, and no danger. */
+nav[aria-label="Spaces"] section[data-connection="failed"] > [role="status"][data-combine] {
+  color: var(--text);
+}
+
+.host-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin: 0 8px;
 }
 

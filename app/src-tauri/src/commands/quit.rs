@@ -182,6 +182,14 @@ pub fn set_unsent_comments(guard: State<'_, QuitGuard>, count: u32) {
     guard.ways().count(count);
 }
 
+/// The page's own Quit does what the menu's does.
+#[tauri::command]
+pub fn quit_app<R: Runtime>(app: AppHandle<R>) {
+    if !holds(&app, Leave::Quit) {
+        app.exit(0);
+    }
+}
+
 #[tauri::command]
 pub fn answer_quit<R: Runtime>(app: AppHandle<R>, guard: State<'_, QuitGuard>, answer: QuitAnswer) {
     let leave = guard.ways().answer(answer);
@@ -385,7 +393,11 @@ mod tests {
 
         let app = mock_builder()
             .manage(QuitGuard::default())
-            .invoke_handler(tauri::generate_handler![set_unsent_comments, answer_quit])
+            .invoke_handler(tauri::generate_handler![
+                set_unsent_comments,
+                answer_quit,
+                quit_app
+            ])
             .build(mock_context(noop_assets()))
             .unwrap();
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -424,6 +436,15 @@ mod tests {
             assert!(received.try_recv().is_err());
             invoke("answerQuit", &contract["answerQuitInvokes"]["shown"]).unwrap();
         }
+        // The page's own Quit asks as well.
+        invoke("quitApp", &json!({})).unwrap();
+        assert_eq!(
+            received.try_recv(),
+            Ok(contract["quitRequested"]["quit"].clone())
+        );
+        invoke("answerQuit", &contract["answerQuitInvokes"]["shown"]).unwrap();
+        assert!(holds(handle, Leave::Reload));
+        assert!(received.try_recv().is_ok());
         // The mock runtime can't exit, so what is chosen here is the reload.
         invoke("answerQuit", &contract["answerQuitInvokes"]["leave"]).unwrap();
         assert!(!holds(handle, Leave::Reload));

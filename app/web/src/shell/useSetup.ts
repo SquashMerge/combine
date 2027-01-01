@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SetupPort } from '../ipc/port';
-import type { SetupState } from '../model/setup';
+import type { SetupLook, SetupState } from '../model/setup';
 
 export interface Setup {
   /** Null until the app has said it. */
@@ -9,7 +9,7 @@ export interface Setup {
   error: string | null;
   /** A press was sent, and the app has shown no new state since. */
   sent: boolean;
-  look: () => void;
+  look: (look: SetupLook) => void;
   run: (id: string) => void;
 }
 
@@ -17,7 +17,8 @@ const words = (cause: unknown): string => (cause instanceof Error ? cause.messag
 
 /**
  * The setup of this Mac, which the app goes on with whether or not a page shows it; null without a
- * port. `onRequested` is the menu's, and `onBegun` follows a press that began a run.
+ * port. `onRequested` is the menu's, and `onBegun` follows a press that began a setup's run, whose
+ * page has the license.
  */
 export function useSetup(port: SetupPort | undefined, onRequested: () => void, onBegun: () => void): Setup | null {
   const [state, setState] = useState<SetupState | null>(null);
@@ -26,6 +27,8 @@ export function useSetup(port: SetupPort | undefined, onRequested: () => void, o
   const revision = state?.revision ?? null;
   const requested = useRef(onRequested);
   requested.current = onRequested;
+  const task = useRef(state?.task);
+  task.current = state?.task;
   const begun = useRef(onBegun);
   begun.current = onBegun;
 
@@ -71,7 +74,10 @@ export function useSetup(port: SetupPort | undefined, onRequested: () => void, o
       setError(words(cause));
     });
   }, [port]);
-  const look = useCallback(() => send((to) => to.look()), [send]);
-  const run = useCallback((id: string) => send((to) => to.run(id).then(() => begun.current())), [send]);
+  const look = useCallback((what: SetupLook) => send((to) => to.look(what)), [send]);
+  const run = useCallback((id: string) => {
+    const isSetUp = task.current === 'set_up';
+    send((to) => to.run(id).then(() => { if (isSetUp) begun.current(); }));
+  }, [send]);
   return port === undefined ? null : { state, error, sent, look, run };
 }

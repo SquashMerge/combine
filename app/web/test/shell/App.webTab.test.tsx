@@ -47,9 +47,10 @@ async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page
     lastSpace: { spaceId: HERE, selectedAtMs: n(5) },
     spaces: { [HERE]: { ...emptySpaceState(HERE), focusedTile: 't1', activeTerminal: CLAUDE.id } },
   };
+  const hosts = new MemoryHostsPort(snapshot([trackerHost([], { spaces: [space(HOST_A, HERE, [CLAUDE])] })]));
   render(
     <App
-      port={new MemoryHostsPort(snapshot([trackerHost([], { spaces: [space(HOST_A, HERE, [CLAUDE])] })]))}
+      port={hosts}
       clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, state]]))}
       layoutPort={layoutPort}
       terminalPort={new MemoryTerminalPort()}
@@ -80,7 +81,7 @@ async function mount(root: LayoutNode, panels: PanelSummary[] = [page('a'), page
   await lay(root);
   await list(panels);
   const ops = () => layoutPort.calls.flatMap((call) => (call.kind === 'mutate' ? call.ops : []));
-  return { lay, list, ops, port: webPagePort, panelPort, plugins };
+  return { hosts, lay, list, ops, port: webPagePort, panelPort, plugins };
 }
 
 const tileOf = (id: string) => document.querySelector<HTMLElement>(`[data-tile-id="${id}"]`)!;
@@ -280,6 +281,14 @@ it('keeps the shown page when an agent makes another', async () => {
   // It goes to another only when it is gone.
   await list([page('panel-10')]);
   expect(port!.last('open')).toMatchObject({ panel: 'panel-10' });
+});
+
+it('ends the pages of this Mac once it was removed', async () => {
+  const web = new MemoryWebPagePort();
+  const { hosts } = await mount(tile('t1', [WEB_TAB]), [page('a')], web);
+  await waitFor(() => expect(web.of('open')).toHaveLength(1));
+  act(() => hosts.push(snapshot([trackerHost([], { connection: { kind: 'removed' }, spaces: [] })], '2')));
+  await waitFor(() => expect(web.last('drop')).toMatchObject({ panel: 'a' }));
 });
 
 it('says so without web pages', async () => {

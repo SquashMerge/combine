@@ -13,7 +13,7 @@ use crate::hosts::service::HostsService;
 use crate::hosts::this_mac;
 use crate::setup::archive::{release_name, Archive};
 use crate::setup::helper;
-use crate::setup::model::{Host, SetupState};
+use crate::setup::model::{Host, SetupState, Task};
 use crate::setup::service::{Entries, Joined, Look, Places, SetupService, SetupSink, ThisMac};
 use crate::state::license_notice::LicenseNotice;
 
@@ -185,18 +185,21 @@ pub fn setup_state(service: State<'_, SetupService>) -> SetupState {
     service.state()
 }
 
-/// Looks at this Mac for a plan. It changes nothing. The page doesn't know updates and removals yet
-/// (#618): without `look` it is only a setup's.
+/// Looks at this Mac for a plan. It changes nothing.
 #[tauri::command]
-pub fn plan_setup(service: State<'_, SetupService>, look: Option<Look>) -> Result<(), String> {
-    service.look(look.unwrap_or(Look::SetUp))
+pub fn plan_setup(service: State<'_, SetupService>, look: Look) -> Result<(), String> {
+    service.look(look)
 }
 
-/// The user chose the plan `id`. Its page shows Combine's license, so the license's notice is not
-/// due any more.
+/// The user chose the plan `id`. A setup's page shows Combine's license, so the license's notice is
+/// not due any more.
 #[tauri::command]
 pub async fn run_setup<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
-    app.state::<SetupService>().run(&id)?;
+    let service = app.state::<SetupService>();
+    service.run(&id)?;
+    if service.state().task != Task::SetUp {
+        return Ok(());
+    }
     // The file's lock can be held, so on a worker, and nothing waits for it.
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(err) = app.state::<LicenseNotice>().close() {
@@ -219,7 +222,7 @@ mod tests {
     use super::*;
     use crate::hosts::config::HostsStore;
     use crate::hosts::identity::HostIdStore;
-    use crate::setup::model::{During, Finding, Line, Now, Plan, Progress, Step, StepState, Task};
+    use crate::setup::model::{During, Finding, Line, Now, Plan, Progress, Step, StepState};
     use crate::setup::service::tests::{place, places, removal, removes, ID};
 
     /// Tauri builds the menu before most of its own state is there, and asking for that ends the app.
@@ -318,11 +321,45 @@ mod tests {
                 log: vec!["no".into()],
             },
         ];
+        let (update, removal) = (sample("update"), sample("remove"));
+        let changed = false;
+        let more = [
+            (
+                Task::Update,
+                Now::Planned {
+                    plan: update,
+                    changed,
+                },
+            ),
+            (
+                Task::Update,
+                Now::Updated {
+                    name: "Studio".into(),
+                    version: "0.4.0".into(),
+                    found: Vec::new(),
+                },
+            ),
+            (
+                Task::Remove,
+                Now::Planned {
+                    plan: removal,
+                    changed,
+                },
+            ),
+            (
+                Task::Remove,
+                Now::Removed {
+                    entries: vec!["Studio".into()],
+                    found: vec![Finding::new("daemon_config", "daemon.json stays")],
+                },
+            ),
+        ];
+        let states = states.into_iter().map(|now| (Task::SetUp, now));
         let states: Vec<SetupState> = (1..)
-            .zip(states)
-            .map(|(revision, now)| SetupState {
+            .zip(states.chain(more))
+            .map(|(revision, (task, now))| SetupState {
                 revision,
-                task: Task::SetUp,
+                task,
                 now,
             })
             .collect();
@@ -332,63 +369,42 @@ mod tests {
         );
     }
 
-    /// The page doesn't read these yet (#618), so they aren't in the contract.
-    #[test]
-    fn updates_and_removals_have_words_of_their_own() {
-        let line = json!({
-            "type": "plan", "id": "p1", "plan": "remove", "version": "0.4.0",
+    /// A plan of an update or a removal, as the helper sends it, with what the app adds.
+    fn sample(plan: &str) -> Plan {
+        let mut line = json!({
+            "type": "plan", "id": "p1", "plan": plan, "version": "0.4.0",
             "target": "aarch64-apple-darwin", "found": [], "installed": "0.3.0",
-            "steps": ["host", "remove_service", "remove_programs"],
-            "removal": {
+            "steps": ["replace", "restart"],
+        });
+        if plan == "remove" {
+            line["steps"] = json!(["host", "remove_service", "remove_programs"]);
+            line["removal"] = json!({
                 "socket": "/home/combined.sock", "files": {"combined": "1f", "combine": null},
                 "service_loaded": true, "service_file": true, "still_runs": 100,
                 "notes": [{"name": "setup-unfinished.json", "hash": "2e"}],
-            },
-        });
-        let Line::Plan(plan) = serde_json::from_value(line).unwrap() else {
+            });
+        }
+        let Line::Plan(mut sample) = serde_json::from_value(line).unwrap() else {
             panic!("a plan");
         };
-        let plan = Plan {
-            entries: vec!["Studio".into()],
-            ..*plan
-        };
-        let sent = |task, now| {
-            let state = SetupState {
-                revision: 1,
-                task,
-                now,
-            };
-            serde_json::to_value(state).unwrap()
-        };
-        let changed = false;
-        let planned = sent(Task::Remove, Now::Planned { plan, changed });
-        assert_eq!(planned["task"], "remove");
-        let plan = &planned["now"]["plan"];
-        assert_eq!(plan["entries"], json!(["Studio"]));
-        assert_eq!(plan["installed"], "0.3.0");
-        let removal = json!({"socket": "/home/combined.sock", "stillRuns": 100});
-        assert_eq!(plan["removal"], removal);
-        let removed = Now::Removed {
-            entries: vec!["Studio".into()],
-            found: Vec::new(),
-        };
-        let now = json!({"kind": "removed", "entries": ["Studio"], "found": []});
-        let expected = json!({"revision": 1, "task": "remove", "now": now});
-        assert_eq!(sent(Task::Remove, removed), expected);
-        let updated = Now::Updated {
-            name: "Studio".into(),
-            version: "0.4.0".into(),
-            found: Vec::new(),
-        };
-        let now = json!({"kind": "updated", "name": "Studio", "version": "0.4.0", "found": []});
-        let expected = json!({"revision": 1, "task": "update", "now": now});
-        assert_eq!(sent(Task::Update, updated), expected);
-        // What the page asks for.
-        for (word, look) in [("set_up", Look::SetUp), ("this_mac", Look::ThisMac)] {
-            assert_eq!(serde_json::from_value::<Look>(json!(word)).unwrap(), look);
+        if plan == "remove" {
+            sample.entries = vec!["Studio".into()];
         }
-        let look: Look = serde_json::from_value(json!("removal")).unwrap();
-        assert_eq!(look, Look::Removal);
+        *sample
+    }
+
+    #[test]
+    fn the_looks_match_the_ipc_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../web/test/fixtures/ipc-contract.json"))
+                .unwrap();
+        for (word, look) in [("thisMac", Look::ThisMac), ("removal", Look::Removal)] {
+            let args = &contract["planSetupInvokes"][word];
+            assert_eq!(
+                serde_json::from_value::<Look>(args["look"].clone()).unwrap(),
+                look
+            );
+        }
     }
 
     /// The hosts by the app's real list, and what happens between its write and the word to go on.

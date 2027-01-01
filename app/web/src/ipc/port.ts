@@ -37,7 +37,7 @@ import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn'
 import type { AppUrl, AppUrlsEvent } from '../model/appUrls';
 import type { OpenedPage, PageDecision, PagePlace, PageRef, PageTheme, Undone, WebPageEvent } from '../model/webPage';
 import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
-import type { SetupState } from '../model/setup';
+import type { SetupLook, SetupState } from '../model/setup';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, ItemAction, SubscriptionTarget, PromptOutcome } from '../model/terminalActions';
 
@@ -276,6 +276,8 @@ export interface QuitPort {
   onQuitRequested(listener: (leave: Leaving) => void): Promise<Unsubscribe>;
   /** `shown` once the question is in the page, `leave` when the user goes anyway. */
   answerQuit(answer: 'shown' | 'leave'): Promise<void>;
+  /** The same as the app menu's Quit: with unsent comments the app asks first. */
+  quit(): Promise<void>;
 }
 
 /** Which build of the app this is, and the license it carries. */
@@ -302,11 +304,11 @@ export interface AboutPort {
   onRequested(listener: () => void): Promise<Unsubscribe>;
 }
 
-/** Setting up this Mac. The app does it, one at a time, and goes on when the page is gone. */
+/** Setting up this Mac, updating it and removing Combine from it. The app does it, one at a time, and goes on when the page is gone. */
 export interface SetupPort {
   state(): Promise<SetupState>;
   /** Looks at this Mac for a plan and changes nothing. Rejects while a look or a run is going on. */
-  look(): Promise<void>;
+  look(look: SetupLook): Promise<void>;
   /** Does the plan the user saw, by its ID. Resolves once it began. */
   run(id: string): Promise<void>;
   /** `onInvalid` gets the parse error of a state the model refused. */
