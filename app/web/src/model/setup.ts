@@ -43,7 +43,7 @@ export interface SetupPlan {
   herdrCore: 'bundled' | { path: string; version: string } | null;
   /** The daemon's last log lines. */
   log: string[];
-  /** The hosts that a removal takes out of the app's list. */
+  /** The hosts that a removal takes out of the app's list, or the one that an update connects again. */
   entries: string[];
 }
 

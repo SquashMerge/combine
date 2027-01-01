@@ -90,10 +90,8 @@ removed() {
   ! launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && ! pgrep -x combined &&
     [ ! -e "$plist" ] && [ ! -e "$bin/combined" ] && [ ! -e "$bin/combine" ] && [ ! -e "$bin/combine-starters" ]
 }
-in_tracker() { # the app shows the item, whichever spaces its Tracker lists
-  window wait 30 "Look at the release notes" && return
-  window press All
-  window wait 20 "Look at the release notes"
+in_tracker() { # the app opens the space and shows the item
+  window press first && window wait 30 "Look at the release notes"
 }
 
 sw_vers
@@ -158,6 +156,7 @@ check "no other machine is called older" eval '! window read | grep "Combine on 
 must "the rail has its button" window press "Update this Mac…"
 must "the plan names both versions" window wait 120 "Combine on this Mac is $from. This app brings $version."
 picture plan
+check "it connects this Mac again" window wait 5 "Connect this Mac again."
 check "nothing is done before the click" [ "$("$bin/combined" --version)" = "combined $from (protocol $protocol)" ]
 must "the plan has its button" window press "Update this Mac"
 must "it is updated" window wait 300 "This Mac is updated to $version."
@@ -178,6 +177,7 @@ echo; echo "######## the removal"
 window press "Close"
 check "the Tracker shows the item" in_tracker
 picture tracker
+check "the app notes the space it showed" within 10 grep -qr '"last_space": {' "$client/hosts"
 look before
 check "the app menu has the window" window menu "Set up this Mac…"
 must "it offers the removal" window wait 60 "This Mac is updated to"
@@ -198,6 +198,7 @@ check "what must stay is the same" same before removed
 window press "Close"
 check "the rail says it" window wait 20 "Removed. It goes when you open Combine again."
 picture removed-rail
+check "and its space is no longer shown" eval '! window read | grep "until the host reconnects"'
 
 echo; echo "######## set up again, without opening the app again"
 check "the app menu has the window" window menu "Set up this Mac…"

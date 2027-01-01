@@ -41,7 +41,7 @@ const MARKER_FILE = '~/Library/Application Support/com.squashmerge.combine/setup
 
 const quoted = (names: readonly string[]): string => names.map((name) => `“${name}”`).join(' and ');
 
-/** What each step does, before it is done. `entries` are the hosts that a removal takes out of the list. */
+/** What each step does, before it is done. `entries` are as in the plan. */
 function StepText({ step, task, hostsPath, entries = [] }: {
   step: SetupStep; task: SetupTask; hostsPath: string; entries?: readonly string[];
 }) {
@@ -64,6 +64,7 @@ function StepText({ step, task, hostsPath, entries = [] }: {
       return <>Start the background service, which also starts herdr-core, now and each time you log in.</>;
     case 'host':
       if (task === 'remove') return <>Take {entries.length === 0 ? 'this Mac' : quoted(entries)} out of this app’s list.</>;
+      if (entries.length > 0) return <>Connect this Mac again.</>;
       return <>Add this Mac to Combine, in <code>{hostsPath}</code>.</>;
   }
 }

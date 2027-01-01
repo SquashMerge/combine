@@ -490,11 +490,18 @@ describe('the run and its end', () => {
 
 describe('an update of this Mac', () => {
   const UPDATE: SetupPlan = {
-    ...PLAN, plan: 'update', installed: '0.3.0', steps: ['replace', 'restart'], herdrCore: { path: '/opt/hc', version: '0.1.25' },
+    ...PLAN, plan: 'update', installed: '0.3.0', steps: ['replace', 'restart', 'host'], entries: ['studio'], herdrCore: { path: '/opt/hc', version: '0.1.25' },
   };
   const update = (plan: Partial<SetupPlan> = {}): SetupNow => ({ kind: 'planned', changed: false, plan: { ...UPDATE, ...plan } });
   const old = (): HostView => ({
     ...thisMac({ kind: 'failed', message: 'protocol version mismatch: client 34, daemon 33', detail: null }), thisMac: true, combine: 'older',
+  });
+
+  it('says that it adds this Mac only if it isn’t in the list', async () => {
+    const { setup } = await openWith(update({ entries: [] }), [old()], 'update');
+    expect(shown()).toContain('Add this Mac to Combine, in /cfg/hosts.json.');
+    say(setup, update());
+    expect(shown()).not.toContain('Add this Mac to Combine');
   });
 
   it('opens from the rail, says what it does and what it means, and runs that plan', async () => {
@@ -507,7 +514,8 @@ describe('an update of this Mac', () => {
     expect(title()).toBe('Update this Mac');
     expect(document.activeElement).toBe(within(dialog()!).getByRole('heading', { name: 'Update this Mac' }));
     expect(shown()).toContain('Combine on this Mac is 0.3.0. This app brings 0.4.0.');
-    expect(within(dialog()!).getAllByRole('listitem')).toHaveLength(2);
+    expect(within(dialog()!).getAllByRole('listitem').map((item) => item.textContent).slice(1))
+      .toEqual(['Restart the background service.', 'Connect this Mac again.']);
     expect(shown()).toContain('in the herdr-core you have (0.1.25)');
     expect(shown()).toContain('lose the Combine tools until you restart them');
     expect(shown()).toContain('You can’t go back to 0.3.0.');
@@ -554,7 +562,7 @@ describe('an update of this Mac', () => {
 
   it('says where it stopped, with the reason, and that the setup’s words are not its own', async () => {
     const { setup, openUrl } = await openWith({ kind: 'running', plan: UPDATE, steps: [{ step: 'replace', state: 'running' }], output: [] }, [old()], 'update');
-    expect(within(dialog()!).getByRole('status').textContent).toBe('Updating this Mac: step 1 of 2');
+    expect(within(dialog()!).getByRole('status').textContent).toBe('Updating this Mac: step 1 of 3');
     expect(shown()).toContain('If you quit Combine, open this window again afterwards: it shows what is left to do.');
     say(setup, {
       kind: 'failed', during: 'run', step: 'restart', log: [], steps: [{ step: 'replace', state: 'done' }, { step: 'restart', state: 'failed' }],

@@ -154,7 +154,8 @@ pub struct Plan {
     pub installed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<Removal>,
-    /// The app's own: the hosts that a removal takes out of `hosts.json`, by their names.
+    /// The app's own, by their names: the hosts that a removal takes out of `hosts.json`, or the one
+    /// that an update connects again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<String>,
 }

@@ -38,8 +38,8 @@ pub trait ThisMac: Send + Sync {
     fn is_connected(&self, id: Option<&str>) -> bool;
     /// Why it couldn't be added to the hosts now, by what `hosts.json` is like.
     fn may_add(&self) -> Result<(), String>;
-    /// Whether one of the hosts is this Mac, connected or not, and wasn't taken out.
-    fn is_host(&self, host: &Host) -> bool;
+    /// The name of the host that is this Mac, connected or not, if one is and wasn't taken out.
+    fn name(&self, host: &Host) -> Option<String>;
     /// Has the host that is this Mac connect again, whatever `hosts.json` is like. None if none is.
     fn connect_again(&self, host: &Host) -> Option<Result<Joined, String>>;
     /// Adds it, or has it connect again if it is in `hosts.json`, which must be as the app knows it.
@@ -404,7 +404,7 @@ impl Inner {
         }
         if plan.steps.contains(&Step::Host) {
             let hosts = match task {
-                Task::SetUp | Task::Update => self.may_join(task, &plan),
+                Task::SetUp | Task::Update => self.may_join(task, &mut plan),
                 Task::Remove => self.list_entries(&mut plan),
             };
             if let Err(why) = hosts {
@@ -424,12 +424,16 @@ impl Inner {
         Now::Planned { plan, changed }
     }
 
-    /// Why this Mac couldn't be a host at the end of `plan`. One that is a host already needs no
-    /// change of `hosts.json`.
-    fn may_join(&self, task: Task, plan: &Plan) -> Result<(), String> {
-        match &plan.host {
-            Some(host) if task == Task::Update && self.mac.is_host(host) => Ok(()),
-            _ => self.mac.may_add(),
+    /// Why this Mac couldn't be a host at the end of `plan`. An update of one that is a host already
+    /// needs no change of `hosts.json`, and its plan names it.
+    fn may_join(&self, task: Task, plan: &mut Plan) -> Result<(), String> {
+        let host = plan.host.as_ref().filter(|_| task == Task::Update);
+        match host.and_then(|host| self.mac.name(host)) {
+            Some(name) => {
+                plan.entries = vec![name];
+                Ok(())
+            }
+            None => self.mac.may_add(),
         }
     }
 
