@@ -238,6 +238,7 @@ class RealTest(unittest.TestCase):
                     self.assertIn(shell, [pid for pid, _ in counted])
                     self.assertGreater(len([pid for pid, _ in counted if own.responsible(pid) == programs["app"]]), 1, "WebKit's")
                     self.assertEqual(said, {}, "the step ended before the kill")
+                    counted |= self.counted(programs)  # The last thing before it.
                     os.kill(programs[what], signal.SIGKILL)
                     self.nothing_is_left(programs, counted)
                     kept = os.path.join(self.state, self.copy)
@@ -282,11 +283,14 @@ class RealTest(unittest.TestCase):
             self.assertIn("problem", said["from_app"])
 
     def nothing_is_left(self, programs, counted, seconds=120):
-        """No process, slot or root. Folders of WebKit under the copy's identifier may stay, as the design has it."""
+        """No process, slot or root. Folders of WebKit under the copy's identifier may stay, as the design has it.
+
+        A process that begins between the last look and a kill isn't seen: once its owner is gone, macOS counts
+        it under itself. One that stays regularly would show in some of the eight kills of each run."""
         end, known = time.monotonic() + seconds, set(counted)
 
         def left():
-            # One that came since the kill counts too.
+            # One that came since counts too, as long as the program lives that it is counted under.
             known.update(self.counted(programs))
             ours = subprocess.run(["/bin/ps", "-o", "pid=,command=", "-p", ",".join(map(str, programs.values()))], capture_output=True, text=True).stdout
             return self.taken() or (self.root.exists() and "its root") or known & self.all_running() or ours
