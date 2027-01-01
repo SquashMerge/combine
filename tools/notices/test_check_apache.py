@@ -4,6 +4,8 @@
 """
 
 import importlib.util
+import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -14,21 +16,23 @@ spec = importlib.util.spec_from_file_location("check_apache", HERE / "check_apac
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
-SPDX = "SPDX-License-Identifier: "
-HEADER = "Licensed under the Apache License, Version 2.0"
+# The real files with passages that are listed, and what is beside them.
+REAL = (*check.PASSAGES, *check.COUNTS, *check.THIRD_PARTY, check.FOLDER + check.TEXT)
 
 
 class ApacheTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
-        self.write(check.FOLDER + check.NOTE, f"# It\n\n{check.SAYS}\n\n- `a.md`\n- `examples/b.jsonl`\n")
-        self.write(check.FOLDER + "a.md", "A")
-        self.write(check.FOLDER + "examples/b.jsonl", "{}")
-        text = check.ROOT / check.FOLDER / check.TEXT
-        self.write(check.FOLDER + check.TEXT, text.read_text(encoding="utf-8"))
-        self.write("LICENSE", "Change License: Apache License, Version 2.0")
-        self.write("Cargo.toml", '[package]\nlicense = "BUSL-1.1"\n')
+        for path in REAL:
+            self.write(path, (check.ROOT / path).read_text(encoding="utf-8"))
+        for name in re.findall(r"^- `([^`]+)`$", self.read(check.FOLDER + check.NOTE), re.M):
+            self.write(check.FOLDER + name, "{}")
+        self.write("docs/daemon.md", "# The daemon\n")
+        self.write("web/package.json", '{"license":"BUSL-1.1"}')
+
+    def read(self, path):
+        return (self.root / path).read_text(encoding="utf-8")
 
     def write(self, path, text):
         (self.root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -47,12 +51,12 @@ class ApacheTest(unittest.TestCase):
         self.assertEqual(self.found(), [])
 
     def test_a_file_that_the_note_does_not_name(self):
-        self.write(check.FOLDER + "examples/c.jsonl", "{}")
-        self.one("examples/c.jsonl isn't named")
+        self.write(check.FOLDER + "examples/new.jsonl", "{}")
+        self.one("examples/new.jsonl isn't named")
 
     def test_a_named_file_that_is_not_there(self):
-        (self.root / check.FOLDER / "a.md").unlink()
-        self.one("a.md is named")
+        (self.root / check.FOLDER / "interface.md").unlink()
+        self.one("interface.md is named")
 
     def test_another_kind_of_file(self):
         for name in ("run.py", "client.rs", "run"):
@@ -66,40 +70,57 @@ class ApacheTest(unittest.TestCase):
 
     def test_a_link_to_code(self):
         self.write("main.rs", "x")
-        path = self.root / check.FOLDER / "a.md"
+        path = self.root / check.FOLDER / "interface.md"
         path.unlink()
         path.symlink_to("../../main.rs")
-        self.one("a.md isn't a document")
+        self.one("interface.md isn't a document")
 
     def test_the_note_says_only_these(self):
-        self.write(check.FOLDER + check.NOTE, "- `a.md`\n- `examples/b.jsonl`\n")
-        self.one("doesn't say")
+        path = check.FOLDER + check.NOTE
+        self.write(path, self.read(path).replace("Only these files", "These files"))
+        self.assertIn("doesn't say", self.found()[0])
 
     def test_the_text_is_apaches(self):
         self.write(check.FOLDER + check.TEXT, "mine")
         self.one("isn't the text")
 
-    def test_apache_on_a_file_elsewhere(self):
-        whole = (self.root / check.FOLDER / check.TEXT).read_text(encoding="utf-8")
+    def test_the_word_elsewhere_however_it_is_said(self):
+        whole = self.read(check.FOLDER + check.TEXT)
         for path, text in (
-            ("src/main.rs", f"// {SPDX}Apache-2.0\n"),
-            ("src/main.rs", f"// {SPDX}BUSL-1.1 OR Apache-2.0\n"),
-            ("src/main.rs", "// " + HEADER.replace("the ", "the\n// ")),
-            ("src/LICENSE-APACHE", whole),
-            ("docs/more.md", "".join(f"> {line}\n" for line in whole.splitlines())),
+            ("docs/daemon.md", "This document is also under Apache-2.0.\n"),
+            ("README.md", "Combine is available under the Apache License, Version 2.0.\n"),
+            ("SPEC.md", "This spec is also under Apache-2.0.\n"),
+            ("docs/install.md", "This guide is under the APACHE license.\n"),
+            ("LICENSE", "Change License:       Apache License, Version 2.0\n"),
+            ("src/main.rs", "// License: Apache-2.0\n"),
+            ("src/main.rs", "// SPDX-License-Identifier: BUSL-1.1 OR Apache-2.0\n"),
+            ("src/main.rs", "// Licensed under the\n// Apache\n// License\n"),
+            ("app/src-tauri/tauri.conf.json", '"license": "Apache-2.0",\n'),
+            ("other/package.json", '{"name":"x","license":"Apache-2.0"}'),
             ("crates/a/Cargo.toml", '[package]\nlicense = "BUSL-1.1 OR Apache-2.0"\n'),
-            ("web/package.json", '{\n  "license": "Apache-2.0"\n}'),
+            ("src/LICENSE-2.0", whole),
+            ("src/LICENSE-APACHE", ""),
+            ("app/THIRD-PARTY-NOTICES.txt", "Apache-2.0"),
+            ("tools/notices/check_apache.py", "# License: Apache-2.0\n"),
+            (check.FOLDER + "interface.md", "All of Combine is under Apache-2.0.\n"),
         ):
-            self.write(path, text)
-            self.one(f"{path} names Apache-2.0")
-            (self.root / path).unlink()
+            with self.subTest(path=path, text=text[:60]):
+                there = self.root / path
+                before = there.read_text(encoding="utf-8") if there.exists() else None
+                self.write(path, (before or "") + text)
+                self.one(f"{path} has")
+                there.unlink() if before is None else self.write(path, before)
+                self.assertEqual(self.found(), [])
 
-    def test_third_party_notices_are_exempt_by_their_exact_path(self):
-        for path in check.EXEMPT:
-            self.write(path, HEADER)
-        self.assertEqual(self.found(), [])
-        self.write("app/THIRD-PARTY-NOTICES.txt", HEADER)
-        self.one("app/THIRD-PARTY-NOTICES.txt names")
+    def test_a_listed_passage_that_is_gone(self):
+        self.write("README.md", "# Combine\n")
+        self.one("README.md has")
+
+    def test_the_license_of_our_package_in_the_lock(self):
+        lock = json.loads(self.read(check.LOCK))
+        lock["packages"][""]["license"] = "Apache-2.0"
+        self.write(check.LOCK, json.dumps(lock))
+        self.one("gives Combine's own package")
 
 
 if __name__ == "__main__":

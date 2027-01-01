@@ -2,42 +2,79 @@
 
     python3 -I -B tools/notices/check_apache.py
 
-Everything else of Combine's own is under BUSL-1.1 only. This is against an accident: a file put in
-that folder that its note doesn't name, one that isn't a document or an example, or Apache's text or
-a line that names it on a file elsewhere.
+Everything else of Combine's own is under BUSL-1.1 only. This is against an accident. There are many
+ways to say that a file is under a license, so the word itself is refused, in every tracked file but
+for third-party texts and the passages below. Who needs another one adds it here, for a review.
 """
 
 import hashlib
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+WORD = "apache"
 FOLDER = "docs/client-interface/"
 NOTE = "README.md"
 TEXT = "LICENSE-APACHE-2.0.txt"
 TEXT_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-SAYS = "Only these files, also under Apache-2.0; everything else in this repository stays under BUSL-1.1:"
 KINDS = (".md", ".json", ".jsonl")
-# Other people's licenses, and the tools that look for such a text, with their tests.
-EXEMPT = {
-    "THIRD-PARTY-NOTICES.txt",
-    "tools/notices/texts/aws-lc-sys@0.47.0.s2n-bignum.LICENSE",
-    "tools/notices/build_notices.py",
-    "tools/notices/test_build_notices.py",
-    "tools/notices/check_apache.py",
-    "tools/notices/test_check_apache.py",
-}
-APACHE = (
-    re.compile(r"SPDX-License-Identifier:[^\n]*Apache", re.I),
-    re.compile(r"Apache\W+License\W+Version\W+2\.0\W+January\W+2004", re.I),
-    re.compile(r"Licensed\W+under\W+the\W+Apache\W+License", re.I),
-    re.compile(r"TERMS\W+AND\W+CONDITIONS\W+FOR\W+USE,\W+REPRODUCTION,\W+AND\W+DISTRIBUTION"),
+LOCK = "app/web/package-lock.json"
+# Other people's licenses.
+THIRD_PARTY = {"THIRD-PARTY-NOTICES.txt", LOCK, "tools/notices/texts/aws-lc-sys@0.47.0.s2n-bignum.LICENSE"}
+SAYS = (
+    "Only these files, also under Apache-2.0; everything else of Combine's own in this repository "
+    "stays under BUSL-1.1:"
 )
-# The license field of a package.
-FIELD = re.compile(r"""^\s*"?license"?\s*[:=]\s*["'][^"'\n]*Apache""", re.I | re.M)
-PACKAGES = ("Cargo.toml", "package.json", "plugin.json", "pyproject.toml")
+CHANGE = "available under the Apache License 2.0 three years after it was first publicly distributed."
+HERDR_CORE = "herdr-core is by Herdr, under the Apache License 2.0."
+# What Combine's own files say with the word, each once.
+PASSAGES = {
+    "LICENSE": ("Change License:       Apache License, Version 2.0\n",),
+    "README.md": ("Each version converts to the\nApache License 2.0 three years after",),
+    "docs/install.md": (f"Each version becomes {CHANGE}",),
+    "app/web/src/model/license.ts": (f"'Each version becomes {CHANGE}'",),
+    "app/web/test/model/license.test.ts": ("under this License. Change License: Apache License, Version 2.0 For",),
+    "app/web/src/shell/SetUpMac.tsx": (f"<p>{HERDR_CORE}</p>",),
+    "app/web/test/shell/SetUpMac.test.tsx": (f"toContain('{HERDR_CORE}')", "not.toContain('Apache')"),
+    "docs/m9-shadcn-app-spike.md": ("| 43 more: 40 MIT, 1 ISC, 1 Apache-2.0, 1 0BSD |",),
+    "SPEC.md": (
+        "- **The interface's description and examples are also under Apache-2.0,** and nothing else is",
+        "The generator recognises the license texts in a crate's files (MIT, MIT-0, Apache-2.0, ISC,",
+        "`docs/client-interface/` names, which are also under Apache-2.0; third-party material keeps",
+        "`tools/notices/check_apache.py` fails on another file in that folder, and on the word “Apache” in",
+    ),
+    "tools/verify": (
+        "# is offered under Apache-2.0. The real",
+        "python3 -I -B tools/notices/test_check_apache.py\n",
+        "python3 -I -B tools/notices/check_apache.py\n",
+    ),
+    "tools/release/herdr_core_fixture.py": ('"LICENSE": (b"Apache License\\n", 0o644)',),
+    "tools/notices/build_notices.py": ("License: Apache-2.0\n", 'found.add("Apache-2.0")'),
+    FOLDER + NOTE: (
+        SAYS,
+        "at your choice under the Apache License, Version 2.0, whose text is in `LICENSE-APACHE-2.0.txt`.",
+    ),
+}
+# The tools that are about such texts: how often they have the word.
+COUNTS = {
+    "tools/notices/test_build_notices.py": 35,
+    "tools/notices/check_apache.py": 32,
+    "tools/notices/test_check_apache.py": 23,
+}
+
+
+def unlisted(path, text):
+    """Whether `text`, that of the file at `path`, has the word where it may not."""
+    if path in COUNTS:
+        return text.lower().count(WORD) != COUNTS[path]
+    for passage in PASSAGES.get(path, ()):
+        if text.count(passage) != 1:
+            return True
+        text = text.replace(passage, "")
+    return WORD in text.lower()
 
 
 def problems(root, paths):
@@ -51,20 +88,19 @@ def problems(root, paths):
     found += [f"{FOLDER}{name} isn't named in its {NOTE}" for name in here - named - {NOTE, TEXT}]
     found += [f"{FOLDER}{name} is named in its {NOTE}, but isn't there" for name in named - here]
     for name in here:
-        path = root / FOLDER / name
-        if path.is_symlink() or not (name == TEXT or name.endswith(KINDS)):
+        if (root / FOLDER / name).is_symlink() or not (name == TEXT or name.endswith(KINDS)):
             found.append(f"{FOLDER}{name} isn't a document or an example")
     text = root / FOLDER / TEXT
     if TEXT not in here or hashlib.sha256(text.read_bytes()).hexdigest() != TEXT_SHA256:
         found.append(f"{FOLDER}{TEXT} isn't the text of Apache-2.0")
-    for path in paths:
-        if path.startswith(FOLDER) or path in EXEMPT or not (root / path).is_file():
-            continue
-        text = (root / path).read_bytes().decode("utf-8", "replace")
-        if any(each.search(text) for each in APACHE) or (
-            path.rsplit("/", 1)[-1] in PACKAGES and FIELD.search(text)
-        ):
-            found.append(f"{path} names Apache-2.0 as its license, and only {FOLDER} may")
+    for path in sorted(set(paths) - THIRD_PARTY - {FOLDER + TEXT}):
+        # Of a link, where it leads.
+        at = root / path
+        text = str(at.readlink()) if at.is_symlink() else at.read_bytes().decode("utf-8", "replace")
+        if unlisted(path, text) or (WORD in path.lower() and path not in COUNTS):
+            found.append(f"{path} has “Apache” where tools/notices/check_apache.py doesn't list it")
+    if LOCK in paths and WORD in str(json.loads((root / LOCK).read_text())["packages"][""].get("license")).lower():
+        found.append(f"{LOCK} gives Combine's own package another license")
     return sorted(found)
 
 
