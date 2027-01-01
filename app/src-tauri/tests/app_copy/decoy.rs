@@ -24,8 +24,8 @@ use serde_json::{json, Value};
 use super::copy::{end, REFUSED};
 use super::{console, guards};
 
-/// For all of it. A Mac that is busy takes longer than the second it needs.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// For all of it, on a Mac that is busy. The supervisor's own limit is a minute, so this one ends first.
+const PATIENCE: Duration = Duration::from_secs(50);
 /// The file with what became of the tries.
 pub const REPORT: &str = "decoy.json";
 
@@ -34,11 +34,11 @@ pub const REPORT: &str = "decoy.json";
 const PAGE: &str = r"<title>it asks</title><body><script>
 const became = {}, left = [];
 const pause = (ms) => new Promise((end) => setTimeout(end, ms));
-const attempt = (name, begin) => {
+const attempt = (name, begin, limit = 5000) => {
   let ends;
   try { ends = begin(); } catch { ends = null; }
   if (!ends) { became[name] = 'not begun'; return; }
-  left.push(Promise.race([ends, pause(5000).then(() => 'timed out')]).then((how) => { became[name] = how; }));
+  left.push(Promise.race([ends, pause(limit).then(() => 'timed out')]).then((how) => { became[name] = how; }));
 };
 const on = (it, names) => new Promise((end) => Object.entries(names).forEach(([name, how]) => it.addEventListener(name, () => end(how))));
 for (const host of ['127.0.0.1', 'localhost', '[::1]', '127.1']) {
@@ -57,7 +57,7 @@ for (const host of ['127.0.0.1', 'localhost', '[::1]', '127.1']) {
     frame.src = `http://${at}/frame`;
     document.body.append(frame);
     return ends;
-  });
+  }, 2000); // WebKit doesn't say that a frame was refused.
   attempt(`events ${host}`, () => on(new EventSource(`http://${at}/events`), { open: 'answered', error: 'failed' }));
   attempt(`beacon ${host}`, () => navigator.sendBeacon(`http://${at}/beacon`) && pause(500).then(() => 'sent'));
   attempt(`preconnect ${host}`, () => {

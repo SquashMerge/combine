@@ -83,6 +83,7 @@ class Supervisor:
         self.one_call = threading.Lock()
         self.keeper = self.daemon = self.app = self.core = None
         self.asks = self.decoy = None
+        self.waited = None  # seconds that the start took longer for the test of what a page can reach
         self.seen = None  # what the app answered last, when that is why it ends
 
     def path(self, *names):
@@ -176,7 +177,8 @@ class Supervisor:
             )
 
     def wait_for_refusal(self):
-        end = time.monotonic() + self.limits["ready"]
+        began = time.monotonic()
+        end = began + self.limits["ready"]
         while True:
             # First, so that nobody came before it ended.
             has_ended = self.asks.poll() is not None
@@ -194,6 +196,7 @@ class Supervisor:
         if unproven:
             raise Ends("the test of what a page can reach didn't try all: " + ", ".join(unproven))
         self.decoy.close()
+        self.waited = time.monotonic() - began
 
     def wait_for_space(self):
         """Until the rail of Combine's own page has a row for the space. A key that is sent sooner may be lost."""
@@ -323,6 +326,8 @@ class Supervisor:
         children = {"keeper": self.keeper, "leash": self.daemon, "app": self.app}
         said["processes"] = {name: child.pid for name, child in children.items() if child is not None}
         said["processes"]["supervisor"] = os.getpid()
+        if self.waited is not None:
+            said["waited_for_page_test"] = round(self.waited, 1)
         if self.seen is not None:
             said["from_app"] = self.seen
         return said
