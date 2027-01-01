@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -77,6 +78,21 @@ class StarterInventory(unittest.TestCase):
         self.commit()
         with self.assertRaisesRegex(ValueError, "nonregular starter member"):
             starter.verify_head(self.root)
+
+    def test_a_release_has_its_starters_in_the_list_of_an_update(self):
+        known = self.root / starter.RELEASED
+        known.parent.mkdir(parents=True)
+        # Hashed by hand: path, length and bytes of each file, in the order of the paths.
+        files = {f"{name}/{file}": (self.root / "plugins" / name / file).read_bytes()
+                 for name, members in starter.FILES.items() for file in members}
+        tree = b"".join(b"%s\0%d\0%s" % (path.encode(), len(files[path]), files[path]) for path in sorted(files))
+        known.write_text(f'["{hashlib.sha256(tree).hexdigest()}"]')
+        self.commit()
+        starter.check_release(self.root)
+        known.write_text('["0"]')
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "STARTERS_OF_RELEASES.*: [0-9a-f]{64}$"):
+            starter.check_release(self.root)
 
     def test_release_and_each_digest_come_from_file_bytes(self):
         files = starter.curated_bytes(self.root)

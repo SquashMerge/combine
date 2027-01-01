@@ -13,6 +13,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = "crates/combine/src/plugins/starter_resources.json"
 RESOURCE_DIR = "combine-starters"
+RELEASED = "crates/combine/src/setup/update.rs"
 ISSUES = ("README.md", "issue-detail.js", "issue-list.js", "plugin.json", "sources.json")
 FILES = {
     "github": (
@@ -99,17 +100,29 @@ def stage_head(root, destination):
     return files
 
 
+def check_release(root=ROOT):
+    """An update and a removal know a release's starters by the hash of their tree, as its tree_hash makes it."""
+    tree = hashlib.sha256()
+    for path, data in sorted(verify_head(root).items()):
+        tree.update(f"{path}\0{len(data)}\0".encode("ascii") + data)
+    if f'"{tree.hexdigest()}"'.encode("ascii") not in git(root, "cat-file", "blob", f"HEAD:{RELEASED}"):
+        raise ValueError(f"add this release's starters to STARTERS_OF_RELEASES in {RELEASED}: {tree.hexdigest()}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--write", action="store_true")
     action.add_argument("--check", action="store_true")
     action.add_argument("--check-head", action="store_true")
+    action.add_argument("--check-release", action="store_true")
     action.add_argument("--stage-head", type=Path, metavar="COMBINE-STARTERS")
     args = parser.parse_args()
     try:
         if args.check_head:
             verify_head()
+        elif args.check_release:
+            check_release()
         elif args.stage_head:
             stage_head(ROOT, args.stage_head)
         else:

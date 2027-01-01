@@ -76,6 +76,10 @@ jobs:
             exit 1
           fi
 
+      # Otherwise no later Combine could update this one or remove it.
+      - name: Check that the starters are known
+        run: python3 -I -B tools/release/starter_inventory.py --check-release
+
   macos:
     needs: version
     # arm64; x86_64 is cross-compiled on it.
