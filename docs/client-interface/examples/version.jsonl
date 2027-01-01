@@ -1,0 +1,2 @@
+{"client":{"hello":{"versions":[2,3]}}}
+{"host":{"error":{"code":"version","say":"This Combine speaks none of the client's versions","versions":[1]}}}

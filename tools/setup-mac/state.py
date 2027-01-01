@@ -24,8 +24,10 @@ CLIENT = "Library/Application Support/com.squashmerge.combine"
 KEPT = (DAEMON, CLIENT, ".config/combine", "first", ".local/share/herdr-core", ".zprofile",
         ".local/bin/herdr-core", ".local/bin/hc")
 CHANGED = (".local/bin", "Library/LaunchAgents", f"{CLIENT}/hosts.json", f"{DAEMON}/ids.json")
+# The daemon writes it at each start; an older one has none.
+NOTE = ".config/combine/client.json"
 # Each start of a daemon takes the next numbers of ids.json.
-OTHERS = {f"{CLIENT}/hosts.json", f"{DAEMON}/ids.json", f"{DAEMON}/scratch"}
+OTHERS = {NOTE, f"{CLIENT}/hosts.json", f"{DAEMON}/ids.json", f"{DAEMON}/scratch"}
 
 
 def files(home, path):
@@ -84,7 +86,8 @@ def main(what, home, terminal):
     found = [entry for path in KEPT for entry in under(home, path)] + terminals(home, terminal)
     if what == "all":
         # A removed Combine has no programs, but herdr-core's are still there.
-        found += [entry for path in CHANGED for entry in files(home, path)] + [("service", service())]
+        changed = CHANGED + ((NOTE,) if (home / NOTE).exists() else ())
+        found += [entry for path in changed for entry in files(home, path)] + [("service", service())]
     elif what != "kept":
         sys.exit("state: kept or all")
     for path, content in found:

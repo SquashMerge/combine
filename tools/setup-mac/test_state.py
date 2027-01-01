@@ -83,6 +83,10 @@ class State(unittest.TestCase):
             self.assertEqual(self.read(), kept, path)
             self.assertNotEqual(self.read("all"), whole, path)
             self.write(path, path)
+        self.write(state.NOTE, "{}")
+        self.assertEqual(self.read(), kept)
+        self.assertNotEqual(self.read("all"), whole)
+        (self.home / state.NOTE).unlink()
         state.service = lambda: "process 8"
         self.assertNotEqual(self.read("all"), whole)
         self.assertEqual(self.read(), kept)

@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::adapters::fs::client_note;
 use crate::adapters::fs::config as config_file;
 use crate::adapters::fs::config::DaemonConfigFile;
 use crate::adapters::fs::data_dir::DataDir;
@@ -134,6 +135,7 @@ pub fn main(
             run_serve(config.as_deref(), limits, mcp_spawner).map(|()| ExitCode::SUCCESS)
         }
         Command::Connect { socket, config } => run_connect(socket, config.as_deref()),
+        Command::ConnectClient { config } => Ok(run_connect_client(config.as_deref())),
         Command::CheckConfig { config } => Ok(check_config(config.as_deref())),
         Command::Version => {
             println!(
@@ -203,6 +205,28 @@ fn run_connect(
     };
     let socket = config::connect_socket(socket, file.as_ref(), &env)?;
     Ok(rpc::connect::run(&socket))
+}
+
+/// What is wrong with the config is said to the client, as everything else is.
+fn run_connect_client(config: Option<&Path>) -> ExitCode {
+    let env = DaemonEnv::from_process();
+    let socket = load_config(config, &env).and_then(|file| {
+        config::connect_socket(None, file.as_ref(), &env).map_err(StartError::from)
+    });
+    rpc::connect_client::run(socket.map_err(|error| error.to_string()))
+}
+
+/// Tells outside clients where this `combined` is, by the path it was started by: where a link
+/// leads can change with an update.
+fn note_for_clients(home: &Path) {
+    let started_by = std::env::args_os().next().map(PathBuf::from);
+    let program = match started_by.filter(|path| path.is_absolute()) {
+        Some(path) => Ok(path),
+        None => std::env::current_exe().and_then(std::path::absolute),
+    };
+    if let Err(error) = program.and_then(|program| client_note::write(home, &program)) {
+        eprintln!("combined: cannot write the note for outside clients: {error}");
+    }
 }
 
 /// [`server_parts_with`] over a store without a fallback and the default layout timing.
@@ -505,6 +529,9 @@ struct Startup {
     config_dir: Option<PathBuf>,
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
+    /// The home folder in which outside clients look for this daemon, if it is the one with the
+    /// default config.
+    note_home: Option<PathBuf>,
     agent_inbox: Arc<dyn AgentInbox>,
     mcp_spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")]
@@ -544,6 +571,7 @@ impl Startup {
             config_dir: config::config_dir(config_flag, env),
             settings: config::settings_path(config_flag, env),
             home: env.home.clone(),
+            note_home: env.home.clone().filter(|_| config_flag.is_none()),
             agent_inbox: inbox::build(env),
             mcp_spawner,
             #[cfg(feature = "test-support")]
@@ -570,6 +598,7 @@ impl Startup {
             config_dir,
             settings,
             home,
+            note_home,
             agent_inbox,
             mcp_spawner,
             #[cfg(feature = "test-support")]
@@ -650,7 +679,12 @@ impl Startup {
                 shutdown,
                 Arc::new(ServerStats::new()),
                 options,
-                |parts| (inputs.activate)(host_trust, parts),
+                |parts| {
+                    (inputs.activate)(host_trust, parts);
+                    if let Some(home) = &note_home {
+                        note_for_clients(home);
+                    }
+                },
             )
             .await
         }

@@ -1,0 +1,2 @@
+{"client":{"hello":{"versions":[1]}}}
+{"host":{"error":{"code":"not_running","say":"Combine's daemon isn't running"}}}

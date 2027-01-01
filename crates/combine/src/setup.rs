@@ -810,6 +810,7 @@ mod tests {
             format!("rm -r {}", at(&format!(".local/bin/{STARTERS}"))),
             format!("rm -f {}", at(&in_app(MARKER))),
             format!("rm -f {}", at(&in_app(update::NOTE))),
+            format!("rm -f {}", at(".config/combine/client.json")),
             format!("rm {}", at(&in_app("hosts.json"))),
             format!("rm -r {}", at(crate::socket::DATA_DIR_UNDER_HOME)),
             format!("rm -r {}", at(".config/combine")),

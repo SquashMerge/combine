@@ -112,8 +112,12 @@ no_process() { # <name>
   pgrep -x "$1"
   [ $? = 1 ]
 }
+noted() { # outside clients are told where the daemon is
+  grep -qF "\"program\":\"$bin/combined\"" "$HOME/.config/combine/client.json"
+}
 removed() {
-  no_service && no_process combined && absent "$plist" "$bin/combined" "$bin/combine" "$bin/combine-starters"
+  no_service && no_process combined && absent "$plist" "$bin/combined" "$bin/combine" "$bin/combine-starters" \
+    "$HOME/.config/combine/client.json"
 }
 # From the window on, with `$1` in it, until this Mac is removed: the notes are before-$2 and after-$2.
 removal() {
@@ -221,6 +225,7 @@ window read
 check "the programs are the new ones" installed
 "$bin/combined" --version
 check "another process serves" [ -n "$(pid)" -a "$(pid)" != "$before" ]
+check "the note for phone apps names it" noted
 check "the service's file is the same" [ "$(shasum "$plist")" = "$service" ]
 check "nothing is left half done" nothing_half_done
 check "the hosts are the same" listed 1
@@ -254,6 +259,7 @@ must "it is ready" window wait 300 "This Mac is ready."
 picture ready
 window read
 check "the service runs" running
+check "the note for phone apps names it" noted
 check "the programs are the app's" installed
 check "nothing is left half done" within 10 nothing_half_done
 check "this Mac is listed again, with its old ID" listed 1

@@ -1,0 +1,2 @@
+{"client":{"hello":{"versions":[1]}}}
+{"host":{"error":{"code":"updating","say":"The running daemon is of another version than this program; it has to be restarted"}}}

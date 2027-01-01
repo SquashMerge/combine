@@ -20,8 +20,15 @@ use super::{
     PROGRAMS,
 };
 
-/// Our notes in the app's data folder: that a setup began, and an update.
-const NOTES: [&str; 2] = [MARKER, update::NOTE];
+/// Our notes, each with its folder: that a setup began, and an update, and the daemon's for outside
+/// clients. The last one's folder is the user's, who may keep it elsewhere behind a link.
+const NOTES: [(&str, &str); 3] = [
+    (APP_DATA, MARKER),
+    (APP_DATA, update::NOTE),
+    (CONFIG, CLIENT_NOTE),
+];
+const CONFIG: &str = ".config/combine";
+const CLIENT_NOTE: &str = "client.json";
 /// The notices of an installation by hand with the guide.
 const NOTICES: &str = ".local/share/doc/combined";
 
@@ -114,14 +121,17 @@ fn decide(mac: &Places, holding: bool) -> Plan {
         Err(why) => unclear.push(why),
     }
     let mut notes = Vec::new();
-    for name in NOTES {
-        let path = note(mac, name);
-        let noted = update::version_noted(&path);
-        match noted.and_then(|_| file_hash(&path).map_err(|_| path.display().to_string())) {
+    for (dir, name) in NOTES {
+        let path = mac.home.join(dir).join(name);
+        let is_ours = match name {
+            CLIENT_NOTE => is_client_note(&path),
+            _ => update::version_noted(&path).is_ok(),
+        };
+        match file_hash(&path) {
             Ok(None) => {}
-            Ok(Some(hash)) => notes.push(Note { name, hash }),
-            Err(at) => {
-                let text = format!("{at} isn't Combine's note that a setup or an update began");
+            Ok(Some(hash)) if is_ours => notes.push(Note { name, hash }),
+            _ => {
+                let text = format!("{} isn't a note of Combine's", path.display());
                 found.push(Finding::new("note", text));
             }
         }
@@ -211,8 +221,13 @@ fn folder_problems(mac: &Places) -> Vec<Finding> {
     problems.map(|text| Finding::new("folder", text)).collect()
 }
 
-fn note(mac: &Places, name: &str) -> PathBuf {
-    mac.home.join(APP_DATA).join(name)
+/// Whether the file at `path` is a note for outside clients, of any version.
+fn is_client_note(path: &Path) -> bool {
+    // Never opened otherwise: a pipe would hold this up.
+    let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let bytes = is_file.then(|| fs::read(path).ok()).flatten();
+    let note = bytes.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    note.is_some_and(|note| note["version"].is_u64() && note["program"].is_string())
 }
 
 /// What a removal leaves and the user may want to know of: what an interrupted run may have left, the
@@ -393,8 +408,8 @@ pub(super) fn delete_programs(mac: &Places, removal: &Removal) -> Result<(), Str
     }
     delete_starters(&bin, files.starters.as_deref())?;
     sync(&bin)?;
-    for name in NOTES {
-        let path = note(mac, name);
+    for (dir, name) in NOTES {
+        let path = mac.home.join(dir).join(name);
         let state = match file_hash(&path) {
             Ok(None) => State::Missing,
             Ok(Some(hash)) => match removal.notes.contains(&Note { name, hash }) {
@@ -405,7 +420,8 @@ pub(super) fn delete_programs(mac: &Places, removal: &Removal) -> Result<(), Str
         };
         delete(&path, state)?;
     }
-    sync(&mac.home.join(APP_DATA))
+    sync(&mac.home.join(APP_DATA))?;
+    sync(&mac.home.join(CONFIG))
 }
 
 /// The starters get another name first, so that half of them never stand in their place.

@@ -1,0 +1,5 @@
+{"client":{"hello":{"versions":[1]}}}
+{"host":{"welcome":{"version":1,"host_id":"0b6f3c52-7d1e-4a8b-9c34-5e2f1a7d8c90","combine":"0.3.0","features":["tracker"]}}}
+{"host":{"tracker":{"items":[],"questions":[],"questions_total":0}}}
+{"client_text":"not an object"}
+{"host":{"error":{"code":"bad_request","say":"A line isn't one JSON object"}}}

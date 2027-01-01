@@ -26,6 +26,7 @@ use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 
 pub mod connect;
+pub mod connect_client;
 mod connection;
 pub mod flush;
 mod layout_lane;
