@@ -283,6 +283,9 @@ pub fn build(builder: tauri::Builder<Wry>, context: tauri::Context) -> tauri::Re
                 if let Some(apps) = webview.app_handle().try_state::<AppsService>() {
                     apps.app_loaded();
                 }
+                if let Some(drives) = webview.app_handle().try_state::<Drives>() {
+                    pages::app_loaded(&drives);
+                }
             }
         })
         .on_window_event(|window, event| match event {

@@ -259,6 +259,13 @@ impl MacEngine {
     }
 }
 
+/// Hides the test copy that is shown, whichever engine has it, before this returns. On the main thread.
+pub fn hide_live_now(turn: u64) {
+    if MainThreadMarker::new().is_some() {
+        copy::hide(turn);
+    }
+}
+
 impl Engine for MacEngine {
     fn supported(&self) -> Result<(), NotSupported> {
         let (needs, has) = (self.shared.needs.system, system_version());

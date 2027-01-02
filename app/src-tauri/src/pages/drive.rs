@@ -456,6 +456,18 @@ impl Drives {
         self.later(Later::Look);
     }
 
+    /// Combine's own page loads anew, and nobody watches a copy now. Gives the number of that, for who hides
+    /// what is shown at once.
+    pub fn app_loaded(&self) -> u64 {
+        let mut state = self.state();
+        let turn = TURNS.fetch_add(1, Ordering::Relaxed) + 1;
+        state.turn = turn;
+        state.watched = None;
+        drop(state);
+        self.later(Later::Look);
+        turn
+    }
+
     fn hide(&self, turn: u64, in_sight: InSight) {
         // Any of them can, whoever has the copy.
         if let Some(slot) = self.slots().first() {
@@ -1712,6 +1724,22 @@ mod tests {
         rig.view(0, view, ViewEvent::Loaded);
         // It is the same wish.
         assert_eq!(rig.call(0), Call::ShowLive(view, place, turn(&rig)));
+    }
+
+    #[test]
+    fn a_page_of_combines_that_loads_anew_watches_nothing() {
+        let (rig, view, told) = watched_copy();
+        let drives = &rig.hosts.drives;
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        assert!(heard(&watch(&rig, Some((id, Place::default())))));
+        assert!(matches!(rig.call(0), Call::ShowLive(..)));
+        told_of(&told, |tests| tests[0].live);
+        let before = turn(&rig);
+        assert!(drives.app_loaded() > before);
+        told_of(&told, |tests| !tests[0].live);
+        // Nor is it shown at its next event.
+        rig.view(0, view, ViewEvent::Loaded);
+        assert_eq!(rig.slots[0].next_call(Duration::from_millis(200)), None);
     }
 
     #[test]
