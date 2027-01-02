@@ -1,0 +1,32 @@
+[package]
+name = "combine-try"
+description = "Combine's helper for test apps: one simulated iPhone for one test"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "combine_try"
+path = "src/lib.rs"
+
+[[bin]]
+name = "combine-try"
+path = "src/main.rs"
+
+[features]
+# For tests: COMBINE_TRY_TOOLS names a folder with stand-ins for Apple's programs, and
+# COMBINE_TRY_LIMITS shorter limits.
+test-support = []
+
+[dependencies]
+combine-protocol = { path = "../combine-protocol" }
+# An app's Info.plist and a phone model's screen. The version Tauri brings.
+plist = { version = "=1.10.4", default-features = false, features = ["serde"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
+sha2 = "=0.11.3"
+
+[[test]]
+name = "life"
+required-features = ["test-support"]

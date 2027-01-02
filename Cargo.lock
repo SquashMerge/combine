@@ -429,6 +429,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "combine-try"
+version = "0.3.0"
+dependencies = [
+ "combine-protocol",
+ "plist",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "combined"
 version = "0.3.0"
 dependencies = [

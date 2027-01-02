@@ -1,10 +1,14 @@
-# Combine — Spec (rev 272)
+# Combine — Spec (rev 273)
 
 Updated 2027-01-01
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 272 (#634: a simulated iPhone for a test, first only its life):**
+
+- **A new program, `combine-try`,** makes a simulated iPhone for one test, opens an app in it, takes its picture and deletes it, with the Xcode on the host (Architecture, "The helper for test apps"). Nothing uses it yet, and no release carries it. The protocol stays the same.
 
 **Changes from rev 271 (#563: the page itself in the window that watches a test):**
 
@@ -5766,6 +5770,72 @@ Agents call their own host's daemon through the MCP shim; the client sees their 
 
 **Suggested stack:** daemon in Rust with `tokio` (one task owns core; each client connection has a blocking reader and writer thread over `combine-protocol`'s codec), `serde_json`, a hand-written MCP subset for the agents' server (see Agent integration), `notify`, and `rquickjs` (QuickJS) for loaders and headless Mermaid validation, and `regex` for the record schemas' patterns and `url` (the WHATWG parser `open_url` uses) for their `uri` format. Client: Tauri 2, TypeScript with React (as in mimir and trellis), xterm.js (WebGL and Unicode 11 addons), AppKit's `NSPasteboard` through `objc2-app-kit` for Ctrl+V's clipboard read, Pele 1.13.0, DOMPurify 3.5.2, markdown-it 15.2.1, highlight.js 11.13.0 (core, 19 languages), and uPlot or ECharts. Remote transport: the system `ssh` binary.
 
+### The helper for test apps
+
+`combine-try` runs one simulated iPhone for one test of an app, from making it to deleting it (#634). It is a program beside `combined` and `combine`. **This version has the phone's life only, and nothing uses it yet:** no release carries it, the daemon doesn't start it, and no tool or setting mentions it. Those come with the tools for agents and the approval.
+
+**Why a program of its own.** What it drives can hang or crash, and the daemon has the terminals. It can be ended alone. And what is only for simulators stays in one place.
+
+**Who starts it.** Only the daemon, one for each test, from the folder of its own executable, links followed, as it does the plugin helper. Helper and daemon are of one release: the helper's first message has its version, and another one than the daemon's ends it. It gets `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG` and a `PATH` of the system's folders, and nothing else of the daemon's environment. It opens no socket, no port and no file that others could talk to it through.
+
+    combine-try run --folder <FOLDER>     one test
+    combine-try sweep --folder <FOLDER>   deletes what ended helpers left; exit 1 if something stays
+
+`<FOLDER>` is `<daemon data>/try/`. Each daemon has its own, so one never touches another's phones.
+
+**What they say to each other.** `run` has one end of a pair of connected sockets as its standard input, and the daemon has the other. The frames are those of the wire (`u32` length, `u8` kind, payload): kind 1 is a JSON message, kind 2 a picture. The types are in `combine-protocol` (`try_helper.rs`). They are no part of the wire protocol and don't change its version. An unknown message or field, or a frame that is too long, ends the helper.
+
+| The daemon asks | The helper answers |
+| --- | --- |
+| | `hello { version }`, once, by itself |
+| `look` | What there is: `{ xcode: { path, version }, systems: [{ name, version, models }], free_bytes }`, or `missing` |
+| `start { model?, scheme? }` | `started { phone, model, system }` once it can be used, with `step { what }` on the way: `making`, `starting`. Without `model` the newest iPhone that the newest iOS has, and no Pro or other kind |
+| `open { app, args? }` | `opened { bundle, built_at, sha256 }`, also for a newer build in the same phone. It ends the app that was open |
+| `picture` | `picture { width, height, app_running }` and the JPEG in the next frame, one pixel for each point of the screen, at most 500,000 bytes |
+| `log { from }` | What the app printed, from a byte on, at most 64 KiB |
+| `stop` | `ended`, once all is deleted |
+
+Each request has a number and is answered by it, with what it asks for, `missing { what, say }` or `failed { code, say }`. They are done one after the other, but `stop` breaks off what is under way. By itself the helper also says `app_ended` and `ending { why }`. A user who only watches will count as use too: the daemon will then say so with a message of its own, `used`, which restarts the idle time. This version has none.
+
+**An app that ends ends nothing else.** `open` answers `failed`, `app_ended`, with the last 4 KiB it printed, when it ends within 3 seconds. The phone stays for the next build, since a new phone takes 15 s or more.
+
+**What it finds on the Mac,** asked at each start. It takes the Xcode that `xcode-select -p` names, if that has `simctl`, else `/Applications/Xcode.app`. Every call gets that as its own `DEVELOPER_DIR`. It never changes the choice, accepts no terms, downloads nothing and opens no window.
+
+| `what` | When | `say` |
+| --- | --- | --- |
+| `mac` | The host runs Linux | `iPhone apps need a Mac, and this host runs Linux.` |
+| `xcode` | Neither place has `simctl` | `Xcode isn't installed on this Mac. The command line tools alone have no simulator.` |
+| `xcode_first_start` | `xcodebuild -checkFirstLaunchStatus` fails | `Open Xcode once on this Mac, so that it can finish its setup.` |
+| `system` | No iOS that can be used | `Xcode has no iOS yet. Get it in Xcode's settings, or with: xcodebuild -downloadPlatform iOS` |
+| `model` | This model can't be made | `No <model> can be made here.` and those that can |
+| `space` | Under 15 GB free where the phones are. A new phone takes about 2.5 GB, and an app, its data and the next builds come on top; the rest is so that a test never fills the disk that macOS and the agents work on | `A simulated iPhone needs 15 GB free, and this Mac has <n>.` |
+
+`failed` has one of these codes: `no_app` (no bundle, or one that can't be read or is too large), `not_for_simulator`, `app_ended`, `no_answer` (a limit was reached), `phone_ended`, `not_now` (another request needs another state), `xcode_failed`. `say` is one sentence for the agent or the user. What `simctl` printed goes to the test's log and not into the answer.
+
+**What may be in it.** Only public programs of Apple: `xcode-select`, `xcodebuild -checkFirstLaunchStatus` and `-version`, `xcrun simctl`, `sips`, `ps`, `df` and `kill`, each by its full path, started from one file, `src/run.rs`. **No private interface:** it loads no library, and has no unsafe code. The live view will need such calls; they will get one folder of their own and their own rule then.
+
+**The app.** The daemon names a folder. The helper follows it to its real place, copies it into the test's folder and checks and installs the copy, so a build that goes on can't change it. It must have a readable `Info.plist` with `iPhoneSimulator` among its platforms. Anything in it that is no file, folder or link is refused, and more than 4 GB too. **An app in the simulator has no walls:** it is a program of the Mac with the user's rights and network. The approval must say so.
+
+**Nothing stays.** Each test has a folder of its own in `<FOLDER>`, named by 16 random characters, with everything that belongs to it:
+
+| | |
+| --- | --- |
+| `phones/` | The simulator's device set of this test (`simctl --set`), with its one phone |
+| `app/`, `logs/` | The copy of the app; what the calls printed. What the app prints is in the phone, and past 200 MB it ends the test |
+| `made` | What `simctl create` printed: the phone's ID. The call writes it itself, so it is there even if the helper was killed |
+| `lock` | Locked by the helper. Each call gets the same open file as its standard input, and so holds the same lock. Nobody ever unlocks it, since that would end it for all; they only close it. Free means that the helper and all its calls are gone. Apple's own services, which outlive a call, don't get it |
+| `why` | Why it couldn't be taken away, if so |
+
+- **A phone is known by its ID in this test's own set, never by a name.** Xcode, Device Hub and other tools don't show the set (`xcodebuild` can't reach it either, so a UI test in it is opened with `simctl launch`), and nothing in another one is ever listed, shut down or deleted.
+- **The end comes** when the daemon asks, when its end of the sockets closes, when the phone ends, after 10 minutes without a request, or after 60 minutes. The helper ends the call that is under way (each is the head of a process group, and `/bin/kill` ends the group, with what `xcrun` started, before the helper collects its head), shuts the phone down, deletes it, sees that it is gone, and removes the folder. An app counts as ended only after two looks that don't find its process.
+- **`simctl create` is the exception: it is never killed.** Apple's service makes the phone, not the call, so it could appear after that. At its limit the helper ends and leaves the folder to `sweep`.
+- **`sweep` takes away the folders whose `lock` is free,** and leaves the others alone. The daemon runs it when it starts, when a helper ended without `ended`, and every 10 minutes while a folder is left. So a helper that was killed leaves nothing for long, nor does a daemon that was killed (its helpers see the closed sockets), nor a Mac that was switched off.
+- **What can't be taken away is kept and told:** the folder stays with `why`, counts as a test that runs, and `sweep` tries again. Before it deletes a set's files, `sweep` needs the answer that no phone in it is left. That alone is no proof, as somebody may have deleted the folder under a phone that runs: no process may name the phone's ID or its set any more either. The helper notices by itself that its folder or the phone's is gone, ends the test, and if the phone still runs makes the folder again with its ID, so that it counts and `sweep` finds it. It doesn't kill those processes. A call that never ends keeps its folder until somebody ends it or the Mac restarts.
+
+**Limits:** one test at a time on a host, counted by the daemon, since one phone took about 13 GB of memory on the Mac mini; 10 minutes for the first start of a phone, 120 s for another call, 30 s for a picture, 90 s each for shutting down and deleting.
+
+**Tests.** `crates/combine-try/tests/` has the phone's life with a stand-in for `simctl`, also on Linux, with everything killed at each step. `sh tools/verify-try` has Apple's simulator and a small app, by hand, and for every change to the crate. It also shows that only the helper has the lock open while a phone runs, and that no socket in the folder has a path longer than macOS's 103 bytes, with a home folder of a long name.
+
 ## Security model
 
 Agent-made panels and anything that arrives from a repo are untrusted content: they can show data, but only the daemon acts on a machine, and only within that host's approvals. That is not the panel state `untrusted`: a static Mermaid or Markdown panel runs no code, so it renders sanitized without approval and is never `untrusted`, whether an agent made it or it came from a repo (D21; see Repo-origin trust).
@@ -6032,6 +6102,12 @@ crates/
   combine/
     src/                            the `combine mcp` shim, `combine approvals`, `combine plugin install`, `uninstall` and the private `plugin helper`, `combine trust`, and `combine setup` in setup/, which looks at this Mac's launchd, Login Items, herdr-core and folders (layer cli)
     tests/                          the real shim against in-process daemons (hidden layer cli-tests)
+  combine-try/                      the helper that runs one simulated iPhone for one test (The helper for test apps); nothing starts it yet
+    src/main.rs, src/serve.rs       entry: the two commands, the messages, and the order of a test
+    src/xcode/                      finding Xcode, and what is asked of `simctl` (layer try-xcode)
+    src/folder/                     a test's folder, its lock, the copy of the app (layer try-folder)
+    src/run.rs                      the one file that starts programs (shared layer try-run)
+    tests/                          a phone's life with a stand-in for `simctl` (hidden layer try-tests)
 app/
   src-tauri/                        Tauri backend
     src/main.rs, src/commands/      entry: Tauri commands
@@ -6090,6 +6166,7 @@ Each rule says what checks it today. `rules.toml` checks layer direction between
 | Only `combined` declares `rmcp` and `reqwest`; only `adapters/sources/` uses them | `rules.toml` assigns them to sources; `tools/arch-guard` checks declarations and rename-aware use. The locked client feature graph is checked separately: no MCP server, OAuth, reqwest default/native TLS/system proxy, or Hyper server features. |
 | Strict MCP stdio spawn is executable-only; the library still forbids unsafe code | `main.rs` includes `adapters/sources/process_mcp_spawn.rs` by path and injects its safe process port, like the file descriptor limit port. The macOS shim uses direct `posix_spawn` and the availability-checked macOS 10.15+ cwd action; targets without a supported launcher refuse stdio without a shell fallback. The daemon binary tests exercise that same module. |
 | The CLI's library forbids unsafe code | `crates/combine/src/peer_pid.rs`, a module of `main.rs` alone, has the two calls that need it, `getsockopt` for `LOCAL_PEERPID` and `proc_pidpath`, and `main.rs` hands them to the library as functions |
+| `combine-try` loads no library and has no private interface, starts programs only in `src/run.rs`, and no other crate depends on it | `tools/arch-guard` (`helper-loads-nothing`, `helper-starts-programs-in-one-file`, `helper-is-nobodys-library`), `#![forbid(unsafe_code)]` in the crate, and `rules.toml` (`try-xcode` and `try-folder` are peers) |
 | No network listener, no PTY, no Tauri shell or fs plugin, in any production code, with one exception: the listener of the next row | `rules.toml` bans the TypeScript and JavaScript plugin packages. `tools/arch-guard` bans the Rust crates and reserves a list of listener and PTY spellings (`TcpListener`, `TcpSocket`, `UdpSocket`, `openpty`, `libc::listen`, ...). The list is conservative, not proof: any other way to open a socket or PTY needs review |
 | Only `app/src-tauri/src/forward/listen.rs` listens on a network port: on loopback, on the ports of an app URL of another host, while its page or an agent's hidden page of it is open (#520). The daemon has no such place; `adapters/loopback.rs` only connects | `tools/arch-guard` (`one-listener-for-app-urls` reserves `TcpListener` for that file; the crates, `TcpSocket`, `UdpSocket` and the raw calls stay forbidden there too), `rules.toml` (`app-forward` is a peer of `app-hosts` and `app-pages`, `adapter-loopback` of the other adapters) and review of the addresses and the lifetime |
 | No production code depends on the spike, tests or the fake backend, in any app | `rules.toml` within one app: the test paths are hidden layers above production (`daemon-tests` for `crates/combined/tests/`, `daemon-test-support` for the fake, `app-tests` for `app/src-tauri/tests/`, `cli-tests` for `crates/combine/tests/`, `web-tests` for `app/web/test/`, `spike` for `spike/`). Across apps, `tools/arch-guard`: its `non_production` list and its `path_ban` name the same paths (`crates/*/tests/**`, `app/src-tauri/tests/**`, the fake's `src/testing`, `app/web/test/**`, `spike/**`). `tools/verify` also lints `combined` and runs `tests/shipped_build.rs` without `test-support` |

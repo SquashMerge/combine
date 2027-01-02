@@ -1,0 +1,33 @@
+#!/bin/sh
+# combine-try with Apple's simulator: builds a small app, then runs crates/combine-try/tests/real.rs.
+#
+#   sh tools/verify-try
+#
+# It isn't in ./tools/verify, since it needs Xcode with an iOS. It makes three phones, one after the
+# other, each in a device set of its own, and deletes them. No window appears. A change to
+# crates/combine-try should pass it. Use it in a checkout you trust only.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-small.sh}
+if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
+  exec "$heavy" sh "$root/tools/verify-try" "$@"
+fi
+
+DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR
+made=$(mktemp -d "${TMPDIR:-/tmp}/combine-try-app.XXXXXX")
+trap 'rm -rf "$made"' EXIT
+trap 'exit 130' HUP INT TERM
+COMBINE_TRY_APP=$made/Try.app
+export COMBINE_TRY_APP
+mkdir "$COMBINE_TRY_APP"
+app=$root/crates/combine-try/tests/support/try_app
+cp "$app/Info.plist" "$COMBINE_TRY_APP/"
+xcrun --sdk iphonesimulator swiftc -target "$(uname -m)-apple-ios26.0-simulator" -parse-as-library \
+  "$app/Try.swift" -o "$COMBINE_TRY_APP/Try"
+codesign --force --sign - "$COMBINE_TRY_APP"
+
+# The helper as it ships, without the stand-ins of its other tests.
+cd "$root"
+cargo test --locked -p combine-try --test real -- --ignored --test-threads=1 --nocapture

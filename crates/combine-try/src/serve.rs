@@ -1,0 +1,81 @@
+//! The two commands, and the order of one test.
+
+mod inbox;
+mod sweep;
+mod test;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// The daemon's end closed, or it said something wrong.
+const USAGE: u8 = 2;
+
+/// What ends a test by itself.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    idle: Duration,
+    total: Duration,
+    settle: Duration,
+    look: Duration,
+    log: u64,
+    free: u64,
+}
+
+const LIMITS: Limits = Limits {
+    idle: Duration::from_secs(600),
+    total: Duration::from_secs(3600),
+    settle: Duration::from_secs(3),
+    look: Duration::from_secs(5),
+    log: 200_000_000,
+    free: 15_000_000_000,
+};
+
+pub fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [command, flag, folder] = args.as_slice() else {
+        return usage();
+    };
+    let folder = PathBuf::from(folder);
+    if flag != "--folder" || !folder.is_absolute() {
+        return usage();
+    }
+    if command == "run" {
+        test::run(&folder, limits())
+    } else if command == "sweep" {
+        sweep::run(&folder)
+    } else {
+        usage()
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("combine-try: started by combined: combine-try run|sweep --folder FOLDER");
+    ExitCode::from(USAGE)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn limits() -> Limits {
+    LIMITS
+}
+
+/// `idle=ms,total=ms,log=bytes,…` of a test.
+#[cfg(feature = "test-support")]
+fn limits() -> Limits {
+    let mut limits = LIMITS;
+    let given = std::env::var("COMBINE_TRY_LIMITS").unwrap_or_default();
+    for (name, value) in given.split(',').filter_map(|part| part.split_once('=')) {
+        let Ok(value) = value.parse() else { continue };
+        let time = Duration::from_millis(value);
+        match name {
+            "idle" => limits.idle = time,
+            "total" => limits.total = time,
+            "settle" => limits.settle = time,
+            "look" => limits.look = time,
+            "log" => limits.log = value,
+            "free" => limits.free = value,
+            _ => {}
+        }
+    }
+    limits
+}
