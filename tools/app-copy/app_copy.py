@@ -226,7 +226,7 @@ def start(plan, state, walled=True):
             break
         time.sleep(POLL)
     # One that ends before it has started anything may be gone before it answers.
-    why = (said or {}).get("why") or last_words(root) or "its supervisor ended by itself"
+    why = (said or {}).get("why") or last_words(root, os.path.join(state, copy)) or "its supervisor ended by itself"
     shown = {"note": FROM_THE_APP, "from_app": said["from_app"]} if said and "from_app" in said else {}
     ended = wait_for_end(copy, state)
     found = slots.find(state, copy)
@@ -238,13 +238,16 @@ def start(plan, state, walled=True):
     return {**ended, "why": why, **shown}
 
 
-def last_words(root):
-    """Why a supervisor said that it ends, if it did."""
+def last_words(root, kept):
+    """Why a supervisor said that it ends, if it did. Its folder may be gone already; what it kept stays."""
     with contextlib.suppress(OSError):
         with open(os.path.join(root, "supervisor.log"), encoding="utf-8") as file:
             for line in file:
                 if line.startswith(ENDS_SAYS):
                     return line[len(ENDS_SAYS):].strip()
+    with contextlib.suppress(OSError):
+        with open(os.path.join(kept, "why"), encoding="utf-8") as file:
+            return file.read().strip() or None
     return None
 
 

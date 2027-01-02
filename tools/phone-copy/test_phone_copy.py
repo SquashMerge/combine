@@ -208,6 +208,19 @@ class PhoneTest(unittest.TestCase):
         self.assertEqual(Path(said["logs"], "app.log").read_text(), "started with\n")
         self.assert_nothing_left({"root": "/tmp/chc." + said["copy"]})
 
+    def test_why_it_ended_is_told_also_once_its_folder_is_gone(self):
+        # On a busy Mac the remover can be done before `start` looks again.
+        self.limits = {"settle": 60}
+        self.put("app-quits")
+
+        def late(entry, op, *more):
+            self.until(lambda: not os.path.exists(entry["root"]))
+
+        with mock.patch.object(phone_copy.app_copy, "ask", late):
+            said = self.start()
+        self.assertEqual(said["state"], "ended")
+        self.assertIn("the app ended by itself", said["why"])
+
     def test_an_app_that_ends_later_is_told_and_its_copy_stays(self):
         said = self.ready()
         pid = int(subprocess.run(["/usr/bin/pgrep", "-f", "^.*-c.*%s" % said["device"]], capture_output=True, text=True, check=True).stdout)

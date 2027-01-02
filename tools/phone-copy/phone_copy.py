@@ -202,7 +202,7 @@ def start(plan, state, app=None):
         if said is not None or is_gone:
             break
         time.sleep(POLL)
-    why = (said or {}).get("why") or app_copy.last_words(root) or "its supervisor ended by itself"
+    why = (said or {}).get("why") or app_copy.last_words(root, os.path.join(state, copy)) or "its supervisor ended by itself"
     ended = wait_for_end(copy, state)
     found = slots.find(state, copy)
     if ended["state"] == "kept" and found is not None and not remover_says(found[1]):
