@@ -93,6 +93,30 @@ pub struct Picture {
 /// Takes what came of a picture. It may never be called, when the view ends first.
 pub type PictureTaken = Box<dyn FnOnce(Option<Picture>) + Send>;
 
+/// Hears once what became of one wish to show a test copy live, or to show none: whether that copy is at
+/// that very place now. When not, none is shown, unless a later wish has it so. One that is lost says no.
+pub struct InSight(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl InSight {
+    pub fn new(hears: impl FnOnce(bool) + Send + 'static) -> InSight {
+        InSight(Some(Box::new(hears)))
+    }
+
+    pub fn say(mut self, live: bool) {
+        if let Some(hears) = self.0.take() {
+            hears(live);
+        }
+    }
+}
+
+impl Drop for InSight {
+    fn drop(&mut self) {
+        if let Some(hears) = self.0.take() {
+            hears(false);
+        }
+    }
+}
+
 /// Why this app can't show any page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -384,6 +408,17 @@ pub trait Engine: Send {
     /// Takes a picture of what the view draws, and of nothing else on the screen.
     fn picture(&self, _: ViewId, taken: PictureTaken) {
         taken(None);
+    }
+    /// Shows a test copy itself at a place of Combine's page, scaled to it: under that page and over every
+    /// other that lies there. The one that was shown is hidden in the same step. Its own page notices none
+    /// of it, and nobody but the agent can use it. `turn` goes up with each wish, over all engines, and one
+    /// that is older than the last does nothing. An engine that can't do it says so.
+    fn show_live(&self, _: ViewId, _: Place, _turn: u64, in_sight: InSight) {
+        in_sight.say(false);
+    }
+    /// Shows none any more, and says so once nothing is left of the last one, also when its page ended.
+    fn hide_live(&self, _turn: u64, in_sight: InSight) {
+        in_sight.say(false);
     }
     /// Names who holds the page. The user's own click or key in it ends that at once, also one of
     /// the last `alone`: what they did just before may not have been heard of where this is asked.

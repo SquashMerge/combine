@@ -1,4 +1,4 @@
-import type { AgentTests, TestLook } from '../model/agentTests';
+import type { AgentTests, TestLook, TestPlace } from '../model/agentTests';
 import type { ClientSpaceState, ClientState } from '../model/clientState';
 import type { AppSettings, AppSettingsLoad } from '../model/appSettings';
 import type { HerdrLookReport } from '../model/herdrLook';
@@ -91,6 +91,13 @@ export interface AgentTestPort {
    * another than the one numbered `seen`, it says so at once, and nothing is taken later for it.
    */
   look(test: number, seen: number): Promise<TestLook>;
+  /**
+   * Shows the page of one itself at this place of the window, under this document and scaled to it, and hides
+   * the one before; with null none is shown. It answers once that is done: whether that page is at that very
+   * place. Until then it may be where it was. When not, none is there, unless a later call has it so: not every
+   * app can, and the page may be gone. `live` in the list says when one came or went by itself.
+   */
+  watch(test: number | null, place: TestPlace | null): Promise<boolean>;
 }
 
 /**

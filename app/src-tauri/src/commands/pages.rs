@@ -10,7 +10,7 @@ use combine_protocol::{
     PageDataPart, PageDriven, PagePart, PageVersion, PanelRefreshProvenance, ReadPageFile,
     RequestId, RequestPanelRefresh, RevokePage, SavePageData,
 };
-use tauri::ipc::Response;
+use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::hosts::outbound::{Outbound, RequestKind};
@@ -20,7 +20,7 @@ use crate::pages::address::{PageRef, Record};
 use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
 use crate::pages::drive::watch::{Look, Looked, Over, Tests};
 use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
-use crate::pages::engine::{AppEngine, Go, NoEngine, Place, ViewId};
+use crate::pages::engine::{AppEngine, Go, InSight, NoEngine, Place, ViewId};
 use crate::pages::fetch::Ask;
 use crate::pages::needs::PagesHandle;
 use crate::pages::results::{Pull, Refresh};
@@ -684,6 +684,34 @@ pub async fn look_at_test(
         .map_err(|err| err.to_string())
 }
 
+/// Combine's own page loads anew. The copy it showed is hidden at once, in this step of the main thread: the
+/// new page knows nothing of it, and may have a hole there for a page of the user's.
+pub fn app_loaded(drives: &Drives) {
+    let turn = drives.app_loaded();
+    #[cfg(target_os = "macos")]
+    crate::pages::mac::hide_live_now(turn);
+    #[cfg(not(target_os = "macos"))]
+    let _ = turn;
+}
+
+/// Shows an agent's test copy itself at a place of Combine's page, or none any more. `done` gets one
+/// word, once the view is moved: whether that copy is at that very place. Until then it may be where it
+/// was. When not, there is none, unless a later call has it so. On the main thread, so that the calls
+/// keep their order, which waiting for the answer here would not.
+#[tauri::command]
+pub fn watch_test(
+    drives: State<'_, Drives>,
+    test: Option<u32>,
+    place: Option<Place>,
+    done: Channel<bool>,
+) {
+    let in_sight = InSight::new(move |live| {
+        // A page that is gone hears nothing.
+        let _ = done.send(live);
+    });
+    drives.watch(test.zip(place.filter(Place::is_sound)), in_sight);
+}
+
 #[repr(u8)]
 enum LookedAt {
     Same,
@@ -911,6 +939,7 @@ mod tests {
         assert_eq!(contract["agentTestsEvent"], AGENT_TESTS_EVENT);
         assert_eq!(contract["commands"]["agentTests"], stringify!(agent_tests));
         assert_eq!(contract["commands"]["lookAtTest"], stringify!(look_at_test));
+        assert_eq!(contract["commands"]["watchTest"], stringify!(watch_test));
         let host_id = || HostId("6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c".to_owned());
         let since = 1_800_000_000_000;
         let panel = Test {
@@ -927,6 +956,7 @@ mod tests {
             title: Some("Board".to_owned()),
             width: 1000,
             height: 700,
+            live: true,
             doing: Doing {
                 state: TestState::Working,
                 step: Some(TestStep {
@@ -955,6 +985,7 @@ mod tests {
             title: None,
             width: 390,
             height: 844,
+            live: false,
             doing: Doing {
                 since: since + 1,
                 ..Doing::default()

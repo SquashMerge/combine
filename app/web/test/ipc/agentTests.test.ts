@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createTauriAgentTestPort } from '../../src/ipc/agentTests';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke, Channel: class { onmessage: ((said: unknown) => void) | undefined; } }));
 vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const contract = JSON.parse(
@@ -28,6 +28,26 @@ it('reads the tests of the shared ipc contract, and hears of each change', async
   expect(hears).toHaveBeenCalledWith(contract.agentTests);
   tell({ payload: { number: 1, tests: [{}] } });
   expect([hears.mock.calls.length, invalid.mock.calls.length]).toEqual([1, 1]);
+});
+
+it('says where a test is to be shown, and hears once whether it is there', async () => {
+  invoke.mockResolvedValue(null);
+  const place = { x: 1, y: 2, width: 3, height: 4 };
+  const port = createTauriAgentTestPort();
+  for (const isThere of [true, false]) {
+    const heard = vi.fn();
+    const watching = port.watch(7, place).then(heard);
+    const [command, sent] = invoke.mock.lastCall as [string, { done: { onmessage: (said: unknown) => void } }];
+    expect([command, sent]).toEqual([contract.commands['watchTest'], { test: 7, place, done: expect.anything() }]);
+    await Promise.resolve();
+    // The call is over, and the page isn't moved yet.
+    expect(heard).not.toHaveBeenCalled();
+    sent.done.onmessage(isThere);
+    await watching;
+    expect(heard).toHaveBeenCalledWith(isThere);
+  }
+  invoke.mockRejectedValue('no window');
+  await expect(port.watch(null, null)).rejects.toBe('no window');
 });
 
 it('reads what came of a look, and a picture with its number', async () => {

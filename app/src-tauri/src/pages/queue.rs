@@ -10,7 +10,7 @@ use combine_protocol::{HostId, PageScheme, RequestId};
 
 use super::address::PageRef;
 use super::console::{cut, ConsoleLine, Rate, LINES_MAX, PER_SECOND};
-use super::engine::{AppEvent, EngineEvent, PictureTaken, Place, ViewEvent, ViewId};
+use super::engine::{AppEvent, EngineEvent, InSight, PictureTaken, Place, ViewEvent, ViewId};
 use super::needs::{Loan, Need};
 use super::sdk::{Act, Theme};
 use super::service::{Decision, FromHost, Undone};
@@ -41,6 +41,8 @@ pub(super) enum Message {
     /// The appearance of the test copies opened from now on.
     Scheme(PageScheme),
     Picture(PageRef, u32, PictureTaken),
+    ShowLive(PageRef, u32, Place, u64, InSight),
+    HideLive(u64, InSight),
     Decide(PageRef, u32, Decision),
     Theme(Theme),
     /// What is selected in a space now, as JSON by key, and the number of this word of it.

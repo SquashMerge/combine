@@ -59,10 +59,62 @@ export function canvasClip(holes: readonly Rect[]): string {
   return `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${cut.join(', ')})`;
 }
 
+/** What is left of `rect` beside `hole`, in parts that don't meet. */
+function beside(rect: Rect, hole: Rect): Rect[] {
+  if (!meet(rect, hole)) return [rect];
+  const [top, bottom] = [Math.max(rect.top, hole.top), Math.min(rect.bottom, hole.bottom)];
+  const parts = [
+    { ...rect, bottom: top }, { ...rect, top: bottom },
+    { ...rect, top, bottom, right: hole.left }, { ...rect, top, bottom, left: hole.right },
+  ];
+  return parts.filter((part) => part.right > part.left && part.bottom > part.top);
+}
+
 let canvas: HTMLElement | null = null;
+let ofPages: readonly Rect[] = [];
+let ofTest: Rect | null = null;
+let shut: readonly Rect[] = [];
 
 /** Cuts the holes the pages shown now are seen through. */
 export function cutHoles(holes: readonly Rect[]): void {
+  ofPages = holes;
+  cut();
+}
+
+/**
+ * Cuts the one hole through which the window over the tiles shows an agent's test (#563), or closes it. It goes
+ * through all that lies under that window, and through the window's own ground. No page's hole is open where the
+ * test may still be, which are the places `shut`.
+ */
+export function cutThrough(hole: Rect | null, places: readonly Rect[]): void {
+  ofTest = hole;
+  shut = places;
+  cut();
+}
+
+/** What lies under that window and paints. */
+export const UNDER_TEST = '.shell > nav, .shell > .layout, .shell > .layout-error, .client-state-error, .test-ground';
+/** But for what is under that window in any case. */
+const IN_TILES = OVERLAYS.filter((over) => over !== '.combine-view__tooltip').flatMap((over) => [`.layout ${over}`, `.shell > nav ${over}`]).join(',');
+
+/**
+ * Whether something within the tiles or the rail lies over the window that shows a test: a menu or a dialog of a
+ * panel, or a tile that is dragged. What has a hole keeps all of its own under that window, so there is to be
+ * none then.
+ */
+export function isCrossed(of: Rect): boolean {
+  return [...document.querySelectorAll(IN_TILES)].some((over) => meet(over.getBoundingClientRect(), of));
+}
+
+/** What has a hole for the test, and its outline. */
+let outlined = new Map<HTMLElement, string>();
+
+function cut(): void {
+  const hole = ofTest;
+  // Two holes that meet would close each other where they do.
+  const taken = hole === null ? shut : [...shut, hole];
+  const free = taken.reduce((left, one) => left.flatMap((page) => beside(page, one)), ofPages);
+  const holes = hole === null ? free : [hole, ...free];
   if (canvas === null || !canvas.isConnected) {
     if (holes.length === 0) return;
     canvas = document.createElement('div');
@@ -72,6 +124,20 @@ export function cutHoles(holes: readonly Rect[]): void {
   }
   canvas.style.clipPath = canvasClip(holes);
   document.documentElement.toggleAttribute('data-web-hole', holes.length > 0);
+
+  const now = new Map<HTMLElement, string>();
+  if (hole !== null) {
+    for (const element of document.querySelectorAll<HTMLElement>(UNDER_TEST)) {
+      const box = element.getBoundingClientRect();
+      if (!meet(box, hole)) continue;
+      const within = { left: hole.left - box.left, top: hole.top - box.top, right: hole.right - box.left, bottom: hole.bottom - box.top };
+      now.set(element, canvasClip([within]));
+    }
+  }
+  for (const element of outlined.keys()) if (!now.has(element)) element.style.clipPath = '';
+  // Only what changes, since `watchCover` hears of each one.
+  for (const [element, outline] of now) if (outlined.get(element) !== outline) element.style.clipPath = outline;
+  outlined = now;
 }
 
 /**

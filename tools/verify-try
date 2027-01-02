@@ -1,0 +1,48 @@
+#!/bin/sh
+# combine-try with Apple's simulator: builds a small app, then runs crates/combine-try/tests/real.rs.
+#
+#   sh tools/verify-try
+#
+# It isn't in ./tools/verify, since it needs Xcode with an iOS. It makes three phones, one after the
+# other, each in a device set of its own, and deletes them. No window appears. A change to
+# crates/combine-try should pass it. Use it in a checkout you trust only.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
+if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
+  exec "$heavy" sh "$root/tools/verify-try" "$@"
+fi
+
+DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR
+# All runs of this account have their phones below one folder. A watcher in a session of its own waits
+# for the end of this script, whatever ends it, and takes away what is left; the next run does too.
+# `sweep` leaves alone what somebody still uses.
+COMBINE_TRY_ROOT=$(getconf DARWIN_USER_TEMP_DIR)combine-try-real
+export COMBINE_TRY_ROOT
+made=$COMBINE_TRY_ROOT/app.$$
+mkdir -p "$made"
+sweep=$root/crates/combine-try/tests/support/sweep.py
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT" --after $$
+COMBINE_TRY_APP=$made/Try.app
+export COMBINE_TRY_APP
+mkdir "$COMBINE_TRY_APP"
+app=$root/crates/combine-try/tests/support/try_app
+cp "$app/Info.plist" "$COMBINE_TRY_APP/"
+xcrun --sdk iphonesimulator swiftc -target "$(uname -m)-apple-ios26.0-simulator" -parse-as-library \
+  "$app/Try.swift" -o "$COMBINE_TRY_APP/Try"
+codesign --force --sign - "$COMBINE_TRY_APP"
+
+# The helper as it ships, without the stand-ins of its other tests.
+cd "$root"
+cargo build --locked -p combine-try
+target=${CARGO_TARGET_DIR:-$root/target}
+cp "$target/debug/combine-try" "$COMBINE_TRY_ROOT/combine-try.$$"
+mv "$COMBINE_TRY_ROOT/combine-try.$$" "$COMBINE_TRY_ROOT/combine-try"
+# It says what an earlier run left that can't be taken away. That says nothing about this one.
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT" || true
+
+cargo test --locked -p combine-try --test real -- --ignored --test-threads=1 --nocapture
+# What is left now is a failure, and the watcher goes on with it.
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT"

@@ -173,20 +173,25 @@ fn views() -> Vec<Retained<WKWebView>> {
     found
 }
 
-/// Whether a page is one that a user could see. An agent's test copy of a page is not: it lies at the
-/// bottom of the window, with a plain cover of its size right over it.
+/// Whether a page is one that a user could see. An agent's test copy of a page is not, unless it is
+/// watched: it lies in a view of its own at the bottom of the window, with a plain cover of that one's
+/// size right over it.
 fn is_in_sight(web: &WKWebView) -> bool {
     if web.isHiddenOrHasHiddenAncestor() {
         return false;
     }
+    let mut view: Retained<NSView> = Retained::into_super(web.retain());
     // SAFETY: a getter of a live view, on the main thread.
-    let Some(parent) = (unsafe { web.superview() }) else {
-        return false;
-    };
-    let beside = parent.subviews().to_vec();
-    let at = beside.iter().position(|view| std::ptr::eq(&**view, &**web));
-    let over = at.and_then(|at| beside.get(at + 1));
-    !over.is_some_and(|over| over.frame() == web.frame() && is_cover(over))
+    while let Some(parent) = unsafe { view.superview() } {
+        let beside = parent.subviews().to_vec();
+        let at = beside.iter().position(|one| *one == view);
+        let over = at.and_then(|at| beside.get(at + 1));
+        if over.is_some_and(|over| over.frame() == view.frame() && is_cover(over)) {
+            return false;
+        }
+        view = parent;
+    }
+    web.window().is_some()
 }
 
 /// Whether a view is a cover as the app makes them, which nothing under it shows through.
@@ -198,6 +203,21 @@ fn is_cover(view: &NSView) -> bool {
             && !cover.isTransparent()
             && cover.fillColor().alphaComponent() >= 1.0
     })
+}
+
+/// How much of the top of a page's view WebKit leaves out, since the title bar covers it: nothing in an
+/// agent's test copy, which the app tells it not to.
+fn covered(web: &WKWebView) -> f64 {
+    // SAFETY: a private getter without arguments, called only where the view has it.
+    let leaves_out = unsafe {
+        !web.respondsToSelector(sel!(_automaticallyAdjustsContentInsets))
+            || msg_send![web, _automaticallyAdjustsContentInsets]
+    };
+    if leaves_out {
+        web.safeAreaInsets().top
+    } else {
+        0.0
+    }
 }
 
 /// A page and its place in a picture of the window, from that one's lower left corner.
@@ -216,7 +236,7 @@ pub fn in_sight() -> Option<(Vec<Placed>, NSSize)> {
         if content.isFlipped() {
             at.origin.y = whole.height - at.origin.y - at.size.height;
         }
-        at.origin.y -= web.safeAreaInsets().top;
+        at.origin.y -= covered(&web);
         (web, at)
     };
     let mut pages = views();
@@ -248,7 +268,7 @@ pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
 pub fn still(view: usize) -> Option<Retained<WKWebView>> {
     let is = |web: &Retained<WKWebView>| Retained::as_ptr(web) as usize == view;
     let web = views().into_iter().find(is)?;
-    (!web.isHiddenOrHasHiddenAncestor()).then_some(web)
+    is_in_sight(&web).then_some(web)
 }
 
 /// Which view gets a click at a point of `from`, and where that is in it: the topmost one there.
@@ -262,15 +282,15 @@ pub fn at_point(from: &WKWebView, (x, y): (u32, u32)) -> Option<(Retained<WKWebV
             web.bounds().size.height - y
         }
     };
-    let y = turned(from, f64::from(y) + from.safeAreaInsets().top);
+    let y = turned(from, f64::from(y) + covered(from));
     let in_window = from.convertPoint_toView(NSPoint::new(f64::from(x), y), None);
     let mut views = views();
     while let Some(web) = views.pop() {
         let at = web.convertPoint_fromView(in_window, None);
-        let y = turned(&web, at.y) - web.safeAreaInsets().top;
+        let y = turned(&web, at.y) - covered(&web);
         let point = NSRect::new(at, NSSize::new(0.5, 0.5));
         let is_there = touch(point, web.visibleRect()) && at.x >= 0.0 && y >= 0.0;
-        if is_there && !web.isHiddenOrHasHiddenAncestor() {
+        if is_there && is_in_sight(&web) {
             return Some((web, (at.x.round() as u32, y.round() as u32)));
         }
     }
@@ -327,10 +347,23 @@ pub fn hide(which: usize, is_clear: bool, mtm: MainThreadMarker) -> Result<(), S
     over.setBorderWidth(0.0);
     over.setTransparent(is_clear);
     over.setFillColor(&NSColor::windowBackgroundColor());
-    over.setFrame(web.frame());
     // SAFETY: a getter of a live view, on the main thread.
     let parent = unsafe { web.superview() }.ok_or("it isn't in the window")?;
-    parent.addSubview_positioned_relativeTo(&over, NSWindowOrderingMode::Above, Some(&web));
+    let content = shown(|shown| shown.window.contentView()).flatten();
+    // In a view of its own, as the app's are, from the first cover on.
+    let (holder, parent) = if Some(&parent) == content.as_ref() {
+        let holder = NSView::initWithFrame(NSView::alloc(mtm), web.frame());
+        parent.replaceSubview_with(&web, &holder);
+        web.setFrameOrigin(NSPoint::ZERO);
+        holder.addSubview(&web);
+        (holder, parent)
+    } else {
+        // SAFETY: as above.
+        let window = unsafe { parent.superview() }.ok_or("it isn't in the window")?;
+        (parent, window)
+    };
+    over.setFrame(holder.frame());
+    parent.addSubview_positioned_relativeTo(&over, NSWindowOrderingMode::Above, Some(&holder));
     Ok(())
 }
 

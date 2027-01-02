@@ -14,7 +14,7 @@ use super::super::console::CONSOLE_SCRIPT;
 use super::super::engine::{AppContent, AppEngine, Go, OpenError, Place, ViewEvent, ViewId};
 use super::super::gesture::Gestures;
 use super::super::links::Home;
-use super::copy::{self, Cover};
+use super::copy::{self, Holder};
 use super::delegates::{Navigation, Permissions};
 use super::fence::Fence;
 use super::title::Title;
@@ -120,6 +120,8 @@ impl Shared {
             config
         };
         self.listen(view, &config, mtm);
+        let holder = (content.is_copy()).then(|| Holder::new(parent.clone(), mtm));
+        let into = holder.as_ref().map_or(parent, Holder::view);
         let id = format!("combine-app-url-{}", view.0);
         let native = WebViewBuilder::new()
             .with_id(&id)
@@ -130,15 +132,14 @@ impl Shared {
             .with_allow_link_preview(false)
             .with_initialization_script(CONSOLE_SCRIPT)
             .with_drag_drop_handler(no_files(view, self.reports.clone()))
-            .build_as_child(&Parent(parent))
+            .build_as_child(&Parent(into))
             .map_err(|error| OpenError::Engine(error.to_string()))?;
         let web: Retained<WKWebView> = native.webview().into_super();
         // While the window is resized it stays where it is from the top.
         web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
-        let cover = content.is_copy().then(|| {
+        if content.is_copy() {
             copy::prepare(&web, content.scheme);
-            Cover::new(mtm)
-        });
+        }
         let home = Home::App(content.app.clone());
         let navigation = Navigation::new(view, home, self.reports.clone(), mtm);
         let gestures = Gestures::of(view);
@@ -165,7 +166,7 @@ impl Shared {
             _permissions: permissions,
             // The user's tab has the app's own name on it.
             title,
-            cover,
+            holder,
             fence: Fence::of(gestures.clone()),
             gestures,
             own: None,

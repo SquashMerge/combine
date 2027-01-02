@@ -97,6 +97,31 @@ class GuardTest(unittest.TestCase):
             ("no-webview-shell-or-fs", "app/src-tauri/Cargo.toml"),
         )
 
+    def test_the_helper_has_few_crates(self):
+        few = '[dependencies]\nsha2 = "0.11"\ncombine-protocol = { path = "../combine-protocol" }\n'
+        protocol = {"crates/combine-protocol/Cargo.toml": package("combine-protocol", ""), "crates/combine-protocol/src/lib.rs": ""}
+        manifest = "crates/combine-try/Cargo.toml"
+        self.assertFlags({**protocol, manifest: package("combine-try", few)})
+        for more in ('objc2-core-graphics = "0.3"', 'gl = { package = "libloading", version = "0.8" }'):
+            self.assertFlags({**protocol, manifest: package("combine-try", few + more + "\n")}, ("helper-has-few-crates", manifest))
+        # Others may have them.
+        self.assertFlags({"crates/combined/Cargo.toml": package("combined", '[dependencies]\nlibloading = "0.8"\n')})
+
+    def test_what_the_helper_never_does(self):
+        for source, rule in (
+            ("unsafe { f() }", "helper-has-no-unsafe-code"),
+            ("std::os::unix::net::UnixListener::bind(p);", "helper-opens-no-socket"),
+            ("std::net::TcpStream::connect(a);", "helper-opens-no-socket"),
+            ("lock.unlock();", "helper-never-unlocks"),
+            ('eprintln!("x");', "helper-writes-its-log-by-note"),
+            ('std::process::Command::new("x");', "helper-starts-programs-in-one-file"),
+        ):
+            for file in ("main.rs", "serve/test.rs"):
+                path = "crates/combine-try/src/" + file
+                self.assertFlags({path: "fn x() { %s }\n" % source}, (rule, path))
+        path = "crates/combine-try/src/main.rs"
+        self.assertFlags({path: '#[link(name = "x")]\nextern "C" { fn f(); }\n'}, ("helper-has-no-unsafe-code", path))
+
     def test_dev_dependency_is_not_production(self):
         self.assertFlags({"crates/combined/Cargo.toml": package("combined", '[dev-dependencies]\nportable-pty = "0.8"\n')})
 

@@ -30,6 +30,8 @@ mod drives;
 #[cfg(target_os = "macos")]
 mod hidden_apps;
 #[cfg(target_os = "macos")]
+mod live;
+#[cfg(target_os = "macos")]
 mod net;
 #[cfg(target_os = "macos")]
 mod own;
@@ -72,8 +74,8 @@ mod harness {
     use super::at_screen::{has_window_session, say_not_run, WHY_NOT};
     use super::pages::program::{asked, print_result, run};
     use super::{
-        apps, cases, drives, hidden_apps, own, own_view, plugin, reach, steps, through, watch,
-        whole_way, window,
+        apps, cases, drives, hidden_apps, live, own, own_view, plugin, reach, steps, through,
+        watch, whole_way, window,
     };
 
     /// What makes this program an app of its own to macOS, and one without a Dock icon.
@@ -84,7 +86,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 63] = [
+    const CASES: [(&str, Case); 69] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -146,6 +148,30 @@ mod harness {
         (
             "a_watched_test_is_seen_as_it_is",
             watch::a_watched_test_is_seen_as_it_is,
+        ),
+        (
+            "a_test_shown_live_notices_nothing",
+            live::a_test_shown_live_notices_nothing,
+        ),
+        (
+            "a_page_taller_than_the_window_is_laid_out_the_same",
+            live::a_page_taller_than_the_window_is_laid_out_the_same,
+        ),
+        (
+            "a_live_copy_never_takes_the_keyboard",
+            live::a_live_copy_never_takes_the_keyboard,
+        ),
+        (
+            "a_crash_while_live_leaves_a_cover",
+            live::a_crash_while_live_leaves_a_cover,
+        ),
+        (
+            "a_reload_of_combine_hides_what_is_live",
+            live::a_reload_of_combine_hides_what_is_live,
+        ),
+        (
+            "one_of_two_tests_is_shown_until_it_ends",
+            live::one_of_two_tests_is_shown_until_it_ends,
         ),
         (
             "a_copy_never_takes_the_keyboard",

@@ -77,6 +77,18 @@ crates = ["wry", "objc2-web-kit", "webkit2gtk", "webkit2gtk-sys", "webview2-com"
 packages = ["combine-app"]
 reason = "Web pages are drawn by the desktop app only."
 
+# The helper for test apps is a program the daemon starts, never code inside another one (#634).
+[[crate_ban]]
+id = "helper-is-nobodys-library"
+crates = ["combine-try"]
+reason = "What drives a simulator can hang or crash; it stays in a process of its own."
+
+[[crate_allow]]
+id = "helper-has-few-crates"
+packages = ["combine-try"]
+crates = ["combine-protocol", "plist", "serde", "serde_json", "sha2"]
+reason = "No crate that loads a library, calls Apple's frameworks or opens a socket."
+
 # --- Rust paths and identifiers in production source.
 # A path rule matches `use` trees (braces expanded, aliases included) and qualified paths
 # in code, after test-gated items are removed. Dependency renames map back to the real
@@ -106,11 +118,46 @@ except = [
   "crates/combined/src/model.rs", "crates/combined/src/model/**",
   "crates/combined/src/adapters/sources/**",
   "crates/combined/src/adapters/plugin_host.rs",
+  "crates/combined/src/adapters/phone_helper.rs",
   "crates/combined/src/adapters/git/**",
   "crates/combined/src/adapters/herdr_core/start.rs",
 ]
 forbid = ["std::process::Command", "tokio::process"]
-reason = "Only the sources, plugin helper and git adapters start programs, and herdr_core/start.rs the default core."
+reason = "Only the sources, plugin helper, test app helper and git adapters start programs, and herdr_core/start.rs the default core."
+
+[[rust_path]]
+id = "helper-starts-programs-in-one-file"
+in = ["crates/combine-try/src/**"]
+except = ["crates/combine-try/src/run.rs"]
+forbid = ["std::process::Command", "std::os::unix::process", "tokio::process"]
+reason = "Each call holds the test's lock and has a limit; only run.rs sees to both."
+
+# A lock that a call inherited is one lock: whoever unlocks it ends it for all. They only close it.
+[[rust_ident]]
+id = "helper-never-unlocks"
+in = ["crates/combine-try/src/**"]
+forbid = ["unlock"]
+reason = "A free lock must say that the helper and all its calls are gone."
+
+# The live view will need Apple's private interfaces. They get a folder and a rule of their own then.
+[[rust_ident]]
+id = "helper-has-no-unsafe-code"
+in = ["crates/combine-try/src/**"]
+forbid = ["unsafe", "extern"]
+reason = "The helper uses Apple's public programs only, and loads no library."
+
+# Its one socket is the one it is given.
+[[rust_ident]]
+id = "helper-opens-no-socket"
+in = ["crates/combine-try/src/**"]
+forbid = ["UnixListener", "UnixDatagram", "TcpStream", "SocketAddr"]
+reason = "Only the daemon talks to the helper, over the pair of sockets it made."
+
+[[rust_ident]]
+id = "helper-writes-its-log-by-note"
+in = ["crates/combine-try/src/**"]
+forbid = ["print", "println", "eprint", "eprintln", "dbg"]
+reason = "These end the program where nobody reads, and then no phone is taken away."
 
 [[rust_path]]
 id = "js-engine-only-in-loader"

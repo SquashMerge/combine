@@ -101,6 +101,13 @@ app = "combined"
 order = 2
 paths = ["crates/combined/src/adapters/plugin_host.rs", "crates/combined/src/adapters/plugin_host/**"]
 
+# Runs the `combine-try` installed beside the daemon for a test of an app (#634). The only adapter that
+# starts it; it decides nothing about who may have a phone.
+[layers.adapter-phone-helper]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/phone_helper.rs"]
+
 # Runs the host's `git` for the Local changes panel, in commands that write nothing in a
 # repository. The only adapter that starts git.
 [layers.adapter-git]
@@ -137,6 +144,30 @@ paths = [
 app = "combine"
 order = 1
 paths = ["crates/combine/src/**"]
+
+# --- app "combine-try" (crates/combine-try/Cargo.toml): the helper that runs one simulated iPhone for
+# one test (#634). The daemon starts it as a program; no crate depends on it.
+[layers.try-entry]
+app = "combine-try"
+order = 1
+paths = ["crates/combine-try/src/main.rs", "crates/combine-try/src/lib.rs", "crates/combine-try/src/serve.rs", "crates/combine-try/src/serve/**"]
+
+# Finding Xcode and asking `simctl`; a peer of the test's folder: the entry joins them.
+[layers.try-xcode]
+app = "combine-try"
+order = 2
+paths = ["crates/combine-try/src/xcode.rs", "crates/combine-try/src/xcode/**"]
+
+[layers.try-folder]
+app = "combine-try"
+order = 2
+paths = ["crates/combine-try/src/folder.rs", "crates/combine-try/src/folder/**"]
+
+# The one file that starts programs (tools/arch-guard).
+[layers.try-run]
+apps = ["combine-try"]
+shared = true
+paths = ["crates/combine-try/src/run.rs"]
 
 # --- app "combine-app" (app/src-tauri/Cargo.toml): the Tauri backend.
 [layers.app-entry]
@@ -189,7 +220,7 @@ paths = ["app/src-tauri/src/setup.rs", "app/src-tauri/src/setup/**"]
 
 # --- Shared by every Rust app: the wire protocol between clients, the daemon and the shim.
 [layers.protocol]
-apps = ["combined", "combine", "combine-app"]
+apps = ["combined", "combine", "combine-app", "combine-try"]
 shared = true
 paths = ["crates/combine-protocol/**"]
 
@@ -290,6 +321,13 @@ app = "combine"
 display = "hidden"
 order = 0
 paths = ["crates/combine/tests/**"]
+
+# The helper's tests, with a stand-in for `simctl`.
+[layers.try-tests]
+app = "combine-try"
+display = "hidden"
+order = 0
+paths = ["crates/combine-try/tests/**"]
 
 [layers.web-tests]
 app = "combine-web"

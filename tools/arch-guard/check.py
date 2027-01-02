@@ -106,6 +106,7 @@ JS_EXT = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 RULE_KINDS = {
     "crate_ban": {"id", "crates", "reason"},
     "crate_scope": {"id", "crates", "packages", "reason"},
+    "crate_allow": {"id", "crates", "packages", "reason"},
     "rust_path": {"id", "in", "except", "forbid", "reason"},
     "rust_ident": {"id", "in", "except", "forbid", "reason"},
     "js_import": {"id", "in", "except", "packages", "reason"},
@@ -1523,6 +1524,10 @@ def check_cargo(root: Path, cfg: Config, packages: list[Package], ws_deps: dict)
                 if real in rule.data["crates"] and pkg.name not in rule.data["packages"]:
                     found.append(Violation(rule.id, pkg.rel_manifest, line,
                                            f"{pkg.name} depends on {real}; only {', '.join(rule.data['packages'])} may"))
+            for rule in cfg.of("crate_allow"):
+                if pkg.name in rule.data["packages"] and real not in rule.data["crates"]:
+                    found.append(Violation(rule.id, pkg.rel_manifest, line,
+                                           f"{pkg.name} depends on {real}; it may use only {', '.join(rule.data['crates'])}"))
             if path is not None:
                 for target in reach_targets(root, _rel(root, path)):
                     for rule in cfg.of("path_ban"):

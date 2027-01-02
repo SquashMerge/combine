@@ -21,8 +21,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask, NSView,
-    NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
+    NSScreen, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSUUID,
@@ -55,10 +55,17 @@ define_class!(
         fn is_key(&self) -> bool {
             CLAIMS_KEY.get()
         }
+
+        /// A window with a title bar is moved onto a screen otherwise.
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn stays(&self, frame: NSRect, _: Option<&NSScreen>) -> NSRect {
+            frame
+        }
     }
 );
 
 type Call = Box<dyn FnOnce() + Send>;
+type OnLoad = Box<dyn Fn()>;
 
 /// The app's window and main thread. One per program.
 pub struct App {
@@ -68,6 +75,8 @@ pub struct App {
     pub main: WebView,
     /// How often a page got through to one of the app's own schemes or its handler.
     pub main_asked: Arc<AtomicUsize>,
+    /// What is done when a new document of the main view begins.
+    pub on_load: Rc<RefCell<Option<OnLoad>>>,
     calls: Receiver<Call>,
     calling: Sender<Call>,
 }
@@ -117,7 +126,14 @@ impl App {
         };
         let told = Arc::clone(&main_asked);
         let content = window.contentView().expect("a content view");
+        let on_load: Rc<RefCell<Option<OnLoad>>> = Rc::default();
+        let loads = Rc::clone(&on_load);
         let main = WebViewBuilder::new()
+            .with_on_page_load_handler(move |event, _| {
+                if let (wry::PageLoadEvent::Started, Some(done)) = (event, &*loads.borrow()) {
+                    done();
+                }
+            })
             .with_id("main")
             .with_incognito(true)
             .with_bounds(wry::Rect {
@@ -140,6 +156,7 @@ impl App {
             window,
             main,
             main_asked,
+            on_load,
             calls,
             calling,
         };
@@ -192,17 +209,25 @@ impl App {
         });
     }
 
-    /// The pages' views, oldest first.
+    /// The pages' views, oldest first. An agent's copy is in a view of its own.
     pub fn views(&self) -> Vec<Retained<WKWebView>> {
         let main = Retained::as_ptr(&self.main_view()).cast::<NSView>();
         autoreleasepool(|_| {
             let content = self.window.contentView().expect("a content view");
-            content
-                .subviews()
-                .iter()
-                .filter(|view| Retained::as_ptr(view) != main)
-                .filter_map(|view| view.downcast::<WKWebView>().ok())
-                .collect()
+            let mut found = Vec::new();
+            for view in content.subviews() {
+                if Retained::as_ptr(&view) == main {
+                    continue;
+                }
+                match view.downcast::<WKWebView>() {
+                    Ok(page) => found.push(page),
+                    Err(view) => {
+                        let within = view.subviews().into_iter();
+                        found.extend(within.filter_map(|view| view.downcast::<WKWebView>().ok()));
+                    }
+                }
+            }
+            found
         })
     }
 

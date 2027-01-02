@@ -6,6 +6,7 @@
 //! only changes what is noted, and everything that is sent to a host goes out on a thread of this.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -20,7 +21,7 @@ use combine_protocol::{
 use super::address::{PageRef, Record};
 use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
 use super::console::{cut, Console, ConsoleLine, Level};
-use super::engine::{Picture, Place, TOO_SLOW};
+use super::engine::{InSight, Picture, Place, TOO_SLOW};
 use super::hold::{Hold, HoldEnd};
 #[cfg(target_os = "linux")]
 use super::linux::scheme::desktop_is_light;
@@ -106,6 +107,14 @@ impl CopySlot {
             _ => self.service.drop_page(page, opened),
         }
     }
+
+    fn watch(&self, copy: &Copy, place: Place, turn: u64, in_sight: InSight) {
+        let (page, opened) = (copy.page.clone(), copy.opened);
+        match (&copy.app, &self.apps) {
+            (Some(_), Some(apps)) => apps.show_live(page, opened, place, turn, in_sight),
+            _ => (self.service).show_live(page, opened, place, turn, in_sight),
+        }
+    }
 }
 
 /// Something for the drives' own thread.
@@ -125,6 +134,8 @@ enum Later {
     Lost(HostId, u64),
     /// What is waited for may be another time now.
     Look,
+    /// Whether the copy of this wish is shown live now.
+    InSight(u64, bool),
     Stop,
 }
 
@@ -203,9 +214,24 @@ struct Shown {
     hold: Arc<Hold>,
 }
 
+/// Numbers the wishes to show a copy live. All of the program's share one place, its main thread's stage.
+static TURNS: AtomicU64 = AtomicU64::new(0);
+
+/// The copy that is to be shown live, and where.
+#[derive(Clone, Copy)]
+struct Watched {
+    turn: u64,
+    test: u32,
+    place: Place,
+    live: bool,
+}
+
 #[derive(Default)]
 struct State {
     copies: [Option<Copy>; COPIES_MAX],
+    watched: Option<Watched>,
+    /// The number of the newest wish to show a copy live, or none.
+    turn: u64,
     shown: Vec<Shown>,
     /// The pages whose user took them back from an agent, and when.
     taken_back: BTreeMap<PageRef, Instant>,
@@ -339,6 +365,8 @@ impl Drives {
     }
 
     fn tell_tests(&self) {
+        let state = self.state();
+        let is_live = |test: u32| (state.watched).is_some_and(|one| one.live && one.test == test);
         let of = |copy: &Copy| Test {
             id: copy.opened,
             host_id: copy.page.host.clone(),
@@ -361,9 +389,11 @@ impl Drives {
                 .map(|title| cut(title, PAGE_TITLE_MAX_BYTES)),
             width: side(copy.place.width),
             height: side(copy.place.height),
+            live: is_live(copy.opened),
             doing: copy.glance.doing(),
         };
-        let tests: Vec<Test> = self.state().copies.iter().flatten().map(of).collect();
+        let tests: Vec<Test> = state.copies.iter().flatten().map(of).collect();
+        drop(state);
         let mut told = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
         if told.tests == tests {
             return;
@@ -397,6 +427,83 @@ impl Drives {
             Some(apps) if of_app => apps.picture(page, test, taken),
             _ => slot.service.picture(page, test, taken),
         })
+    }
+
+    /// Shows one copy itself at a place of Combine's page from now on, or none, and hides the one before.
+    /// `in_sight` hears when that is done. Where the engine can't, its [`Test::live`] stays false, and there
+    /// are its pictures.
+    pub fn watch(&self, now: Option<(u32, Place)>, in_sight: InSight) {
+        let mut state = self.state();
+        let turn = TURNS.fetch_add(1, Ordering::Relaxed) + 1;
+        state.turn = turn;
+        let before = state.watched.take();
+        let Some((test, place)) = now else {
+            self.hide(turn, in_sight);
+            drop(state);
+            return self.later(Later::Look);
+        };
+        // While it is moved it is there.
+        let live = before.is_some_and(|before| before.test == test && before.live);
+        let watched = Watched {
+            turn,
+            test,
+            place,
+            live,
+        };
+        state.watched = Some(watched);
+        self.show(&state, watched, in_sight);
+        drop(state);
+        self.later(Later::Look);
+    }
+
+    /// Combine's own page loads anew, and nobody watches a copy now. Gives the number of that, for who hides
+    /// what is shown at once.
+    pub fn app_loaded(&self) -> u64 {
+        let mut state = self.state();
+        let turn = TURNS.fetch_add(1, Ordering::Relaxed) + 1;
+        state.turn = turn;
+        state.watched = None;
+        drop(state);
+        self.later(Later::Look);
+        turn
+    }
+
+    fn hide(&self, turn: u64, in_sight: InSight) {
+        // Any of them can, whoever has the copy.
+        if let Some(slot) = self.slots().first() {
+            slot.service.hide_live(turn, in_sight);
+        }
+    }
+
+    fn show(&self, state: &State, watched: Watched, in_sight: InSight) {
+        let Watched {
+            turn, test, place, ..
+        } = watched;
+        let later = self.0.later.clone();
+        let in_sight = InSight::new(move |live| {
+            let _ = later.send(Later::InSight(turn, live));
+            in_sight.say(live);
+        });
+        let mut copies = state.copies.iter().zip(self.slots());
+        let copy = copies.find_map(|(copy, slot)| {
+            Some((copy.as_ref()?, slot)).filter(|(copy, _)| copy.opened == test)
+        });
+        match copy {
+            Some((copy, slot)) => slot.watch(copy, place, turn, in_sight),
+            None => self.hide(turn, in_sight),
+        }
+    }
+
+    /// The copy in a slot may have its view only now, or another one. It is the same wish still.
+    fn show_again(&self, at: usize, is_another: bool) {
+        let state = self.state();
+        let Some(watched) = state.watched.filter(|one| is_another || !one.live) else {
+            return;
+        };
+        let copy = state.copies.get(at).and_then(Option::as_ref);
+        if copy.is_some_and(|copy| copy.opened == watched.test) {
+            self.show(&state, watched, InSight::new(|_| ()));
+        }
     }
 
     /// How Combine looks, for the copies made from now on.
@@ -926,7 +1033,20 @@ impl Drives {
                     sends.lost(&host, session);
                     None
                 }
-                Ok(Later::Page(at, event)) => self.page_said(at, event),
+                Ok(Later::Page(at, event)) => {
+                    let is_another = matches!(event.event, PageState::Loading { .. });
+                    let out = self.page_said(at, event);
+                    self.show_again(at, is_another);
+                    out
+                }
+                Ok(Later::InSight(turn, live)) => {
+                    let mut state = self.state();
+                    let watched = state.watched.as_mut().filter(|one| one.turn == turn);
+                    if let Some(watched) = watched {
+                        watched.live = live;
+                    }
+                    None
+                }
                 Ok(Later::Lent(at, opened, loan)) => {
                     self.lent(at, opened, loan);
                     None
@@ -1513,6 +1633,113 @@ mod tests {
         drop(taken);
         told_of(&told, <[Test]>::is_empty);
         assert_eq!(rig.hosts.drives.look_at(id, 0), Err(Over));
+    }
+
+    /// Watches a copy, or none, and gives what is heard of that.
+    fn watch(rig: &DriveRig, now: Option<(u32, Place)>) -> mpsc::Receiver<bool> {
+        let (say, said) = mpsc::channel();
+        let hears = InSight::new(move |live| {
+            let _ = say.send(live);
+        });
+        rig.hosts.drives.watch(now, hears);
+        said
+    }
+
+    /// The number of the newest wish.
+    fn turn(rig: &DriveRig) -> u64 {
+        rig.hosts.drives.state().turn
+    }
+
+    fn heard(said: &mpsc::Receiver<bool>) -> bool {
+        said.recv_timeout(Duration::from_secs(10)).expect("heard")
+    }
+
+    #[test]
+    fn a_watched_copy_is_shown_itself_until_nobody_watches() {
+        let (rig, view, told) = watched_copy();
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        let place = |x: f64| Place {
+            x,
+            width: 200.0,
+            height: 150.0,
+            ..Place::default()
+        };
+        let is = |live: bool| move |tests: &[Test]| matches!(tests, [test] if test.live == live);
+        assert!(heard(&watch(&rig, Some((id, place(1.0))))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), turn(&rig)));
+        let first = turn(&rig);
+        told_of(&told, is(true));
+        // It is moved, and is there all the while.
+        assert!(heard(&watch(&rig, Some((id, place(2.0))))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(2.0), turn(&rig)));
+        assert!(turn(&rig) > first);
+        let moved = told.recv_timeout(Duration::from_millis(100));
+        assert!(moved.is_err(), "{moved:?}");
+        // What its page says meanwhile changes nothing.
+        rig.view(0, view, ViewEvent::Title("Bread".to_owned()));
+        told_of(
+            &told,
+            |tests| matches!(tests, [test] if test.live && test.title.as_deref() == Some("Bread")),
+        );
+        assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
+        assert!(!heard(&watch(&rig, None)));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
+        let tests = told_of(&told, |tests| !matches!(tests, [test] if test.live));
+        assert_eq!(tests.tests.len(), 1);
+
+        // One that isn't there is watched: then this one is hidden too, and who asked hears so.
+        assert!(heard(&watch(&rig, Some((id, place(1.0))))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), turn(&rig)));
+        told_of(&told, is(true));
+        assert!(!heard(&watch(&rig, Some((id + 1, place(1.0))))));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
+        told_of(&told, is(false));
+    }
+
+    #[test]
+    fn what_is_left_of_a_copy_that_ended_goes_when_nobody_watches() {
+        let (rig, view, told) = watched_copy();
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        assert!(heard(&watch(&rig, Some((id, Place::default())))));
+        assert_eq!(
+            rig.call(0),
+            Call::ShowLive(view, Place::default(), turn(&rig))
+        );
+        rig.hosts.drives.agent_gone(&page("p").host, 9);
+        told_of(&told, <[Test]>::is_empty);
+        assert_eq!(rig.call(0), Call::Close(view));
+        assert!(!heard(&watch(&rig, None)));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
+    }
+
+    #[test]
+    fn a_copy_that_is_watched_before_it_has_a_view_is_shown_once_it_has() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 9, TEXT, &[]);
+        let id = rig.hosts.drives.state().copies[0].as_ref().unwrap().opened;
+        let place = Place::default();
+        assert!(!heard(&watch(&rig, Some((id, place)))));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Loaded);
+        // It is the same wish.
+        assert_eq!(rig.call(0), Call::ShowLive(view, place, turn(&rig)));
+    }
+
+    #[test]
+    fn a_page_of_combines_that_loads_anew_watches_nothing() {
+        let (rig, view, told) = watched_copy();
+        let drives = &rig.hosts.drives;
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        assert!(heard(&watch(&rig, Some((id, Place::default())))));
+        assert!(matches!(rig.call(0), Call::ShowLive(..)));
+        told_of(&told, |tests| tests[0].live);
+        let before = turn(&rig);
+        assert!(drives.app_loaded() > before);
+        told_of(&told, |tests| !tests[0].live);
+        // Nor is it shown at its next event.
+        rig.view(0, view, ViewEvent::Loaded);
+        assert_eq!(rig.slots[0].next_call(Duration::from_millis(200)), None);
     }
 
     #[test]

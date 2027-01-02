@@ -22,8 +22,8 @@ use super::asks::{Caller, HostAsks, Want};
 use super::cache::FileCache;
 use super::console::{cut, Console, ConsoleLine, Level};
 use super::engine::{
-    Engine, EngineEvent, Gesture, NotSupported, OpenError, PageContent, PictureTaken, Place,
-    Rested, ViewEvent, ViewId,
+    Engine, EngineEvent, Gesture, InSight, NotSupported, OpenError, PageContent, PictureTaken,
+    Place, Rested, ViewEvent, ViewId,
 };
 use super::fetch::{Ask, Fetched, Fetches, PLUGIN_SITES};
 use super::hold::{Hold, HoldEnd};
@@ -539,6 +539,23 @@ impl PagesService {
         self.send(Message::Picture(page, opened, taken));
     }
 
+    /// Shows an agent's test copy itself at a place of Combine's page, as [`Engine::show_live`].
+    pub fn show_live(
+        &self,
+        page: PageRef,
+        opened: u32,
+        place: Place,
+        turn: u64,
+        in_sight: InSight,
+    ) {
+        self.send(Message::ShowLive(page, opened, place, turn, in_sight));
+    }
+
+    /// Shows no test copy any more, whoever has it.
+    pub fn hide_live(&self, turn: u64, in_sight: InSight) {
+        self.send(Message::HideLive(turn, in_sight));
+    }
+
     /// Tells the host what the user decided about a page. A `Decided` event answers it.
     pub fn decide(&self, page: PageRef, opened: u32, decision: Decision) {
         self.send(Message::Decide(page, opened, decision));
@@ -937,6 +954,14 @@ impl Worker {
                         self.engine.picture(id, taken);
                     }
                     None => taken(None),
+                }
+            }
+            Message::HideLive(turn, in_sight) => self.engine.hide_live(turn, in_sight),
+            Message::ShowLive(page, opened, place, turn, in_sight) => {
+                let view = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
+                match view.map(|view| view.id) {
+                    Some(id) => self.engine.show_live(id, place, turn, in_sight),
+                    None => self.engine.hide_live(turn, in_sight),
                 }
             }
             Message::Agent(need) => match ask_engine(&*self.engine, need) {
