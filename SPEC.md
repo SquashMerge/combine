@@ -1,10 +1,14 @@
-# Combine — Spec (rev 269)
+# Combine — Spec (rev 270)
 
 Updated 2027-01-01
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 269 (#563: agents try an iPhone app in the simulator):**
+
+- **`tools/phone-copy`** makes a simulated iPhone for one run, without a window, opens a built app in it, takes pictures of it and deletes it again (Repository layout and architecture rules, "A simulated iPhone"). It has no walls. It is for work on Combine: nothing shipped has it, and the protocol stays the same.
 
 **Changes from rev 268 (#563: watching an agent test a page):**
 
@@ -6018,6 +6022,7 @@ spike/                              M0 code: disposable, outside the workspace
 tools/                              developer scripts
   release/build                     builds a release's artifacts (Releases and supported platforms)
   release/herdr-core.pin            the herdr-core the daemon archives carry; herdr_core.py checks, fetches and stages it
+  phone-copy/                       simulated iPhones of an agent's own, to try an app in; `sh tools/verify-phone-copy` tests them with Apple's simulator
   setup-mac/                        that setup's, update's and removal's steps and checks; it refuses every Mac that isn't a GitHub-hosted runner
   notices/                          the notices generator (build_notices.py), the distributable check (check_dist.py), and their tests (test_build_notices.py, test_check_dist.py, test_license_text.py)
 .github/workflows/verify.yml        CI: the `linux` and `linux-pages` jobs on every pull request and every push to main; `./tools/verify` on the self-hosted macOS runner for pushes to main and dispatches from main
@@ -6114,6 +6119,17 @@ On Linux the same is tested by `app/src-tauri/tests/pages_linux/`: a case with t
 - **The tests:** `test_walls.py`, in `./tools/verify`, has macOS's own programs, stand-ins and decoys, another copy's root among them. `sh tools/verify-app-copy` has the real app, `combined`, `combine` and an isolated herdr-core behind the walls. It uses the app as an agent would (the palette, a command in a terminal, a menu, an answer to a question, a tile split and closed), looks at the panels of the stand-ins and at a picture of a web page with the palette over it, uses two copies side by side, kills the app, the supervisor, the daemon and the core of a copy, ready and in a step, and starts a copy 20 times in a row. It needs `hc` and the account logged in at the screen, so it is run by hand, like the herdr-core run, for a change to `tools/app-copy` or `app/src-tauri/tests/app_copy`, or to how `combined` or `combine` start.
 
 **The build of a copy** (`tools/app-copy/build.py`) is a step of its own. It builds the web page (into a folder of its own, not `app/web/dist`), the app's test program, `combine` and `combined` with `test-support`, waits in line for the shared lease, and puts the results aside with one name for all files of the checkout, those that git doesn't know yet included. It installs the web packages again unless `node_modules` is noted as having those of this lockfile and nothing was installed since. A start takes only a finished build of exactly the files that are there, whose parts are as they were built, and otherwise says `not built` or `stale`. It looks at the files again when all that the copy starts from is ready. A build and a start of the same checkout wait for each other.
+
+**A simulated iPhone** (`tools/phone-copy/`, #563) is a device of Apple's simulator that is made for one run, for agents that try an iPhone app. `test_phone_copy.py` tests its life with a stand-in for `simctl`, in `./tools/verify`. `sh tools/verify-phone-copy` has the real simulator and a small app of its own, and is run by hand for a change to `tools/phone-copy`, or to `life.py` or `slots.py` of `tools/app-copy`, which both kinds of copies share.
+
+- **There are no walls.** An app in the simulator is a program of this Mac with the caller's rights: it can read their files and reach the network and every port of this Mac. So it is only for an app whose code one trusts, and the help, and each start, say so. An app that talks to Combine gets a test daemon of its own there, never the installed one.
+- **The commands** are `phone_copy.py start`, `picture`, `list`, `stop` and `recover`. Each prints one JSON object. `start` takes an app that is built already, and copies it before it looks at it, so what it says of it (its identifier, when it was built, one hash of all its files) is true of what runs. What follows `--` goes to the app. It waits for a job that measures as a copy of the Mac app does, and answers 75 where there is no Xcode with a simulator for iOS. Nothing can tap or type yet.
+- **Its own device:** `start` makes one named `combine-<COPY>` and never uses one that is there. Each call to `simctl` names it by its full ID, never `booted` or `all`, and it is deleted only while it still has that name. `making` stands in the slot before it is made, so one whose ID was never noted is found by its name, which has the copy's random name in it. Xcode's own setting of which Xcode is used stays as it is: each call gets its `DEVELOPER_DIR`, and nothing else of the caller's environment but where home, the programs and the temporary files are.
+- **No window:** the device runs without the Simulator app, so nothing comes to the front, and the keyboard and the Dock stay as they are.
+- **A picture** is a JPEG file with one pixel for each point of the device's screen. The newest 20 stay. It and the app's log, `logs/app.log`, come from the app: they are data, and the answers say so. That log is a link into the device.
+- **The end** comes when it is asked for, when the device ends, after 10 minutes without a call or after an hour. An app that ends as it opens ends the copy too, and its log is among those that stay. One that ends later ends nothing: each picture says so, and `start` does if it was soon. A process of its own, the remover, which is there before the device, waits until the supervisor and its calls to `simctl` are gone, shuts the device down and deletes it with its folder of logs, which `simctl delete` leaves, then the root and the slot. So nothing stays when the supervisor is killed either. The logs of a copy that ended by itself stay in `~/.local/state/combine/phone-copy/<COPY>/`, the newest five.
+- **An end nobody could prove** keeps the slot: the remover killed, a device that can't be deleted or has another name, another folder in the root's place, a `simctl create` that never ends. `list` says why, and `recover COPY` makes the same checks again.
+- **One at a time,** since a new device is a heavy guest. Measured on a Mac with 64 GB that was busy with other work (iPhone 17, iOS 27.3): 25 to 35 s for the first boot of a new device and 3 to 4 s for a later one, about 13 GiB of memory in 300 processes, 2.2 GB of disk, 8 minutes of processor time in its first 5 minutes, most of them in the first, and 0.6 to 3.5 s for a screenshot, or 6 s for a whole `picture` at the worst.
 
 The hosted `linux` job restores the Cargo build directory only for the same `Cargo.lock` hash. Restoring a different lockfile's build artifacts can fill the runner's disk when Cargo builds their replacements. The Cargo registry cache can still fall back across lockfile changes.
 

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Simulated iPhones of an agent's with Apple's simulator: builds a small app, then runs tools/phone-copy/test_real.py.
+#
+#   sh tools/verify-phone-copy
+#
+# It isn't in ./tools/verify, since it needs Xcode with a simulator for iOS (DEVELOPER_DIR, else
+# /Applications/Xcode.app). It makes four devices, one after the other, and deletes each. A change to
+# tools/phone-copy, or to tools/app-copy/life.py or slots.py, should pass it. Use it in a checkout you trust only.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-small.sh}
+if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
+  exec "$heavy" sh "$root/tools/verify-phone-copy" "$@"
+fi
+
+DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR
+made=$(mktemp -d "${TMPDIR:-/tmp}/phone-copy-app.XXXXXX")
+trap 'rm -rf "$made"' EXIT
+trap 'exit 130' HUP INT TERM
+COMBINE_TRY_APP=$made/Try.app
+export COMBINE_TRY_APP
+mkdir "$COMBINE_TRY_APP"
+cp "$root/tools/phone-copy/try_app/Info.plist" "$COMBINE_TRY_APP/"
+xcrun --sdk iphonesimulator swiftc -target "$(uname -m)-apple-ios26.0-simulator" -parse-as-library \
+  "$root/tools/phone-copy/try_app/Try.swift" -o "$COMBINE_TRY_APP/Try"
+codesign --force --sign - "$COMBINE_TRY_APP"
+
+python3 -I -B "$root/tools/phone-copy/test_real.py" "$@"

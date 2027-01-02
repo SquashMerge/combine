@@ -153,11 +153,12 @@ def is_held(state, copy):
         os.close(held)
 
 
-def reserve(state):
+def reserve(state, count=COUNT, **more):
     """Makes a root, holds it and takes a slot for it: the slot's number, the reservation and what
-    `hold` gave. A crash before the reservation is written leaves a root with nothing in it."""
+    `hold` gave. A crash before the reservation is written leaves a root with nothing in it. tools/phone-copy has
+    slots of its own in another folder: `count` of them, with `more` in each."""
     with locked(state):
-        found = {number: _load(path(state, number)) for number in range(1, COUNT + 1)}
+        found = {number: _load(path(state, number)) for number in range(1, count + 1)}
         free = [number for number, entry in found.items() if entry is None]
         if not free:
             raise Busy(found)
@@ -179,6 +180,7 @@ def reserve(state):
             # The identity of the pipe `alive`, before the first of its programs.
             "alive": None,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            **more,
         }
         held = _hold(state, copy)
         _store(path(state, free[0]), entry)
