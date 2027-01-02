@@ -168,18 +168,6 @@ function isInSight(el) {
   return meets(rect, roomIn(el.ownerDocument, 'static'), 0.5) && meets(rect, roomOf(el), 0.5);
 }
 
-const isSecret = (el) => el.localName === 'input' && el.type === 'password';
-/** Says later whether a field was for a password at any time since, or is gone: the page can change it as it gets its text. */
-function secretSince(el) {
-  let was = isSecret(el);
-  const watch = new MutationObserver(() => { was = true; });
-  watch.observe(el, { attributes: true, attributeFilter: ['type'] });
-  return () => {
-    was ||= watch.takeRecords().length > 0 || isSecret(el) || !el.isConnected;
-    watch.disconnect();
-    return was;
-  };
-}
 /** Whether nobody sees an element of a label. One that has no box of its own may have words in sight. */
 const isHidden = (el) => !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
   && el.ownerDocument.defaultView?.getComputedStyle(el).display !== 'contents';
@@ -589,7 +577,7 @@ const DOES = {
       else el.select();
     }
     // For `write.js`: the text is for this field alone, as long as it is in this document.
-    known.field = { el, from: el.ownerDocument, wasSecret: secretSince(el) };
+    known.field = { el, from: el.ownerDocument, wasSecret: isSecret(el) };
     return { empty: el.isContentEditable ? el.textContent === '' : el.value === '' };
   },
   key({ opens }) {
@@ -603,29 +591,30 @@ const DOES = {
     const el = (id ?? null) !== null ? find(id) : givenByName(text);
     if (!visible(el) || isCutAway(el)) throw new Error("it can't be seen now");
     if (isOff(el)) throw new Error('the control is disabled');
-    const wasSecret = secretSince(el);
     // `readonly` means nothing for a slider or a colour, which the user can change all the same.
     if ((el.readOnly && !['range', 'color'].includes(el.type)) || el.getAttribute('aria-readonly') === 'true') throw new Error('the control is read-only');
-    if (el.localName === 'select') {
-      const option = [...el.options].find((one) => one.value === value) ?? [...el.options].find((one) => cut(one.label, 1000) === cut(value, 1000));
-      if (option === undefined) throw new Error('it has no such choice');
-      inTime();
-      if (el.multiple) option.selected = !option.selected; else el.value = option.value;
-    } else if (isGiven(el)) {
-      inTime();
-      el.value = value;
-      if (el.value !== value && isSecret(el)) throw new Error('the field took something else for it');
-      if (el.value !== value) throw new Error(`the field took ${JSON.stringify(cut(el.value, 100))} for it`);
-    } else throw new Error(GIVEN);
-    tell(el);
-    known.field = { wasSecret };
+    const isOpen = staysOpen(el, () => {
+      if (el.localName === 'select') {
+        const option = [...el.options].find((one) => one.value === value) ?? [...el.options].find((one) => cut(one.label, 1000) === cut(value, 1000));
+        if (option === undefined) throw new Error('it has no such choice');
+        inTime();
+        if (el.multiple) option.selected = !option.selected; else el.value = option.value;
+      } else if (isGiven(el)) {
+        inTime();
+        el.value = value;
+        if (el.value !== value && isSecret(el)) throw new Error('the field took something else for it');
+        if (el.value !== value) throw new Error(`the field took ${JSON.stringify(cut(el.value, 100))} for it`);
+      } else throw new Error(GIVEN);
+      tell(el);
+    });
+    known.field = { isOpen };
     return {};
   },
   /** Whether what was just written or chosen may be a secret. Once for each. */
   covers() {
-    const wasSecret = known.field?.wasSecret;
+    const isOpen = known.field?.isOpen === true;
     delete known.field;
-    return { yes: wasSecret?.() ?? true };
+    return { yes: !isOpen };
   },
   says: ({ text }) => ({ yes: cut(textOf(document), 1e7).toLowerCase().includes(cut(text, 1000).toLowerCase()) }),
 };

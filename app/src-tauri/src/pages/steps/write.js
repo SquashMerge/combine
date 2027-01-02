@@ -33,12 +33,17 @@ const hears = (event) => {
 const page = to.defaultView;
 for (const type of ['beforeinput', 'input']) page.addEventListener(type, hears, true);
 window.webkit?.messageHandlers?.combineWrites?.postMessage('');
-ask('execCommand', does, false, text);
+const isOpen = staysOpen(el, () => ask('execCommand', does, false, text));
 for (const type of ['beforeinput', 'input']) page.removeEventListener(type, hears, true);
 const after = now();
-if (after[0] !== before[0]) return 'took';
+/** What went in may be told when it's sure where: the page may have put it in another field. */
+const took = () => {
+  field.isOpen = isOpen && !field.wasSecret && focused() === el;
+  return 'took';
+};
+if (after[0] !== before[0]) return took();
 // The same text again moves the cursor alone. So may a page that refuses a text.
 const isMoved = after.some((one, n) => one !== before[n]);
-if (isIn && !asked?.defaultPrevented && isMoved) return 'took';
+if (isIn && !asked?.defaultPrevented && isMoved) return took();
 // It was refused by the page, put back by it, or kept from us.
 return asked === null || asked.defaultPrevented || came || isMoved ? 'itself' : 'none';

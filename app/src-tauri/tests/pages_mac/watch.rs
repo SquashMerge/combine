@@ -23,6 +23,7 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
       onclick="document.body.style.background = 'rgb(220,30,30)'">Paint</button>
       <input style="position:absolute;top:200px" aria-label="Name">
       <input style="position:absolute;top:250px" type="password" aria-label="Secret">
+      <input style="position:absolute;top:280px" aria-label="Elsewhere" onbeforeinput="event.preventDefault(); document.querySelector('[type=password]').value = event.data">
       <input style="position:absolute;top:340px" aria-label="Blinks" oninput="this.type = 'password'; this.type = 'text'">
       <input style="position:absolute;top:370px;left:250px" type="date" aria-label="Day">
       <input style="position:absolute;top:340px;left:250px" type="password" aria-label="Opens" oninput="this.type = 'text'">"#;
@@ -82,8 +83,11 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
         into("Blinks", "hunter2"),
         choose("Opens", "hunter2"),
         choose("Day", "2027-01-01"),
+        into("Elsewhere", "hunter2"),
     ];
-    runs.done(2, PageTarget::Test, steps);
+    // The page deals with the last one itself, and the agent hears so.
+    let report = runs.acted(2, PageTarget::Test, steps);
+    assert_eq!((report.steps_done, report.ended), (Some(7), None));
     let (red, jpeg) = pictured(look(white));
     assert_ne!(red, white);
     assert!(near(Pixels::of(&jpeg).at(400, 300), RED));
@@ -104,8 +108,8 @@ pub fn a_watched_test_is_seen_as_it_is(app: &App, dir: &Path) {
         steps().map(|(_, step)| step).filter(of)
     };
     assert!(typed(2).any(|step| step.text.as_deref() == Some("hello")));
-    // A field for a password, and one that is that for a part of the time only.
-    for step in 3..=5 {
+    // A field for a password, those that are that for a part of the time only, and one whose text goes elsewhere.
+    for step in [3, 4, 5, 7] {
         assert!(typed(step).count() > 0, "{step}");
         assert!(typed(step).all(|step| step.text.is_none()), "{step}");
     }

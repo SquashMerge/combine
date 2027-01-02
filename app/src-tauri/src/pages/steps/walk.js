@@ -19,3 +19,16 @@ function focused() {
     el = more.activeElement;
   }
 }
+const isSecret = (el) => el.localName === 'input' && el.type === 'password';
+/** Does `writes`, and says whether `el` is still there and was for no password before it, meanwhile or after it. */
+function staysOpen(el, writes) {
+  let was = isSecret(el);
+  const watch = new MutationObserver(() => { was = true; });
+  watch.observe(el, { attributes: true, attributeFilter: ['type'] });
+  try {
+    writes();
+    return !was && watch.takeRecords().length === 0 && !isSecret(el) && el.isConnected;
+  } finally {
+    watch.disconnect();
+  }
+}
