@@ -28,14 +28,16 @@ from life import Ends  # noqa: E402
 
 LIMITS = {
     "ready": 600,  # the first boot of a new device, on a Mac that is busy
+    "create": 120,
     "call": 120,  # any other call of simctl
     "picture": 30,
     "idle": 600,  # without a call
     "total": 3600,
     "calls": remover.CALLS,
-    "settle": 1,  # seconds after which an app that ends at once has ended
+    "settle": 3,  # seconds the app has to run before the copy is ready
 }
 LOOKS = 5  # seconds between two looks at whether the device runs
+LOG_KEPT = 1 << 20  # bytes of the app's log that stay after the copy, its last ones
 
 
 def is_running(pid, device):
@@ -49,7 +51,7 @@ def is_running(pid, device):
 class Supervisor(life.Life):
     def __init__(self, root, slot, held):
         super().__init__(root, slot, held, LIMITS)
-        self.simctl = self.plan["simctl"]
+        self.simctl = sim.in_set(self.plan["simctl"], root)
         self.device = self.pid = self.remover = None
         self.looked = time.monotonic()
 
@@ -71,7 +73,8 @@ class Supervisor(life.Life):
             return file.read()
 
     def run_simctl(self, *args, limit=None, keep=False):
-        """What a call says. It holds `alive`, so the remover waits for it. `keep`: an end waits for it as well."""
+        """What a call says. It holds `alive`, so the remover waits for it. `keep`: an end waits for it as well,
+        and at its limit it goes on by itself, as what it asked for would still come."""
         limit = self.limits[limit or "call"]
         end = time.monotonic() + limit
         with tempfile.TemporaryFile() as said, tempfile.TemporaryFile() as wrong:
@@ -88,7 +91,7 @@ class Supervisor(life.Life):
                         raise Ends("simctl %s took more than %d s" % (args[0], limit))
                     time.sleep(life.POLL)
             finally:
-                if child.poll() is None:
+                if child.poll() is None and not keep:
                     child.kill()
                     child.wait()
             said.seek(0)
@@ -102,8 +105,7 @@ class Supervisor(life.Life):
 
     def start_device(self):
         plan = self.plan
-        slots.note(self.slot, self.copy, device_id=remover.MAKING)
-        device = self.run_simctl("create", remover.name_of(self.copy), plan["kind"], plan["runtime"], keep=True)
+        device = self.run_simctl("create", "combine-" + self.copy, plan["kind"], plan["runtime"], limit="create", keep=True)
         if not sim.is_id(device):
             raise Ends("simctl create gave no ID")
         slots.note(self.slot, self.copy, device_id=device)
@@ -124,7 +126,7 @@ class Supervisor(life.Life):
         except sim.Failed as why:
             raise Ends("the app didn't open, or ended as it did: %s" % why) from why
         finally:
-            in_device = os.path.join(os.path.expanduser(sim.DEVICES), self.device, "data" + log)
+            in_device = os.path.join(sim.set_of(self.root), self.device, "data" + log)
             if os.path.isfile(in_device):
                 os.symlink(in_device, self.path("logs", "app.log"))
         found = re.fullmatch(re.escape(plan["bundle"]) + r": (\d+)", said)
@@ -132,8 +134,10 @@ class Supervisor(life.Life):
             raise Ends("simctl launch gave no process")
         self.pid = int(found[1])
         end = time.monotonic() + self.limits["settle"]
-        while time.monotonic() < end and is_running(self.pid, self.device):
+        while time.monotonic() < end:
             self.look()
+            if not is_running(self.pid, self.device):
+                raise Ends("the app ended by itself within %d s of its start" % self.limits["settle"])
             time.sleep(life.POLL)
 
     # What `life` asks for.
@@ -203,9 +207,24 @@ class Supervisor(life.Life):
             raise sim.Failed("sips can't read the picture")
         return [int(side) for side in found]
 
+    def keep_logs(self):
+        """The app's log is a link into the device, and may be as long as the app likes. Its end stays."""
+        log = self.path("logs", "app.log")
+        if os.path.islink(log):
+            last = b""
+            # The app could have put a pipe there.
+            with contextlib.suppress(OSError), open(os.open(log, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as file:
+                file.seek(max(0, os.fstat(file.fileno()).st_size - LOG_KEPT))
+                last = file.read(LOG_KEPT)
+            os.unlink(log)
+            with open(log, "xb") as file:
+                file.write(last)
+        super().keep_logs()
+
     def run(self):
         self.begin()
         os.mkdir(self.path("pictures"), 0o700)
+        os.mkdir(sim.set_of(self.root), 0o700)
         try:
             self.start_remover()
             self.start_device()

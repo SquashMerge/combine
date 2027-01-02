@@ -1,5 +1,8 @@
 """What this tool asks of Apple's `simctl`, always for one device by its full ID and never for `booted` or `all`.
 
+A copy's device is in a device set of its own, a folder in the copy's root. A call that names the set reaches no
+device outside it, whatever ID or name that has, and the lists of Xcode and its Device Hub don't show what is in it.
+
 Nothing here changes `xcode-select`: each call gets its own DEVELOPER_DIR.
 """
 
@@ -13,7 +16,7 @@ import time
 XCODE = "/Applications/Xcode.app/Contents/Developer"
 SIMCTL = ("/usr/bin/xcrun", "simctl")
 LIST = 60  # seconds for a call that only asks
-DEVICES = "~/Library/Developer/CoreSimulator/Devices"
+SET = "devices"  # in the root
 LOGS = "~/Library/Logs/CoreSimulator"  # a folder for each device, which `simctl delete` leaves
 POLL = 0.1
 
@@ -27,6 +30,15 @@ def environment(given=None):
     given = os.environ if given is None else given
     known = {name: given[name] for name in ("HOME", "LANG", "LOGNAME", "PATH", "TMPDIR", "USER") if name in given}
     return {**known, "DEVELOPER_DIR": given.get("DEVELOPER_DIR") or XCODE}
+
+
+def set_of(root):
+    return os.path.join(root, SET)
+
+
+def in_set(simctl, root):
+    """`simctl` for the devices of this copy and no others."""
+    return [*simctl, "--set", set_of(root)]
 
 
 def is_id(text):

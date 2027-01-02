@@ -3,7 +3,7 @@
     sh tools/verify-phone-copy [CASE...]
 
 That builds the app. Each case makes a device of its own, which is deleted after it. No window appears, no setting
-of Xcode changes, and no other device is touched: that is checked.
+of Xcode changes, and no device of Xcode's own set is touched: that is checked.
 """
 
 import os
@@ -28,8 +28,13 @@ APP = os.environ.get("COMBINE_TRY_APP", "")
 
 
 def others():
-    """Each device that isn't a copy's, as it is."""
-    return {device: it for device, it in sim.devices(sim.SIMCTL).items() if not it[0].startswith("combine-")}
+    """The devices in Xcode's own set. A copy's is never among them. Whether one runs is its owner's."""
+    return {device: name for device, (name, _) in sim.devices(sim.SIMCTL).items()}
+
+
+def logs():
+    """Whose device has left logs."""
+    return set(os.listdir(os.path.expanduser(sim.LOGS)))
 
 
 class RealTest(unittest.TestCase):
@@ -53,9 +58,7 @@ class RealTest(unittest.TestCase):
         return said
 
     def assert_nothing_left(self, device, root):
-        self.assertNotIn(device, sim.devices(sim.SIMCTL))
-        for folder in (sim.DEVICES, sim.LOGS):
-            self.assertFalse(os.path.lexists(os.path.join(os.path.expanduser(folder), device)))
+        self.assertNotIn(device, logs())
         self.assertFalse(os.path.lexists(root))
         self.assertTrue(sim.until(lambda: subprocess.run(["/usr/bin/pgrep", "-f", device], capture_output=True).returncode == 1, 20))
         self.assertEqual(slots.read(self.state), {})
@@ -74,7 +77,12 @@ class RealTest(unittest.TestCase):
     def test_it_shows_the_app_and_leaves_nothing(self):
         said = self.start("hello", "--dark", scheme="dark")
         device, root = said["device"], said["root"]
-        self.assertEqual(sim.devices(sim.SIMCTL)[device], ("combine-" + said["copy"], "Booted"))
+        self.assertEqual(sim.devices(sim.in_set(sim.SIMCTL, root)), {device: ("combine-" + said["copy"], "Booted")})
+        self.assertEqual(others(), self.others)
+        # Nobody else's device can be named in that set.
+        for other in self.others:
+            with self.assertRaisesRegex(sim.Failed, "Invalid device"):
+                sim.ask(sim.in_set(sim.SIMCTL, root), "getenv", other, "HOME")
         log = Path(root, "logs/app.log")
         self.assertTrue(sim.until(lambda: log.read_text() == "started with hello --dark\n", 10), log.read_text())
         began = time.monotonic()
@@ -87,12 +95,12 @@ class RealTest(unittest.TestCase):
         self.assert_nothing_left(device, root)
 
     def test_an_app_that_ends_as_it_opens_leaves_its_log(self):
-        before = set(sim.devices(sim.SIMCTL))
+        before = logs()
         said = phone_copy.start_app(self.state, APP, args=["--quit"])
         self.assertEqual(said["state"], "ended", said)
         # iOS may open such an app a second time by itself.
         self.assertEqual(set(Path(said["logs"], "app.log").read_text().splitlines()), {"started with --quit"})
-        self.assertEqual((slots.read(self.state), set(sim.devices(sim.SIMCTL))), ({}, before))
+        self.assertEqual((slots.read(self.state), logs() - before, others()), ({}, set(), self.others))
 
     def test_a_killed_supervisor_leaves_nothing(self):
         said = self.start()
