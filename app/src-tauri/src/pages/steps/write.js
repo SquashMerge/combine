@@ -36,9 +36,9 @@ window.webkit?.messageHandlers?.combineWrites?.postMessage('');
 const isOpen = staysOpen(el, () => ask('execCommand', does, false, text));
 for (const type of ['beforeinput', 'input']) page.removeEventListener(type, hears, true);
 const after = now();
-/** What went in may be told when it's sure where: the page may have put it in another field. */
+/** What went in may be told when it's sure where: the page may have put it in another field, and only dots in this one. */
 const took = () => {
-  field.isOpen = isOpen && !field.wasSecret && focused() === el;
+  field.isOpen = isOpen && !field.wasSecret && !asked?.defaultPrevented && focused() === el;
   return 'took';
 };
 if (after[0] !== before[0]) return took();
