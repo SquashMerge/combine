@@ -56,8 +56,10 @@ impl Test {
     fn new(name: &str) -> Test {
         // As deep as the daemon's own folder is, for somebody with a long name.
         let deep = format!("{LONG_HOME}/Library/Application Support/com.squashmerge.combined");
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let short = format!("combine-try-real-{}-{name}", std::process::id());
+        // tools/verify-try sweeps this folder, also when this program was stopped.
+        let base = std::env::var("COMBINE_TRY_ROOT").expect("run sh tools/verify-try");
+        let base = fs::canonicalize(base).unwrap();
+        let short = format!("{}-{name}", std::process::id());
         let pad = deep
             .len()
             .saturating_sub(base.as_os_str().len() + short.len() + 2);
@@ -209,7 +211,8 @@ fn it_shows_the_app_and_leaves_nothing() {
     else {
         panic!()
     };
-    let Some(TryFrame::Picture(jpeg)) = read_try_frame(test.socket.as_mut().unwrap()).unwrap()
+    let Some(TryFrame::Picture { jpeg, .. }) =
+        read_try_frame(test.socket.as_mut().unwrap()).unwrap()
     else {
         panic!()
     };

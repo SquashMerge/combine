@@ -384,7 +384,7 @@ pub fn clean_up(
 }
 
 /// Whether a program runs whose command names one of the phones, or the set they are in.
-fn runs(caller: &mut Caller<'_>, set: &Path, ids: &[String]) -> Result<bool, String> {
+pub fn runs(caller: &mut Caller<'_>, set: &Path, ids: &[String]) -> Result<bool, String> {
     let said = caller
         .call(Program::Ps, None, ["-A", "-ww", "-o", "command="], LOOK)
         .map_err(|why| format!("ps: {}", tell(&why)))?;

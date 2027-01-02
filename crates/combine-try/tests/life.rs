@@ -120,10 +120,15 @@ impl Scene {
     }
 
     fn helper(&self, limits: &str) -> Helper {
+        self.helper_with(limits, &[])
+    }
+
+    fn helper_with(&self, limits: &str, more: &[(&str, &str)]) -> Helper {
         let (ours, its) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(LONG)).unwrap();
         let child = self
             .command("run", limits)
+            .envs(more.iter().copied())
             .stdin(Stdio::from(OwnedFd::from(its)))
             .spawn()
             .unwrap();
@@ -143,8 +148,14 @@ impl Scene {
         helper
     }
 
-    fn sweep(&self) -> bool {
-        self.command("sweep", "").status().unwrap().success()
+    /// The exit code: 0 when nothing is left, 3 when the rest is looked after, 1 when something stays.
+    fn sweep(&self) -> i32 {
+        self.command("sweep", "").status().unwrap().code().unwrap()
+    }
+
+    /// Where the newest app's words are.
+    fn log(&self, phone: &str) -> PathBuf {
+        self.left()[0].join(format!("phones/{phone}/data/tmp/combine-test-1.log"))
     }
 
     /// What the stand-ins were called with.
@@ -234,7 +245,7 @@ impl Helper {
     fn hear(&mut self) -> Option<TrySaid> {
         match read_try_frame(self.socket.as_mut().unwrap()).unwrap()? {
             TryFrame::Message(bytes) => Some(serde_json::from_slice(&bytes).unwrap()),
-            TryFrame::Picture(_) => panic!("a picture nobody asked for"),
+            TryFrame::Picture { .. } => panic!("a picture nobody asked for"),
         }
     }
 
@@ -296,7 +307,10 @@ impl Helper {
         let frame = read_try_frame(self.socket.as_mut().unwrap()).unwrap();
         assert_eq!(
             frame,
-            Some(TryFrame::Picture(format!("{width}x{height}").into_bytes()))
+            Some(TryFrame::Picture {
+                number: self.next,
+                jpeg: format!("{width}x{height}").into_bytes()
+            })
         );
         (width, height, app_running)
     }
@@ -699,12 +713,12 @@ fn a_killed_helper_leaves_it_to_sweep() {
     let mut helper = scene.helper("");
     helper.start();
     helper.opened(&scene.app());
-    assert!(scene.sweep(), "one that runs is no failure");
+    assert_eq!(scene.sweep(), 3, "one that runs is no failure");
     assert!(helper.picture().2, "and is left alone");
     helper.kill();
     assert_eq!(scene.left().len(), 1);
     // A look at the phone may have been under way.
-    until(|| scene.sweep() && scene.left().is_empty());
+    until(|| scene.sweep() == 0);
     scene.assert_nothing_left();
 }
 
@@ -721,11 +735,11 @@ fn a_helper_killed_while_a_call_runs_is_swept_after_the_call() {
         });
         until(|| scene.called(command) == 1);
         helper.kill();
-        assert!(scene.sweep());
+        assert_eq!(scene.sweep(), 3);
         assert_eq!(scene.left().len(), 1, "{command} is still under way");
         assert_eq!(scene.called("delete"), 0);
         scene.take(&format!("{command}-hangs"));
-        until(|| scene.sweep() && scene.left().is_empty());
+        until(|| scene.sweep() == 0);
         assert_eq!(scene.called("delete"), 1, "{command}");
         scene.assert_nothing_left();
     }
@@ -745,10 +759,10 @@ fn a_helper_killed_while_it_looks_is_swept_after_the_call() {
         first && looks()
     });
     helper.kill();
-    assert!(scene.sweep());
+    assert_eq!(scene.sweep(), 3);
     assert_eq!((scene.left().len(), scene.called("delete")), (1, 0));
     scene.take("list-hangs");
-    until(|| scene.sweep() && scene.left().is_empty());
+    until(|| scene.sweep() == 0);
     scene.assert_nothing_left();
 }
 
@@ -777,10 +791,10 @@ fn a_phone_whose_folder_was_deleted_is_not_called_gone() {
         assert!(fs::read_to_string(left[0].join("why"))
             .unwrap()
             .contains("still run"));
-        assert!(!scene.sweep());
+        assert_eq!(scene.sweep(), 1);
         assert_eq!(scene.left().len(), 1);
         scene.put("all-end");
-        until(|| scene.sweep());
+        until(|| scene.sweep() == 0);
         fs::remove_dir_all(scene.dir.join("aside")).unwrap();
         scene.assert_nothing_left();
     }
@@ -796,9 +810,275 @@ fn a_phone_that_cant_be_deleted_is_kept_and_told() {
     assert!(!helper.ended());
     let why = fs::read_to_string(scene.left()[0].join("why")).unwrap();
     assert!(why.contains("simctl delete"), "{why}");
-    assert!(!scene.sweep());
+    assert_eq!(scene.sweep(), 1);
     assert_eq!(scene.left().len(), 1);
     scene.take("delete-fails");
-    assert!(scene.sweep());
+    assert_eq!(scene.sweep(), 0);
+    scene.assert_nothing_left();
+}
+
+/// As when the daemon is killed: nobody reads what the helper prints, and its socket closes.
+#[test]
+fn a_log_that_nobody_reads_skips_no_clean_up() {
+    let scene = Scene::new();
+    let (ours, its) = UnixStream::pair().unwrap();
+    let mut command = scene.command("run", "");
+    command
+        .stdin(Stdio::from(OwnedFd::from(its)))
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    // The command still has the helper's end.
+    drop(command);
+    drop(child.stderr.take());
+    let mut helper = Helper {
+        child,
+        socket: Some(ours),
+        next: 0,
+        heard: Vec::new(),
+    };
+    helper.start();
+    helper.opened(&scene.app());
+    helper.socket = None;
+    assert!(helper.ended());
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn a_fault_of_the_helper_skips_no_clean_up() {
+    let scene = Scene::new();
+    let mut helper = scene.helper_with("", &[("COMBINE_TRY_FAULT", "1")]);
+    helper.start();
+    helper.send(TryAsk::Look {});
+    assert!(helper.ended());
+    assert!(helper.why().contains("fault"), "{}", helper.why());
+    scene.assert_nothing_left();
+}
+
+/// The socket stays open and full, so nothing but a limit can end it.
+#[test]
+fn a_daemon_that_does_not_read_stops_no_limit() {
+    for ends in ["stop", "nothing"] {
+        let scene = Scene::new();
+        let mut helper = scene.helper("write=500");
+        let phone = helper.start();
+        helper.opened(&scene.app());
+        fs::write(scene.log(&phone), "x".repeat(200_000)).unwrap();
+        for _ in 0..8 {
+            helper.send(TryAsk::Log { from: 0 });
+        }
+        if ends == "stop" {
+            helper.send(TryAsk::Stop {});
+        }
+        let end = Instant::now() + LONG;
+        while helper.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it still runs ({ends})");
+            thread::sleep(Duration::from_millis(50));
+        }
+        scene.assert_nothing_left();
+    }
+}
+
+#[test]
+fn the_time_is_over_during_a_call_too() {
+    let scene = Scene::new();
+    scene.put("bootstatus-hangs");
+    let mut helper = scene.helper("total=4000");
+    let start = helper.send(TryAsk::Start {
+        model: None,
+        scheme: None,
+    });
+    assert_eq!(code(&helper.answer(start)), TryFailure::NoAnswer);
+    assert!(helper.ended());
+    assert!(
+        helper.why().contains("its time is over"),
+        "{}",
+        helper.why()
+    );
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn an_answer_is_never_left_out() {
+    let scene = Scene::new();
+    let mut helper = scene.helper("");
+    let answer = helper.ask(TryAsk::Start {
+        model: Some("x".repeat(1_048_500)),
+        scheme: None,
+    });
+    assert!(
+        matches!(&answer, TryAnswer::Missing { what: TryMissing::Model, say } if say.len() < 1000)
+    );
+    scene.put("big-system");
+    assert_eq!(code(&helper.ask(TryAsk::Look {})), TryFailure::TooLarge);
+    helper.stop();
+    scene.assert_nothing_left();
+}
+
+/// A record that is gone is no proof that there is no phone, nor that somebody looks after it.
+#[test]
+fn a_folder_without_its_records_is_swept_all_the_same() {
+    for gone in [&["lock"][..], &["made"], &["lock", "made"]] {
+        let scene = Scene::new();
+        let mut helper = scene.helper("");
+        helper.start();
+        helper.opened(&scene.app());
+        helper.kill();
+        for file in gone {
+            fs::remove_file(scene.left()[0].join(file)).unwrap();
+        }
+        until(|| scene.sweep() == 0);
+        assert_eq!(scene.called("delete"), 1, "{gone:?}");
+        scene.assert_nothing_left();
+    }
+    // As a removal leaves it that was broken off at the very end.
+    let scene = Scene::new();
+    fs::create_dir_all(scene.folders().join("0123456789abcdef")).unwrap();
+    assert_eq!(scene.sweep(), 0);
+    scene.assert_nothing_left();
+}
+
+/// Without `made` and with an empty set only the processes know.
+#[test]
+fn a_phone_without_any_record_is_found_by_its_processes() {
+    let scene = Scene::new();
+    scene.put("app-stays");
+    let mut helper = scene.helper("");
+    helper.start();
+    helper.opened(&scene.app());
+    helper.kill();
+    until(|| !scene.runs("simctl --set"));
+    let folder = scene.left().remove(0);
+    fs::remove_file(folder.join("made")).unwrap();
+    fs::remove_dir_all(folder.join("phones")).unwrap();
+    assert_eq!(scene.sweep(), 1);
+    assert_eq!(scene.left(), [folder]);
+    scene.put("all-end");
+    until(|| scene.sweep() == 0);
+}
+
+#[test]
+fn a_folder_that_cant_be_removed_stops_no_other() {
+    let scene = Scene::new();
+    let stuck = scene.folders().join("new-0123456789abcdef");
+    fs::create_dir_all(stuck.join("phones/x")).unwrap();
+    fs::set_permissions(stuck.join("phones"), fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(&stuck)
+        .status()
+        .unwrap()
+        .success());
+    let mut helper = scene.helper("");
+    helper.start();
+    helper.kill();
+    until(|| {
+        assert_ne!(scene.sweep(), 0);
+        scene.left().len() == 1
+    });
+    assert_eq!((scene.sweep(), scene.called("delete")), (1, 1));
+    fs::set_permissions(stuck.join("phones"), fs::Permissions::from_mode(0o700)).unwrap();
+    // What the tries changed in it made it new again.
+    assert!([0, 3].contains(&scene.sweep()));
+}
+
+#[test]
+fn a_create_past_its_limit_is_left_to_sweep() {
+    let scene = Scene::new();
+    scene.put("create-hangs");
+    let mut helper = scene.helper_with("", &[("COMBINE_TRY_CALL_MS", "3000")]);
+    let answer = helper.ask(TryAsk::Start {
+        model: None,
+        scheme: None,
+    });
+    assert_eq!(code(&answer), TryFailure::NoAnswer);
+    assert!(!helper.ended());
+    assert!(scene.runs("create"), "nobody ended it");
+    assert_eq!(scene.sweep(), 3);
+    scene.take("create-hangs");
+    until(|| scene.sweep() == 0);
+    assert_eq!(scene.called("delete"), 1);
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn an_app_that_was_opened_without_an_answer_is_ended() {
+    let scene = Scene::new();
+    let mut helper = scene.helper_with("", &[("COMBINE_TRY_CALL_MS", "3000")]);
+    helper.start();
+    scene.put("launch-gives-no-answer");
+    assert_eq!(code(&helper.open(&scene.app())), TryFailure::NoAnswer);
+    until(|| !scene.runs("phones.json"));
+    scene.take("launch-gives-no-answer");
+    helper.opened(&scene.app());
+    helper.stop();
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn an_app_with_a_link_out_of_it_is_refused() {
+    let scene = Scene::new();
+    let mut helper = scene.helper("");
+    helper.start();
+    let (program, other) = (scene.app().join("Try"), scene.dir.join("other"));
+    fs::write(&other, "program").unwrap();
+    fs::remove_file(&program).unwrap();
+    for target in [other.as_path(), Path::new("../other"), Path::new("nowhere")] {
+        std::os::unix::fs::symlink(target, &program).unwrap();
+        assert_eq!(
+            code(&helper.open(&scene.app())),
+            TryFailure::NoApp,
+            "{target:?}"
+        );
+        fs::remove_file(&program).unwrap();
+    }
+    assert_eq!(scene.called("install"), 0);
+    // One that stays in it is fine, as frameworks have them.
+    fs::create_dir(scene.app().join("Versions")).unwrap();
+    fs::write(scene.app().join("Versions/Try"), "program").unwrap();
+    std::os::unix::fs::symlink("Versions/../Versions/Try", &program).unwrap();
+    helper.opened(&scene.app());
+    helper.stop();
+    scene.assert_nothing_left();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_build_with_a_locked_file_goes_away_too() {
+    let scene = Scene::new();
+    let lock = |how: &str| {
+        let done = Command::new("/usr/bin/chflags")
+            .arg(how)
+            .arg(scene.app().join("Try"))
+            .status();
+        assert!(done.unwrap().success());
+    };
+    lock("uchg");
+    let mut helper = scene.helper("");
+    helper.start();
+    helper.opened(&scene.app());
+    helper.opened(&scene.app());
+    helper.stop();
+    lock("nouchg");
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn a_pipe_in_the_logs_place_stops_nothing() {
+    let scene = Scene::new();
+    let mut helper = scene.helper("");
+    let phone = helper.start();
+    helper.opened(&scene.app());
+    fs::remove_file(scene.log(&phone)).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(scene.log(&phone))
+        .status()
+        .unwrap()
+        .success());
+    let answer = helper.ask(TryAsk::Log { from: 0 });
+    assert!(
+        matches!(&answer, TryAnswer::Log { text, .. } if text.is_empty()),
+        "{answer:?}"
+    );
+    helper.stop();
     scene.assert_nothing_left();
 }

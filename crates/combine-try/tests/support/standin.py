@@ -3,7 +3,8 @@
     standin.py FOLDER PROGRAM [ARG...]
 
 FOLDER has `calls`, what each call was given, and what a test wants: `<command>-fails`, `<command>-hangs`,
-`app-quits`, `app-quits-as-it-opens`, `app-stays`, `no-first-start`, `no-system`, `free` (KiB), and `all-end`, after which
+`app-quits`, `app-quits-as-it-opens`, `app-stays`, `big-system`,
+`launch-gives-no-answer` (the app runs all the same), `no-first-start`, `no-system`, `free` (KiB), and `all-end`, after which
 nothing of it goes on.
 """
 
@@ -80,7 +81,7 @@ def simctl(args):
     if wants(command + "-fails"):
         sys.exit("words of simctl")
     if command == "list" and args[-1] == "runtimes":
-        print(json.dumps({"runtimes": [] if wants("no-system") else RUNTIMES}))
+        print(json.dumps({"runtimes": [] if wants("no-system") else [{**it, "name": it["name"] + "x" * 1100000 * wants("big-system")} for it in RUNTIMES]}))
         return
     with phones(found) as there:
         if command == "list":
@@ -113,10 +114,13 @@ def simctl(args):
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
                 )
             there[it][1] = app.pid
-            print("%s: %d" % (bundle, app.pid))
+            if not wants("launch-gives-no-answer"):
+                print("%s: %d" % (bundle, app.pid))
         elif command == "io":
             with open(args[-1], "w") as file:
                 file.write("1206x2622")
+    while command == "launch" and wants("launch-gives-no-answer") and not wants("all-end"):
+        time.sleep(0.02)
 
 
 def sips(args):

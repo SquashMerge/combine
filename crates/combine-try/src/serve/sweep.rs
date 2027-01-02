@@ -1,64 +1,75 @@
 //! Takes away what ended tests left.
 
+use std::fmt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use crate::folder::Folder;
-use crate::run::Runner;
+use crate::folder::{Folder, Found, Taken};
+use crate::run::{note, Runner};
 use crate::xcode::{self, Caller, NoXcode};
 
-/// 0 when nothing is left but tests that somebody looks after.
+/// What is left is only what somebody looks after, or a call that is still under way.
+const HELD: u8 = 3;
+
+/// 0 when nothing at all is left, 3 when the rest is looked after, 1 when something couldn't be taken
+/// away. One that can't be never stops the others.
 pub fn run(all: &Path) -> ExitCode {
-    let folders = match Folder::all(all) {
-        Ok(folders) => folders,
+    let found = match Folder::all(all) {
+        Ok(found) => found,
         Err(error) => {
-            eprintln!("combine-try: {}: {error}", all.display());
+            note(format_args!("{}: {error}", all.display()));
             return ExitCode::FAILURE;
         }
     };
-    let mut is_clean = true;
-    for path in folders {
-        match Folder::take_over(&path) {
-            Ok(None) => {}
-            Ok(Some(folder)) => is_clean &= take_away(folder, None).is_ok(),
-            Err(error) => {
-                eprintln!("combine-try: {}: {error}", path.display());
-                is_clean = false;
-            }
+    let (mut is_held, mut is_stuck) = (false, false);
+    let mut stuck = |what: fmt::Arguments<'_>| {
+        note(what);
+        is_stuck = true;
+    };
+    for found in found {
+        match found {
+            Found::Unread(error) => stuck(format_args!("{}: {error}", all.display())),
+            Found::New(path) => match Folder::remove_new(&path) {
+                Ok(is_gone) => is_held |= !is_gone,
+                Err(error) => stuck(format_args!("{}: {error}", path.display())),
+            },
+            Found::Test(path) => match Folder::take_over(&path) {
+                Ok(Taken::Gone) => {}
+                Ok(Taken::Held) => is_held = true,
+                Ok(Taken::Ours(folder)) => {
+                    if let Err(why) = take_away(folder, None) {
+                        stuck(format_args!("{}: {why}", path.display()));
+                    }
+                }
+                Err(error) => stuck(format_args!("{}: {error}", path.display())),
+            },
         }
     }
-    if is_clean {
-        ExitCode::SUCCESS
-    } else {
+    if is_stuck {
         ExitCode::FAILURE
+    } else if is_held {
+        ExitCode::from(HELD)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
-/// Deletes a test's phone and then its folder. Where that fails all stays, with the reason. `phone` is
-/// the ID of the one that runs, for a helper that knows it.
+/// Deletes a test's phone and then its folder. Where that fails the folder stays, with the reason.
+/// `phone` is the ID of the one that runs, for a helper that knows it.
 pub fn take_away(mut folder: Folder, phone: Option<&str>) -> Result<(), String> {
-    let why = match delete_phone(&mut folder, phone) {
-        Ok(()) => {
-            let path = folder.phones();
-            return folder.remove().map_err(|error| {
-                let why = format!("{} can't be removed: {error}", path.display());
-                eprintln!("combine-try: {why}");
-                why
-            });
-        }
-        Err(why) => why,
-    };
-    eprintln!("combine-try: a phone stays: {why}");
-    folder.keep(&why);
-    Err(why)
+    delete_phone(&mut folder, phone)
+        .map_err(|why| format!("a phone stays: {why}"))
+        .and_then(|()| {
+            let removed = folder.remove();
+            removed.map_err(|error| format!("its folder can't be removed: {error}"))
+        })
+        .inspect_err(|why| folder.keep(why))
 }
 
 fn delete_phone(folder: &mut Folder, phone: Option<&str>) -> Result<(), String> {
     folder.mend(phone).map_err(|error| error.to_string())?;
-    let Some(made) = folder.read_made().map_err(|error| error.to_string())? else {
-        // `create` was never called.
-        return Ok(());
-    };
+    let made = folder.read_made().map_err(|error| error.to_string())?;
+    let is_empty = folder.has_empty_set().map_err(|error| error.to_string())?;
     let mut runner = Runner::new(folder.lock().map_err(|error| error.to_string())?);
     let (words, set) = (folder.logs(), folder.phones());
     let mut caller = Caller {
@@ -66,9 +77,15 @@ fn delete_phone(folder: &mut Folder, phone: Option<&str>) -> Result<(), String> 
         words: &words,
         break_off: &mut || false,
     };
+    // Without `made`, `create` was never called, or somebody deleted it. The set and the processes
+    // know, and where there is neither, no Xcode is needed to say so.
+    if made.is_none() && is_empty && !xcode::runs(&mut caller, &set, &[])? {
+        return Ok(());
+    }
     let developer = xcode::developer(&mut caller).map_err(|why| match why {
         NoXcode::Lacks(_) => "there is no Xcode to delete it with".to_owned(),
         NoXcode::Unanswered(why) => format!("xcode-select {}", xcode::tell(&why)),
     })?;
-    xcode::clean_up(&mut caller, &developer, &set, phone.unwrap_or(&made))
+    let made = phone.or(made.as_deref()).unwrap_or_default();
+    xcode::clean_up(&mut caller, &developer, &set, made)
 }

@@ -83,6 +83,12 @@ id = "helper-is-nobodys-library"
 crates = ["combine-try"]
 reason = "What drives a simulator can hang or crash; it stays in a process of its own."
 
+[[crate_allow]]
+id = "helper-has-few-crates"
+packages = ["combine-try"]
+crates = ["combine-protocol", "plist", "serde", "serde_json", "sha2"]
+reason = "No crate that loads a library, calls Apple's frameworks or opens a socket."
+
 # --- Rust paths and identifiers in production source.
 # A path rule matches `use` trees (braces expanded, aliases included) and qualified paths
 # in code, after test-gated items are removed. Dependency renames map back to the real
@@ -133,11 +139,24 @@ forbid = ["unlock"]
 reason = "A free lock must say that the helper and all its calls are gone."
 
 # The live view will need Apple's private interfaces. They get a folder and a rule of their own then.
-[[rust_path]]
-id = "helper-loads-nothing"
+[[rust_ident]]
+id = "helper-has-no-unsafe-code"
 in = ["crates/combine-try/src/**"]
-forbid = ["libc", "libloading", "objc2", "objc2_foundation", "block2", "core_foundation", "std::ffi::c_void"]
+forbid = ["unsafe", "extern"]
 reason = "The helper uses Apple's public programs only, and loads no library."
+
+# Its one socket is the one it is given.
+[[rust_ident]]
+id = "helper-opens-no-socket"
+in = ["crates/combine-try/src/**"]
+forbid = ["UnixListener", "UnixDatagram", "TcpStream", "SocketAddr"]
+reason = "Only the daemon talks to the helper, over the pair of sockets it made."
+
+[[rust_ident]]
+id = "helper-writes-its-log-by-note"
+in = ["crates/combine-try/src/**"]
+forbid = ["print", "println", "eprint", "eprintln", "dbg"]
+reason = "These end the program where nobody reads, and then no phone is taken away."
 
 [[rust_path]]
 id = "js-engine-only-in-loader"

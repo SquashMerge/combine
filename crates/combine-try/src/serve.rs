@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use crate::run::note;
+
 /// The daemon's end closed, or it said something wrong.
 const USAGE: u8 = 2;
 
@@ -18,6 +20,8 @@ struct Limits {
     total: Duration,
     settle: Duration,
     look: Duration,
+    /// How long the daemon may take to read one frame.
+    write: Duration,
     log: u64,
     free: u64,
 }
@@ -27,6 +31,7 @@ const LIMITS: Limits = Limits {
     total: Duration::from_secs(3600),
     settle: Duration::from_secs(3),
     look: Duration::from_secs(5),
+    write: Duration::from_secs(10),
     log: 200_000_000,
     free: 15_000_000_000,
 };
@@ -50,7 +55,9 @@ pub fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("combine-try: started by combined: combine-try run|sweep --folder FOLDER");
+    note(format_args!(
+        "started by combined: combine-try run|sweep --folder FOLDER"
+    ));
     ExitCode::from(USAGE)
 }
 
@@ -72,6 +79,7 @@ fn limits() -> Limits {
             "total" => limits.total = time,
             "settle" => limits.settle = time,
             "look" => limits.look = time,
+            "write" => limits.write = time,
             "log" => limits.log = value,
             "free" => limits.free = value,
             _ => {}
