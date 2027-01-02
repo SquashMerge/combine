@@ -1,4 +1,4 @@
-//! Protocol 36: each press of a Start or an answer has its own number, and an act says what the user
+//! Protocol 37: each press of a Start or an answer has its own number, and an act says what the user
 //! saw, so that the daemon refuses what isn't so any more.
 
 mod common;

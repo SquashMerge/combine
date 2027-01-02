@@ -29,7 +29,7 @@ pub struct TrackerItem {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub owner: Option<ItemOwner>,
     /// When an agent last changed it. Later after any other change too, at least by a millisecond
-    /// (version 36).
+    /// (version 37).
     pub written_ms: u64,
     /// When an agent last wrote it or said that it is still right.
     pub checked_ms: u64,
@@ -56,7 +56,7 @@ pub struct TrackerItem {
     /// The `wait` that `answer` is for: another than the item's once the item has asked anew.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub answer_to: Option<u64>,
-    /// Which press `start` is of, and `answer` (version 36). Each press has another, larger one,
+    /// Which press `start` is of, and `answer` (version 37). Each press has another, larger one,
     /// whatever the clock says, and none is ever used again. Absent without one, to leave the list
     /// room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,18 +155,18 @@ pub enum ItemDoneBy {
 pub struct ActOnItem {
     pub request: RequestId,
     pub item: u64,
-    /// The item as the user saw it (version 36). When it is another by now, the answer is
+    /// The item as the user saw it (version 37). When it is another by now, the answer is
     /// `item_changed`, unless it is as `action` wants it already.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<ItemSeen>,
-    /// The client's own name of this press, of 1 to 64 bytes and never used again (version 36). It
+    /// The client's own name of this press, of 1 to 64 bytes and never used again (version 37). It
     /// is kept with the Start or the answer, so that the same press made again does nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub action: ItemAction,
 }
 
-/// What tells an item from what it was before (version 36).
+/// What tells an item from what it was before (version 37).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSeen {
     pub written_ms: u64,
@@ -177,7 +177,7 @@ pub struct ItemSeen {
     pub postponed_until_ms: Option<u64>,
 }
 
-/// A Start or an answer as the user saw it (version 36): its request, the press it was last sent
+/// A Start or an answer as the user saw it (version 37): its request, the press it was last sent
 /// with, and how it stood. An action on one that isn't so any more is answered `item_changed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentPress {
@@ -193,7 +193,7 @@ pub enum ItemAction {
     /// has no Start yet.
     Start {
         terminal: TermId,
-        /// The program of the owner as the user saw it (version 36). When it is another by now, the
+        /// The program of the owner as the user saw it (version 37). When it is another by now, the
         /// answer is `item_changed`.
         #[serde(skip_serializing_if = "Option::is_none")]
         app: Option<String>,
@@ -201,7 +201,7 @@ pub enum ItemAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         postponed_until_ms: Option<u64>,
     },
-    /// Has the Start `sent` sent again (version 36).
+    /// Has the Start `sent` sent again (version 37).
     StartAgain {
         terminal: TermId,
         sent: SentPress,
@@ -229,7 +229,7 @@ pub enum ItemAction {
         /// The item's `wait` as the user saw it. Refused when the item has asked anew since.
         wait: u64,
         text: String,
-        /// The answer that this one takes the place of (version 36).
+        /// The answer that this one takes the place of (version 37).
         #[serde(skip_serializing_if = "Option::is_none")]
         replaces: Option<SentPress>,
         /// The item's `postponed_until_ms` as the user saw it.
