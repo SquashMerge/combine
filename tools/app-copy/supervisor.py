@@ -21,13 +21,8 @@ import contextlib
 import json
 import os
 import select
-import shutil
-import signal
-import socket
-import stat
 import subprocess
 import sys
-import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,9 +30,10 @@ TOOLS = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(TOOLS, "herdr-core-keeper")]
 
 import keeper  # noqa: E402
+import life  # noqa: E402
 import own  # noqa: E402
-import slots  # noqa: E402
 import walls  # noqa: E402
+from life import PICTURES_KEPT, Ends  # noqa: E402, F401
 
 POLL = 0.05
 LIMITS = {
@@ -51,14 +47,7 @@ LIMITS = {
     "back": 30,  # a core that doesn't answer at the end
 }
 LAST_LOOK = 5  # seconds for what the page shows when it isn't as it has to be
-LOGS_KEPT = 5
-PICTURES_KEPT = 20
-RECORD = "copy.json"  # in a folder with logs
 SOL_LOCAL, LOCAL_PEERPID = 0, 2  # sys/un.h
-
-
-class Ends(Exception):
-    """The copy can't go on."""
 
 
 def listens(path, root, noted_root):
@@ -67,45 +56,15 @@ def listens(path, root, noted_root):
         return line.getsockopt(SOL_LOCAL, LOCAL_PEERPID)
 
 
-class Supervisor:
+class Supervisor(life.Life):
     def __init__(self, root, slot, held):
-        self.root, self.slot, self.held = root, slot, int(held)
-        self.identity = keeper.identity(root)
-        self.copy = root.rsplit(".", 1)[1]
-        self.state_folder = os.path.dirname(slot)
-        with open(self.path("plan.json"), encoding="utf-8") as file:
-            self.plan = json.load(file)
-        self.limits = {**LIMITS, **self.plan.get("limits", {})}
-        self.began = self.used = time.monotonic()
-        self.state = "starting"
-        # Why it ends. `asked`: somebody wanted it to. `now`: calls under way don't hold it.
-        self.why, self.asked, self.now = None, False, False
-        self.told = False
-        self.calls = 0
-        self.tries = 0  # at a picture, each with its number as its name
-        self.made = []  # the numbers of those that are there, the newest last
-        self.changed = threading.Condition()
-        self.one_call = threading.Lock()
+        super().__init__(root, slot, held, LIMITS)
         self.keeper = self.daemon = self.app = self.core = None
         self.asks = self.decoy = None
         self.waited = None  # seconds that the start took longer for the test of what a page can reach
         self.seen = None  # what the app or the core answered last, when that is why it ends
 
-    def path(self, *names):
-        return os.path.join(self.root, *names)
-
-    def end(self, why, asked=False, now=False):
-        """Asks for the end. The first reason stays."""
-        with self.changed:
-            if self.why is None:
-                self.why, self.asked = why, asked
-            self.now = self.now or now
-            self.changed.notify_all()
-
     # What it starts.
-
-    def log(self, name):
-        return open(self.path("logs", name), "ab")
 
     def start_keeper(self):
         session = "c" + self.copy
@@ -297,12 +256,7 @@ class Supervisor:
 
     def look(self):
         """Raises Ends when something ended, a limit is reached or somebody asked."""
-        if self.told:
-            self.end("it was told to end", asked=True)
-        with self.changed:
-            if self.why is not None:
-                raise Ends(self.why)
-            idle = self.state == "ready" and not self.calls and time.monotonic() - self.used
+        idle = self.look_at_asked()
         for child, what in ((self.app, "the app"), (self.daemon, "its daemon"), (self.keeper, "its keeper")):
             if child is not None and child.poll() is not None:
                 raise Ends("%s ended by itself (%d)" % (what, child.returncode))
@@ -310,58 +264,12 @@ class Supervisor:
             # The connection ended, or says what nobody asked. The core may still be there.
             self.core.close()
             self.watch_core()
-        if time.monotonic() - self.began >= self.limits["total"]:
-            self.end("it ran for %d s, the longest it may" % self.limits["total"], now=True)
-        elif idle and idle >= self.limits["idle"]:
-            self.end("nobody used it for %d s" % self.limits["idle"])
+        self.look_at_time(idle)
 
     # What it is asked.
 
-    def listen(self):
-        listener = socket.socket(socket.AF_UNIX)
-        listener.bind(self.path("control.sock"))
-        listener.listen(16)
-        slots.note(self.slot, self.copy, control=keeper.identity(self.path("control.sock")))
-        threading.Thread(target=self.accept, args=(listener,), daemon=True).start()
-
-    def accept(self, listener):
-        while True:
-            client, _ = listener.accept()
-            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
-
-    def serve(self, client):
-        with client:
-            try:
-                client.settimeout(10)
-                asked = json.loads(client.makefile("r", encoding="utf-8").readline())
-                client.settimeout(None)
-                said = self.answer(asked)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-                said = {"problem": "this is no call: %s" % error}
-            try:
-                client.sendall(json.dumps(said).encode() + b"\n")
-            except OSError:
-                pass  # It didn't wait.
-
-    def answer(self, asked):
-        if asked.get("copy") != self.copy:
-            return {"state": "ended", "why": "this is another copy"}
-        operation = asked["op"]
-        if operation == "stop":
-            self.end("it was asked to stop", asked=True)
-        elif operation == "ready":
-            with self.changed:
-                self.changed.wait_for(lambda: self.state != "starting" or self.why is not None)
-        elif operation == "call":
-            return self.call(asked["call"])
-        elif operation != "about":
-            return {"problem": "there is no %r" % operation}
-        return self.about()
-
     def about(self):
-        with self.changed:
-            said = {"state": "ending", "why": self.why} if self.why is not None else {"state": self.state}
-            said["calls"] = self.calls  # under way
+        said = self.about_life()
         children = {"keeper": self.keeper, "leash": self.daemon, "app": self.app}
         said["processes"] = {name: child.pid for name, child in children.items() if child is not None}
         said["processes"]["supervisor"] = os.getpid()
@@ -371,29 +279,13 @@ class Supervisor:
             said["from_app"] = self.seen
         return said
 
-    def call(self, call):
-        """Hands a call to the app, one at a time, and gives its answer."""
-        with self.changed:
-            if self.why is not None:
-                return self.about()
-            if self.state != "ready":
-                return {"problem": "it isn't ready yet"}
-            self.calls += 1
-        try:
-            with self.one_call:
-                if self.why is not None:
-                    return self.about()  # It waited for another, and the end came first.
-                if call.get("op") == "picture":
-                    return self.picture()
-                said = self.ask_app(call)
-                if "answer" in said and call.get("op") == "read" and call.get("terminals"):
-                    said["terminals"] = self.terminals()
-                return said
-        finally:
-            with self.changed:
-                self.calls -= 1
-                self.used = time.monotonic()
-                self.changed.notify_all()
+    def do(self, call):
+        if call.get("op") == "picture":
+            return self.picture()
+        said = self.ask_app(call)
+        if "answer" in said and call.get("op") == "read" and call.get("terminals"):
+            said["terminals"] = self.terminals()
+        return said
 
     def picture(self):
         """Has the app write one, of its whole window, and says where. Only the newest stay, and a try that
@@ -408,30 +300,8 @@ class Supervisor:
         except OSError as error:
             return {"answer": {"problem": "its file isn't one of the copy's: %s" % error}}
         said["picture"] = self.path("pictures", "%d.jpg" % self.tries)
-        self.made.append(self.tries)
-        if len(self.made) > PICTURES_KEPT:
-            with contextlib.suppress(OSError), self.pictures() as folder:
-                os.unlink("%d.jpg" % self.made.pop(0), dir_fd=folder)
+        self.add_picture()
         return said
-
-    @contextlib.contextmanager
-    def pictures(self):
-        """Their folder, which the app makes. No link is followed to it, nor from it: this isn't behind its wall."""
-        folder = os.open(self.path("pictures"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            yield folder
-        finally:
-            os.close(folder)
-
-    def open_picture(self, number):
-        with self.pictures() as folder:
-            # A pipe there would have it wait.
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-            file = os.fdopen(os.open("%d.jpg" % number, flags, dir_fd=folder), "rb")
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            file.close()
-            raise OSError("it is no plain file")
-        return file
 
     def ask_app(self, call, limit=None):
         limit = self.limits["step"] if limit is None else limit
@@ -468,14 +338,7 @@ class Supervisor:
     # Its life.
 
     def run(self):
-        # Handlers rather than SIG_IGN, which its programs would inherit.
-        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-            signal.signal(number, self.on_signal)
-        os.mkdir(self.path("logs"), 0o700)
-        self.listen()
-        os.mkfifo(self.path("alive"), 0o600)
-        self.alive = os.open(self.path("alive"), os.O_RDWR | os.O_CLOEXEC)
-        slots.note(self.slot, self.copy, alive=keeper.identity(self.path("alive")))
+        self.begin()
         try:
             if self.plan["walled"]:
                 self.test_walls()
@@ -499,9 +362,6 @@ class Supervisor:
             # A call that waits for an app that is gone has nothing to wait for.
             self.end(str(why), now=self.app is not None and self.app.poll() is not None)
         self.finish()
-
-    def on_signal(self, *_):
-        self.told = True
 
     def finish(self):
         print("it ends: %s" % self.why, flush=True)
@@ -528,14 +388,8 @@ class Supervisor:
                 print("its logs aren't kept: %s" % error, flush=True)
         # `alive` closes with this process, and the keeper goes on.
 
-    def end_calls(self):
-        """Lets the calls under way finish or reach their limits."""
-        end = self.began + self.limits["total"]
-        with self.changed:
-            while self.calls and not self.now:
-                self.changed.wait(POLL)
-                if self.app.poll() is not None or time.monotonic() >= end:
-                    self.now = True
+    def is_over(self):
+        return self.app.poll() is not None
 
     @staticmethod
     def let_go(child):
@@ -543,36 +397,6 @@ class Supervisor:
             child.stdin.close()
         except OSError:
             pass
-
-    def keep_logs(self):
-        state = self.state_folder
-        kept = os.path.join(state, self.copy)
-        shutil.copytree(self.path("logs"), kept)
-        # The last thing that somebody saw of it.
-        if self.made:
-            with contextlib.suppress(OSError), self.open_picture(self.made[-1]) as picture:
-                with open(os.path.join(kept, "last.jpg"), "wb") as file:
-                    shutil.copyfileobj(picture, file)
-        with open(os.path.join(kept, "why"), "w", encoding="utf-8") as file:
-            file.write(self.why + "\n")
-        with open(os.path.join(kept, RECORD), "w", encoding="utf-8") as file:
-            json.dump({"logs_of_copy": self.copy, "folder": keeper.identity(kept)}, file)
-        runs = [(os.path.join(state, name), record) for name in os.listdir(state) if (record := log_record(state, name))]
-        runs.sort(key=lambda run: os.path.getmtime(run[0]), reverse=True)
-        for old, record in runs[LOGS_KEPT:]:
-            keeper.remove(old, record["folder"])
-
-
-def log_record(state, name):
-    """What a folder with the logs of a copy says of itself. None for any other, whatever its name."""
-    try:
-        with open(os.path.join(state, name, RECORD), encoding="utf-8") as file:
-            record = json.load(file)
-        if record["logs_of_copy"] == name and keeper.is_same(os.path.join(state, name), record["folder"]):
-            return record
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
 
 
 if __name__ == "__main__":
