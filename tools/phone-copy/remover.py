@@ -100,7 +100,9 @@ def clean_up(simctl, slot, entry):
     if os.path.lexists(root) and not keeper.is_same(root, noted):
         return "another folder is in the place of %s" % root
     its_set = sim.set_of(root)
-    if os.path.lexists(its_set) and not keeper.is_same(its_set, entry["set"] or ()):
+    # The supervisor may have been killed before it noted the folder. There is no device yet then.
+    is_new = entry["set"] is None and os.path.isdir(its_set) and not os.path.islink(its_set) and not os.listdir(its_set)
+    if os.path.lexists(its_set) and not is_new and not keeper.is_same(its_set, entry["set"] or ()):
         return "another folder is in the place of %s" % its_set
     try:
         remove_devices(simctl, entry)
