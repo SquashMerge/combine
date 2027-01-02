@@ -18,6 +18,7 @@ use objc2_web_kit::WKWebView;
 
 use super::super::engine::{Input, InputMade, Key, NotMade};
 use super::super::gesture::Gestures;
+use super::copy::leaves_out_covered;
 use super::scripts;
 
 /// How many of the keys made last are remembered.
@@ -81,8 +82,13 @@ fn time() -> f64 {
 
 /// The place in the window of a point of the page.
 fn in_window(web: &WKWebView, x: f64, y: f64) -> NSPoint {
-    // WebKit moves the page down by what of the window covers the view's top.
-    let y = y + web.safeAreaInsets().top;
+    // WebKit moves the page down by what of the window covers the view's top, but not in a copy.
+    let covered = if leaves_out_covered(web) {
+        web.safeAreaInsets().top
+    } else {
+        0.0
+    };
+    let y = y + covered;
     let y = if web.isFlipped() {
         y
     } else {
