@@ -173,20 +173,25 @@ fn views() -> Vec<Retained<WKWebView>> {
     found
 }
 
-/// Whether a page is one that a user could see. An agent's test copy of a page is not: it lies at the
-/// bottom of the window, with a plain cover of its size right over it.
+/// Whether a page is one that a user could see. An agent's test copy of a page is not, unless it is
+/// watched: it lies in a view of its own at the bottom of the window, with a plain cover of that one's
+/// size right over it.
 fn is_in_sight(web: &WKWebView) -> bool {
     if web.isHiddenOrHasHiddenAncestor() {
         return false;
     }
+    let mut view: Retained<NSView> = Retained::into_super(web.retain());
     // SAFETY: a getter of a live view, on the main thread.
-    let Some(parent) = (unsafe { web.superview() }) else {
-        return false;
-    };
-    let beside = parent.subviews().to_vec();
-    let at = beside.iter().position(|view| std::ptr::eq(&**view, &**web));
-    let over = at.and_then(|at| beside.get(at + 1));
-    !over.is_some_and(|over| over.frame() == web.frame() && is_cover(over))
+    while let Some(parent) = unsafe { view.superview() } {
+        let beside = parent.subviews().to_vec();
+        let at = beside.iter().position(|one| *one == view);
+        let over = at.and_then(|at| beside.get(at + 1));
+        if over.is_some_and(|over| over.frame() == view.frame() && is_cover(over)) {
+            return false;
+        }
+        view = parent;
+    }
+    web.window().is_some()
 }
 
 /// Whether a view is a cover as the app makes them, which nothing under it shows through.
@@ -327,10 +332,23 @@ pub fn hide(which: usize, is_clear: bool, mtm: MainThreadMarker) -> Result<(), S
     over.setBorderWidth(0.0);
     over.setTransparent(is_clear);
     over.setFillColor(&NSColor::windowBackgroundColor());
-    over.setFrame(web.frame());
     // SAFETY: a getter of a live view, on the main thread.
     let parent = unsafe { web.superview() }.ok_or("it isn't in the window")?;
-    parent.addSubview_positioned_relativeTo(&over, NSWindowOrderingMode::Above, Some(&web));
+    let content = shown(|shown| shown.window.contentView()).flatten();
+    // In a view of its own, as the app's are, from the first cover on.
+    let (holder, parent) = if Some(&parent) == content.as_ref() {
+        let holder = NSView::initWithFrame(NSView::alloc(mtm), web.frame());
+        parent.replaceSubview_with(&web, &holder);
+        web.setFrameOrigin(NSPoint::ZERO);
+        holder.addSubview(&web);
+        (holder, parent)
+    } else {
+        // SAFETY: as above.
+        let window = unsafe { parent.superview() }.ok_or("it isn't in the window")?;
+        (parent, window)
+    };
+    over.setFrame(holder.frame());
+    parent.addSubview_positioned_relativeTo(&over, NSWindowOrderingMode::Above, Some(&holder));
     Ok(())
 }
 
