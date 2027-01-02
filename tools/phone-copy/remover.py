@@ -7,11 +7,11 @@ that is killed. Then it waits for the calls of `simctl` that were under way, whi
 device down, deletes it, removes ROOT and clears the slot. `phone_copy.py recover` does the same where this one
 was killed too.
 
-It deletes one device by its full ID: the one the slot names, and only while that still has the name that the
-tool gave it, `combine-<COPY>`. The slot says `making` before `simctl create` is called. Where the ID was never
-noted, the name tells: it has the copy's random name in it, and there must be exactly one.
+It deletes what is in the copy's own device set, ROOT/devices, where only the copy makes devices. It asks for no
+other set, so a device that somebody else has is out of its reach, also one with the same name.
 """
 
+import contextlib
 import json
 import os
 import signal
@@ -26,18 +26,14 @@ import keeper  # noqa: E402
 import sim  # noqa: E402
 import slots  # noqa: E402
 
-MAKING = "making"
 SAYS = "remover: "
-CALLS = 90  # seconds for the calls under way, once the supervisor is gone
+WAITS = SAYS + "a call of simctl still runs; the device goes and the slot is free once it is over"
+CALLS = 90  # seconds for the calls under way, once the supervisor is gone, before it says so
 SHUTDOWN, DELETE = 90, 90
 
 
 class Kept(Exception):
     """Its end can't be proved, so the slot stays."""
-
-
-def name_of(copy):
-    return "combine-" + copy
 
 
 def has_ended(alive, limit):
@@ -51,43 +47,40 @@ def has_ended(alive, limit):
     return sim.until(is_over, limit)
 
 
-def remove_device(simctl, entry):
-    """Leaves nothing of the device of this reservation."""
-    if entry["device_id"] is None:
-        return
-    name = name_of(entry["copy"])
-    there = sim.devices(simctl)
-    if entry["device_id"] == MAKING:
-        named = [device for device, (its_name, _) in there.items() if its_name == name]
-        if len(named) > 1:
-            raise Kept("there are %d devices named %s" % (len(named), name))
-        if not named:
-            return
-        device = named[0]
-    else:
-        device = entry["device_id"]
-    if not sim.is_id(device):
-        raise Kept("%r is no device's full ID" % device)
-    if device in there:
-        if there[device][0] != name:
-            raise Kept("the device %s isn't named %s any more" % (device, name))
-        if there[device][1] != "Shutdown":
-            try:
-                sim.ask(simctl, "shutdown", device, limit=SHUTDOWN)
-            except sim.Failed as why:
-                # It may have been going down already. The list decides.
-                print(SAYS + str(why), flush=True)
-            if not sim.until(lambda: sim.devices(simctl).get(device, (name, "Shutdown"))[1] == "Shutdown", SHUTDOWN):
+def shut_down(simctl, device):
+    try:
+        sim.ask(simctl, "shutdown", device, limit=SHUTDOWN)
+    except sim.Failed as why:
+        # It may have been going down already. The list decides.
+        print(SAYS + str(why), flush=True)
+
+
+def remove_devices(simctl, entry):
+    """Leaves nothing of what is in the set of this reservation."""
+    folder = sim.set_of(entry["root"])
+    try:
+        is_empty = not os.listdir(folder)
+    except FileNotFoundError:
+        is_empty = True
+    simctl = sim.in_set(simctl, entry["root"])
+    there = {} if is_empty else sim.devices(simctl)
+    for device, (_, state) in there.items():
+        if not sim.is_id(device):
+            raise Kept("%r is no device's full ID" % device)
+        if state != "Shutdown":
+            shut_down(simctl, device)
+            if not sim.until(lambda device=device: sim.devices(simctl).get(device, (None, "Shutdown"))[1] == "Shutdown", SHUTDOWN):
                 raise Kept("the device %s doesn't shut down" % device)
         sim.ask(simctl, "delete", device, limit=DELETE)
-        if device in sim.devices(simctl):
-            raise Kept("the device %s is still there" % device)
-    folder = os.path.join(os.path.expanduser(sim.DEVICES), device)
-    if not sim.until(lambda: not os.path.lexists(folder), DELETE):
-        raise Kept("the device's folder is still there: %s" % folder)
-    logs = os.path.join(os.path.expanduser(sim.LOGS), device)
-    if os.path.isdir(logs) and not os.path.islink(logs) and not keeper.remove(logs, keeper.identity(logs)):
-        raise Kept("the device's logs are still there: %s" % logs)
+        if not sim.until(lambda device=device: not os.path.lexists(os.path.join(folder, device)), DELETE):
+            raise Kept("the device's folder is still there: %s" % os.path.join(folder, device))
+    if there and (left := sim.devices(simctl)):
+        raise Kept("there is still a device: %s" % ", ".join(left))
+    # `simctl delete` leaves these. The slot has the ID for when the device went in an earlier try.
+    for device in filter(sim.is_id, {*there, entry["device_id"]}):
+        logs = os.path.join(os.path.expanduser(sim.LOGS), device)
+        if os.path.isdir(logs) and not os.path.islink(logs) and not keeper.remove(logs, keeper.identity(logs)):
+            raise Kept("the device's logs are still there: %s" % logs)
 
 
 def clean_up(simctl, slot, entry):
@@ -97,7 +90,7 @@ def clean_up(simctl, slot, entry):
     if os.path.lexists(root) and not keeper.is_same(root, noted):
         return "another folder is in the place of %s" % root
     try:
-        remove_device(simctl, entry)
+        remove_devices(simctl, entry)
     except (Kept, sim.Failed) as why:
         return str(why)
     if not keeper.remove(root, noted):
@@ -121,14 +114,17 @@ def main(root, slot, _held):
     while os.read(0, 64):
         pass
     limit = plan.get("limits", {}).get("calls", CALLS)
-    # Read again: the ID came after this one.
     if not has_ended(alive, limit):
-        _, entry = slots.find(state, copy)
-        if entry["device_id"] == MAKING:
-            # It could still make one that nobody would know of.
-            print(SAYS + "a call of simctl that makes the device still runs", flush=True)
-            return 1
-        print(SAYS + "a call of simctl still runs; it goes on without it", flush=True)
+        print(WAITS, flush=True)
+        # One that waits for the device to do something may end with it.
+        with contextlib.suppress(sim.Failed):
+            simctl = sim.in_set(plan["simctl"], root)
+            for device, (_, now) in sim.devices(simctl).items():
+                if now != "Shutdown":
+                    shut_down(simctl, device)
+        while not has_ended(alive, limit):
+            pass
+    # Read again: the ID came after this one.
     _, entry = slots.find(state, copy)
     why = clean_up(plan["simctl"], slot, entry)
     if why is not None:

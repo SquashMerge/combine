@@ -47,7 +47,7 @@ class PhoneTest(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
         self.state = phone_copy.folder()
-        self.put("devices.json", json.dumps(STRANGERS))
+        self.put("devices.json", json.dumps({"": STRANGERS}))
         # A picture of 1206 x 2622 pixels, as an iPhone 17 has, from a small one.
         small = self.dir / "small.bmp"
         small.write_bytes(b"BM" + (58).to_bytes(4, "little") + bytes(4) + (54).to_bytes(4, "little") + (40).to_bytes(4, "little")
@@ -86,13 +86,24 @@ class PhoneTest(unittest.TestCase):
     def until(self, what, limit=30):
         self.assertTrue(sim.until(what, limit), "it took too long")
 
-    def calls(self, command=None):
-        with open(self.dir / "sim/calls", encoding="utf-8") as file:
-            found = [json.loads(line) for line in file]
-        return [call[1:] for call in found if call[0] == command] if command else found
+    def calls(self, command):
+        return [call[2:] for call in self.all_calls() if call[1] == command]
 
-    def devices(self):
-        return json.loads((self.dir / "sim/devices.json").read_text())
+    def all_calls(self):
+        try:
+            with open(self.dir / "sim/calls", encoding="utf-8") as file:
+                return [json.loads(line) for line in file]
+        except FileNotFoundError:
+            return []
+
+    def devices(self, root):
+        """Those in the set of the copy with this root."""
+        return json.loads((self.dir / "sim/devices.json").read_text()).get(sim.set_of(root), {})
+
+    def put_device(self, its_set, device, *facts):
+        there = json.loads((self.dir / "sim/devices.json").read_text())
+        there.setdefault(its_set, {})[device] = list(facts)
+        self.put("devices.json", json.dumps(there))
 
     def start(self, *args, **more):
         limits = self.limits
@@ -109,11 +120,11 @@ class PhoneTest(unittest.TestCase):
 
     def while_it_starts(self, command):
         """Starts a copy whose `command` hangs: the entry, and how to wait for what `start` says."""
-        said = []
+        said, before = [], len(self.calls(command))
         self.put(command + "-hangs")
         starts = threading.Thread(target=lambda: said.append(self.start()))
         starts.start()
-        self.until(lambda: os.path.exists(self.dir / "sim/calls") and self.calls(command))
+        self.until(lambda: len(self.calls(command)) > before)
 
         def result():
             starts.join(60)
@@ -125,30 +136,33 @@ class PhoneTest(unittest.TestCase):
         return phone_copy.app_copy.ask(entry, "about", 5)["processes"]
 
     def assert_nothing_left(self, entry):
-        """The device, its folders, the root and the slot are gone, and the devices of others are as they were."""
-        self.assertEqual(self.devices(), STRANGERS)
-        for path in (sim.DEVICES, sim.LOGS):
-            with contextlib.suppress(FileNotFoundError):
-                self.assertEqual(os.listdir(os.path.expanduser(path)), [])
+        """The device, its logs, the root and the slot are gone, and nothing was asked of a device outside a copy's set."""
+        self.assertEqual(self.devices(entry["root"]), {})
+        with contextlib.suppress(FileNotFoundError):
+            self.assertEqual(os.listdir(os.path.expanduser(sim.LOGS)), [])
         self.assertFalse(os.path.lexists(entry["root"]))
         self.assertEqual(phone_copy.listed(self.state), {"slots": []})
-        named = {arg for command in ("boot", "shutdown", "delete", "install", "launch", "io") for call in self.calls(command) for arg in call}
-        self.assertFalse(named & {*STRANGERS, "booted", "all"})
+        self.assert_others_left_alone()
+
+    def assert_others_left_alone(self):
+        self.assertEqual(json.loads((self.dir / "sim/devices.json").read_text())[""], STRANGERS)
+        self.assertEqual({tuple(call[1:]) for call in self.all_calls() if not call[0].startswith("/tmp/chc.")} - {("list", "-j", "runtimes")}, set())
+        self.assertFalse({arg for call in self.all_calls() for arg in call} & {*STRANGERS, "booted", "all"})
 
     # What it does.
 
     def test_a_copy_from_its_start_to_its_stop(self):
         said = self.ready("--list", "a b", scheme="dark")
-        self.assertEqual((said["kind"], said["ios"], said["app_running"], said["app"]["bundle"]), ("iPhone 17", "27.3", True, "test.try"))
+        self.assertEqual((said["kind"], said["ios"], said["app"]["bundle"]), ("iPhone 17", "27.3", "test.try"))
         self.assertIn("with your files", said["no_walls"])
         device = said["device"]
-        self.assertEqual(self.devices()[device], ["combine-" + said["copy"], "Booted"])
+        self.assertEqual(self.devices(said["root"]), {device: ["combine-" + said["copy"], "Booted"]})
         self.assertEqual(self.calls("ui"), [[device, "appearance", "dark"]])
         self.assertEqual(self.calls("launch")[0][2:], [device, "test.try", "--list", "a b"])
         log = Path(said["root"], "logs/app.log")
         self.until(lambda: log.read_text() == "started with --list a b\n")
         there, = phone_copy.listed(self.state)["slots"]
-        self.assertEqual((there["copy"], there["state"], there["device"]), (said["copy"], "ready", device))
+        self.assertEqual((there["copy"], there["state"], there["device"], there["app_running"]), (said["copy"], "ready", device, True))
         self.assertEqual(phone_copy.stop(said["copy"], self.state), {"state": "ended", "copy": said["copy"]})
         self.assert_nothing_left(said)
         self.assertFalse(os.path.exists(os.path.join(self.state, said["copy"])))
@@ -183,12 +197,21 @@ class PhoneTest(unittest.TestCase):
         self.assertIn("sips", phone_copy.picture(said["copy"], self.state)["problem"])
         self.assertEqual(phone_copy.listed(self.state)["slots"][0]["state"], "ready")
 
-    def test_an_app_that_ends_by_itself_is_told_and_its_copy_stays(self):
+    def test_an_app_that_ends_soon_ends_its_copy(self):
+        self.limits = {"settle": 60}  # It doesn't wait for that long.
         self.put("app-quits")
         said = self.start()
-        self.assertEqual((said["state"], said["app_running"], phone_copy.exit_code(said, "start")), ("ready", False, 1))
-        self.assertIn("app.log", said["problem"])
-        self.assertFalse(phone_copy.picture(said["copy"], self.state)["app_running"])
+        self.assertEqual((said["state"], phone_copy.exit_code(said, "start")), ("ended", 1))
+        self.assertIn("the app ended by itself", said["why"])
+        self.assertEqual(Path(said["logs"], "app.log").read_text(), "started with\n")
+        self.assert_nothing_left({"root": "/tmp/chc." + said["copy"]})
+
+    def test_an_app_that_ends_later_is_told_and_its_copy_stays(self):
+        said = self.ready()
+        pid = int(subprocess.run(["/usr/bin/pgrep", "-f", "^.*-c.*%s" % said["device"]], capture_output=True, text=True, check=True).stdout)
+        os.kill(pid, signal.SIGKILL)
+        self.until(lambda: not phone_copy.picture(said["copy"], self.state)["app_running"])
+        self.assertEqual(phone_copy.listed(self.state)["slots"][0]["state"], "ready")
 
     def test_an_app_that_ends_as_it_opens_leaves_its_log(self):
         self.put("app-quits-as-it-opens")
@@ -222,9 +245,12 @@ class PhoneTest(unittest.TestCase):
         for limits, why in (({"idle": 1}, "nobody used it"), ({"total": 2}, "the longest it may")):
             with self.subTest(why):
                 self.limits = {"settle": 0.2, **limits}
-                said = self.ready()
-                self.until(lambda said=said: not phone_copy.listed(self.state)["slots"])
-                self.assert_nothing_left(said)
+                if "total" in limits:
+                    # Its start counts too. So it is in there when the time is up, however busy this Mac is.
+                    self.put("bootstatus-hangs")
+                said = self.start()
+                self.until(lambda: not phone_copy.listed(self.state)["slots"])
+                self.assert_nothing_left({"root": "/tmp/chc." + said["copy"]})
                 self.assertIn(why, Path(self.state, said["copy"], "why").read_text())
 
     def test_a_call_that_hangs_reaches_its_limit(self):
@@ -242,9 +268,7 @@ class PhoneTest(unittest.TestCase):
 
     def test_a_device_that_ends_by_itself_ends_its_copy(self):
         said = self.ready()
-        there = self.devices()
-        there[said["device"]][1] = "Shutdown"
-        self.put("devices.json", json.dumps(there))
+        self.put_device(sim.set_of(said["root"]), said["device"], "combine-" + said["copy"], "Shutdown")
         self.until(lambda: not phone_copy.listed(self.state)["slots"])
         self.assert_nothing_left(said)
         told = phone_copy.picture(said["copy"], self.state)
@@ -261,29 +285,45 @@ class PhoneTest(unittest.TestCase):
 
     def test_a_supervisor_killed_while_the_device_is_made(self):
         entry, result = self.while_it_starts("create")
-        self.assertEqual(slots.read(self.state)[1]["device_id"], remover.MAKING)
         os.kill(self.processes(entry)["supervisor"], signal.SIGKILL)
         time.sleep(0.5)
-        self.assertEqual(len(slots.read(self.state)), 1)  # It waits for the call: that still makes one.
+        self.assertTrue(slots.is_held(self.state, entry["copy"]))  # It waits for the call: that still makes one.
         self.take("create-hangs")
         self.assertEqual(result()["state"], "ended")
         self.assertEqual(len(self.calls("delete")), 1)
         self.assert_nothing_left(entry)
 
-    def test_a_create_that_never_ends_keeps_its_slot_until_recover(self):
+    def test_a_create_that_takes_too_long_keeps_its_slot_until_it_is_over(self):
+        for who in ("supervisor alive", "supervisor killed"):
+            with self.subTest(who):
+                self.limits = {"settle": 0.2, "calls": 1, "create": 1 if who == "supervisor alive" else 60}
+                before = len(self.calls("delete"))
+                entry, result = self.while_it_starts("create")
+                if who == "supervisor killed":
+                    os.kill(self.processes(entry)["supervisor"], signal.SIGKILL)
+                said = result()
+                self.assertEqual((said["state"], phone_copy.exit_code(said, "start")), ("ending", 1))
+                self.assertIn("still runs", said["why"])
+                there, = phone_copy.listed(self.state)["slots"]
+                self.assertEqual((there["copy"], there["state"]), (entry["copy"], "ending"))
+                self.assertIn("still runs", there["why"])
+                self.assertEqual(self.start()["state"], "busy")
+                self.assertEqual(phone_copy.stop(entry["copy"], self.state)["state"], "ending")
+                self.assertIn("somebody still looks after it", phone_copy.recover(entry["copy"], self.state, self.simctl)["why"])
+                self.take("create-hangs")
+                self.until(lambda: not phone_copy.listed(self.state)["slots"])
+                self.assertEqual(len(self.calls("delete")), before + 1)
+                self.assert_nothing_left(entry)
+
+    def test_a_call_that_outlives_its_supervisor_keeps_the_slot(self):
         self.limits = {"settle": 0.2, "calls": 1}
-        entry, result = self.while_it_starts("create")
+        entry, result = self.while_it_starts("bootstatus")
         os.kill(self.processes(entry)["supervisor"], signal.SIGKILL)
-        said = result()
-        self.assertEqual(said["state"], "kept")
-        self.assertIn("still runs", said["why"])
-        self.assertIn("still runs", phone_copy.recover(entry["copy"], self.state, self.simctl)["why"])
-        there, = phone_copy.listed(self.state)["slots"]
-        self.assertEqual(there["state"], "left behind")
-        self.assertIn("recover " + entry["copy"], there["next"])
-        self.take("create-hangs")
-        self.until(lambda: len(self.devices()) == 3)
-        self.until(lambda: phone_copy.recover(entry["copy"], self.state, self.simctl)["state"] == "ended")
+        self.assertEqual(result()["state"], "ending")
+        self.until(lambda: self.calls("shutdown"))  # That may end the call. This one goes on.
+        self.assertFalse(sim.until(lambda: self.calls("delete") or not slots.read(self.state), 3))
+        self.take("bootstatus-hangs")
+        self.until(lambda: not phone_copy.listed(self.state)["slots"])
         self.assert_nothing_left(entry)
 
     def test_both_killed_is_left_for_recover(self):
@@ -295,7 +335,7 @@ class PhoneTest(unittest.TestCase):
         os.kill(both["remover"], signal.SIGKILL)
         os.kill(both["supervisor"], signal.SIGKILL)
         self.assertEqual(phone_copy.stop(said["copy"], self.state)["state"], "kept")
-        self.assertEqual(self.devices()[said["device"]][1], "Booted")
+        self.assertEqual(self.devices(said["root"])[said["device"]][1], "Booted")
         self.assertEqual(phone_copy.recover(said["copy"], self.state, self.simctl)["state"], "ended")
         self.assert_nothing_left(said)
 
@@ -317,30 +357,56 @@ class PhoneTest(unittest.TestCase):
         self.assertEqual(phone_copy.recover(said["copy"], self.state, self.simctl)["state"], "ended")
         self.assert_nothing_left(said)
 
-    def test_only_a_device_with_the_copys_name_is_deleted(self):
-        said = self.ready()
-        there = self.devices()
-        there[said["device"]][0] = "mine now"
-        self.put("devices.json", json.dumps(there))
-        told = phone_copy.stop(said["copy"], self.state)
-        self.assertIn("isn't named combine-%s any more" % said["copy"], told["why"])
-        self.assertEqual((self.calls("shutdown"), self.calls("delete")), ([], []))
+    def test_somebodys_device_of_the_same_name_is_left_alone(self):
+        named = mock.patch.object(slots.secrets, "choice", lambda _: "a")
+        named.start()
+        self.addCleanup(named.stop)
+        with mock.patch.dict(STRANGERS, {"33333333-AAAA-4AAA-8AAA-333333333333": ["combine-aaaaaa", "Booted"]}):
+            self.put("devices.json", json.dumps({"": STRANGERS}))
+            self.put("create-fails")
+            said = self.start()
+            self.assertEqual((said["state"], said["copy"]), ("ended", "aaaaaa"))
+            self.assert_nothing_left({"root": "/tmp/chc.aaaaaa"})
+            self.take("create-fails")
+            said = self.ready()
+            entry = slots.read(self.state)[1]
+            both = self.processes(entry)
+            os.kill(both["supervisor"], signal.SIGSTOP)
+            os.kill(both["remover"], signal.SIGKILL)
+            os.kill(both["supervisor"], signal.SIGKILL)
+            self.until(lambda: not slots.is_held(self.state, "aaaaaa"))
+            self.assertEqual(phone_copy.recover("aaaaaa", self.state, self.simctl)["state"], "ended")
+            self.assertEqual(len(self.calls("delete")), 1)
+            self.assert_nothing_left(said)
 
-    def test_a_device_whose_id_was_never_noted_is_found_by_its_name_alone(self):
-        name, mine = "combine-abc123", "33333333-AAAA-4AAA-8AAA-333333333333"
-        entry = {"copy": "abc123", "device_id": remover.MAKING}
-        self.put("devices.json", json.dumps({**STRANGERS, mine: [name, "Shutdown"]}))
-        os.makedirs(os.path.expanduser(sim.DEVICES + "/" + mine))
-        remover.remove_device(self.simctl, entry)
-        self.assertEqual((self.calls("delete"), self.devices()), ([[mine]], STRANGERS))
-        remover.remove_device(self.simctl, entry)  # There is none.
-        self.put("devices.json", json.dumps({mine: [name, "Shutdown"], "4" + mine[1:]: [name, "Shutdown"]}))
-        with self.assertRaisesRegex(remover.Kept, "2 devices"):
-            remover.remove_device(self.simctl, entry)
-        for wrong in ("booted", "all", mine.lower(), mine[:8]):
-            with self.assertRaisesRegex(remover.Kept, "full ID"):
-                remover.remove_device(self.simctl, {**entry, "device_id": wrong})
+    def test_a_device_whose_id_nobody_got_is_deleted(self):
+        self.put("create-fails-late")
+        said = self.start()
+        self.assertEqual(said["state"], "ended")
         self.assertEqual(len(self.calls("delete")), 1)
+        self.assert_nothing_left({"root": "/tmp/chc." + said["copy"]})
+
+    def test_of_a_long_log_the_end_stays(self):
+        self.put("app-talks")
+        said = self.ready()
+        log = Path(said["root"], "logs/app.log")
+        self.until(lambda: log.read_bytes().endswith(b"its last words\n"))
+        self.assertGreater(log.stat().st_size, 3 << 20)
+        self.put_device(sim.set_of(said["root"]), said["device"], "combine-" + said["copy"], "Shutdown")
+        self.until(lambda: not phone_copy.listed(self.state)["slots"])
+        kept = Path(self.state, said["copy"], "app.log")
+        self.assertEqual(kept.stat().st_size, 1 << 20)
+        self.assertTrue(kept.read_bytes().endswith(b"its last words\n"))
+
+    def test_logs_stay_without_the_apps(self):
+        said = self.ready()
+        log = Path(said["root"], "logs/app.log")
+        os.unlink(log.resolve())  # The link leads nowhere.
+        self.put_device(sim.set_of(said["root"]), said["device"], "combine-" + said["copy"], "Shutdown")
+        self.until(lambda: not phone_copy.listed(self.state)["slots"])
+        kept = Path(self.state, said["copy"])
+        self.assertIn("isn't running", (kept / "why").read_text())
+        self.assertEqual((kept / "app.log").read_bytes(), b"")
 
     def test_another_folder_in_the_roots_place_is_left_alone(self):
         said = self.ready()
@@ -369,7 +435,35 @@ class PhoneTest(unittest.TestCase):
         (self.app / "Info.plist").unlink()
         said = self.start()
         self.assertEqual((said["state"], phone_copy.exit_code(said, "start")), ("no_app", 1))
-        self.assertFalse((self.dir / "sim/calls").exists())
+        os.mkfifo(self.app / "Info.plist")
+        self.assertIn("no plain file", self.start()["why"])
+        (self.app / "Info.plist").unlink()
+        for odd in (b"", b"<?xml version='1.0'?><plist version='1.0'><dict><key>CF", plistlib.dumps([]), plistlib.dumps({**self.info, "CFBundleSupportedPlatforms": 5}),
+                    plistlib.dumps({**self.info, "CFBundleExecutable": 5}), plistlib.dumps({**self.info, "CFBundleIdentifier": 5})):
+            (self.app / "Info.plist").write_bytes(odd)
+            self.assertEqual(self.start()["state"], "no_app", odd)
+        self.assertEqual(self.all_calls(), [])
+
+    def test_an_app_with_a_pipe_in_it_is_refused(self):
+        os.mkfifo(self.app / "pipe")
+        said = self.start()
+        self.assertEqual(said["state"], "no_app")
+        self.assertIn("no plain file", said["why"])
+        self.assertEqual((self.calls("create"), phone_copy.listed(self.state)), ([], {"slots": []}))
+
+    def test_a_link_gives_the_app_it_leads_to(self):
+        true, self.app = self.app, self.dir / "latest"
+        self.app.symlink_to(true)
+        said = self.ready()
+        self.assertEqual(said["app"]["path"], os.path.realpath(true))
+        installed = self.calls("install")[0][1]
+        self.assertFalse(os.path.islink(installed))
+        self.assertTrue(os.path.isfile(installed + "/Try"))
+
+    def test_an_apps_name_is_never_one_of_the_copys_files(self):
+        self.app.rename(self.dir / "logs")
+        self.app = self.dir / "logs"
+        self.assertIn("ends in .app", self.start()["why"])
 
     def test_what_this_mac_cant_have(self):
         said = self.start(device="Nokia 3310")
@@ -378,6 +472,11 @@ class PhoneTest(unittest.TestCase):
         said = self.start()
         self.assertEqual((said["state"], phone_copy.exit_code(said, "start")), (phone_copy.app_copy.NOT_HERE, 75))
         self.take("list-fails")
+        self.put("no-runtime")
+        said = self.start()
+        self.assertEqual((said["state"], phone_copy.exit_code(said, "start")), (phone_copy.app_copy.NOT_HERE, 75))
+        self.assertIn("no simulator for iOS", said["why"])
+        self.take("no-runtime")
         with mock.patch.object(phone_copy.app_copy, "measures", lambda: "a job"):
             said = phone_copy.start_app(self.state, str(self.app), patience=0, simctl=self.simctl)
         self.assertEqual((said["state"], phone_copy.exit_code(said, "start")), (phone_copy.app_copy.NOT_NOW, 75))
