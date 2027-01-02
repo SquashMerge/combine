@@ -1616,8 +1616,14 @@ mod tests {
         // It is moved, and is there all the while.
         drives.watch(Some((id, place(2.0))));
         shown(Some(place(2.0)));
+        let moved = told.recv_timeout(Duration::from_millis(100));
+        assert!(moved.is_err(), "{moved:?}");
         // What its page says meanwhile changes nothing.
-        rig.view(0, view, ViewEvent::Loaded);
+        rig.view(0, view, ViewEvent::Title("Bread".to_owned()));
+        told_of(
+            &told,
+            |tests| matches!(tests, [test] if test.live && test.title.as_deref() == Some("Bread")),
+        );
         assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
         drives.watch(None);
         shown(None);
@@ -1627,6 +1633,7 @@ mod tests {
         // Another one is watched: this one is hidden first.
         drives.watch(Some((id, place(1.0))));
         shown(Some(place(1.0)));
+        told_of(&told, is(true));
         drives.watch(Some((id + 1, place(1.0))));
         shown(None);
         told_of(&told, is(false));
