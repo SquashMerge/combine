@@ -2,7 +2,8 @@
  * What an agent does in its hidden test copy of a page (#563), in a window over the app that holds nothing
  * up: the rest of the app works beside it, and nothing in it or about it takes the keyboard. It only shows.
  * Where the app can, that is the page itself, which lies under this document and is seen through a hole.
- * Elsewhere it is pictures, and one is taken only while this asks for it.
+ * Elsewhere it is pictures, and one is taken only while this asks for it. The last stays when the test ends, so
+ * there are a few of a live page too.
  */
 import { type CSSProperties, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { CloseButton } from '../controls/CloseButton';
@@ -16,6 +17,8 @@ import './testWindow.css';
 
 /** How soon it looks again when the app couldn't say. */
 const AGAIN_MS = 2_000;
+/** How long at least between two pictures of a page that is live: only the last counts, once the test ends. */
+const LIVE_AGAIN_MS = 5_000;
 
 interface TestWindowProps {
   test: AgentTest;
@@ -37,7 +40,7 @@ export function TestWindow({ test, over, tests, onWatch, port, placement, now = 
   const body = useRef<HTMLDivElement>(null);
   const isLive = !over && test.live;
   useLive(port, over ? null : test, body);
-  const { drawn, failed } = usePictures(port, over || isLive ? null : test, canvas, isLive);
+  const { drawn, failed } = usePictures(port, over ? null : test, canvas, isLive);
   const at = useNow(now, !over && test.state === 'waiting');
 
   // Where the keyboard was before the user went into the window with it.
@@ -207,7 +210,7 @@ function useLive(port: AgentTestPort, test: AgentTest | null, body: { readonly c
   useLayoutEffect(() => settle.current(), [test?.live, test?.width, test?.height]);
 }
 
-/** Draws picture after picture of `test`, while the window can be seen. Of which test the last one is, and whether the next one failed. */
+/** Draws picture after picture of `test`, while the window can be seen, and fewer while the page is live. Of which test the last one is, and whether the next one failed. */
 function usePictures(
   port: AgentTestPort,
   test: AgentTest | null,
@@ -219,6 +222,10 @@ function usePictures(
   const newest = useRef(test);
   newest.current = test;
   const wake = useRef(() => {});
+  const isRare = useRef(isLive);
+  isRare.current = isLive;
+  /** How many looks go as soon as they may: the first after a change can be too early to give a picture. */
+  const soon = useRef(0);
   const id = test?.id ?? null;
   useEffect(() => {
     if (id === null) return;
@@ -249,6 +256,7 @@ function usePictures(
         const isWanted = (): boolean => canBeSeen() && turns === turn;
         let again = AGAIN_MS;
         let isWell = false;
+        soon.current = Math.max(0, soon.current - 1);
         try {
           const came = await port.look(id, seen);
           if (came.kind === 'over') break; // The list says so too.
@@ -262,7 +270,7 @@ function usePictures(
         setFailed(!isWell);
         // The wait is here and not in the app: without the window nothing is taken after it.
         await new Promise<void>((done) => {
-          const timer = setTimeout(done, again);
+          const timer = setTimeout(done, isRare.current && soon.current === 0 ? Math.max(again, LIVE_AGAIN_MS) : again);
           wake.current = () => { clearTimeout(timer); done(); };
         });
       }
@@ -282,10 +290,14 @@ function usePictures(
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [port, id, canvas]);
-  // One from before the page itself was there shows nothing of what came of the test.
-  useEffect(() => { if (isLive) setDrawn(null); }, [isLive]);
-  // A copy that waited has its pictures less often: now there may be one sooner.
-  const isUsed = test !== null && test.state !== 'waiting';
-  useEffect(() => { if (isUsed) wake.current(); }, [isUsed]);
+  // A copy that waited has its pictures less often: now there may be one sooner. Of a live page there is one
+  // soon after the agent did something, and it has to go on with them once it isn't live.
+  const state = test?.state;
+  useEffect(() => {
+    if (state === undefined || (state === 'waiting' && !isLive)) return;
+    soon.current = 2;
+    wake.current();
+  }, [state === 'waiting', isLive]);
+  useEffect(() => { if (!isLive) wake.current(); }, [isLive]);
   return { drawn, failed };
 }

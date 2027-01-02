@@ -21,8 +21,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask, NSView,
-    NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
+    NSScreen, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSUUID,
@@ -54,6 +54,12 @@ define_class!(
         #[unsafe(method(isKeyWindow))]
         fn is_key(&self) -> bool {
             CLAIMS_KEY.get()
+        }
+
+        /// A window with a title bar is moved onto a screen otherwise.
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn stays(&self, frame: NSRect, _: Option<&NSScreen>) -> NSRect {
+            frame
         }
     }
 );
