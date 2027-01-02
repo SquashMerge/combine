@@ -131,6 +131,10 @@ python3 -I -B tools/app-copy/test_walls.py
 python3 -I -B tools/app-copy/test_build.py
 python3 -I -B tools/app-copy/test_commands.py
 
+# With a stand-in for Apple's simctl. tools/verify-phone-copy has the real simulator.
+step "tools: a simulated iPhone's start and end"
+python3 -I -B tools/phone-copy/test_phone_copy.py
+
 # The third-party notices tools: the generator, the artifact check, the license text and what alone
 # is offered under Apache-2.0. The real artifact check runs in tools/release/build.
 step "tools: notices"
