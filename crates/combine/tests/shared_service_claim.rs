@@ -67,6 +67,8 @@ fn a_shared_service_above_the_shim_drops_the_claim() {
         &["opencode.exe serve --stdio --service"],
         &["/x/bin/codex app-server"],
         &["codex -c key=value app-server", "/bin/bash -c true"],
+        &["codex -c a=1 -c b=2 --strict-config --enable=x app-server --listen unix://"],
+        &["opencode --print-logs --log-level INFO --port 0 --hostname x serve"],
         // A standalone session started from the shell of a shared service's agent.
         &[SERVICE, "/bin/zsh", STANDALONE, PRIVATE_SERVER],
     ];
@@ -82,6 +84,10 @@ fn any_other_ancestry_keeps_the_claim() {
         &["/x/bin/opencode -c"],
         &["codex", "node /x/server.js serve app-server"],
         &["codex one two three four app-server"],
+        &["codex exec app-server"],
+        &["codex -c a=1 exec -m x app-server"],
+        &["codex -- app-server"],
+        &["opencode run serve"],
         &["/x/bin/hc", STANDALONE, PRIVATE_SERVER],
         &[SERVICE, "/x/bin/hc server", "claude"],
         &["codex app-server", "herdr-core", "claude"],
@@ -219,6 +225,17 @@ fn a_shim_whose_parent_ended_meanwhile_has_no_answer() {
             assert_eq!(ancestry_of(parent, read), None);
         }
     }
+}
+
+/// Also when the walk had read all it needed by then.
+#[test]
+fn a_shim_whose_parent_ended_during_a_good_walk_has_no_answer() {
+    let parent = Cell::new(100);
+    let read = |_| {
+        parent.set(1);
+        Ok((1, run(PRIVATE_SERVER)))
+    };
+    assert_eq!(ancestry_of(|| parent.get(), read), None);
 }
 
 /// Also when it is further up: a service may be there.

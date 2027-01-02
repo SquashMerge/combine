@@ -51,6 +51,23 @@ fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
+/// Whether `args` run the subcommand `wanted`: before it stand only options, each with a value or
+/// without one. A word after any other is a prompt or an argument of another subcommand.
+fn runs(args: &[String], wanted: &str) -> bool {
+    let mut after_option = false;
+    for arg in args {
+        if arg == wanted {
+            return true;
+        }
+        let option = arg.starts_with('-') && arg != "--";
+        if !option && !after_option {
+            return false;
+        }
+        after_option = option && !arg.contains('=');
+    }
+    false
+}
+
 fn step(program: &Program) -> Step {
     let args = match program {
         Program::Args(args) => args,
@@ -72,12 +89,11 @@ fn step(program: &Program) -> Step {
     let Some((program, rest)) = args.get(at..).and_then(<[String]>::split_first) else {
         return Step::Other;
     };
-    let among_next = |wanted: &str| rest.iter().take(4).any(|arg| arg == wanted);
     let has = |wanted: &str| rest.iter().any(|arg| arg == wanted);
     match base_name(program) {
         "hc" | "herdr-core" => Step::Core,
-        "codex" if among_next("app-server") => Step::CodexService,
-        "opencode" | "opencode.exe" => Step::OpenCode(if !among_next("serve") {
+        "codex" if runs(rest, "app-server") => Step::CodexService,
+        "opencode" | "opencode.exe" => Step::OpenCode(if !runs(rest, "serve") {
             OpenCode::NotServing
         } else {
             match (has("--stdio"), has("--service")) {
@@ -144,12 +160,12 @@ pub fn ancestry_of(
     for again in 0..WALKS {
         if again > 0 {
             std::thread::sleep(PAUSE);
-            if parent() != first {
-                return None;
-            }
         }
         let mut shared_now = false;
         let walked = walk(first, &read, &mut shared_now);
+        if parent() != first {
+            return None;
+        }
         // A walk that misses a service seen before doesn't know who runs the caller.
         let missed = shared && !shared_now;
         shared |= shared_now;
