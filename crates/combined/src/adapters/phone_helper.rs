@@ -138,29 +138,36 @@ impl PhoneHelper for TryHelper {
         &self,
         tell: Box<dyn Fn(FromHelper) + Send>,
     ) -> Result<Box<dyn RunningHelper>, NoPhoneHelper> {
-        let sockets = || -> io::Result<_> {
+        // The threads come first: once there is a process, somebody looks after it.
+        let start = || -> io::Result<_> {
             let (ours, its) = UnixStream::pair()?;
             ours.set_write_timeout(Some(WRITE))?;
-            Ok((ours.try_clone()?, ours, its))
+            let (reads, writes) = (ours.try_clone()?, ours.try_clone()?);
+            let (asks, asked) = mpsc::channel();
+            let (born, child) = mpsc::channel::<Arc<Mutex<Child>>>();
+            thread::Builder::new()
+                .name("combined-phone-in".to_owned())
+                .spawn(move || {
+                    if let Ok(child) = child.recv() {
+                        read(reads, &child, tell);
+                    }
+                })?;
+            thread::Builder::new()
+                .name("combined-phone-out".to_owned())
+                .spawn(move || write(&writes, &asked))?;
+            let child = self.spawn("run", Stdio::from(OwnedFd::from(its)))?;
+            let child = Arc::new(Mutex::new(child));
+            let _ = born.send(Arc::clone(&child));
+            Ok(Running {
+                asks,
+                line: ours,
+                child,
+            })
         };
-        let (reads, writes, its) = sockets().map_err(|_| NoPhoneHelper)?;
-        let child = self
-            .spawn("run", Stdio::from(OwnedFd::from(its)))
-            .map_err(|_| NoPhoneHelper)?;
-        let child = Arc::new(Mutex::new(child));
-        let (asks, asked) = mpsc::channel();
-        let its_child = Arc::clone(&child);
-        // Without one of the two threads the socket closes, and the helper ends by itself.
-        let reader = thread::Builder::new()
-            .name("combined-phone-in".to_owned())
-            .spawn(move || read(reads, &its_child, tell));
-        let writer = thread::Builder::new()
-            .name("combined-phone-out".to_owned())
-            .spawn(move || write(&writes, &asked));
-        if reader.is_err() || writer.is_err() {
-            return Err(NoPhoneHelper);
+        match start() {
+            Ok(running) => Ok(Box::new(running)),
+            Err(_) => Err(NoPhoneHelper),
         }
-        Ok(Box::new(Running { asks, child }))
     }
 
     fn sweep(&self) -> Swept {
@@ -213,6 +220,7 @@ fn read(from: UnixStream, child: &Mutex<Child>, tell: Box<dyn Fn(FromHelper) + S
     }
     // Where it still runs, it hears that nobody listens any more.
     let _ = frames.get_ref().shutdown(Shutdown::Both);
+    tell(FromHelper::Closed);
     let code = loop {
         match is_over(child) {
             Some(code) => break code,
@@ -238,6 +246,7 @@ fn write(mut to: &UnixStream, asked: &Receiver<TryRequest>) {
 
 struct Running {
     asks: Sender<TryRequest>,
+    line: UnixStream,
     child: Arc<Mutex<Child>>,
 }
 
@@ -247,7 +256,14 @@ impl RunningHelper for Running {
         let _ = self.asks.send(TryRequest { id, ask });
     }
 
+    fn close(&self) {
+        let _ = self.line.shutdown(Shutdown::Both);
+    }
+
     fn kill(&self) {
+        // Its reader waits for the line's end first, and another program may have the other side too:
+        // one that the daemon started just as it made the pair.
+        self.close();
         // Its calls lead groups of their own and go on: one of them may be making a phone.
         let _ = self
             .child

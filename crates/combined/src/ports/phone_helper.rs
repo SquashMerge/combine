@@ -3,7 +3,7 @@
 
 use combine_protocol::{TryAsk, TrySaid};
 
-/// What comes from a helper, in this order, `Gone` last and once.
+/// What comes from a helper: `Closed` once after all it said, and `Gone` once after that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromHelper {
     Said(TrySaid),
@@ -12,6 +12,8 @@ pub enum FromHelper {
         number: u64,
         jpeg: Vec<u8>,
     },
+    /// Its line has ended, by itself or after what can't be read. It may still run, and clean up.
+    Closed,
     /// It has ended: its exit code, or none when a signal ended it or nobody knows.
     Gone {
         code: Option<i32>,
@@ -31,7 +33,8 @@ pub enum Swept {
 }
 
 pub trait PhoneHelper: Send + Sync {
-    /// Starts one. `tell` is called on a thread of its own.
+    /// Starts one. `tell` is called on a thread of its own, and may be before this returns. Where
+    /// there is no helper, no process is left either.
     fn start(
         &self,
         tell: Box<dyn Fn(FromHelper) + Send>,
@@ -41,12 +44,15 @@ pub trait PhoneHelper: Send + Sync {
     fn sweep(&self) -> Swept;
 }
 
-/// One helper. Dropping it closes its socket, and it cleans up by itself.
+/// One helper. Once its line is closed it cleans up by itself; dropping this closes the line.
 pub trait RunningHelper: Send {
-    /// Never waits. What can't be sent shows as `Gone`.
+    /// Never waits. What can't be sent shows as `Closed`.
     fn ask(&self, id: u64, ask: TryAsk);
 
-    /// Ends the program, for one that gives no sign. What it left is for `sweep`.
+    /// Closes its line at once. Its process stays in hand, for `kill`, and its end is told.
+    fn close(&self);
+
+    /// Closes its line and ends the program, for one that gives no sign. What it left is for `sweep`.
     fn kill(&self);
 }
 
