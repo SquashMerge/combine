@@ -11,7 +11,7 @@ use combine_protocol::PROTOCOL_VERSION;
 use crate::approvals::{self, mcp_discovery::Family, ApprovalsAction, McpAction, TtyConfirm};
 use crate::setup::Task;
 use crate::trust::{self, TrustAction};
-use crate::{host_files, plugins, relay, settings, setup, socket};
+use crate::{ancestry, host_files, plugins, relay, settings, setup, socket};
 
 pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals list [--config <path>]
@@ -553,11 +553,12 @@ fn home() -> Option<PathBuf> {
 }
 
 /// Runs the command line. `combine mcp` never returns: it ends the process itself.
-/// `peer_pid` says which process is at the other end of a connection, and `program_of` which file a
-/// process runs.
+/// `peer_pid` says which process is at the other end of a connection, `program_of` which file a
+/// process runs, and `parent_and_args` who started a process and with which arguments.
 pub fn main(
     peer_pid: fn(&UnixStream) -> io::Result<u32>,
     program_of: fn(u32) -> io::Result<PathBuf>,
+    parent_and_args: ancestry::ReadProcess,
 ) -> ExitCode {
     let invocation = match parse(std::env::args_os().skip(1).collect()) {
         Ok(invocation) => invocation,
@@ -709,7 +710,7 @@ pub fn main(
                 Ok(socket) => socket,
                 Err(e) => return usage_error(&e.to_string()),
             };
-            relay::run(&socket, relay::caller_from_env())
+            relay::run(&socket, relay::caller_from_env(parent_and_args))
         }
     }
 }

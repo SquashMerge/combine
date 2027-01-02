@@ -1,5 +1,5 @@
 #![cfg(target_os = "macos")]
-//! `src/peer_pid.rs`, with a socket between two processes.
+//! `src/peer_pid.rs`, with a socket between two processes, and with processes of its own.
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 #[path = "../src/peer_pid.rs"]
 mod peer_pid;
 
-use peer_pid::{peer_pid, program_of};
+use peer_pid::{parent_and_args, peer_pid, program_of};
 
 const SOCKET: &str = "COMBINE_TEST_PEER_SOCKET";
 
@@ -58,4 +58,23 @@ fn the_peer_is_the_process_that_listens() {
     // It ended above.
     let error = program_of(child.id()).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+}
+
+#[test]
+fn a_process_has_its_parent_and_its_arguments() {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line; exit", "two words", "", "last"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let args = "/bin/sh -c read line; exit two words  last".to_owned();
+    assert_eq!(
+        parent_and_args(child.id()).unwrap(),
+        (std::process::id(), args)
+    );
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(parent_and_args(child.id()).is_err());
+    // Another user's tells only its name.
+    assert_eq!(parent_and_args(1).unwrap(), (0, "launchd".to_owned()));
 }

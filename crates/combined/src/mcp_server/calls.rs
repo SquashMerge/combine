@@ -1324,6 +1324,9 @@ fn item_json(AgentItem { item, mine }: &AgentItem, listed: bool) -> String {
     })
 }
 
+/// Told with an open item that nobody owns, which the caller just added or changed.
+const NO_OWNER_NOTE: &str = "This item has no owner: Combine can't tell which terminal this call comes from, so no agent is told when the user answers or starts it. If you run in a terminal of Combine, restart or reconnect this MCP server, then add the item again with the same key. Otherwise ask the user in your own session.";
+
 /// What a tracker tool's arguments ask for.
 fn tracker_call(tool: Tool, arguments: Option<&RawValue>) -> Result<TrackerCall, ToolError> {
     Ok(match tool {
@@ -2202,8 +2205,17 @@ impl McpServer {
         });
         let ((item, status), end, reply) = match changed {
             Ok(changed) => {
+                let item = &changed.item;
+                let unowned = item.owner.is_none()
+                    && item.status != ItemStatus::Done
+                    && !matches!(tool, Tool::TrackerRemove);
+                let note = if unowned {
+                    format!(r#","note":{}"#, quoted(NO_OWNER_NOTE))
+                } else {
+                    String::new()
+                };
                 let text = format!(
-                    r#"{{"space":{},"item":{}}}"#,
+                    r#"{{"space":{},"item":{}{note}}}"#,
                     quoted(&self.space().0),
                     item_json(&changed, false)
                 );
@@ -2814,10 +2826,13 @@ impl McpServer {
                     .clone()
                     .map(|socket| AgentSession::ClaudeCode { socket }),
             }),
-            _ => Err(ToolError::new(
-                "caller_not_terminal",
-                unknown_session_refusal(),
-            )),
+            _ => {
+                let mut why = unknown_session_refusal();
+                if self.caller.agent_program.is_none() {
+                    why.push_str(" If you run in a terminal of Combine, restart or reconnect this MCP server and subscribe again.");
+                }
+                Err(ToolError::new("caller_not_terminal", why))
+            }
         }
     }
 

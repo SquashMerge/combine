@@ -3,16 +3,16 @@
 //! terminals, and its MCP servers inherit the ID of whichever terminal first started it. The
 //! nearest OpenCode server above the shim is the one that runs the caller's session.
 
-use std::collections::HashMap;
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::io;
 
-/// How long `ps` may take.
-const PS_LIMIT: Duration = Duration::from_secs(2);
 /// The most ancestors the walk reads.
 const MAX_STEPS: usize = 64;
+/// How often the walk is made when a process on it can't be read, such as one that just ended.
+const WALKS: usize = 3;
+
+/// Reads a process's parent and its arguments, with a space between them. The program hands it in,
+/// since it needs `unsafe`, which the library forbids.
+pub type ReadProcess = fn(u32) -> io::Result<(u32, String)>;
 
 /// What one ancestor is to the walk.
 enum Step {
@@ -78,31 +78,6 @@ fn step(args: &str) -> Step {
     }
 }
 
-/// One `ps` row: the process, its parent and its arguments.
-fn row(line: &str) -> Option<(u32, (u32, &str))> {
-    let (pid, rest) = line.trim_start().split_once(' ')?;
-    let (ppid, args) = rest.trim_start().split_once(' ')?;
-    Some((pid.parse().ok()?, (ppid.parse().ok()?, args)))
-}
-
-/// The steps from `parent` up, ending before pid 1 and before the terminal core.
-fn ancestors<'a>(
-    table: HashMap<u32, (u32, &'a str)>,
-    parent: u32,
-) -> impl Iterator<Item = Step> + 'a {
-    let mut pid = parent;
-    std::iter::from_fn(move || {
-        if pid <= 1 {
-            return None;
-        }
-        let (ppid, args) = *table.get(&pid)?;
-        pid = ppid;
-        Some(step(args))
-    })
-    .take(MAX_STEPS)
-    .take_while(|step| !matches!(step, Step::Core))
-}
-
 /// What the walk tells the shim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ancestry {
@@ -113,79 +88,49 @@ pub struct Ancestry {
     pub agent_program: Option<&'static str>,
 }
 
-/// No answer: no terminal is better than another agent's.
-const UNKNOWN: Ancestry = Ancestry {
-    drops_claim: true,
-    agent_program: None,
-};
-
-/// What `listing`, the output of `ps -o pid=,ppid=,args=`, says of the shim whose parent is
-/// `parent`. A listing without that parent (unless it is pid 1) answers nothing.
-pub fn read_listing(listing: &str, parent: u32) -> Ancestry {
-    let table: HashMap<u32, (u32, &str)> = listing.lines().filter_map(row).collect();
-    if parent > 1 && !table.contains_key(&parent) {
-        return UNKNOWN;
-    }
+/// What the processes from `parent` up say, ending before pid 1 and before the terminal core.
+fn walk(parent: u32, read: &impl Fn(u32) -> io::Result<(u32, String)>) -> io::Result<Ancestry> {
     let mut drops_claim = false;
     let mut nearest = None;
-    for step in ancestors(table, parent) {
-        drops_claim |= matches!(
-            step,
-            Step::CodexService | Step::OpenCode(OpenCode::Service | OpenCode::OtherServer)
-        );
-        if let Step::OpenCode(opencode) = step {
-            nearest.get_or_insert(opencode);
+    let mut pid = parent;
+    for _ in 0..MAX_STEPS {
+        if pid <= 1 {
+            break;
         }
+        let (parent, args) = read(pid)?;
+        match step(&args) {
+            Step::Core => break,
+            Step::CodexService => drops_claim = true,
+            Step::OpenCode(opencode) => {
+                drops_claim |= matches!(opencode, OpenCode::Service | OpenCode::OtherServer);
+                nearest.get_or_insert(opencode);
+            }
+            Step::Other => {}
+        }
+        pid = parent;
     }
-    Ancestry {
+    Ok(Ancestry {
         drops_claim,
         agent_program: match nearest {
             Some(OpenCode::Service) => Some("opencode"),
             Some(OpenCode::Standalone) => Some("opencode --standalone"),
             Some(OpenCode::OtherServer | OpenCode::NotServing) | None => None,
         },
-    }
+    })
 }
 
-/// What `command` prints, if it succeeds within `limit`.
-fn output(mut command: Command, limit: Duration) -> Option<String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = sender.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
-    });
-    let read = receiver.recv_timeout(limit);
-    if read.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
-    let bytes = read.ok()?.ok()?;
-    // Another process's arguments needn't be UTF-8.
-    status
-        .success()
-        .then(|| String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// [`ancestry`] with the listing `ps` prints.
-pub fn ancestry_listed_by(ps: Command, parent: u32, limit: Duration) -> Ancestry {
-    match output(ps, limit) {
-        Some(listing) => read_listing(&listing, parent),
-        None => UNKNOWN,
-    }
+/// What the ancestry of the process says whose parent `parent` names, or `None` when it can't be
+/// read. A process whose parent ended gets another one, so each walk asks for the parent anew.
+pub fn ancestry_of(
+    parent: impl Fn() -> u32,
+    read: impl Fn(u32) -> io::Result<(u32, String)>,
+) -> Option<Ancestry> {
+    (0..WALKS).find_map(|_| walk(parent(), &read).ok())
 }
 
 /// What this shim's own ancestry says.
-pub fn ancestry() -> Ancestry {
-    let mut ps = Command::new("/bin/ps");
-    ps.args(["-A", "-ww", "-o", "pid=,ppid=,args="]);
-    ancestry_listed_by(ps, std::os::unix::process::parent_id(), PS_LIMIT)
+pub fn ancestry(read: ReadProcess) -> Option<Ancestry> {
+    ancestry_of(std::os::unix::process::parent_id, read)
 }
 
 #[cfg(test)]

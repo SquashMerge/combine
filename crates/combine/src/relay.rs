@@ -31,18 +31,27 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const STDIN_BUFFER: usize = 64 * 1024;
 const OPEN_REQUEST: RequestId = RequestId(1);
 
+/// Said when the terminal is left out because the processes above the shim can't be read.
+const UNTIED: &str = "can't tell which agent runs this MCP server, so it isn't tied to its \
+    terminal and what it adds to the Tracker has no owner; restart or reconnect it to try again";
+
 /// The caller's environment, read once: empty values count as unset. Under a shared service the
-/// terminal it names is another agent's, so it is left out. Of Claude Code's messaging variables
+/// terminal it names is another agent's, so it is left out. So it is when nobody knows, since no
+/// terminal is better than another agent's. Of Claude Code's messaging variables
 /// only the socket's path is sent, never the token or the session ID.
-pub fn caller_from_env() -> McpCaller {
+pub fn caller_from_env(read: ancestry::ReadProcess) -> McpCaller {
     let var = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
             .and_then(|value| value.into_string().ok())
     };
     let pwd = std::env::var_os("PWD").filter(|value| !value.is_empty());
-    let found = ancestry::ancestry();
-    let claim = |name: &str| var(name).filter(|_| !found.drops_claim);
+    let found = ancestry::ancestry(read);
+    if found.is_none() && var("HC_TERMINAL_ID").is_some() {
+        eprintln!("combine: {UNTIED}");
+    }
+    let keeps_claim = found.is_some_and(|found| !found.drops_claim);
+    let claim = |name: &str| var(name).filter(|_| keeps_claim);
     McpCaller {
         terminal_id: claim("HC_TERMINAL_ID"),
         terminal_socket: claim("HC_TERMINAL_SOCKET"),
@@ -50,7 +59,9 @@ pub fn caller_from_env() -> McpCaller {
             .ok()
             .and_then(|current| caller_cwd(pwd.as_deref(), &current)),
         agent_socket: var("CLAUDE_CODE_MESSAGING_SOCKET"),
-        agent_program: found.agent_program.map(str::to_owned),
+        agent_program: found
+            .and_then(|found| found.agent_program)
+            .map(str::to_owned),
     }
 }
 

@@ -2195,7 +2195,12 @@ fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal(era: Era) {
     let api = EventsApi::new();
     let answered = subscribe(era, &server, &api, r#"{"topics":["agent/*"]}"#);
     assert_eq!(code(&answered), "caller_not_terminal");
-    assert_eq!(message(&answered), unknown_session_refusal());
+    let why = message(&answered);
+    let advice = why.strip_prefix(&unknown_session_refusal()).unwrap();
+    assert!(
+        advice.contains("restart or reconnect this MCP server"),
+        "{advice}"
+    );
     assert!(api.subscribes().is_empty());
 
     // Only a match by terminal counts, whatever else the caller carries.

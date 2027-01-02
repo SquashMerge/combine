@@ -1,17 +1,17 @@
 //! The terminal claim of a shim that a shared service runs, the OpenCode server the shim names
-//! and the inbox it passes on: the walk over `ps`'s listing, and the real `combine mcp` binary,
+//! and the inbox it passes on: the walk over made-up processes, and the real `combine mcp` binary,
 //! under scripts that stand in for the services, with its `mcp_open` read on the way.
 
 mod shim_support;
 
-use std::io::{BufReader, Write};
+use std::cell::Cell;
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
 
-use combine_cli::ancestry::{ancestry_listed_by, read_listing, Ancestry};
+use combine_cli::ancestry::{ancestry_of, Ancestry};
 use combine_protocol::{read_message, ClientMessage, McpCaller, WireMessage};
 use combined::testing::ANSWER_WAIT;
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
@@ -22,21 +22,24 @@ const STANDALONE: &str = "/x/bin/opencode --standalone";
 /// herdr-core as installed: an app whose name holds a space.
 const CORE_APP: &str = "/Applications/Herdr Core.app/Contents/MacOS/herdr-core server";
 
-/// A listing whose processes are `chain`, outermost first under pid 1, beside a shared service
-/// that isn't an ancestor. Returns it with the innermost pid: the shim's parent.
-fn listing(chain: &[&str]) -> (String, u32) {
-    let mut listing = format!("    1     0 /sbin/launchd\n   50     1 {SERVICE}\n");
-    let mut parent = 1;
-    for (pid, args) in (100..).zip(chain) {
-        listing.push_str(&format!("{pid:>5} {parent:>5} {args}\n"));
-        parent = pid;
-    }
-    (listing, parent)
+/// The walk over `chain`, outermost first under pid 1: the last one is the shim's parent.
+fn walked(chain: &[&str]) -> Option<Ancestry> {
+    let parent = if chain.is_empty() {
+        1
+    } else {
+        99 + chain.len() as u32
+    };
+    let read = |pid: u32| match pid.checked_sub(100).map(|at| at as usize) {
+        Some(at) if at < chain.len() => {
+            Ok((if at == 0 { 1 } else { pid - 1 }, chain[at].to_string()))
+        }
+        _ => Err(io::ErrorKind::NotFound.into()),
+    };
+    ancestry_of(|| parent, read)
 }
 
 fn found(chain: &[&str]) -> Ancestry {
-    let (listing, parent) = listing(chain);
-    read_listing(&listing, parent)
+    walked(chain).unwrap()
 }
 
 fn dropped(chain: &[&str]) -> bool {
@@ -103,13 +106,32 @@ fn the_nearest_opencode_server_names_the_agent_program() {
     }
 }
 
+/// A parent that ends while the walk is under way leaves the shim another one.
 #[test]
-fn a_listing_without_the_shims_parent_answers_nothing() {
-    let listing = format!("1 0 /sbin/launchd\n50 1 {SERVICE}\n");
-    let found = read_listing(&listing, 100);
-    assert!(found.drops_claim);
-    assert_eq!(found.agent_program, None);
-    assert!(!read_listing(&listing, 1).drops_claim);
+fn a_process_that_cannot_be_read_starts_the_walk_anew() {
+    let parents = Cell::new(200);
+    let parent = || parents.replace(100);
+    let read = |pid| match pid {
+        100 => Ok((1, "claude".to_owned())),
+        _ => Err(io::ErrorKind::NotFound.into()),
+    };
+    assert!(!ancestry_of(parent, read).unwrap().drops_claim);
+    assert_eq!(parents.get(), 100);
+}
+
+/// Also when it is further up: a service may be there.
+#[test]
+fn an_ancestor_that_stays_unreadable_answers_nothing() {
+    let reads = Cell::new(0);
+    let read = |pid| {
+        reads.set(reads.get() + 1);
+        match pid {
+            101 => Ok((100, "claude".to_owned())),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    };
+    assert_eq!(ancestry_of(|| 101, read), None);
+    assert_eq!(reads.get(), 6);
 }
 
 #[test]
@@ -123,32 +145,11 @@ fn the_walk_reads_at_most_64_ancestors() {
 
 #[test]
 fn the_walk_ends_at_pid_1() {
-    let listing = format!("1 0 {SERVICE}\n100 1 claude\n");
-    assert!(!read_listing(&listing, 100).drops_claim);
-}
-
-#[test]
-fn a_failed_or_slow_ps_drops_the_claim() {
-    let shell = |script: &str| {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", script]);
-        command
+    let read = |pid| match pid {
+        100 => Ok((1, "claude".to_owned())),
+        _ => panic!("read {pid}"),
     };
-    let drops = |ps: Command, limit| {
-        let found = ancestry_listed_by(ps, 100, limit);
-        assert_eq!(found.agent_program, None);
-        found.drops_claim
-    };
-    let ample = Duration::from_secs(30);
-    // The listing these print would keep the claim.
-    assert!(!drops(shell("echo '100 1 claude'"), ample));
-    assert!(drops(shell("echo '100 1 claude'; exit 1"), ample));
-    assert!(drops(Command::new("/nonexistent/ps"), ample));
-
-    let started = Instant::now();
-    let slow = shell("echo '100 1 claude'; exec sleep 30");
-    assert!(drops(slow, Duration::from_millis(200)));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!ancestry_of(|| 100, read).unwrap().drops_claim);
 }
 
 /// A socket that passes a shim's connection on to the daemon at `server`'s, and hands over the
@@ -176,10 +177,14 @@ fn tap(server: &PanelServer) -> (PathBuf, Receiver<McpCaller>) {
     (path, callers)
 }
 
-/// The space a shim lands in, run under `under` with the claim of a terminal in another folder
+/// The space a shim lands in, run as `spawn` does with the claim of a terminal in another folder
 /// than its own (the terminal's space when the claim is kept, else its folder's), and the
 /// `agent_program` it sent.
 fn claim_kept_under(under: &[(&str, &[&str])]) -> (bool, Option<String>) {
+    claim_kept(|server, env| Shim::spawn_under(server, env, under))
+}
+
+fn claim_kept(spawn: impl FnOnce(&PanelServer, ShimEnv) -> Shim) -> (bool, Option<String>) {
     let server = PanelServer::start(PanelServerConfig {
         diagram: TestDiagramCheck::Fake,
         ..PanelServerConfig::default()
@@ -200,7 +205,7 @@ fn claim_kept_under(under: &[(&str, &[&str])]) -> (bool, Option<String>) {
         ..ShimEnv::new(&server)
     };
 
-    let mut shim = Shim::spawn_under(&server, env, under);
+    let mut shim = spawn(&server, env);
     let listed = shim.wait_loaded();
     let space = listed.body["space"].as_str().unwrap();
     assert_eq!(shim.stderr(), "");
@@ -231,6 +236,15 @@ fn a_shim_under_a_standalone_server_keeps_its_claim() {
         ("opencode.exe", &["serve", "--stdio", "--port", "0"]),
     ]);
     assert_eq!(found, (true, Some("opencode --standalone".to_string())));
+}
+
+/// It asks the system itself: a busy Mac once took too long to run `ps` for it, and the agent's
+/// items had no owner until the server was restarted.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_shim_that_can_start_no_process_keeps_its_claim() {
+    let found = claim_kept(Shim::spawn_unable_to_fork);
+    assert_eq!(found, (true, None));
 }
 
 #[test]
