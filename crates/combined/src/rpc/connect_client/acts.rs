@@ -265,6 +265,7 @@ impl Act {
             Do::BringBack {} => ItemAction::BringBack,
             Do::Start { terminal } => ItemAction::Start {
                 terminal: term(terminal),
+                app: None,
                 postponed_until_ms,
             },
             Do::StartAgain { terminal, start } => ItemAction::StartAgain {

@@ -135,7 +135,7 @@ describe('its actions', () => {
     click(button('Start'));
     expect(off(button('Done'))).toBe(true);
     await settle();
-    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{ type: 'start', terminal: AGENT }]);
+    expect(actions.itemCalls.map(({ action }) => action)).toEqual([{ type: 'start', terminal: AGENT, app: 'codex' }]);
     push([item(1, { status: 'todo', start: startOf({}, { hold: 'blocked' }) }), item(2)]);
     expect(popup().textContent).toContain('Waiting to send');
     // Its button went: the focus stays in the popup, on nothing that a key acts on.

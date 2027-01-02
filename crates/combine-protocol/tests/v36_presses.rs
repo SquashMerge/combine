@@ -10,6 +10,7 @@ const SENT: &str = r#""sent":{"request":42,"press":45,"delivery":"sent"}"#;
 const AGAIN: &str = r#"{"type":"act_on_item","request":7,"item":41,"seen":{"written_ms":1,"status_ms":3,"wait":null,"postponed_until_ms":9},"name":"a-1","action":{"type":"start_again","terminal":"hc:t8","sent":{"request":42,"press":45,"delivery":"sent"},"postponed_until_ms":9}}"#;
 const DROP: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"drop_start","sent":{"request":42,"press":45,"delivery":"sent"}}}"#;
 const ANSWER: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"answer","terminal":"hc:t8","wait":43,"text":"Six","replaces":{"request":42,"press":45,"delivery":"sent"}}}"#;
+const START: &str = r#"{"type":"act_on_item","request":7,"item":41,"action":{"type":"start","terminal":"hc:t8","app":"codex"}}"#;
 const CHANGED: &str =
     r#"{"type":"error","code":"item_changed","message":"Why","request":7,"attachment":null}"#;
 
@@ -50,7 +51,17 @@ fn the_messages_round_trip() {
         replaces: Some(sent),
         postponed_until_ms: None,
     });
-    for (json, message) in [(AGAIN, again), (DROP, drop), (ANSWER, answer)] {
+    let start = act(ItemAction::Start {
+        terminal: TermId("hc:t8".into()),
+        app: Some("codex".into()),
+        postponed_until_ms: None,
+    });
+    for (json, message) in [
+        (START, start),
+        (AGAIN, again),
+        (DROP, drop),
+        (ANSWER, answer),
+    ] {
         let message = ClientMessage::ActOnItem(message);
         assert_eq!(message.encode().unwrap(), control_frame(json));
         assert_eq!(decode_client(json).unwrap(), message);

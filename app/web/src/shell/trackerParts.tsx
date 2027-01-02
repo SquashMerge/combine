@@ -95,7 +95,7 @@ export function ItemControls({ row, press, answering = false, onAct, onFollow, n
           if (name === 'drop_answer' || name === 'drop_start') onAct({ type: name, sent }, keyed);
           else if (seen !== null) onAct({ type: name, ...seen, sent }, keyed);
         } else if (name !== 'start') onAct({ type: name }, keyed);
-        else if (seen !== null) onAct({ type: name, ...seen }, keyed);
+        else if (seen !== null && item.owner !== null) onAct({ type: name, ...seen, app: item.owner.app }, keyed);
       }}
     >
       {label}

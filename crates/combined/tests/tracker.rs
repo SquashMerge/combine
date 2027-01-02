@@ -468,6 +468,7 @@ fn done_and_reopened() {
             let expected = TrackerItem {
                 status: before,
                 status_ms: 1_002,
+                written_ms: done.written_ms + 1,
                 postponed_until_ms: None,
                 done: None,
                 ..done
@@ -976,7 +977,7 @@ fn an_answered_item_is_in_progress_unless_it_waits_anew() {
         assert_eq!(item.wait, wait);
         if from == WaitingOnOperator {
             assert_eq!((item.status, item.status_ms), (InProgress, 1_005));
-            assert_eq!((item.written_ms, item.done), (1_000, None));
+            assert_eq!((item.written_ms, item.done), (1_001, None));
         } else {
             assert_eq!((item.status, item.status_ms), (from, 1_000));
         }
@@ -1050,4 +1051,50 @@ fn an_older_start_is_still_a_start() {
         assert_eq!(ItemThread::of(&what.panel_id()), Some(what));
     }
     assert_eq!(ItemThread::of("41"), None);
+}
+
+/// The clock stands still, or has gone back.
+#[test]
+fn no_change_gives_an_item_back_as_it_was_seen() {
+    for now in [1_000, 7] {
+        let mut rig = Rig::new();
+        let (one, two) = (agent("t1"), agent("t2"));
+        let taken = |rig: &mut Rig, id: u64, by: &ThreadAgent| {
+            rig.call(&space("/p"), Some(by), false, |tracker, call, _| {
+                tracker.update(call, id, ItemFields::default())
+            })
+        };
+        let id = rig.add("It", Todo).id;
+        rig.now = now;
+        let mut before = rig.item(id).unwrap().written_ms;
+        let mut later = |rig: &Rig, what: &str| {
+            let written = rig.item(id).unwrap().written_ms;
+            assert!(written > before, "{what}: {written} after {before}");
+            before = written;
+        };
+        rig.finish(id).unwrap();
+        later(&rig, "done");
+        rig.reopen(id).unwrap();
+        later(&rig, "reopened");
+        rig.tracker.postpone(id, 9, rig.now).unwrap();
+        later(&rig, "postponed");
+        rig.tracker.bring_back(id, rig.now).unwrap();
+        later(&rig, "back");
+        taken(&mut rig, id, &one).unwrap();
+        later(&rig, "taken over");
+        taken(&mut rig, id, &two).unwrap();
+        later(&rig, "taken over again");
+        rig.update(id, status(WaitingOnOperator)).unwrap();
+        later(&rig, "asks");
+        let wait = rig.wait(id).unwrap();
+        rig.tracker.answered(id, wait, rig.now);
+        later(&rig, "answered");
+
+        // What changes nothing keeps it.
+        let seen = rig.item(id).unwrap().written_ms;
+        taken(&mut rig, id, &two).unwrap();
+        rig.reopen(id).unwrap();
+        rig.tracker.bring_back(id, rig.now).unwrap();
+        assert_eq!(rig.item(id).unwrap().written_ms, seen);
+    }
 }

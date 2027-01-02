@@ -70,10 +70,10 @@ export interface SentPress {
 
 /**
  * What the user does to a tracker item. Start and an answer name the terminal the row showed as its
- * agent's; `sent` is the Start or the answer that is sent again or dropped.
+ * agent's, and a first Start the program too; `sent` is the Start or the answer that is sent again or dropped.
  */
 export type ItemAction =
-  | { type: 'start'; terminal: TermId; postponed_until_ms?: number }
+  | { type: 'start'; terminal: TermId; app: string; postponed_until_ms?: number }
   | { type: 'start_again'; terminal: TermId; sent: SentPress; postponed_until_ms?: number }
   | { type: 'drop_start'; sent: SentPress }
   | { type: 'answer'; terminal: TermId; wait: DecimalU64; text: string; replaces?: SentPress; postponed_until_ms?: number }

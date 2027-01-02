@@ -498,6 +498,8 @@ fn an_item_is_postponed() {
     let list = until(&mut window, first, Some(MAX_TIME_MS));
     let mut wanted = before.clone();
     wanted[0].postponed_until_ms = Some(MAX_TIME_MS);
+    // A little later with each change.
+    wanted[0].written_ms += 2;
     assert_eq!(list, wanted, "nothing else of it changes, nor its place");
 
     // Its agent may change it, and it stays put off.

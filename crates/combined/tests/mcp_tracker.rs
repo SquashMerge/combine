@@ -667,6 +667,7 @@ fn a_started_item_is_worked_off() {
         name: None,
         action: ItemAction::Start {
             terminal: rig.term.clone(),
+            app: None,
             postponed_until_ms: None,
         },
     };

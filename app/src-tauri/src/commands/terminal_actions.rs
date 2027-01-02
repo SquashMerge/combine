@@ -734,9 +734,10 @@ mod tests {
             delivery: ThreadDelivery::Unsure,
         };
         assert_eq!(
-            build(json!({ "type": "start", "terminal": "hc:t8" })),
+            build(json!({ "type": "start", "terminal": "hc:t8", "app": "codex" })),
             expected(ItemAction::Start {
                 terminal: TermId("hc:t8".to_string()),
+                app: Some("codex".to_string()),
                 postponed_until_ms: None,
             })
         );
@@ -744,6 +745,7 @@ mod tests {
             build(json!({ "type": "start", "terminal": "hc:t8", "postponed_until_ms": 7 })),
             expected(ItemAction::Start {
                 terminal: TermId("hc:t8".to_string()),
+                app: None,
                 postponed_until_ms: Some(7),
             })
         );

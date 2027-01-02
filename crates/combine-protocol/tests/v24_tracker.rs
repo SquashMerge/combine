@@ -95,6 +95,7 @@ fn the_client_messages_round_trip() {
             START,
             ItemAction::Start {
                 terminal,
+                app: None,
                 postponed_until_ms: None,
             },
         ),
@@ -104,6 +105,7 @@ fn the_client_messages_round_trip() {
             START_SEEN,
             ItemAction::Start {
                 terminal: TermId("hc:t8".to_owned()),
+                app: None,
                 postponed_until_ms: Some(8_640_000_000_000_000),
             },
         ),
