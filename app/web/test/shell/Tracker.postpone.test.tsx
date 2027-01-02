@@ -234,8 +234,8 @@ describe('a postponed item', () => {
     const { actions } = mount([later(1, -1, { status: 'todo' }), item(2, { status: 'todo' })]);
     for (const title of ['Item 1', 'Item 2']) press(button(title, /^Start/));
     expect(actions.itemCalls.map((call) => call.action)).toEqual([
-      { type: 'start', terminal: 'term-8', postponed_until_ms: NOW - 1 },
-      { type: 'start', terminal: 'term-8' },
+      { type: 'start', terminal: 'term-8', app: 'codex', postponed_until_ms: NOW - 1 },
+      { type: 'start', terminal: 'term-8', app: 'codex' },
     ]);
   });
 

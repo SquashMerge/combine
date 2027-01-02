@@ -4,7 +4,8 @@
  */
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, TerminalActionPort } from '../ipc/port';
-import type { ItemAction } from '../model/terminalActions';
+import { type ItemAction, TerminalActionError } from '../model/terminalActions';
+import type { TrackerItem } from '../model/hosts';
 import { type ItemLinkView, type PlaceInSpace, type TrackerRow, type TrackerView, itemRows } from '../model/tracker';
 
 /** A press on an item and what came of it. It counts for the status the item had then only. */
@@ -14,6 +15,8 @@ export interface ItemPress {
   error: string | null;
   /** How the item's Start, its answer or its postponement stood when it was pressed: once that changes, the error is old. */
   stood?: string;
+  /** The host said that the item has changed: the error is about the item as it is drawn next, and goes with the change after that. */
+  fresh?: true;
 }
 
 export interface ItemPresses {
@@ -32,7 +35,7 @@ interface Newest {
   page: number;
 }
 
-const stoodOf = ({ item }: TrackerRow): string => JSON.stringify([item.wait, item.start, item.startPress, item.answer, item.answerPress, item.postponedUntilMs]);
+const stoodOf = (item: TrackerItem): string => JSON.stringify([item.wait, item.start, item.startPress, item.answer, item.answerPress, item.postponedUntilMs]);
 
 /** The same map if it holds nothing but `keys`. */
 const onlyMap = <T,>(all: ReadonlyMap<string, T>, keys: ReadonlyMap<string, unknown>): ReadonlyMap<string, T> =>
@@ -57,6 +60,15 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
   if (known !== items) {
     setKnown(items);
     setPresses(onlyMap(presses, items));
+  }
+  // The list with the change came before the refusal, but may be drawn only now.
+  if ([...presses.values()].some((press) => press.fresh)) {
+    setPresses(new Map([...presses].flatMap(([key, press]) => {
+      const item = items.get(key);
+      if (item === undefined) return [];
+      const { fresh, ...rest } = press;
+      return [[key, fresh ? { ...rest, statusMs: item.statusMs, stood: stoodOf(item) } : press] as const];
+    })));
   }
   const now = useRef({ items, presses, port, openUrlPort, onShowLink });
   useLayoutEffect(() => {
@@ -102,7 +114,8 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
         settle(row, {
           out: false,
           error: cause instanceof Error ? cause.message : String(cause),
-          ...(action.type === 'done' || action.type === 'reopen' ? {} : { stood: stoodOf(row) }),
+          ...(cause instanceof TerminalActionError && cause.code === 'item_changed' ? { fresh: true }
+            : action.type === 'done' || action.type === 'reopen' ? {} : { stood: stoodOf(row.item) }),
         });
       },
     );
@@ -129,7 +142,7 @@ export function useItemPresses({ view, port, openUrlPort, onShowLink }: {
     pressOf: (row) => {
       const press = presses.get(row.key);
       if (press === undefined || press.statusMs !== row.item.statusMs) return null;
-      const old = press.stood !== undefined && press.stood !== stoodOf(row);
+      const old = press.stood !== undefined && press.stood !== stoodOf(row.item);
       return old && press.error !== null ? null : press;
     },
   }), [act, follow, presses]);

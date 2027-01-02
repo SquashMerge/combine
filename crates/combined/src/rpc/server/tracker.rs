@@ -302,8 +302,18 @@ impl Server {
             }
             ItemAction::Start {
                 terminal,
+                app,
                 postponed_until_ms,
-            } => self.start_item(id, terminal, None, postponed_until_ms, name),
+            } => {
+                // Another program may have taken the item over, in the same terminal.
+                let other = |item: &TrackerItem| {
+                    app.is_some() && app.as_ref() != item.owner.as_ref().map(|owner| &owner.app)
+                };
+                if known.is_some_and(other) {
+                    return Err(changed());
+                }
+                self.start_item(id, terminal, None, postponed_until_ms, name)
+            }
             ItemAction::StartAgain {
                 terminal,
                 sent,

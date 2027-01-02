@@ -276,10 +276,8 @@ impl Tracker {
             set_status(&mut item, status, DoneBy::Agent, call.now_ms);
         }
         if item != *before {
-            // Another time for each change, also where the clock stands still or goes back.
-            item.written_ms = call.now_ms.max(before.written_ms + 1);
+            item.written_ms = call.now_ms;
         }
-        item.checked_ms = call.now_ms;
         if let Some(caller) = call.caller {
             let kept = item.owner.as_ref().is_some_and(call.owner_here);
             if !kept && item.owner.as_ref() != Some(caller) {
@@ -287,6 +285,8 @@ impl Tracker {
                 item.wait = None;
             }
         }
+        tell_apart(&mut item, before);
+        item.checked_ms = call.now_ms;
         let mut items = self.items.clone();
         items[at] = item.clone();
         drop_done(&mut items, call.now_ms, Some(id));
@@ -321,6 +321,7 @@ impl Tracker {
         let at = self.find(id)?;
         let mut item = self.items[at].clone();
         set_status(&mut item, ItemStatus::Done, DoneBy::User, now_ms);
+        tell_apart(&mut item, &self.items[at]);
         let mut items = self.items.clone();
         items[at] = item.clone();
         drop_done(&mut items, now_ms, Some(id));
@@ -337,6 +338,7 @@ impl Tracker {
             self.room_for_one(&self.items[at].space)?;
             let mut items = self.items.clone();
             set_status(&mut items[at], done.before, DoneBy::User, now_ms);
+            tell_apart(&mut items[at], &self.items[at]);
             self.replace(items);
         }
         Ok(self.items[at].clone())
@@ -356,6 +358,7 @@ impl Tracker {
         }
         let mut items = self.items.clone();
         items[at].postponed_until_ms = Some(until_ms);
+        tell_apart(&mut items[at], &self.items[at]);
         self.replace(items);
         Ok(self.items[at].clone())
     }
@@ -366,6 +369,7 @@ impl Tracker {
         let at = self.find(id)?;
         let mut items = self.items.clone();
         items[at].postponed_until_ms = None;
+        tell_apart(&mut items[at], &self.items[at]);
         self.replace(items);
         Ok(self.items[at].clone())
     }
@@ -377,7 +381,9 @@ impl Tracker {
             item.id == id && item.status == ItemStatus::WaitingOnOperator && item.wait == Some(wait)
         };
         if let Some(item) = self.items.iter_mut().find(waits) {
+            let before = item.clone();
             set_status(item, ItemStatus::InProgress, DoneBy::User, now_ms);
+            tell_apart(item, &before);
             self.revision += 1;
         }
     }
@@ -504,6 +510,14 @@ fn place(status: ItemStatus) -> u8 {
         ItemStatus::InProgress => 2,
         ItemStatus::Blocked => 3,
         ItemStatus::Done => 4,
+    }
+}
+
+/// Gives a changed item a later `written_ms` than it ever had, whatever the clock does: what a
+/// client saw of it before never comes back.
+fn tell_apart(item: &mut TrackerItem, before: &TrackerItem) {
+    if item != before {
+        item.written_ms = item.written_ms.max(before.written_ms + 1);
     }
 }
 

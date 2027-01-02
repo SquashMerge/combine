@@ -390,6 +390,7 @@ impl Window {
         let action = match self.start_of(item) {
             None => ItemAction::Start {
                 terminal,
+                app: None,
                 postponed_until_ms,
             },
             Some(sent) => ItemAction::StartAgain {
@@ -1757,6 +1758,7 @@ fn long_answers_are_cut_in_the_list() {
 fn first_start(rig: &Rig) -> ItemAction {
     ItemAction::Start {
         terminal: rig.term.clone(),
+        app: None,
         postponed_until_ms: None,
     }
 }
@@ -1942,4 +1944,74 @@ fn an_item_in_other_words_is_another_one() {
         .unwrap();
     window.act_named("", &seen, ItemAction::Done).unwrap_err();
     rig.stays_at(0);
+}
+
+/// The user finishes the started item and opens it again, or puts it off and brings it back, while
+/// the clock stands still or has gone back.
+#[test]
+fn a_start_from_before_an_item_went_and_came_back_is_refused() {
+    for (away, back) in [
+        (ItemAction::Done, ItemAction::Reopen),
+        (ItemAction::Postpone { until_ms: 9 }, ItemAction::BringBack),
+    ] {
+        for clock_goes_back in [false, true] {
+            let rig = rig();
+            let mut window = rig.window();
+            let id = match away {
+                ItemAction::Done => rig.add(),
+                // Only a Start that waits is withdrawn by that.
+                _ => {
+                    rig.state(AgentState::Blocked);
+                    rig.add()
+                }
+            };
+            window.asked(id);
+            let seen = window.item(id).clone();
+            window.act_named("one", &seen, first_start(&rig)).unwrap();
+            if away == ItemAction::Done {
+                window.delivered(id, Sent);
+            }
+            let typed = rig.prompts().len();
+            if clock_goes_back {
+                rig.server.wall.set(1);
+            }
+            window.act(id, away.clone()).unwrap();
+            window.dropped(id);
+            window.act(id, back.clone()).unwrap();
+            window.asked(id);
+            assert_eq!(window.item(id).status, WireStatus::Todo);
+            let late = window.act_named("one", &seen, first_start(&rig));
+            assert_eq!(late, is_another());
+            rig.state(AgentState::Idle);
+            rig.stays_at(typed);
+        }
+    }
+}
+
+/// It says only that the item is still right, in the terminal of the one before.
+#[test]
+fn a_start_goes_to_no_program_that_took_the_item_over() {
+    let rig = rig();
+    let mut window = rig.window();
+    rig.set(&rig.term, "codex", AgentState::Idle);
+    let id = rig.add();
+    window.asked(id);
+    let seen = window.item(id).clone();
+    let start = |app: &str| ItemAction::Start {
+        terminal: rig.term.clone(),
+        app: Some(app.to_owned()),
+        postponed_until_ms: None,
+    };
+    rig.state(AgentState::Idle);
+    rig.update(&rig.term, id, ItemFields::default());
+    window.asked(id);
+    assert_eq!(window.item(id).owner.as_ref().unwrap().app, APP);
+    let late = window.act_named("one", &seen, first_start(&rig));
+    assert_eq!(late, is_another());
+    // From the app, which names the program it showed.
+    assert_eq!(window.act(id, start("codex")), is_another());
+    rig.stays_at(0);
+    window.act(id, start(APP)).unwrap();
+    window.delivered(id, Sent);
+    rig.typed(&[line(id)]);
 }

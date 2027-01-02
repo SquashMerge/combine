@@ -66,7 +66,7 @@ After `welcome` the host sends `{"tracker":{…}}` once, also when it is empty, 
 | `detail` | Markdown, or null |
 | `links` | list of `{"url":"https://…"}`, `{"panel":{"id":"…","title":"…" or null}}`, `{"file":"docs/plan.md"}`; unknown kinds are skipped |
 | `agent` | as below, or null |
-| `written`, `checked`, `status_since` | times |
+| `written`, `checked`, `status_since` | times. `written` is later after each change of the item, by whomever, at least by a millisecond: so what was seen once never comes back |
 | `wait` | the number of this wait, or null |
 | `counts` | true when it waits for the user and no answer is on its way, by the desktop's counting rule **without** looking at `postponed_until` |
 | `postponed_until` | time, or null; may have passed, the client's clock decides |
@@ -106,7 +106,7 @@ With `tracker_acts` in `features`. Each line is one press of the user:
 
 Combine compares all that the user saw with how things are and does the act in one step, so that nothing comes in between. If anything in it is different, the whole act is `changed`.
 
-**A text** has 1 to 8,192 bytes in UTF-8 no control character (Unicode's Cc) but the line feed and the tab, and more than blanks. The client makes CR LF a line feed. It reaches the agent as the user's own words.
+**A text** has 1 to 8,192 bytes in UTF-8, no control character (Unicode's Cc) but the line feed and the tab, and more than blanks. The client makes CR LF a line feed. It reaches the agent as the user's own words.
 
 **The result.** Each act gets exactly one, unless the conversation ends first:
 

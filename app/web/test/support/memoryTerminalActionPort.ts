@@ -74,8 +74,8 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
     this.take(index).resolve();
   }
 
-  reject(message: string, index = 0): void {
-    this.take(index).reject(new TerminalActionError(null, message));
+  reject(message: string, index = 0, code: string | null = null): void {
+    this.take(index).reject(new TerminalActionError(code, message));
   }
 
   endTerminal(hostId: HostId, space: string, terminal: TermId, expected: ActionSession): Promise<void> {

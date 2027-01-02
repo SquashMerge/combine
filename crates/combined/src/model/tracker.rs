@@ -26,7 +26,8 @@ pub struct TrackerItem {
     /// The agent that can be told to start it. Whether it is there now is computed, never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<ThreadAgent>,
-    /// When an agent last changed something of it.
+    /// When an agent last changed something of it. Each other change adds a millisecond, so that it
+    /// is never the same again.
     pub written_ms: u64,
     /// When an agent last wrote it or said that it is still right.
     pub checked_ms: u64,

@@ -28,7 +28,8 @@ pub struct TrackerItem {
     /// The agent that can be told to start it.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub owner: Option<ItemOwner>,
-    /// When an agent last changed it.
+    /// When an agent last changed it. Later after any other change too, at least by a millisecond
+    /// (version 36).
     pub written_ms: u64,
     /// When an agent last wrote it or said that it is still right.
     pub checked_ms: u64,
@@ -192,6 +193,10 @@ pub enum ItemAction {
     /// has no Start yet.
     Start {
         terminal: TermId,
+        /// The program of the owner as the user saw it (version 36). When it is another by now, the
+        /// answer is `item_changed`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
         /// The item's `postponed_until_ms` as the user saw it.
         #[serde(skip_serializing_if = "Option::is_none")]
         postponed_until_ms: Option<u64>,
@@ -267,6 +272,7 @@ struct FlatAction {
     #[serde(rename = "type")]
     tag: ActionTag,
     terminal: Option<TermId>,
+    app: Option<String>,
     wait: Option<u64>,
     sent: Option<SentPress>,
     replaces: Option<SentPress>,
@@ -291,6 +297,7 @@ impl TryFrom<FlatAction> for ItemAction {
         Ok(match flat.tag {
             ActionTag::Start => ItemAction::Start {
                 terminal: flat.terminal.ok_or("missing field `terminal`")?,
+                app: flat.app,
                 postponed_until_ms: flat.postponed_until_ms.map(shown).transpose()?,
             },
             ActionTag::StartAgain => ItemAction::StartAgain {

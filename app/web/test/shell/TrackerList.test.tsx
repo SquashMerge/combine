@@ -75,7 +75,7 @@ describe('start says what happens', () => {
     key(start);
     click(button('Item 1', 'Done'));
     expect(actions.itemCalls).toEqual([{
-      hostId: HOST_A, item: '1', action: { type: 'start', terminal: AGENT }, expected: { connectionNumber: '1', instance: 'core-a' },
+      hostId: HOST_A, item: '1', action: { type: 'start', terminal: AGENT, app: 'codex' }, expected: { connectionNumber: '1', instance: 'core-a' },
     }]);
     expect(off(start)).toBe(true);
     expect(document.activeElement).toBe(start);
@@ -167,6 +167,41 @@ describe('an error belongs to its press', () => {
     expect(within(row('Item 1')).getByRole('alert').textContent).toBe('The connection was lost.');
     push([item(1, { status: 'todo', start: startOf({}) })]);
     expect(within(row('Item 1')).queryByRole('alert')).toBeNull();
+  });
+
+  it('and one that says the item has changed is about how it is now', async () => {
+    const MEANWHILE = 'It has changed meanwhile, so nothing was done.';
+    const said = () => within(row('Item 1')).queryByRole('alert')?.textContent;
+    const sent = item(1, { status: 'todo', start: startOf({
+      messages: [{ from: 'user', text: 'Start it', atMs: NOW, queuedMs: NOW, delivery: 'sent' }],
+    }) });
+    const { actions, push } = mount([item(1, { status: 'todo', start: startOf({}, { hold: 'blocked' }) })]);
+    const drops = async (index: number) => {
+      actions.defer();
+      click(button('Item 1', 'Drop request'));
+      await settle();
+      expect(actions.pendingCount()).toBe(index);
+    };
+    // It was typed just then: the list says so before the refusal comes.
+    await drops(1);
+    push([sent]);
+    actions.reject(MEANWHILE, 0, 'item_changed');
+    await settle();
+    expect(row('Item 1').textContent).toContain('Sent to codex');
+    expect(said()).toBe(MEANWHILE);
+    push([{ ...sent, checkedMs: NOW }]);
+    expect(said()).toBe(MEANWHILE);
+    // The next change, or the next press, takes it away.
+    await drops(1);
+    expect(said()).toBeUndefined();
+    // Both may come before either is drawn, and the status may be another too.
+    await act(async () => {
+      actions.reject(MEANWHILE, 0, 'item_changed');
+      push([{ ...sent, status: 'in_progress', start: null, statusMs: NOW }]);
+    });
+    expect(said()).toBe(MEANWHILE);
+    push([{ ...sent, status: 'todo', start: null, statusMs: NOW + 1 }]);
+    expect(said()).toBeUndefined();
   });
 
   it('and to the status the item had then', async () => {
