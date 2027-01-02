@@ -319,8 +319,23 @@ it('shows the page itself through a hole where the app can, and pictures until t
   expect(shown()!.querySelector('canvas')!.hidden).toBe(true);
   expect(within(shown()!).getByRole('img', { name: 'Live view of Board' })).not.toBeNull();
   expect(shown()!.querySelector<HTMLElement>('.test-ring')!.style.left).toBe('25%');
-  await passes(10_000);
-  expect(port.asked).toHaveLength(before);
+  // Only the last picture counts, so there are few of them: one a while after the last, and one at once when
+  // the agent is done, which can be too early the first time.
+  expect(port.asked).toHaveLength(before + 1);
+  await gives(port.asked.length - 1, 2);
+  await passes(200);
+  await gives(port.asked.length - 1, 3);
+  const live = port.asked.length;
+  await passes(4_000);
+  expect(port.asked).toHaveLength(live);
+  await passes(2_000);
+  expect(port.asked).toHaveLength(live + 1);
+  await gives(live, 4);
+  act(() => port.push(agentTest({ live: true, state: 'waiting' })));
+  await settle();
+  expect(port.asked).toHaveLength(live + 2);
+  await gives(live + 1, 5);
+  expect(kind()).toBe('Live');
 
   // It goes with the window, and is told of once.
   const told = port.watched.length;
@@ -332,8 +347,10 @@ it('shows the page itself through a hole where the app can, and pictures until t
   await settle();
   expect([says(), kind(), holed()]).toEqual(['The test ended', undefined, [false, false]]);
   expect(port.watched.at(-1)).toEqual({ test: null, place: null });
-  // Not the picture from before.
-  expect(shown()!.querySelector<HTMLElement>('.test-picture')!.hidden).toBe(true);
+  // The last picture stays, greyed.
+  expect(shown()!.querySelector<HTMLElement>('.test-picture')!.hidden).toBe(false);
+  expect(shown()!.querySelector('canvas')!.hidden).toBe(false);
+  expect(isGrey()).toBe(true);
 });
 
 it('hides the page when the window closes, and when another test is shown', async () => {
@@ -356,11 +373,20 @@ it('goes back to pictures while a tile asks something, whose dialog it would lie
   press(mark());
   await settle();
   expect(holed()).toEqual([true, true]);
+  await gives(0, 1);
   const dialog = document.createElement('div');
   dialog.setAttribute('role', 'dialog');
   document.querySelector('.layout')!.append(dialog);
   await settle();
   expect([port.watched.at(-1)!.test, holed()]).toEqual([null, [false, false]]);
+  // The app says that it's hidden: the window has the last picture at once, says so, and asks for the next.
+  const before = port.asked.length;
+  act(() => port.push(agentTest({ live: false })));
+  await settle();
+  expect([kind(), shown()!.querySelector('canvas')!.hidden, isGrey()]).toEqual(['Pictures', false, false]);
+  await passes(100);
+  expect(port.asked.length).toBe(Math.max(before, 2));
+  act(() => port.push(agentTest({ live: true })));
   dialog.remove();
   await settle();
   expect([port.watched.at(-1)!.test, holed()]).toEqual([1, [true, true]]);

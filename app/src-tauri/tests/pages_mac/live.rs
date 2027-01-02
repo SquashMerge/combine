@@ -5,19 +5,20 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use combine_app::pages::drive::watch::{Look, Looked, Test, TestState};
+use combine_app::pages::drive::watch::{Looked, Test, TestState};
 use combine_app::pages::drive::{Drives, Times};
 use combine_app::pages::engine::Place;
-use combine_protocol::PageTarget;
+use combine_protocol::{PageScheme, PageTarget};
+use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSView, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
 
 use super::app::{host, page_ref, App, Rig};
 use super::drives::{near, Pixels, RED};
-use super::pages::runs::{ask, press, Runs, USUAL};
+use super::pages::runs::{ask, press, Runs, Size, USUAL};
 use super::window::MOMENT;
 
 /// It notes what a page could notice, and who points at it.
@@ -69,6 +70,24 @@ fn becomes(app: &App, drives: &Drives, agent: u64, live: bool) -> Test {
     let is = || test_of(drives, agent).is_some_and(|test| test.live == live);
     assert!(app.until(is), "live: {live}");
     test_of(drives, agent).expect("the test")
+}
+
+/// The next picture of a test.
+fn look(app: &App, drives: &Drives, id: u32) -> Option<Pixels> {
+    // One may be too early.
+    for _ in 0..3 {
+        let looks = {
+            let drives = drives.clone();
+            thread::spawn(move || drives.look_at(id, 0))
+        };
+        assert!(app.until(|| looks.is_finished()));
+        let look = looks.join().unwrap().ok()?;
+        if let Looked::Picture((_, jpeg)) = look.what {
+            return Some(Pixels::of(&jpeg));
+        }
+        app.wait(look.again);
+    }
+    None
 }
 
 /// A rectangle of the window by its distance from the window's top edge.
@@ -168,19 +187,7 @@ pub fn a_test_shown_live_notices_nothing(app: &App, dir: &Path) {
             "{x},{y}"
         );
     }
-    let looks = {
-        let drives = drives.clone();
-        thread::spawn(move || drives.look_at(id, 0))
-    };
-    assert!(app.until(|| looks.is_finished()));
-    let Ok(Look {
-        what: Looked::Picture((_, jpeg)),
-        ..
-    }) = looks.join().unwrap()
-    else {
-        panic!("no picture");
-    };
-    let picture = Pixels::of(&jpeg);
+    let picture = look(app, drives, id).expect("a picture");
     assert_eq!(picture.size(), (500, 400));
     assert!(near(picture.at(498, 398), RED));
 
@@ -198,6 +205,102 @@ pub fn a_test_shown_live_notices_nothing(app: &App, dir: &Path) {
         let noticed = now[0].as_array().expect("a list");
         assert!(!noticed.contains(&json!(kind)), "{now}");
     }
+}
+
+/// The app's own window, whose title bar lies over its content. A borderless one again afterwards.
+struct Titled<'a>(&'a App);
+
+impl<'a> Titled<'a> {
+    fn new(app: &'a App) -> Self {
+        let frame = app.window.frame();
+        app.window.setStyleMask(
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
+        );
+        app.window.setFrame_display(frame, false);
+        Titled(app)
+    }
+}
+
+impl Drop for Titled<'_> {
+    fn drop(&mut self) {
+        let frame = self.0.window.frame();
+        self.0.window.setStyleMask(NSWindowStyleMask::Borderless);
+        self.0.window.setFrame_display(frame, false);
+    }
+}
+
+pub fn a_page_taller_than_the_window_is_laid_out_the_same(app: &App, dir: &Path) {
+    let titled = Titled::new(app);
+    let all = content(app).frame();
+    assert_eq!(all.size, NSSize::new(640.0, 480.0));
+    assert!(content(app).safeAreaInsets().top > 0.0, "no title bar");
+    assert!(app.window.screen().is_none(), "it is on a screen");
+    let rig = Rig::new(app, dir);
+    let copies = &rig.copies(dir, Times::default());
+    let drives = &rig.hosts.drives;
+    rig.put("p", &[], &[("index.html", PAGE)]);
+    ask(&rig, 1, 9, "p", Size(500, 700, PageScheme::Light));
+    copies.report(app, 1);
+    let page = app.views().remove(0);
+    let id = becomes(app, drives, 9, false).id;
+    let acts = Runs {
+        app,
+        rig: &rig,
+        copies,
+    };
+    let is = "const at = document.querySelector('button').getBoundingClientRect(); \
+              return [innerWidth, innerHeight, at.x, at.y, document.documentElement.clientHeight, noticed.filter((one) => one !== 'focus' && one !== 'focusin')]";
+    let scaled = |x, y| Place {
+        x,
+        y,
+        width: 250.0,
+        height: 350.0,
+        under: false,
+    };
+    let mut found = Vec::new();
+    for (run, (what, place)) in [
+        ("hidden", None),
+        ("under the title bar", Some(scaled(20.0, 0.0))),
+        ("lower", Some(scaled(200.0, 90.0))),
+        ("hidden again", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        drives.watch(place.map(|place| (id, place)));
+        becomes(app, drives, 9, place.is_some());
+        app.wait(MOMENT);
+        app.js(
+            &page,
+            "pointed.length = 0; document.body.style.background = 'white'",
+        );
+        let laid = app.js(&page, is);
+        let report = acts.acted(run as u64 + 2, PageTarget::Test, vec![press("Paint")]);
+        let pointed = app.js(&page, "return pointed");
+        let look = look(app, drives, id);
+        let red = look
+            .as_ref()
+            .map(|all| [2, 350, 697].map(|y| near(all.at(498, y), RED)));
+        // SAFETY: a getter of WebKit's own, for what is printed.
+        let inset: f64 = unsafe { msg_send![&*page, _topContentInset] };
+        let done = report.steps_done;
+        println!("{what}: {laid}, inset {inset}, clicks {done:?} at {pointed}, red {red:?}");
+        found.push((what, laid, pointed, red));
+    }
+    for (what, laid, pointed, red) in found {
+        assert_eq!(laid, json!([500, 700, 300, 250, 700, []]), "{what}");
+        let pointed: Vec<(f64, f64)> = serde_json::from_value(pointed).expect("points");
+        let is_in = |(x, y)| (300.0..380.0).contains(&x) && (250.0..290.0).contains(&y);
+        assert!(
+            !pointed.is_empty() && pointed.into_iter().all(is_in),
+            "{what}"
+        );
+        assert_eq!(red, Some([true; 3]), "{what}");
+    }
+    drop(titled);
 }
 
 pub fn one_of_two_tests_is_shown_until_it_ends(app: &App, dir: &Path) {

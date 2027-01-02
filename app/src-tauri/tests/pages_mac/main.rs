@@ -86,7 +86,7 @@ mod harness {
 
     const HOME: &str = "PAGES_MAC_HOME";
     type Case = fn(&App, &Path);
-    const CASES: [(&str, Case); 65] = [
+    const CASES: [(&str, Case); 66] = [
         (
             "reaches_nothing_of_combine",
             cases::reaches_nothing_of_combine,
@@ -152,6 +152,10 @@ mod harness {
         (
             "a_test_shown_live_notices_nothing",
             live::a_test_shown_live_notices_nothing,
+        ),
+        (
+            "a_page_taller_than_the_window_is_laid_out_the_same",
+            live::a_page_taller_than_the_window_is_laid_out_the_same,
         ),
         (
             "one_of_two_tests_is_shown_until_it_ends",
