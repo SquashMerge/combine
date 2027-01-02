@@ -2,8 +2,10 @@
 
     standin_simctl.py FOLDER [--set SET] COMMAND [ARG...]
 
-FOLDER has `devices.json` with the devices of each set ("" is the one of Xcode), `calls`, the screen as `screen.jpg`, and what a test wants: `<command>-fails` and
-`<command>-hangs`, `create-fails-late`, `app-quits`, `app-quits-as-it-opens`, `app-talks`, `no-runtime`, and `all-end`, after which nothing of it goes on.
+FOLDER has `devices.json` with the devices of each set ("" is the one of Xcode), `calls`, the screen as `screen.jpg`,
+and what a test wants: `<command>-fails`, `<command>-hangs` and, for a call that hangs already, `<command>-hangs-on`,
+`create-fails-late`, `app-quits`,
+`app-quits-as-it-opens`, `app-talks`, `no-runtime`, and `all-end`, after which nothing of it goes on.
 """
 
 import contextlib
@@ -61,7 +63,8 @@ def main(folder, *args):
 
     with open(os.path.join(folder, "calls"), "a", encoding="utf-8") as file:
         file.write(json.dumps([its_set, command, *args]) + "\n")
-    while wants(command + "-hangs") and not wants("all-end"):
+    hangs = wants(command + "-hangs")
+    while hangs and (wants(command + "-hangs") or wants(command + "-hangs-on")) and not wants("all-end"):
         time.sleep(0.05)
     if wants(command + "-fails"):
         sys.exit("words of simctl")

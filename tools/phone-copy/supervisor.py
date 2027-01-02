@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(TOOLS, "app-copy"), os.path.join(TOOLS, "herdr-core-keeper")]
 
+import keeper  # noqa: E402
 import life  # noqa: E402
 import remover  # noqa: E402
 import sim  # noqa: E402
@@ -37,6 +38,7 @@ LIMITS = {
     "settle": 3,  # seconds the app has to run before the copy is ready
 }
 LOOKS = 5  # seconds between two looks at whether the device runs
+AGAIN = 0.5  # seconds before the second look for an app that the first one missed
 LOG_KEPT = 1 << 20  # bytes of the app's log that stay after the copy, its last ones
 
 
@@ -134,11 +136,14 @@ class Supervisor(life.Life):
             raise Ends("simctl launch gave no process")
         self.pid = int(found[1])
         end = time.monotonic() + self.limits["settle"]
-        while time.monotonic() < end:
+        misses = 0
+        while misses or time.monotonic() < end:
             self.look()
-            if not is_running(self.pid, self.device):
+            # Once may be before the process has become the app's program.
+            misses = 0 if is_running(self.pid, self.device) else misses + 1
+            if misses == 2:
                 raise Ends("the app ended by itself within %d s of its start" % self.limits["settle"])
-            time.sleep(life.POLL)
+            time.sleep(AGAIN if misses else life.POLL)
 
     # What `life` asks for.
 
@@ -147,10 +152,12 @@ class Supervisor(life.Life):
         idle = self.look_at_asked()
         if self.remover.poll() is not None:
             raise Ends("its remover ended by itself (%d)" % self.remover.returncode)
+        if not (keeper.is_same(self.root, self.identity) and keeper.is_same(sim.set_of(self.root), self.set)):
+            raise Ends("its folder is gone")
         if self.state == "ready" and time.monotonic() - self.looked >= LOOKS:
             self.looked = time.monotonic()
             with contextlib.suppress(sim.Failed):  # One that gives no answer says nothing about the device.
-                if sim.devices(self.simctl).get(self.device, (None, None))[1] != "Booted":
+                if sim.devices(self.simctl, holds=(self.alive,)).get(self.device, (None, None))[1] != "Booted":
                     raise Ends("its device isn't running any more")
         self.look_at_time(idle)
 
@@ -225,6 +232,8 @@ class Supervisor(life.Life):
         self.begin()
         os.mkdir(self.path("pictures"), 0o700)
         os.mkdir(sim.set_of(self.root), 0o700)
+        self.set = keeper.identity(sim.set_of(self.root))
+        slots.note(self.slot, self.copy, set=self.set)
         try:
             self.start_remover()
             self.start_device()
