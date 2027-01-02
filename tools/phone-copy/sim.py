@@ -45,11 +45,11 @@ def is_id(text):
     return isinstance(text, str) and re.fullmatch(r"[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}", text) is not None
 
 
-def ask(simctl, *args, limit=LIST):
-    """What a short call says."""
+def ask(simctl, *args, limit=LIST, holds=()):
+    """What a short call says. It has the open files `holds` for as long as it runs."""
     try:
         done = subprocess.run(
-            [*simctl, *args], env=environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=limit,
+            [*simctl, *args], env=environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=limit, pass_fds=holds,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Failed("simctl %s: %s" % (args[0], error)) from error
@@ -58,17 +58,17 @@ def ask(simctl, *args, limit=LIST):
     return done.stdout
 
 
-def listing(simctl, *what):
+def listing(simctl, *what, holds=()):
     try:
-        return json.loads(ask(simctl, "list", "-j", *what))
+        return json.loads(ask(simctl, "list", "-j", *what, holds=holds))
     except ValueError as error:
         raise Failed("simctl list: %s" % error) from error
 
 
-def devices(simctl):
+def devices(simctl, holds=()):
     """Each device there is: ID to name and state."""
     try:
-        found = listing(simctl, "devices")["devices"].values()
+        found = listing(simctl, "devices", holds=holds)["devices"].values()
         return {device["udid"]: (device["name"], device["state"]) for of_one in found for device in of_one}
     except (KeyError, TypeError, AttributeError) as error:
         raise Failed("simctl list: no list of devices") from error
