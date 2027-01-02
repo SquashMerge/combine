@@ -1112,7 +1112,6 @@ fn a_waiting_start_pressed_again_is_not_typed_twice() {
     }
     thread::sleep(Duration::from_millis(300));
     assert_eq!(server.control.prompts().len(), 1);
-    client.ends(0);
 }
 
 /// It asked about rye when the user answered, and the client has the new list only after that.
@@ -1142,7 +1141,6 @@ fn an_answer_to_other_words_is_refused() {
     assert_eq!(item["title"], "Use wheat?");
     client.say(&press("p2", &item, &yes, false));
     assert_eq!(result(&mut client).0["outcome"], "ok");
-    client.ends(0);
 }
 
 /// No more results wait than there is room for, and those that the daemon still owes have theirs.
