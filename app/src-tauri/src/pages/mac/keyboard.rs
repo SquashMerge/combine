@@ -184,7 +184,7 @@ unsafe extern "C-unwind" fn resign(this: *mut AnyObject, _: Sel) -> Bool {
 }
 
 /// The class of a view as it was made; one that is observed has another for a while.
-fn class_of(view: &NSView) -> &'static AnyClass {
+pub fn class_of(view: &NSView) -> &'static AnyClass {
     // SAFETY: `class` of any object gives a class, which lives for good.
     unsafe { msg_send![view, class] }
 }
