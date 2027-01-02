@@ -93,9 +93,11 @@ export interface AgentTestPort {
   look(test: number, seen: number): Promise<TestLook>;
   /**
    * Shows the page of one itself at this place of the window, under this document and scaled to it, and hides
-   * the one before; with null none is shown. `live` in the list says whether it is there: not every app can.
+   * the one before; with null none is shown. It answers once that is done: whether that page is at that very
+   * place. Until then it may be where it was. When not, none is there, unless a later call has it so: not every
+   * app can, and the page may be gone. `live` in the list says when one came or went by itself.
    */
-  watch(test: number | null, place: TestPlace | null): Promise<void>;
+  watch(test: number | null, place: TestPlace | null): Promise<boolean>;
 }
 
 /**

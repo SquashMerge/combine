@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState, emptySpaceState } from '../../src/model/clientState';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import { App } from '../../src/shell/App';
+import { canvasClip, cutHoles } from '../../src/panels/webCover';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryAgentTestPort, agentTest } from '../support/memoryAgentTestPort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -295,7 +296,7 @@ function laid() {
   const at = { box: new DOMRect(100, 50, 400, 600) };
   const was = Element.prototype.getBoundingClientRect;
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
-    return this.matches('.test-body') ? at.box : this.matches('.test-ground, .layout') ? new DOMRect(0, 0, 1000, 800) : was.call(this);
+    return this.matches('.test-body') ? at.box : this.matches('.test-window') ? new DOMRect(90, 20, 420, 640) : this.matches('.test-ground, .layout') ? new DOMRect(0, 0, 1000, 800) : was.call(this);
   });
   return at;
 }
@@ -376,6 +377,7 @@ it('goes back to pictures while a tile asks something, whose dialog it would lie
   await gives(0, 1);
   const dialog = document.createElement('div');
   dialog.setAttribute('role', 'dialog');
+  dialog.getBoundingClientRect = () => new DOMRect(150, 100, 50, 50);
   document.querySelector('.layout')!.append(dialog);
   await settle();
   expect([port.watched.at(-1)!.test, holed()]).toEqual([null, [false, false]]);
@@ -457,4 +459,63 @@ it('leaves the keyboard at the row when a mark goes that had it, and in the wind
   act(() => mark(/watch helper/).focus());
   act(() => port.push());
   expect(document.activeElement).toBe(other);
+});
+
+it.each([['a menu', { class: 'record-menu', role: 'menu' }], ['the preview of a dragged tile', { class: 'tile-drop-shield' }]])(
+  'isn’t live while %s of a tile lies over the window, and is beside it',
+  async (_, attributes) => {
+    laid();
+    await mount({ live: true });
+    press(mark());
+    await settle();
+    const over = document.createElement('div');
+    for (const [name, value] of Object.entries(attributes)) over.setAttribute(name, value);
+    let box = new DOMRect(600, 100, 50, 50);
+    over.getBoundingClientRect = () => box;
+    document.querySelector('.layout')!.append(over);
+    await settle();
+    expect([kind(), holed()]).toEqual(['Live', [true, true]]);
+    // Also where the page isn't, since a hole puts all of the tiles under the window.
+    box = new DOMRect(480, 30, 50, 10);
+    over.style.left = '480px';
+    await settle();
+    expect([kind(), holed(), port.watched.at(-1)!.test]).toEqual([undefined, [false, false], null]);
+    over.remove();
+    await settle();
+    expect([kind(), holed()]).toEqual(['Live', [true, true]]);
+  },
+);
+
+it('keeps the ring to the size of the live page, and not of the last picture', async () => {
+  laid();
+  await mount({ id: 2, live: true, width: 90, clicked: { x: 45, y: 150 } }, { id: 3 });
+  press(mark());
+  await settle();
+  await gives(0, 1);
+  const width = () => shown()!.querySelector<HTMLElement>('.test-picture')!.style.getPropertyValue('--test-width');
+  expect(width()).toBe('400');
+  press(change()!);
+  await settle();
+  expect([kind(), width()]).toEqual(['Live', '90']);
+  expect(shown()!.querySelector<HTMLElement>('.test-ring')!.style.left).toBe('50%');
+});
+
+it('stays shut for the user’s page after the window closed, until the app has hidden the test', async () => {
+  laid();
+  await mount({ live: true });
+  press(mark());
+  await settle();
+  const page = { left: 0, top: 0, right: 1000, bottom: 800 };
+  cutHoles([page]);
+  const canvas = () => document.querySelector<HTMLElement>('.web-canvas')!.style.clipPath;
+  /** As the style gives it back. */
+  const open = Object.assign(document.createElement('div').style, { clipPath: canvasClip([page]) }).clipPath;
+  port.held = [];
+  press(within(shown()!).getByRole('button', { name: 'Close' }));
+  await settle();
+  expect(shown()).toBeNull();
+  expect(canvas()).not.toBe(open);
+  await act(async () => port.held![0]!(false));
+  expect(canvas()).toBe(open);
+  cutHoles([]);
 });

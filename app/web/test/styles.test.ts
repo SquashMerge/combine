@@ -395,6 +395,7 @@ describe('dialog stacking', () => {
     // One of its own would put the menu in it, and its number against nothing.
     expect(declarations('.shell')).not.toHaveProperty('z-index');
     expect(Number(declarations('.record-menu')['z-index'])).toBeLessThan(at);
+    expect(Number(declarations('.record-menu')['z-index'])).toBeGreaterThan(Number(declarations('.test-window')['z-index']));
   });
 
   it.each(['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop', '.tile-drop-shield'])(

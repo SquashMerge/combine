@@ -4300,8 +4300,8 @@ export function App({
           ))}
         </div>
       )}
-      {agentTests.watched !== null && agentTestPort !== undefined && (
-        <TestWindow {...agentTests.watched} tests={agentTests.tests} onWatch={agentTests.watch} port={agentTestPort} placement={popupPlacements.test} now={now} onClose={agentTests.close} />
+      {agentTests.watched !== null && agentTests.live !== null && agentTestPort !== undefined && (
+        <TestWindow {...agentTests.watched} tests={agentTests.tests} onWatch={agentTests.watch} port={agentTestPort} live={agentTests.live} placement={popupPlacements.test} now={now} onClose={agentTests.close} />
       )}
     </div>
     {managementView !== null && managementPort !== undefined && (

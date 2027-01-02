@@ -73,6 +73,7 @@ function beside(rect: Rect, hole: Rect): Rect[] {
 let canvas: HTMLElement | null = null;
 let ofPages: readonly Rect[] = [];
 let ofTest: Rect | null = null;
+let shut: readonly Rect[] = [];
 
 /** Cuts the holes the pages shown now are seen through. */
 export function cutHoles(holes: readonly Rect[]): void {
@@ -82,17 +83,28 @@ export function cutHoles(holes: readonly Rect[]): void {
 
 /**
  * Cuts the one hole through which the window over the tiles shows an agent's test (#563), or closes it. It goes
- * through all that lies under that window, and through the window's own ground.
+ * through all that lies under that window, and through the window's own ground. No page's hole is open where the
+ * test may still be, which are the places `shut`.
  */
-export function cutThrough(hole: Rect | null): void {
+export function cutThrough(hole: Rect | null, places: readonly Rect[]): void {
   ofTest = hole;
+  shut = places;
   cut();
 }
 
-/** What lies under that window and paints. A dialog in a tile would be under it too, so there is no hole then. */
+/** What lies under that window and paints. */
 export const UNDER_TEST = '.shell > nav, .shell > .layout, .shell > .layout-error, .client-state-error, .test-ground';
-const DIALOGS_IN_TILES = '.layout :is([role="dialog"], [role="alertdialog"], .confirm-backdrop)';
-export const isDialogInTile = (): boolean => document.querySelector(DIALOGS_IN_TILES) !== null;
+/** But for what is under that window in any case. */
+const IN_TILES = OVERLAYS.filter((over) => over !== '.combine-view__tooltip').flatMap((over) => [`.layout ${over}`, `.shell > nav ${over}`]).join(',');
+
+/**
+ * Whether something within the tiles or the rail lies over the window that shows a test: a menu or a dialog of a
+ * panel, or a tile that is dragged. What has a hole keeps all of its own under that window, so there is to be
+ * none then.
+ */
+export function isCrossed(of: Rect): boolean {
+  return [...document.querySelectorAll(IN_TILES)].some((over) => meet(over.getBoundingClientRect(), of));
+}
 
 /** What has a hole for the test, and its outline. */
 let outlined = new Map<HTMLElement, string>();
@@ -100,7 +112,9 @@ let outlined = new Map<HTMLElement, string>();
 function cut(): void {
   const hole = ofTest;
   // Two holes that meet would close each other where they do.
-  const holes = hole === null ? ofPages : [hole, ...ofPages.flatMap((page) => beside(page, hole))];
+  const taken = hole === null ? shut : [...shut, hole];
+  const free = taken.reduce((left, one) => left.flatMap((page) => beside(page, one)), ofPages);
+  const holes = hole === null ? free : [hole, ...free];
   if (canvas === null || !canvas.isConnected) {
     if (holes.length === 0) return;
     canvas = document.createElement('div');

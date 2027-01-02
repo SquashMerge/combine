@@ -3,13 +3,15 @@
 //! it only in the window that watches it. It keeps nothing, makes no sound, and has the size the agent
 //! asked for, whatever the window's is.
 
-use std::cell::Cell;
-use std::ffi::c_void;
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_void, CString};
+use std::mem;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use combine_protocol::PageScheme;
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
+use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObjectProtocol, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBox,
@@ -31,13 +33,53 @@ define_class!(
 /// Where a copy is: in a view that holds nothing else, at the bottom of the window under a plain
 /// cover, or for who watches it at a place of Combine's page, right under that page. Only the holder
 /// is moved and scaled, and no view is taken out of the window for it, so the page notices nothing.
-pub struct Holder {
+pub struct Holder(Rc<Held>);
+
+struct Held {
     parent: Retained<NSView>,
     view: Retained<NSView>,
     cover: Retained<NSBox>,
     /// The page's own size, and where it is shown.
     size: Cell<NSSize>,
     at: Cell<Option<NSRect>>,
+    /// Its page is gone.
+    is_over: Cell<bool>,
+}
+
+/// The one copy that is shown, of all engines: they share the main thread, and so the wishes of all meet
+/// here in one order.
+#[derive(Default)]
+struct Stage {
+    /// The newest wish there was. An older one comes too late.
+    turn: u64,
+    on: Option<Rc<Held>>,
+}
+
+thread_local! {
+    static STAGE: RefCell<Stage> = RefCell::default();
+}
+
+/// Has `next` on the stage for the wish `turn`, and puts away what was there. False when it comes too
+/// late.
+fn take_stage(turn: u64, next: Option<&Rc<Held>>) -> bool {
+    let before = STAGE.with_borrow_mut(|stage| {
+        if turn < stage.turn {
+            return None;
+        }
+        stage.turn = turn;
+        Some(mem::replace(&mut stage.on, next.cloned()))
+    });
+    let Some(before) = before else { return false };
+    if let Some(before) = before.filter(|before| !next.is_some_and(|next| Rc::ptr_eq(before, next)))
+    {
+        before.put_away();
+    }
+    true
+}
+
+/// Leaves no copy shown, nor anything in the place of one that ended.
+pub fn hide(turn: u64) {
+    take_stage(turn, None);
 }
 
 impl Holder {
@@ -58,49 +100,64 @@ impl Holder {
         cover.setAutoresizingMask(NSAutoresizingMaskOptions::ViewNotSizable);
         parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
         parent.addSubview_positioned_relativeTo(&cover, NSWindowOrderingMode::Above, Some(&view));
-        Holder {
+        Holder(Rc::new(Held {
             parent,
             view,
             cover,
             size: Cell::new(NSSize::ZERO),
             at: Cell::new(None),
-        }
+            is_over: Cell::new(false),
+        }))
     }
 
     /// What the page's view goes into.
     pub fn view(&self) -> Retained<NSView> {
-        self.view.clone()
+        self.0.view.clone()
     }
 
     /// Gives the page its size. Nothing else of the place counts.
     pub fn put(&self, web: &WKWebView, place: Place) {
         let size = NSSize::new(place.width, place.height);
-        self.size.set(size);
+        self.0.size.set(size);
         web.setFrame(NSRect::new(NSPoint::ZERO, size));
-        self.cover.setFrame(NSRect::new(NSPoint::ZERO, size));
-        self.lay();
-        leave_to_the_agent(web);
+        self.0.cover.setFrame(NSRect::new(NSPoint::ZERO, size));
+        self.0.lay();
     }
 
     /// Shows the page at `rect` of the window's view, scaled to it, over every other page that lies
-    /// under `app`, Combine's own.
-    pub fn show(&self, web: &WKWebView, rect: NSRect, app: &NSView) {
-        self.at.set(Some(rect));
-        self.lay();
+    /// under `app`, Combine's own, and hides the copy that was shown. False when a newer wish than
+    /// `turn` was there before.
+    pub fn show(&self, rect: NSRect, app: &NSView, turn: u64) -> bool {
+        if !take_stage(turn, Some(&self.0)) {
+            return false;
+        }
+        let held = &self.0;
+        held.at.set(Some(rect));
+        held.lay();
         // It keeps its distance from the window's top edge, as what it is seen through does.
-        self.view
+        held.view
             .setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
-        put_below(&self.parent, &self.view, app);
-        leave_to_the_agent(web);
+        put_below(&held.parent, &held.view, app);
+        true
     }
+}
 
-    pub fn hide(&self, web: &WKWebView) {
+impl Held {
+    /// Back under its cover, or out of the window once its page is gone.
+    fn put_away(&self) {
+        if self.is_over.get() {
+            return self.leave();
+        }
         put_below(&self.parent, &self.view, &self.cover);
         self.at.set(None);
         self.view
             .setAutoresizingMask(NSAutoresizingMaskOptions::ViewNotSizable);
         self.lay();
-        leave_to_the_agent(web);
+    }
+
+    fn leave(&self) {
+        self.view.removeFromSuperview();
+        self.cover.removeFromSuperview();
     }
 
     fn lay(&self) {
@@ -113,9 +170,19 @@ impl Holder {
 }
 
 impl Drop for Holder {
+    /// The page is gone. While it is shown its cover stays in its place, until a wish after this takes
+    /// it away: Combine's page may still have its hole there, and what is under that is the user's.
     fn drop(&mut self) {
-        self.view.removeFromSuperview();
-        self.cover.removeFromSuperview();
+        let held = &self.0;
+        held.is_over.set(true);
+        let is_shown = STAGE.try_with(|stage| {
+            (stage.borrow().on.as_ref()).is_some_and(|shown| Rc::ptr_eq(shown, held))
+        });
+        if is_shown == Ok(true) {
+            held.view.addSubview(&held.cover);
+        } else {
+            held.leave();
+        }
     }
 }
 
@@ -127,9 +194,32 @@ pub fn lowest_of_combine(views: &[Retained<NSView>], app: &Retained<NSView>) -> 
     shown.unwrap_or(app).clone()
 }
 
-/// The user's pointer does nothing in a copy, in which the agent's own does: that is handed to the
-/// view and needs no tracking. WebKit sets its areas up once.
+/// The user's pointer does nothing in a copy, in which the agent's own does: that is handed to the view
+/// and needs no tracking. WebKit follows the user's by an area of AppKit's, which it makes anew at times,
+/// such as when the Mac's scroll bars change. So from now on this one view takes none.
 fn leave_to_the_agent(web: &WKWebView) {
+    extern "C-unwind" fn ignores(_: NonNull<AnyObject>, _: Sel, _: *mut AnyObject) {}
+
+    let class = AnyObject::class(web);
+    let Ok(name) = CString::new([b"CombineCopyOf", class.name().to_bytes()].concat()) else {
+        return;
+    };
+    let own = AnyClass::get(&name).or_else(|| {
+        let mut own = ClassBuilder::new(&name, class)?;
+        // SAFETY: as NSView has it: one object, and nothing is given back.
+        unsafe {
+            own.add_method(
+                sel!(addTrackingArea:),
+                ignores as extern "C-unwind" fn(NonNull<AnyObject>, Sel, *mut AnyObject),
+            );
+        }
+        Some(own.register())
+    });
+    if let Some(own) = own {
+        // SAFETY: a subclass of the very class of this view, without variables of its own, whose one
+        // method takes what the one before took. Views are used on the main thread only.
+        unsafe { AnyObject::set_class(web, own) };
+    }
     for area in web.trackingAreas().iter() {
         web.removeTrackingArea(&area);
     }
@@ -188,6 +278,7 @@ pub fn leaves_out_covered(web: &WKWebView) -> bool {
 /// Has a copy run as if it were in sight, silently and in the appearance asked for.
 pub fn prepare(web: &WKWebView, scheme: PageScheme) {
     web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewNotSizable);
+    leave_to_the_agent(web);
     // SAFETY: constants of AppKit.
     let name = unsafe {
         match scheme {

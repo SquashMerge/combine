@@ -15,6 +15,8 @@ export class MemoryAgentTestPort implements AgentTestPort {
   readonly asked: { test: number; seen: number; give: (picture: TestPicture | null) => void; answer: (look: TestLook) => void; fail: () => void }[] = [];
   /** What was to be shown live, the newest last. */
   readonly watched: { test: number | null; place: TestPlace | null }[] = [];
+  /** While this is a list, the app answers what is to be shown only when a test says what, in this order. */
+  held: ((isThere: boolean) => void)[] | null = null;
   private now: AgentTests;
   private readonly listeners = new Set<(tests: AgentTests) => void>();
 
@@ -32,7 +34,13 @@ export class MemoryAgentTestPort implements AgentTestPort {
       give: (picture) => answer({ kind: picture === null ? 'same' : 'picture', again: 50, picture }),
     }));
   }
-  async watch(test: number | null, place: TestPlace | null): Promise<void> { this.watched.push({ test, place }); }
+  watch(test: number | null, place: TestPlace | null): Promise<boolean> {
+    this.watched.push({ test, place });
+    return new Promise((answer) => {
+      if (this.held !== null) this.held.push(answer);
+      else answer(this.now.tests.some(({ id, live }) => id === test && live));
+    });
+  }
   push(...tests: AgentTest[]): void {
     this.now = { number: this.now.number + 1, tests };
     for (const listener of this.listeners) listener(this.now);

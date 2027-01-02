@@ -69,7 +69,8 @@ pub enum Call {
     Delete(StoreId),
     Answer(ViewId, u64, sdk::Answer),
     Theme(sdk::Theme),
-    ShowLive(ViewId, Option<Place>),
+    ShowLive(ViewId, Place, u64),
+    HideLive(u64),
 }
 
 struct FakeEngine {
@@ -156,9 +157,13 @@ impl Engine for FakeEngine {
             taken(None);
         }
     }
-    fn show_live(&self, view: ViewId, place: Option<Place>, in_sight: InSight) {
-        self.call(Call::ShowLive(view, place));
-        in_sight(place.is_some());
+    fn show_live(&self, view: ViewId, place: Place, turn: u64, in_sight: InSight) {
+        self.call(Call::ShowLive(view, place, turn));
+        in_sight.say(true);
+    }
+    fn hide_live(&self, turn: u64, in_sight: InSight) {
+        self.call(Call::HideLive(turn));
+        in_sight.say(false);
     }
     fn delete(&self, store: StoreId) {
         self.call(Call::Delete(store));
@@ -1082,9 +1087,13 @@ impl DriveRig {
     }
 
     pub fn opened(&self, slot: usize) -> (ViewId, PageContent) {
-        match self.slots[slot].calls.recv_timeout(WAIT) {
-            Ok((Call::Open(view), Some(content))) => (view, content),
-            other => panic!("not opened: {other:?}"),
+        loop {
+            match self.slots[slot].calls.recv_timeout(WAIT) {
+                Ok((Call::Open(view), Some(content))) => return (view, content),
+                // A watched copy without a view is asked for with each of its events.
+                Ok((Call::HideLive(_), _)) => {}
+                other => panic!("not opened: {other:?}"),
+            }
         }
     }
 

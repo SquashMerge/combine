@@ -539,9 +539,21 @@ impl PagesService {
         self.send(Message::Picture(page, opened, taken));
     }
 
-    /// Shows an agent's test copy itself at a place of Combine's page, or hides it again.
-    pub fn show_live(&self, page: PageRef, opened: u32, place: Option<Place>, in_sight: InSight) {
-        self.send(Message::ShowLive(page, opened, place, in_sight));
+    /// Shows an agent's test copy itself at a place of Combine's page, as [`Engine::show_live`].
+    pub fn show_live(
+        &self,
+        page: PageRef,
+        opened: u32,
+        place: Place,
+        turn: u64,
+        in_sight: InSight,
+    ) {
+        self.send(Message::ShowLive(page, opened, place, turn, in_sight));
+    }
+
+    /// Shows no test copy any more, whoever has it.
+    pub fn hide_live(&self, turn: u64, in_sight: InSight) {
+        self.send(Message::HideLive(turn, in_sight));
     }
 
     /// Tells the host what the user decided about a page. A `Decided` event answers it.
@@ -944,11 +956,12 @@ impl Worker {
                     None => taken(None),
                 }
             }
-            Message::ShowLive(page, opened, place, in_sight) => {
+            Message::HideLive(turn, in_sight) => self.engine.hide_live(turn, in_sight),
+            Message::ShowLive(page, opened, place, turn, in_sight) => {
                 let view = self.tile(&page, opened).and_then(|tile| tile.view.as_ref());
                 match view.map(|view| view.id) {
-                    Some(id) => self.engine.show_live(id, place, in_sight),
-                    None => in_sight(false),
+                    Some(id) => self.engine.show_live(id, place, turn, in_sight),
+                    None => self.engine.hide_live(turn, in_sight),
                 }
             }
             Message::Agent(need) => match ask_engine(&*self.engine, need) {
