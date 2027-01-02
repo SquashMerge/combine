@@ -32,6 +32,8 @@ export interface AgentTest {
   /** The page's size, in the points that `clicked` is in. */
   width: number;
   height: number;
+  /** Whether the page itself is under the window that watches it, to be seen through a hole. */
+  live: boolean;
   state: (typeof STATES)[number];
   /** The newest step, also once the steps are over. */
   step: TestStep | null;
@@ -50,6 +52,21 @@ export interface TestPicture {
   /** What a picture that looks the same has too. */
   number: number;
   jpeg: Uint8Array<ArrayBuffer>;
+}
+
+/** Where a test is shown, in the pixels of Combine's own page. */
+export interface TestPlace {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** As large as a page of this size gets in `room`, in its middle, and never larger than it is. */
+export function fitted(room: TestPlace, page: { width: number; height: number }): TestPlace {
+  const scale = Math.min(1, room.width / page.width, room.height / page.height);
+  const [width, height] = [page.width * scale, page.height * scale];
+  return { x: room.x + (room.width - width) / 2, y: room.y + (room.height - height) / 2, width, height };
 }
 
 const LOOKS = ['same', 'picture', 'nothing', 'over'] as const;
@@ -78,6 +95,11 @@ function oneOf<T extends string>(value: unknown, all: readonly T[]): T {
   return found;
 }
 
+function flag(value: unknown): boolean {
+  if (typeof value !== 'boolean') throw new ModelError('a flag of an agent test must be true or false');
+  return value;
+}
+
 function parseStep(value: unknown): TestStep {
   const step = asRecord(value, 'step of an agent test');
   return {
@@ -95,7 +117,7 @@ function parseTest(value: unknown): AgentTest {
     terminal: maybe(test['terminal'], parseTermId), agentName: text(test['agentName']),
     page: oneOf(page['kind'], ['panel', 'app'] as const) === 'app'
       ? { kind: 'app', url: text(page['url']) } : { kind: 'panel', panel: text(page['panel']) },
-    title: maybe(test['title'], text), width: number(test['width']), height: number(test['height']),
+    title: maybe(test['title'], text), width: number(test['width']), height: number(test['height']), live: flag(test['live']),
     state: oneOf(test['state'], STATES), step: maybe(test['step'], parseStep),
     clicked: maybe(test['clicked'], (at) => {
       const point = asRecord(at, 'place of a click');

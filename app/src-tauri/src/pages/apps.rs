@@ -18,8 +18,8 @@ use serde::Serialize;
 use super::address::{PageKey, PageRef, StoreId};
 use super::console::{Console, ConsoleLine, Rate};
 use super::engine::{
-    AppContent, AppEngine, AppEvent, EngineEvent, Go, LoadError, OpenError, PictureTaken, Place,
-    ViewEvent, ViewId, TOO_SLOW,
+    AppContent, AppEngine, AppEvent, EngineEvent, Go, InSight, LoadError, OpenError, PictureTaken,
+    Place, ViewEvent, ViewId, TOO_SLOW,
 };
 use super::hold::{Hold, HoldEnd};
 use super::needs::{ask_engine, Approved, Lines, Need, NoUse, PagesHandle, Use, Used};
@@ -182,6 +182,7 @@ pub(super) enum Message {
         hidden: Option<HiddenPage>,
     },
     Picture(PageRef, u32, PictureTaken),
+    ShowLive(PageRef, u32, Option<Place>, InSight),
     Agent(Need),
     Place(PageRef, u32, Place),
     Show(PageRef, u32, bool),
@@ -314,6 +315,11 @@ impl AppsService {
     /// Takes a picture of a page. None is taken when it isn't there.
     pub fn picture(&self, page: PageRef, opened: u32, taken: PictureTaken) {
         self.send(Message::Picture(page, opened, taken));
+    }
+
+    /// As [`PagesService::show_live`](super::service::PagesService::show_live).
+    pub fn show_live(&self, page: PageRef, opened: u32, place: Option<Place>, in_sight: InSight) {
+        self.send(Message::ShowLive(page, opened, place, in_sight));
     }
 
     /// The way for an agent's steps to a hidden page.
@@ -523,6 +529,12 @@ impl Worker {
                         self.engine.picture(view, taken);
                     }
                     None => taken(None),
+                }
+            }
+            Message::ShowLive(page, opened, place, in_sight) => {
+                match self.tab(&page, opened).and_then(|tab| tab.view) {
+                    Some(view) => self.engine.show_live(view, place, in_sight),
+                    None => in_sight(false),
                 }
             }
             Message::Agent(need) => match ask_engine(&*self.engine, need) {

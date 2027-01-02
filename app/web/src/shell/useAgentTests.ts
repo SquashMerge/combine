@@ -25,6 +25,8 @@ export function useAgentTests(port: AgentTestPort | undefined): AgentTestsState 
       if (live) setTests((now) => (next.number > now.number ? next : now));
     };
     const invalid = (cause: unknown): void => console.error("the agents' tests can't be read", cause);
+    // A document before this one may have watched one, which would go on.
+    port.watch(null, null).catch(invalid);
     const listening = port.onTests(take, invalid);
     // Those from before: the event tells of changes only.
     listening.then(() => port.tests()).then(take, invalid);

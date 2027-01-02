@@ -150,11 +150,13 @@ pub fn a_copys_picture_is_its_page(app: &App, dir: &Path) {
     assert!(Pixels::of(&jpeg).size().0 >= 300);
 }
 
-/// The copy's view: the lowest of the window.
+/// The copy's view: in the lowest of the window.
 pub fn copy(app: &App) -> Retained<WKWebView> {
     let content = app.window.contentView().expect("a view");
     let lowest = content.subviews().firstObject().expect("a view");
-    lowest.downcast().expect("a copy at the bottom")
+    let within = lowest.subviews().firstObject();
+    let page = within.and_then(|view| view.downcast().ok());
+    page.expect("a copy at the bottom")
 }
 
 pub fn a_copy_never_takes_the_keyboard(app: &App, dir: &Path) {

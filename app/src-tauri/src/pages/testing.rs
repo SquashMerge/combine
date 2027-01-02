@@ -19,7 +19,7 @@ use combined::testing::ShortTempDir;
 use super::address::{page_version, sha256_hex, PageRef, Record, StoreId};
 use super::drive::{CopySlot, DriveLink, Drives, PageHosts, Times, COPIES_MAX};
 use super::engine::{
-    Engine, EngineEvent, Gesture, NotSupported, PageContent, PictureTaken, Place, Rested,
+    Engine, EngineEvent, Gesture, InSight, NotSupported, PageContent, PictureTaken, Place, Rested,
     ViewEvent, ViewId,
 };
 use super::fetch::Ask;
@@ -69,6 +69,7 @@ pub enum Call {
     Delete(StoreId),
     Answer(ViewId, u64, sdk::Answer),
     Theme(sdk::Theme),
+    ShowLive(ViewId, Option<Place>),
 }
 
 struct FakeEngine {
@@ -154,6 +155,10 @@ impl Engine for FakeEngine {
         if let Err(mpsc::SendError((_, taken))) = self.pictures.send((view, taken)) {
             taken(None);
         }
+    }
+    fn show_live(&self, view: ViewId, place: Option<Place>, in_sight: InSight) {
+        self.call(Call::ShowLive(view, place));
+        in_sight(place.is_some());
     }
     fn delete(&self, store: StoreId) {
         self.call(Call::Delete(store));

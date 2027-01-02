@@ -53,7 +53,7 @@ use wry::{
 };
 
 use self::border::{answer, caught, text};
-use self::copy::Cover;
+use self::copy::Holder;
 use self::delegates::{Navigation, Permissions};
 use self::fence::Fence;
 use self::files::Files;
@@ -67,7 +67,7 @@ use self::title::Title;
 use super::address::{StoreId, SCHEME};
 use super::console::{ConsoleLine, CONSOLE_SCRIPT, HANDLER};
 use super::engine::{
-    Engine, EngineEvent, Input, InputMade, NotMade, NotSupported, OpenError, PageContent,
+    Engine, EngineEvent, InSight, Input, InputMade, NotMade, NotSupported, OpenError, PageContent,
     PictureTaken, Place, Rested, Script, ScriptAnswer, ViewEvent, ViewId,
 };
 use super::gesture::Gestures;
@@ -168,8 +168,8 @@ struct Native {
     navigation: Retained<Navigation>,
     _permissions: Retained<Permissions>,
     title: Option<Title>,
-    /// What hides an agent's test copy.
-    cover: Option<Cover>,
+    /// What an agent's test copy is in.
+    holder: Option<Holder>,
     /// The user's input in it, and in an agent's copy the agent's.
     gestures: Gestures,
     fence: Fence,
@@ -436,6 +436,31 @@ impl Engine for MacEngine {
         });
     }
 
+    fn show_live(&self, view: ViewId, place: Option<Place>, in_sight: InSight) {
+        self.run_for(view, move |shared, mtm| {
+            let state = shared.state.get(mtm);
+            let views = state.views.borrow();
+            let native = views.get(&view).and_then(|entry| entry.native.as_ref());
+            let Some((web, holder)) = native.and_then(|one| Some((&one.web, one.holder.as_ref()?)))
+            else {
+                return in_sight(false);
+            };
+            // SAFETY: a plain getter of a live view.
+            let parent = unsafe { state.app.superview() };
+            match place.zip(parent) {
+                Some((place, parent)) => {
+                    state.see_through();
+                    holder.show(web, state.rect(&parent, place), &state.app);
+                    in_sight(true);
+                }
+                None => {
+                    holder.hide(web);
+                    in_sight(false);
+                }
+            }
+        });
+    }
+
     fn theme(&self, theme: Theme) {
         self.run(None, move |shared, mtm| {
             let state = shared.state.get(mtm);
@@ -443,7 +468,7 @@ impl Engine for MacEngine {
             let told = theme.told(rev);
             for entry in state.views.borrow().values() {
                 // A test copy stays as it was checked.
-                let native = entry.native.as_ref().filter(|one| one.cover.is_none());
+                let native = entry.native.as_ref().filter(|one| one.holder.is_none());
                 if let Some((web, own)) = native.and_then(|one| Some((&one.web, one.own.as_ref()?)))
                 {
                     look(web, theme.light);
@@ -525,7 +550,7 @@ impl State {
     fn gestures_of_copy(&self, view: ViewId) -> Option<Gestures> {
         let views = self.views.borrow();
         let native = views.get(&view)?.native.as_ref()?;
-        native.cover.as_ref().map(|_| native.gestures.clone())
+        native.holder.as_ref().map(|_| native.gestures.clone())
     }
 
     /// Ends a view, and keeps where it was scrolled to for the one that takes its place.
@@ -533,7 +558,7 @@ impl State {
         let entry = self.views.borrow_mut().remove(&view);
         if let Some(native) = entry.and_then(|entry| entry.native) {
             // Nothing goes on where a test copy was.
-            if let (Some(own), None) = (&native.own, &native.cover) {
+            if let (Some(own), None) = (&native.own, &native.holder) {
                 self.left.borrow_mut().put(view, own.scroll.spots());
             }
             native.close();
@@ -543,13 +568,19 @@ impl State {
     /// Puts a page's view at a place of Combine's page.
     fn put(&self, native: &Native, place: Place) {
         let web = &native.web;
+        if let Some(holder) = &native.holder {
+            return holder.put(web, place);
+        }
         // SAFETY: plain getters of a live view.
         let Some(parent) = (unsafe { web.superview() }) else {
             return;
         };
-        if let Some(cover) = &native.cover {
-            return cover.put(web, &parent, place);
-        }
+        web.setFrame(self.rect(&parent, place));
+        self.order(web, &parent, place.under);
+    }
+
+    /// Where a place of Combine's page is in the view that has it.
+    fn rect(&self, parent: &NSView, place: Place) -> NSRect {
         // Combine's page starts below what of the window covers it, its title bar.
         let top = self.app.safeAreaInsets().top;
         let y = if self.app.isFlipped() {
@@ -561,8 +592,7 @@ impl State {
             NSPoint::new(place.x, y),
             NSSize::new(place.width, place.height),
         );
-        web.setFrame(parent.convertRect_fromView(rect, Some(&self.app)));
-        self.order(web, &parent, place.under);
+        parent.convertRect_fromView(rect, Some(&self.app))
     }
 
     /// Puts a page's view over Combine's own, or under it. It is moved only when it has to be.
@@ -570,12 +600,20 @@ impl State {
         let views = parent.subviews();
         let at = |view: &NSView| views.iter().position(|one| std::ptr::eq(&*one, view));
         if at(web).is_some_and(|web| at(&self.app).is_some_and(|app| (web < app) != under)) {
-            let side = if under {
-                NSWindowOrderingMode::Below
+            if under {
+                let over = copy::lowest_of_combine(&views.to_vec(), &self.app);
+                parent.addSubview_positioned_relativeTo(
+                    web,
+                    NSWindowOrderingMode::Below,
+                    Some(&over),
+                );
             } else {
-                NSWindowOrderingMode::Above
-            };
-            parent.addSubview_positioned_relativeTo(web, side, Some(&self.app));
+                parent.addSubview_positioned_relativeTo(
+                    web,
+                    NSWindowOrderingMode::Above,
+                    Some(&self.app),
+                );
+            }
         }
     }
 
@@ -612,7 +650,6 @@ impl Native {
         if let Some(own) = &self.own {
             own.sdk.end();
         }
-        drop(self.cover);
         // SAFETY: calls on a live view on the main thread. `_close` ends the page's process
         // without waiting for the view's last reference; without it the drop below does.
         unsafe {
@@ -626,6 +663,7 @@ impl Native {
             }
         }
         drop(self.view);
+        drop(self.holder);
     }
 }
 
@@ -840,6 +878,8 @@ impl Shared {
                 &NSString::from_str(SCHEME),
             );
         }
+        let holder = (content.is_copy()).then(|| Holder::new(parent.clone(), mtm));
+        let into = holder.as_ref().map_or(parent, Holder::view);
         let id = format!("combine-page-{}", view.0);
         let native = WebViewBuilder::new()
             .with_id(&id)
@@ -850,18 +890,16 @@ impl Shared {
             .with_allow_link_preview(false)
             .with_initialization_script(CONSOLE_SCRIPT)
             .with_drag_drop_handler(no_files(view, self.reports.clone()))
-            .build_as_child(&Parent(parent))
+            .build_as_child(&Parent(into))
             .map_err(|error| error.to_string())?;
         let web = native.webview().into_super();
         // While the window is resized it stays where it is from the top.
         web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
-        let cover = if content.is_copy() {
+        if content.is_copy() {
             copy::prepare(&web, content.scheme);
-            Some(Cover::new(mtm))
         } else {
             look(&web, light);
-            None
-        };
+        }
         let navigation = Navigation::new(
             view,
             Home::Page(content.key.clone()),
@@ -889,7 +927,7 @@ impl Shared {
             navigation,
             _permissions: permissions,
             title: Some(title),
-            cover,
+            holder,
             gestures,
             fence,
             own: Some(own),

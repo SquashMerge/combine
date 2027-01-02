@@ -30,6 +30,13 @@ it('reads the tests of the shared ipc contract, and hears of each change', async
   expect([hears.mock.calls.length, invalid.mock.calls.length]).toEqual([1, 1]);
 });
 
+it('says where a test is to be shown', async () => {
+  invoke.mockResolvedValue(null);
+  const place = { x: 1, y: 2, width: 3, height: 4 };
+  await createTauriAgentTestPort().watch(7, place);
+  expect(invoke).toHaveBeenCalledWith(contract.commands['watchTest'], { test: 7, place });
+});
+
 it('reads what came of a look, and a picture with its number', async () => {
   const port = createTauriAgentTestPort();
   const look = (...bytes: number[]) => {

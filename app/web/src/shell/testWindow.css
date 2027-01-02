@@ -12,13 +12,21 @@
   width: min(560px, 100vw - 24px);
   height: min(440px, 100vh - 24px);
   padding: 12px;
-  background: var(--surface);
   color: var(--text);
   border: 1px solid var(--control-border);
   border-radius: 12px;
   box-shadow: var(--float);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* What the window stands on. It has a hole while the page itself is shown, so the window paints none. */
+.test-ground {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--surface);
+  border-radius: 11px;
 }
 
 .test-window[data-placed] {
@@ -31,6 +39,18 @@
   font-size: 14px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.test-kind {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 24px;
+}
+
+.test-kind + .test-switch {
+  margin-left: 0;
 }
 
 .test-switch {
@@ -66,6 +86,14 @@
   display: block;
   width: 100%;
   border-radius: 4px;
+}
+
+.test-picture > canvas[hidden] {
+  display: none;
+}
+
+.test-live {
+  aspect-ratio: var(--test-width) / var(--test-height);
 }
 
 .test-ring {

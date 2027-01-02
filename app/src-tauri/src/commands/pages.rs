@@ -684,6 +684,14 @@ pub async fn look_at_test(
         .map_err(|err| err.to_string())
 }
 
+/// Shows an agent's test copy itself at a place of Combine's page, or none any more. Its `live` in
+/// the list of them says whether it is there. On the main thread, so that the last place is the one
+/// that holds.
+#[tauri::command]
+pub fn watch_test(drives: State<'_, Drives>, test: Option<u32>, place: Option<Place>) {
+    drives.watch(test.zip(place.filter(Place::is_sound)));
+}
+
 #[repr(u8)]
 enum LookedAt {
     Same,
@@ -911,6 +919,7 @@ mod tests {
         assert_eq!(contract["agentTestsEvent"], AGENT_TESTS_EVENT);
         assert_eq!(contract["commands"]["agentTests"], stringify!(agent_tests));
         assert_eq!(contract["commands"]["lookAtTest"], stringify!(look_at_test));
+        assert_eq!(contract["commands"]["watchTest"], stringify!(watch_test));
         let host_id = || HostId("6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c".to_owned());
         let since = 1_800_000_000_000;
         let panel = Test {
@@ -927,6 +936,7 @@ mod tests {
             title: Some("Board".to_owned()),
             width: 1000,
             height: 700,
+            live: true,
             doing: Doing {
                 state: TestState::Working,
                 step: Some(TestStep {
@@ -955,6 +965,7 @@ mod tests {
             title: None,
             width: 390,
             height: 844,
+            live: false,
             doing: Doing {
                 since: since + 1,
                 ..Doing::default()

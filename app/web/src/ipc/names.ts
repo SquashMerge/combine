@@ -103,6 +103,7 @@ export const STOP_PAGE_DRIVE_COMMAND = 'stop_page_drive';
 export const AGENT_TESTS_COMMAND = 'agent_tests';
 export const AGENT_TESTS_EVENT = 'agent-tests';
 export const LOOK_AT_TEST_COMMAND = 'look_at_test';
+export const WATCH_TEST_COMMAND = 'watch_test';
 export const DECIDE_PAGE_COMMAND = 'decide_page';
 export const WEB_PAGE_EVENT = 'web-page';
 export const SAVE_APP_URLS_COMMAND = 'save_app_urls';

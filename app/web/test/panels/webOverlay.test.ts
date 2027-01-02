@@ -1,6 +1,6 @@
 /** What lies over a web page's tile (#458): while anything does, the page is below, seen through a hole. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { OVERLAYS, canvasClip } from '../../src/panels/webCover';
+import { OVERLAYS, canvasClip, cutHoles, cutThrough } from '../../src/panels/webCover';
 import { WebPages } from '../../src/panels/webPages';
 import { cssFiles, filesUnder, parseRules, read, srcRoot } from '../support/css';
 import { HOST_A } from '../support/snapshots';
@@ -36,6 +36,36 @@ beforeEach(async () => {
 afterEach(() => {
   pages.dispose();
   document.body.replaceChildren();
+});
+
+it('cuts the hole of a test through all that lies under its window, and no two holes that meet', () => {
+  const [shell, over] = [box(0, 0, 800, 600, { class: 'shell' }), box(300, 200, 300, 300, { class: 'test-window' })];
+  const [nav, layout, ground, palette] = [document.createElement('nav'), box(200, 0, 600, 600, { class: 'layout' }),
+    box(300, 200, 300, 300, { class: 'test-ground' }), box(0, 0, 800, 600, { class: 'palette-backdrop' })];
+  nav.getBoundingClientRect = () => new DOMRect(0, 0, 200, 600);
+  over.append(ground);
+  shell.append(nav, layout, palette, over);
+  document.body.append(shell);
+  /** As the style gives it back. */
+  const outline = (holes: Parameters<typeof canvasClip>[0]) => Object.assign(document.createElement('div').style, { clipPath: canvasClip(holes) }).clipPath;
+  const canvas = () => document.querySelector<HTMLElement>('.web-canvas')!.style.clipPath;
+  const test = { left: 350, top: 250, right: 550, bottom: 400 };
+  const page = { left: 300, top: 300, right: 400, bottom: 500 };
+  cutHoles([page]);
+  const alone = canvas();
+  cutThrough(test);
+  // A point in both is in one of the parts only.
+  expect(canvas()).toBe(outline([test, { ...page, top: 400 }, { ...page, bottom: 400, right: 350 }]));
+  expect(layout.style.clipPath).toBe(outline([{ left: 150, top: 250, right: 350, bottom: 400 }]));
+  expect(ground.style.clipPath).toBe(outline([{ left: 50, top: 50, right: 250, bottom: 200 }]));
+  expect([nav, palette, over].map((element) => element.style.clipPath)).toEqual(['', '', '']);
+  cutThrough(null);
+  expect([canvas(), layout.style.clipPath, ground.style.clipPath]).toEqual([alone, '', '']);
+  cutThrough(test);
+  cutHoles([]);
+  expect([canvas(), document.documentElement.hasAttribute('data-web-hole')]).toEqual([outline([test]), true]);
+  cutThrough(null);
+  expect([canvas(), document.documentElement.hasAttribute('data-web-hole')]).toEqual(['', false]);
 });
 
 it('comes back only after the last of two overlays', async () => {
