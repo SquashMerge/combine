@@ -6,8 +6,9 @@
 //! group is ended with `/bin/kill`, while its head isn't waited for yet, so the number is still its.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,6 +18,12 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_millis(20);
 /// The most that is read of what a call printed.
 const SAID_MAX: u64 = 8 << 20;
+/// Writes a line to the test's log. Nothing depends on whether anybody can read it: `eprintln!` would end
+/// the helper where its standard error is gone, before it has cleaned up.
+pub fn note(words: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "combine-try: {words}");
+}
+
 const KILL: &str = "/bin/kill";
 
 /// Apple's programs, each by its full path.
@@ -59,6 +66,18 @@ pub fn tools() -> Option<PathBuf> {
     None
 }
 
+/// A call's limit, or the shorter one of a test.
+fn limit(call: &Call<'_>) -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(most) = std::env::var("COMBINE_TRY_CALL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return call.limit.min(Duration::from_millis(most));
+    }
+    call.limit
+}
+
 /// Why a call has no answer.
 #[derive(Debug)]
 pub enum Unanswered {
@@ -70,11 +89,11 @@ pub enum Unanswered {
     TooLong,
     /// Somebody asked to break it off.
     BrokenOff,
-    Io(std::io::Error),
+    Io(io::Error),
 }
 
-impl From<std::io::Error> for Unanswered {
-    fn from(error: std::io::Error) -> Self {
+impl From<io::Error> for Unanswered {
+    fn from(error: io::Error) -> Self {
         Unanswered::Io(error)
     }
 }
@@ -158,7 +177,7 @@ impl Runner {
             command.env("DEVELOPER_DIR", developer);
         }
         let mut child = command.spawn()?;
-        let end = Instant::now() + call.limit;
+        let end = Instant::now() + limit(call);
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -202,7 +221,7 @@ fn end_group(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn read(path: &Path) -> std::io::Result<String> {
+fn read(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
     File::open(path)?.take(SAID_MAX).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())

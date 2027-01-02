@@ -1,10 +1,10 @@
 //! The app: it is copied first, and the copy is what is checked and installed.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -32,6 +32,8 @@ pub enum NoApp {
     /// It is no app, or can't be read.
     Unfit(String),
     NotForSimulator,
+    /// The test ends.
+    BrokenOff,
 }
 
 impl From<io::Error> for NoApp {
@@ -44,6 +46,7 @@ impl fmt::Display for NoApp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NoApp::Unfit(why) => f.write_str(why),
+            NoApp::BrokenOff => f.write_str("Copying the app was broken off: the test ends."),
             NoApp::NotForSimulator => {
                 f.write_str("This build is for a device. Build the app for the simulator.")
             }
@@ -65,8 +68,22 @@ struct Info {
     platforms: Vec<String>,
 }
 
-/// Copies the app at `from` into `into`, which is emptied first, and looks at the copy.
-pub fn take(from: &Path, into: &Path) -> Result<Bundle, NoApp> {
+/// Copies the app at `from` into `into`, which is emptied first, and looks at the copy. `break_off` is
+/// asked all the while.
+pub fn take(
+    from: &Path,
+    into: &Path,
+    break_off: &mut dyn FnMut() -> bool,
+) -> Result<Bundle, NoApp> {
+    take_up_to(SIZE_MAX, from, into, break_off)
+}
+
+fn take_up_to(
+    most: u64,
+    from: &Path,
+    into: &Path,
+    break_off: &mut dyn FnMut() -> bool,
+) -> Result<Bundle, NoApp> {
     if !from.is_absolute() {
         return unfit("The app's path isn't a full one.");
     }
@@ -81,10 +98,13 @@ pub fn take(from: &Path, into: &Path) -> Result<Bundle, NoApp> {
     let path = into.join("Test.app");
     let mut copy = Copy {
         hash: Sha256::new(),
-        size: 0,
+        left: most,
         files: 0,
+        links: Vec::new(),
+        break_off,
     };
     copy.folder(&from, &path, Path::new(""), 0)?;
+    copy.check_links(&path)?;
     let info = read_info(&path)?;
     if !info
         .platforms
@@ -93,10 +113,8 @@ pub fn take(from: &Path, into: &Path) -> Result<Bundle, NoApp> {
     {
         return Err(NoApp::NotForSimulator);
     }
-    let built = fs::metadata(path.join(&info.program))?;
-    // A copy has its own time, so ask the build.
-    let built_at = fs::metadata(from.join(&info.program))
-        .unwrap_or(built)
+    // The copy has the build's time.
+    let built_at = fs::metadata(path.join(&info.program))?
         .modified()?
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -144,13 +162,17 @@ fn read_info(app: &Path) -> Result<Info, NoApp> {
 }
 
 /// Copies and hashes at once: the same files give the same hash.
-struct Copy {
+struct Copy<'a> {
     hash: Sha256,
-    size: u64,
+    /// How many bytes may still come.
+    left: u64,
     files: usize,
+    /// Where in the app the links are.
+    links: Vec<PathBuf>,
+    break_off: &'a mut dyn FnMut() -> bool,
 }
 
-impl Copy {
+impl Copy<'_> {
     fn folder(&mut self, from: &Path, to: &Path, inside: &Path, depth: usize) -> Result<(), NoApp> {
         if depth > DEPTH_MAX {
             return unfit("The app's folders are too deep.");
@@ -175,18 +197,60 @@ impl Copy {
                 self.name(b"link", &inside);
                 self.name(b"to", &target);
                 symlink(target, &to)?;
+                self.links.push(inside);
             } else if facts.is_file() {
-                self.size = self.size.saturating_add(facts.len());
-                if self.size > SIZE_MAX {
-                    return unfit("The app is larger than 4 GB.");
-                }
-                fs::copy(&from, &to)?;
                 self.name(b"file", &inside);
-                self.hash.update(hash_of(&to)?);
+                let hash = self.file(&from, &to)?;
+                self.hash.update(hash);
             } else {
                 return unfit(format!(
                     "The app has something that is no file: {}.",
                     inside.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies what is in a file, its time and who may run it. Nothing else: a lock on it (`uchg`) would
+    /// keep the copy from being deleted.
+    fn file(&mut self, from: &Path, to: &Path) -> Result<[u8; 32], NoApp> {
+        let mut from = File::open(from)?;
+        let facts = from.metadata()?;
+        let mut to = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600 | (facts.mode() & 0o755))
+            .open(to)?;
+        let (mut hash, mut part) = (Sha256::new(), vec![0; 1 << 18]);
+        loop {
+            if (self.break_off)() {
+                return Err(NoApp::BrokenOff);
+            }
+            let read = from.read(&mut part)?;
+            if read == 0 {
+                break;
+            }
+            let Some(left) = self.left.checked_sub(read as u64) else {
+                return unfit("The app is larger than 4 GB.");
+            };
+            self.left = left;
+            hash.update(&part[..read]);
+            to.write_all(&part[..read])?;
+        }
+        to.set_modified(facts.modified()?)?;
+        Ok(hash.finalize().into())
+    }
+
+    /// A link that leads out of the copy leads to what somebody can still change, and what nobody
+    /// counted or hashed.
+    fn check_links(&self, copy: &Path) -> Result<(), NoApp> {
+        let root = fs::canonicalize(copy)?;
+        for link in &self.links {
+            if !fs::canonicalize(copy.join(link)).is_ok_and(|end| end.starts_with(&root)) {
+                return unfit(format!(
+                    "The app has a link that leads out of it or nowhere: {}.",
+                    link.display()
                 ));
             }
         }
@@ -201,12 +265,26 @@ impl Copy {
     }
 }
 
-fn hash_of(path: &Path) -> io::Result<[u8; 32]> {
-    let (mut file, mut hash, mut part) = (File::open(path)?, Sha256::new(), vec![0; 1 << 16]);
-    loop {
-        match file.read(&mut part)? {
-            0 => return Ok(hash.finalize().into()),
-            read => hash.update(&part[..read]),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_copied_counts_and_can_be_broken_off() {
+        let dir = std::env::temp_dir().join(format!("combine-try-bundle-{}", std::process::id()));
+        let (app, into) = (dir.join("A.app"), dir.join("into"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&into).unwrap();
+        fs::write(app.join("one"), [1; 600]).unwrap();
+        fs::write(app.join("two"), [2; 600]).unwrap();
+        let why = |most, ends| {
+            take_up_to(most, &app, &into, &mut || ends)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(why(1199, false).contains("4 GB"));
+        assert!(why(1200, false).contains("can't be read"), "no Info.plist");
+        assert!(why(1200, true).contains("broken off"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

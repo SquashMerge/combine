@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::run::{tools, Call, Program, Runner, Unanswered};
 
-pub use phone::{clean_up, tell, Phone};
+pub use phone::{clean_up, runs, tell, Phone};
 
 const USUAL: &str = "/Applications/Xcode.app/Contents/Developer";
 const ASKING: Duration = Duration::from_secs(60);

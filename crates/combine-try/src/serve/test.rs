@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -14,12 +15,14 @@ use combine_protocol::{
 use super::inbox::{self, Inbox, Outbox};
 use super::{sweep, Limits};
 use crate::folder::{self, Folder, NoApp};
-use crate::run::{Program, Runner, Unanswered};
+use crate::run::{note, Program, Runner, Unanswered};
 use crate::xcode::{tell, Caller, Lacks, NoXcode, Phone, Xcode};
 
 const ASKING: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(250);
 const LAST_WORDS: u64 = 4096;
+/// The most of somebody else's words in a sentence.
+const WORDS_MAX: usize = 200;
 
 struct Test {
     folder: Folder,
@@ -42,10 +45,12 @@ struct App {
 }
 
 pub fn run(all: &Path, limits: Limits) -> ExitCode {
-    let (inbox, out) = match inbox::open() {
+    let (inbox, out) = match inbox::open(limits.total, limits.write) {
         Ok(both) => both,
         Err(error) => {
-            eprintln!("combine-try: its standard input is no socket of the daemon: {error}");
+            note(format_args!(
+                "its standard input is no socket of the daemon: {error}"
+            ));
             return ExitCode::from(super::USAGE);
         }
     };
@@ -53,11 +58,11 @@ pub fn run(all: &Path, limits: Limits) -> ExitCode {
     let (runner, folder) = match made {
         Ok(made) => made,
         Err(error) => {
-            eprintln!("combine-try: {}: {error}", all.display());
+            note(format_args!("{}: {error}", all.display()));
             return ExitCode::FAILURE;
         }
     };
-    let test = Test {
+    let mut test = Test {
         folder,
         runner,
         inbox,
@@ -68,7 +73,15 @@ pub fn run(all: &Path, limits: Limits) -> ExitCode {
         opened: 0,
         is_unknown: false,
     };
-    test.serve()
+    // Whatever goes wrong in here, the phone is taken away.
+    let (why, stop) = catch_unwind(AssertUnwindSafe(|| test.serve()))
+        .unwrap_or_else(|_| ("the helper has a fault".into(), None));
+    test.end(&why, stop)
+}
+
+/// The start of somebody else's words.
+fn short(words: &str) -> String {
+    words.chars().take(WORDS_MAX).collect()
 }
 
 /// An answer that isn't what was asked for.
@@ -109,7 +122,7 @@ fn lacks(lacks: &Lacks) -> TryAnswer {
 
 /// What failed goes to the log; the answer has a sentence.
 fn unanswered(what: &str, why: &Unanswered) -> TryAnswer {
-    eprintln!("combine-try: {what}: {}", tell(why));
+    note(format_args!("{what}: {}", tell(why)));
     match why {
         Unanswered::TooLong => failed(TryFailure::NoAnswer, format!("{what} took too long.")),
         Unanswered::BrokenOff => failed(
@@ -124,41 +137,59 @@ fn unanswered(what: &str, why: &Unanswered) -> TryAnswer {
 }
 
 impl Test {
-    fn serve(mut self) -> ExitCode {
-        self.out.say(&TrySaid::Hello {
+    /// Answers until something ends the test. Why, and the number of the `stop` that did.
+    fn serve(&mut self) -> (String, Option<u64>) {
+        self.say(&TrySaid::Hello {
             version: env!("CARGO_PKG_VERSION").into(),
         });
         let begun = Instant::now();
         let (mut used, mut looked) = (begun, begun);
-        let (why, stop) = loop {
+        loop {
             if let Some(request) = self.inbox.next(TICK) {
                 let answer = self.answer(request.id, request.ask);
                 // `stop` has the last answer, and breaks off this one.
                 if let Some((answer, picture)) = answer {
                     self.out.answer(request.id, answer);
                     if let Some(jpeg) = picture {
-                        self.out.picture(jpeg);
+                        self.out.picture(request.id, jpeg);
                     }
                 }
                 used = Instant::now();
             }
+            self.look_at_reader();
             if let Some(end) = self.inbox.end.take() {
-                break end;
+                return end;
             }
             if looked.elapsed() >= self.limits.look {
                 looked = Instant::now();
                 if let Some(why) = self.look_after() {
-                    break (why, None);
+                    return (why, None);
                 }
             }
             if used.elapsed() >= self.limits.idle {
-                break ("nobody asked for anything for a while".into(), None);
+                return ("nobody asked for anything for a while".into(), None);
             }
-            if begun.elapsed() >= self.limits.total {
-                break ("its time is over".into(), None);
-            }
-        };
-        eprintln!("combine-try: it ends: {why}");
+        }
+    }
+
+    /// Says something while a request is done. A daemon that doesn't read ends the test.
+    fn say(&mut self, said: &TrySaid) {
+        self.out.say(said);
+        self.look_at_reader();
+    }
+
+    fn look_at_reader(&mut self) {
+        if self.out.is_broken {
+            self.inbox
+                .end
+                .get_or_insert(("the daemon doesn't read".into(), None));
+        }
+    }
+
+    /// Takes everything away.
+    fn end(mut self, why: &str, stop: Option<u64>) -> ExitCode {
+        let why = short(why);
+        note(format_args!("it ends: {why}"));
         if stop.is_none() {
             self.out.say(&TrySaid::Ending { why });
         }
@@ -174,11 +205,12 @@ impl Test {
         drop(runner);
         let result = if is_unknown {
             // The call goes on. It holds the lock, and `sweep` comes after it.
-            let why = "simctl create took too long and goes on".to_owned();
+            let why = "simctl create gave no answer and may go on".to_owned();
             folder.keep(&why);
             Err(why)
         } else {
             sweep::take_away(folder, phone.as_ref().map(|phone| phone.id.as_str()))
+                .inspect_err(|why| note(format_args!("{why}")))
         };
         match (result, stop) {
             (Ok(()), Some(id)) => out.answer(id, TryAnswer::Ended {}),
@@ -259,6 +291,11 @@ impl Test {
     }
 
     fn look(&mut self) -> Answer {
+        #[cfg(feature = "test-support")]
+        assert!(
+            std::env::var_os("COMBINE_TRY_FAULT").is_none() || self.phone.is_none(),
+            "a test asked for a fault"
+        );
         let (xcode, free_bytes) = self.find()?;
         let systems = xcode.systems.iter().map(|system| TrySystem {
             name: system.name.clone(),
@@ -286,7 +323,7 @@ impl Test {
         let Some(choice) = xcode.choose(model) else {
             let say = format!(
                 "No {} can be made here. These can: {}.",
-                model.unwrap_or("iPhone"),
+                short(model.unwrap_or("iPhone")),
                 xcode.models().join(", ")
             );
             return Err(missing(TryMissing::Model, say));
@@ -299,7 +336,7 @@ impl Test {
             );
             return Err(missing(TryMissing::Space, say));
         }
-        self.out.say(&TrySaid::Step {
+        self.say(&TrySaid::Step {
             id,
             what: TryStep::Making,
         });
@@ -307,7 +344,11 @@ impl Test {
         let phone =
             self.with(|caller, _| Phone::make(caller, &xcode.developer, &set, &made, &choice));
         let phone = phone.map_err(|why| {
-            self.is_unknown = matches!(why, Unanswered::TooLong);
+            // One that somebody else ended gave no answer either.
+            self.is_unknown = matches!(
+                why,
+                Unanswered::TooLong | Unanswered::Failed { code: None, .. }
+            );
             self.inbox
                 .end
                 .get_or_insert(("simctl create gave no phone".into(), None));
@@ -315,7 +356,7 @@ impl Test {
         })?;
         let name = phone.id.clone();
         self.phone = Some(phone);
-        self.out.say(&TrySaid::Step {
+        self.say(&TrySaid::Step {
             id,
             what: TryStep::Starting,
         });
@@ -341,8 +382,11 @@ impl Test {
 
     fn open(&mut self, app: &Path, args: &[String]) -> Answer {
         self.with_phone("Asking for the phone", |_, _| Ok(()))?;
-        let bundle = folder::take(app, &self.folder.app()).map_err(|why| {
+        let inbox = &mut self.inbox;
+        let bundle = folder::take(app, &self.folder.app(), &mut || inbox.is_ending());
+        let bundle = bundle.map_err(|why| {
             let code = match &why {
+                NoApp::BrokenOff => TryFailure::NoAnswer,
                 NoApp::Unfit(_) => TryFailure::NoApp,
                 NoApp::NotForSimulator => TryFailure::NotForSimulator,
             };
@@ -364,17 +408,34 @@ impl Test {
             Some(Ok(pid)) => pid,
             // `simctl launch` also says no where the app ended as it opened.
             Some(Err(why @ Unanswered::Failed { .. })) => {
-                eprintln!("combine-try: simctl launch {}", tell(&why));
+                note(format_args!("simctl launch {}", tell(&why)));
                 return Err(self.app_ended("The app didn't open, or ended as it did."));
             }
-            Some(Err(why)) => return Err(unanswered("Opening the app", &why)),
-            None => return Err(failed(TryFailure::PhoneEnded, "The phone is gone.")),
+            // It may run all the same, and nobody knows its process.
+            Some(Err(why)) => {
+                let closed = self.with_phone("Closing the app", |caller, phone| {
+                    phone.close(caller, &bundle.id)
+                });
+                if closed.is_err() {
+                    self.inbox
+                        .end
+                        .get_or_insert(("its simulator gives no answer".into(), None));
+                }
+                return Err(unanswered("Opening the app", &why));
+            }
+            None => return Err(failed(TryFailure::NotNow, "There is no phone.")),
         };
+        self.app = Some(App {
+            bundle: bundle.id.clone(),
+            pid,
+            is_running: true,
+        });
         let settled = Instant::now() + self.limits.settle;
         loop {
             if !self.with_phone("Asking for the app", |caller, phone| {
                 phone.has_process(caller, pid)
             })? {
+                self.app = None;
                 return Err(self.app_ended("The app ended as it opened."));
             }
             if Instant::now() >= settled {
@@ -382,11 +443,6 @@ impl Test {
             }
             std::thread::sleep(TICK.min(self.limits.settle));
         }
-        self.app = Some(App {
-            bundle: bundle.id.clone(),
-            pid,
-            is_running: true,
-        });
         Ok(TryAnswer::Opened {
             bundle: bundle.id,
             built_at: bundle.built_at,
@@ -420,7 +476,7 @@ impl Test {
             if let Some(app) = &mut self.app {
                 app.is_running = false;
             }
-            self.out.say(&TrySaid::AppEnded {});
+            self.say(&TrySaid::AppEnded {});
         }
         Ok(is_running)
     }
@@ -454,8 +510,12 @@ impl Test {
     /// What the newest app printed, from a byte on, or its end. Where to go on, and whether there is more.
     fn read_log(&self, from: Option<u64>, most: u64) -> Option<(String, u64, bool)> {
         let path = self.phone.as_ref()?.log_path(self.opened);
+        // The app can put anything in its place, and opening a pipe would wait for a writer.
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
         let mut file = File::open(path).ok()?;
-        let length = file.metadata().ok().filter(|facts| facts.is_file())?.len();
+        let length = file.metadata().ok()?.len();
         let from = from
             .unwrap_or_else(|| length.saturating_sub(most))
             .min(length);

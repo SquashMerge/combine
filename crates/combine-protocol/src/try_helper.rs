@@ -23,26 +23,38 @@ const PICTURE: u8 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryFrame {
     Message(Vec<u8>),
-    /// A JPEG. It follows the answer that has its size.
-    Picture(Vec<u8>),
+    /// A JPEG, after the answer that has its size, with the number of its request: `u64 number | bytes`.
+    Picture {
+        number: u64,
+        jpeg: Vec<u8>,
+    },
 }
 
 /// Writes one frame.
 pub fn write_try_frame(to: &mut impl Write, frame: &TryFrame) -> io::Result<()> {
-    let (kind, bytes) = match frame {
-        TryFrame::Message(bytes) => (MESSAGE, bytes),
-        TryFrame::Picture(bytes) => (PICTURE, bytes),
+    let number;
+    let (kind, head, bytes) = match frame {
+        TryFrame::Message(bytes) => (MESSAGE, &[][..], bytes),
+        TryFrame::Picture { number: of, jpeg } => {
+            number = of.to_be_bytes();
+            (PICTURE, &number[..], jpeg)
+        }
     };
-    if bytes.len() >= TRY_FRAME_MAX {
+    let length = 1 + head.len() + bytes.len();
+    if length > TRY_FRAME_MAX {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "the frame is too long",
         ));
     }
-    let length = u32::try_from(bytes.len() + 1).map_err(io::Error::other)?;
-    let mut whole = Vec::with_capacity(bytes.len() + 5);
-    whole.extend_from_slice(&length.to_be_bytes());
+    let mut whole = Vec::with_capacity(length + 4);
+    whole.extend_from_slice(
+        &u32::try_from(length)
+            .map_err(io::Error::other)?
+            .to_be_bytes(),
+    );
     whole.push(kind);
+    whole.extend_from_slice(head);
     whole.extend_from_slice(bytes);
     to.write_all(&whole)?;
     to.flush()
@@ -73,7 +85,16 @@ pub fn read_try_frame(from: &mut impl Read) -> io::Result<Option<TryFrame>> {
     from.read_exact(&mut bytes)?;
     match kind[0] {
         MESSAGE => Ok(Some(TryFrame::Message(bytes))),
-        PICTURE => Ok(Some(TryFrame::Picture(bytes))),
+        PICTURE => match bytes.split_first_chunk() {
+            Some((number, jpeg)) => Ok(Some(TryFrame::Picture {
+                number: u64::from_be_bytes(*number),
+                jpeg: jpeg.to_vec(),
+            })),
+            None => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "a picture without a number",
+            )),
+        },
         _ => Err(io::Error::new(
             ErrorKind::InvalidData,
             "a frame of an unknown kind",
@@ -190,9 +211,9 @@ pub enum TryFailure {
     NotForSimulator,
     AppEnded,
     NoAnswer,
-    PhoneEnded,
     NotNow,
     XcodeFailed,
+    TooLarge,
 }
 
 #[cfg(test)]
@@ -204,7 +225,10 @@ mod tests {
         let mut wire = Vec::new();
         let frames = [
             TryFrame::Message(b"{}".to_vec()),
-            TryFrame::Picture(vec![7; 300]),
+            TryFrame::Picture {
+                number: 7 << 40,
+                jpeg: vec![7; 300],
+            },
         ];
         for frame in &frames {
             write_try_frame(&mut wire, frame).unwrap();
@@ -220,6 +244,7 @@ mod tests {
             b"\xff\0\0\0\x01",
             b"\0\0\0\x01\x09",
             b"\0\0\0\x05\x01{",
+            b"\0\0\0\x03\x02\0\0",
             b"\0\0",
         ] {
             assert!(read_try_frame(&mut &*wrong).is_err(), "{wrong:?}");

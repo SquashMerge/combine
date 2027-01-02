@@ -9,7 +9,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-small.sh}
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
 if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
   exec "$heavy" sh "$root/tools/verify-try" "$@"
 fi
@@ -17,7 +17,26 @@ fi
 DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 export DEVELOPER_DIR
 made=$(mktemp -d "${TMPDIR:-/tmp}/combine-try-app.XXXXXX")
-trap 'rm -rf "$made"' EXIT
+
+# All runs of this account have their phones below one folder, so that each run can take away what a
+# stopped one left. `sweep` leaves alone what somebody still uses.
+COMBINE_TRY_ROOT=$(getconf DARWIN_USER_TEMP_DIR)combine-try-real
+export COMBINE_TRY_ROOT
+mkdir -p "$COMBINE_TRY_ROOT"
+sweep=$root/crates/combine-try/tests/support/sweep.py
+
+end() {
+  code=$?
+  trap - EXIT HUP INT TERM
+  rm -rf "$made"
+  # After a stop, calls may still be under way, and whoever stopped this may not wait for them. So
+  # the sweep goes on by itself, in a session of its own.
+  if [ -x "$COMBINE_TRY_ROOT/combine-try" ]; then
+    /usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT" --detached
+  fi
+  exit "$code"
+}
+trap end EXIT
 trap 'exit 130' HUP INT TERM
 COMBINE_TRY_APP=$made/Try.app
 export COMBINE_TRY_APP
@@ -30,4 +49,10 @@ codesign --force --sign - "$COMBINE_TRY_APP"
 
 # The helper as it ships, without the stand-ins of its other tests.
 cd "$root"
+cargo build --locked -p combine-try
+target=${CARGO_TARGET_DIR:-$root/target}
+cp "$target/debug/combine-try" "$COMBINE_TRY_ROOT/combine-try.$$"
+mv "$COMBINE_TRY_ROOT/combine-try.$$" "$COMBINE_TRY_ROOT/combine-try"
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT"
+
 cargo test --locked -p combine-try --test real -- --ignored --test-threads=1 --nocapture
