@@ -55,12 +55,22 @@ def shut_down(simctl, device):
         print(SAYS + str(why), flush=True)
 
 
+def is_named(*texts):
+    """Whether another process has one of these in its command, as all of a device have its ID and its set."""
+    seen = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,command="], stdout=subprocess.PIPE, check=True).stdout.decode(errors="replace")
+    others = (line for line in seen.splitlines() if line.split()[0] != str(os.getpid()))
+    return any(text in line for line in others for text in texts)
+
+
 def remove_devices(simctl, entry):
     """Leaves nothing of what is in the set of this reservation."""
     folder = sim.set_of(entry["root"])
     try:
         is_empty = not os.listdir(folder)
     except FileNotFoundError:
+        # `simctl` reaches no device without its set, but what runs of one goes on.
+        if is_named(entry["root"], *filter(None, [entry["device_id"]])):
+            raise Kept("the folder of its device is gone, but a process of it still runs") from None
         is_empty = True
     simctl = sim.in_set(simctl, entry["root"])
     there = {} if is_empty else sim.devices(simctl)
@@ -89,6 +99,9 @@ def clean_up(simctl, slot, entry):
     noted = (entry["device"], entry["inode"])
     if os.path.lexists(root) and not keeper.is_same(root, noted):
         return "another folder is in the place of %s" % root
+    its_set = sim.set_of(root)
+    if os.path.lexists(its_set) and not keeper.is_same(its_set, entry["set"] or ()):
+        return "another folder is in the place of %s" % its_set
     try:
         remove_devices(simctl, entry)
     except (Kept, sim.Failed) as why:

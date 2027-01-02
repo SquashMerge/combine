@@ -8,6 +8,7 @@ Every signal goes to a process that these tests started. test_real.py has the re
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import plistlib
@@ -29,6 +30,7 @@ import phone_copy  # noqa: E402
 import remover  # noqa: E402
 import sim  # noqa: E402
 import slots  # noqa: E402
+import supervisor  # noqa: E402
 
 STRANGERS = {
     "11111111-AAAA-4AAA-8AAA-111111111111": ["someone's", "Booted"],
@@ -358,15 +360,23 @@ class PhoneTest(unittest.TestCase):
         self.assert_nothing_left(said)
 
     def test_somebodys_device_of_the_same_name_is_left_alone(self):
-        named = mock.patch.object(slots.secrets, "choice", lambda _: "a")
+        copy = "".join(slots.secrets.choice(slots.string.ascii_letters) for _ in range(6))
+        root, letters = "/tmp/chc." + copy, itertools.cycle(copy)
+
+        def choice(_):
+            # `reserve` would try the one name again without end.
+            self.assertFalse(os.path.lexists(root), "%s is left from something else" % root)
+            return next(letters)
+
+        named = mock.patch.object(slots.secrets, "choice", choice)
         named.start()
         self.addCleanup(named.stop)
-        with mock.patch.dict(STRANGERS, {"33333333-AAAA-4AAA-8AAA-333333333333": ["combine-aaaaaa", "Booted"]}):
+        with mock.patch.dict(STRANGERS, {"33333333-AAAA-4AAA-8AAA-333333333333": ["combine-" + copy, "Booted"]}):
             self.put("devices.json", json.dumps({"": STRANGERS}))
             self.put("create-fails")
             said = self.start()
-            self.assertEqual((said["state"], said["copy"]), ("ended", "aaaaaa"))
-            self.assert_nothing_left({"root": "/tmp/chc.aaaaaa"})
+            self.assertEqual((said["state"], said["copy"]), ("ended", copy))
+            self.assert_nothing_left({"root": root})
             self.take("create-fails")
             said = self.ready()
             entry = slots.read(self.state)[1]
@@ -374,8 +384,8 @@ class PhoneTest(unittest.TestCase):
             os.kill(both["supervisor"], signal.SIGSTOP)
             os.kill(both["remover"], signal.SIGKILL)
             os.kill(both["supervisor"], signal.SIGKILL)
-            self.until(lambda: not slots.is_held(self.state, "aaaaaa"))
-            self.assertEqual(phone_copy.recover("aaaaaa", self.state, self.simctl)["state"], "ended")
+            self.until(lambda: not slots.is_held(self.state, copy))
+            self.assertEqual(phone_copy.recover(copy, self.state, self.simctl)["state"], "ended")
             self.assertEqual(len(self.calls("delete")), 1)
             self.assert_nothing_left(said)
 
@@ -421,6 +431,74 @@ class PhoneTest(unittest.TestCase):
         self.assertEqual(told["state"], "kept")
         self.assertTrue(root.is_dir())
         self.assertEqual(self.calls("delete"), [])
+
+    def test_a_device_whose_folder_is_gone_keeps_its_slot_while_it_runs(self):
+        for gone in ("devices", ""):
+            with self.subTest(gone or "root"):
+                said = self.ready()
+                # Nobody asks: the copy sees it by itself.
+                Path(said["root"], gone).rename(self.dir / ("moved" + gone))
+                self.until(lambda said=said: not slots.is_held(self.state, said["copy"]))
+                there, = phone_copy.listed(self.state)["slots"]
+                self.assertEqual(there["state"], "left behind")
+                self.assertIn("is gone", there["why"])
+                told = phone_copy.stop(said["copy"], self.state)
+                self.assertEqual((told["state"], phone_copy.exit_code(told, "stop")), ("kept", 1))
+                self.assertIn("still runs", phone_copy.recover(said["copy"], self.state, self.simctl)["why"])
+                self.assertEqual(self.start()["state"], "busy")
+                self.put_device(sim.set_of(said["root"]), said["device"], "combine-" + said["copy"], "Shutdown")  # which ends the app
+                self.until(lambda said=said: not remover.is_named(said["device"]))
+                self.assertEqual(phone_copy.recover(said["copy"], self.state, self.simctl)["state"], "ended")
+                self.assertEqual((os.path.lexists(said["root"]), phone_copy.listed(self.state)), (False, {"slots": []}))
+                self.assertEqual(self.calls("delete"), [])
+                self.assert_others_left_alone()
+
+    def test_a_copy_whose_folder_goes_answers_a_stop_soon(self):
+        said = self.ready()
+        Path(said["root"]).rename(self.dir / "moved")
+        began = time.monotonic()
+        self.assertEqual(phone_copy.stop(said["copy"], self.state)["state"], "kept")
+        self.assertLess(time.monotonic() - began, 30)
+
+    def test_another_folder_in_the_sets_place_is_left_alone(self):
+        said = self.ready()
+        its_set = Path(sim.set_of(said["root"]))
+        its_set.rename(self.dir / "moved")
+        its_set.mkdir()
+        told = phone_copy.wait_for_end(said["copy"], self.state)
+        self.assertEqual(told["state"], "kept")
+        self.assertIn("another folder is in the place", told["why"])
+        self.assertEqual((self.calls("shutdown"), self.calls("delete")), ([], []))
+
+    def test_a_list_that_outlives_its_supervisor_keeps_the_slot(self):
+        self.limits = {"settle": 0.2, "calls": 1}
+        said = self.ready()
+        pid = self.processes(slots.read(self.state)[1])["supervisor"]
+        before = len(self.calls("list"))
+        self.put("list-hangs")
+        self.until(lambda: len(self.calls("list")) > before)
+        self.put("list-hangs-on")  # That one, and none of the remover's.
+        self.take("list-hangs")
+        os.kill(pid, signal.SIGKILL)
+        self.assertFalse(sim.until(lambda: not slots.read(self.state), 3))
+        self.take("list-hangs-on")
+        self.until(lambda: not phone_copy.listed(self.state)["slots"])
+        self.assert_nothing_left(said)
+
+    def test_one_look_that_misses_the_app_ends_nothing(self):
+        for looks, is_there in (([False, True], True), ([True, False, True], True), ([True, False, False], False)):
+            with self.subTest(looks):
+                copy = object.__new__(supervisor.Supervisor)
+                copy.root, copy.device, copy.limits = "/none", "ID", {"settle": 0.1 if is_there else 60}
+                copy.plan = {"app": "A.app", "bundle": "test.try", "args": []}
+                copy.look = lambda: None
+                copy.run_simctl = lambda command, *_: "test.try: 7" if command == "launch" else ""
+                seen = itertools.chain(looks, itertools.repeat(True))
+                with mock.patch.object(supervisor, "is_running", lambda *_, seen=seen: next(seen)), mock.patch.object(supervisor, "AGAIN", 0):
+                    if is_there:
+                        copy.start_app()
+                    else:
+                        self.assertRaisesRegex(supervisor.Ends, "ended by itself", copy.start_app)
 
     # What isn't started.
 

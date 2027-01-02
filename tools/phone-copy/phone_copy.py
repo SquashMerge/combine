@@ -148,6 +148,8 @@ def remover_says(entry):
 
 
 def why_kept(entry):
+    if not os.path.lexists(entry["root"]):
+        return "its folder is gone, and nobody saw its device end"
     said = remover_says(entry)
     return said[-1] if said and said[-1] != remover.SAYS + "ready" else "nobody saw its end"
 
@@ -160,7 +162,7 @@ def start(plan, state, app=None):
     """Starts a copy and waits until it can be used, or says `busy`. The app is copied first, so what is
     installed is what was hashed, whatever a build does meanwhile."""
     try:
-        number, entry, held = slots.reserve(state, COUNT, device_id=None)
+        number, entry, held = slots.reserve(state, COUNT, device_id=None, set=None)
     except slots.Busy as busy:
         return {"state": "busy", "slots": [about(number, it, state) for number, it in busy.taken.items() if it is not None]}
     copy, root = entry["copy"], entry["root"]
