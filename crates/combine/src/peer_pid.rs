@@ -1,10 +1,12 @@
 //! Which process is at the other end of a socket, which program a process runs, and a process's parent
-//! and arguments. It belongs to the program and not to the library, which forbids `unsafe`.
+//! and its arguments. It belongs to the program and not to the library, which forbids `unsafe`.
 //! `tests/peer_pid.rs` and `tests/setup_remove.rs` include it by its path.
 
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+
+use combine_cli::ancestry::Program;
 
 /// The process at the other end of `stream`, by macOS's `LOCAL_PEERPID`.
 #[cfg(target_os = "macos")]
@@ -64,10 +66,10 @@ pub fn peer_pid(_: &UnixStream) -> io::Result<u32> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// The parent of the process `pid` and its arguments with a space between them, as `ps` prints them.
-/// The system tells the arguments of this user's processes only, so another's has its name instead.
+/// The parent of the process `pid` and its program. The system tells the arguments of this user's
+/// processes only, so another's has just its name.
 #[cfg(target_os = "macos")]
-pub fn parent_and_args(pid: u32) -> io::Result<(u32, String)> {
+pub fn parent_and_program(pid: u32) -> io::Result<(u32, Program)> {
     let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
     // SAFETY: the struct holds integers and arrays of them, for which zeros are valid.
     let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
@@ -87,37 +89,44 @@ pub fn parent_and_args(pid: u32) -> io::Result<(u32, String)> {
     }
     // SAFETY: `geteuid` only reads this process's user.
     let user = unsafe { libc::geteuid() };
-    let args = match arguments(pid) {
-        Ok(args) => args,
+    let program = match arguments(pid) {
+        Ok(args) => Program::Args(args),
         Err(_) if info.pbsi_uid != user => {
             let name = info.pbsi_comm.iter().map(|&byte| byte as u8);
             let name: Vec<u8> = name.take_while(|&byte| byte != 0).collect();
-            String::from_utf8_lossy(&name).into_owned()
+            Program::Name(String::from_utf8_lossy(&name).into_owned())
         }
         Err(error) => return Err(error),
     };
-    Ok((info.pbsi_ppid, args))
+    Ok((info.pbsi_ppid, program))
 }
 
-/// What `KERN_PROCARGS2` has of a process: how many arguments, the program's path, zeros, and then
-/// the arguments, each with a zero after it.
 #[cfg(target_os = "macos")]
-fn arguments(pid: libc::pid_t) -> io::Result<String> {
+fn arguments(pid: libc::pid_t) -> io::Result<Vec<String>> {
     let mut largest = [0_u8; size_of::<libc::c_int>()];
     read_system(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], &mut largest)?;
     let largest = libc::c_int::from_ne_bytes(largest);
     let mut bytes = vec![0_u8; usize::try_from(largest).map_err(io::Error::other)?];
     let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let length = read_system(&mut name, &mut bytes)?;
-    bytes.truncate(length);
-    let odd = || io::Error::other("the answer isn't a process's arguments");
-    let (count, rest) = bytes.split_first_chunk().ok_or_else(odd)?;
-    let count = usize::try_from(libc::c_int::from_ne_bytes(*count)).map_err(io::Error::other)?;
-    let path = rest.iter().position(|&byte| byte == 0).ok_or_else(odd)?;
-    let zeros = rest[path..].iter().position(|&byte| byte != 0);
-    let words = rest[path + zeros.ok_or_else(odd)?..].split(|&byte| byte == 0);
-    let words: Vec<_> = words.take(count).map(String::from_utf8_lossy).collect();
-    Ok(words.join(" "))
+    listed(&bytes[..length]).ok_or_else(|| io::Error::other("the arguments aren't all there"))
+}
+
+/// The arguments in what `KERN_PROCARGS2` has of a process: how many they are, the program's path,
+/// zeros, and then the arguments, each with a zero after it. `None` unless all of them are there.
+#[cfg(target_os = "macos")]
+pub fn listed(bytes: &[u8]) -> Option<Vec<String>> {
+    let (count, rest) = bytes.split_first_chunk()?;
+    let count = usize::try_from(libc::c_int::from_ne_bytes(*count)).ok()?;
+    let path = rest.iter().position(|&byte| byte == 0)?;
+    let zeros = rest[path..].iter().position(|&byte| byte != 0)?;
+    let args: Vec<String> = rest[path + zeros..]
+        .split_inclusive(|&byte| byte == 0)
+        .take(count)
+        .map_while(|arg| arg.strip_suffix(&[0]))
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (count > 0 && args.len() == count).then_some(args)
 }
 
 /// `sysctl` of `name` into `into`, and how many bytes it wrote.
@@ -142,9 +151,10 @@ fn read_system(name: &mut [libc::c_int], into: &mut [u8]) -> io::Result<usize> {
     Ok(length)
 }
 
-/// As on a Mac, from `/proc`, which tells every process's arguments.
+/// As on a Mac, from `/proc`, which tells every process's arguments but those of one that has ended
+/// and is still listed.
 #[cfg(target_os = "linux")]
-pub fn parent_and_args(pid: u32) -> io::Result<(u32, String)> {
+pub fn parent_and_program(pid: u32) -> io::Result<(u32, Program)> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
     let stat = String::from_utf8_lossy(&stat);
     // `<pid> (<name>) <state> <parent> ...`, where the name may hold anything.
@@ -153,11 +163,16 @@ pub fn parent_and_args(pid: u32) -> io::Result<(u32, String)> {
         .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok())
         .ok_or_else(|| io::Error::other("the answer isn't a process"))?;
     let args = std::fs::read(format!("/proc/{pid}/cmdline"))?;
-    let args = String::from_utf8_lossy(&args);
-    Ok((parent, args.trim_end_matches('\0').replace('\0', " ")))
+    if args.is_empty() {
+        return Err(io::Error::other("the process has no arguments"));
+    }
+    let args = args.strip_suffix(&[0]).unwrap_or(&args);
+    let args = args.split(|&byte| byte == 0);
+    let args = args.map(|arg| String::from_utf8_lossy(arg).into_owned());
+    Ok((parent, Program::Args(args.collect())))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn parent_and_args(_: u32) -> io::Result<(u32, String)> {
+pub fn parent_and_program(_: u32) -> io::Result<(u32, Program)> {
     Err(io::ErrorKind::Unsupported.into())
 }

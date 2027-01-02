@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
-use combine_cli::ancestry::{ancestry_of, Ancestry};
+use combine_cli::ancestry::{ancestry_of, Ancestry, Program};
 use combine_protocol::{read_message, ClientMessage, McpCaller, WireMessage};
 use combined::testing::ANSWER_WAIT;
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
@@ -20,7 +20,19 @@ const SERVICE: &str = "/x/lib/node_modules/@opencode/cli/bin/opencode.exe serve 
 const PRIVATE_SERVER: &str = "/x/bin/opencode.exe serve --stdio --port 0";
 const STANDALONE: &str = "/x/bin/opencode --standalone";
 /// herdr-core as installed: an app whose name holds a space.
-const CORE_APP: &str = "/Applications/Herdr Core.app/Contents/MacOS/herdr-core server";
+const CORE_APP: &str = "/Applications/Herdr Core.app/Contents/MacOS/herdr-core";
+
+fn program(args: &[&str]) -> Program {
+    Program::Args(args.iter().map(|arg| arg.to_string()).collect())
+}
+
+/// The arguments of `line`, split at its spaces.
+fn run(line: &str) -> Program {
+    match line {
+        CORE_APP => program(&[CORE_APP, "server"]),
+        _ => program(&line.split(' ').collect::<Vec<_>>()),
+    }
+}
 
 /// The walk over `chain`, outermost first under pid 1: the last one is the shim's parent.
 fn walked(chain: &[&str]) -> Option<Ancestry> {
@@ -30,9 +42,7 @@ fn walked(chain: &[&str]) -> Option<Ancestry> {
         99 + chain.len() as u32
     };
     let read = |pid: u32| match pid.checked_sub(100).map(|at| at as usize) {
-        Some(at) if at < chain.len() => {
-            Ok((if at == 0 { 1 } else { pid - 1 }, chain[at].to_string()))
-        }
+        Some(at) if at < chain.len() => Ok((if at == 0 { 1 } else { pid - 1 }, run(chain[at]))),
         _ => Err(io::ErrorKind::NotFound.into()),
     };
     ancestry_of(|| parent, read)
@@ -106,17 +116,109 @@ fn the_nearest_opencode_server_names_the_agent_program() {
     }
 }
 
-/// A parent that ends while the walk is under way leaves the shim another one.
+/// What the walk says of a shim under `above`, outermost first under pid 1.
+fn under(above: &[Program]) -> Ancestry {
+    let top = 99 + above.len() as u32;
+    let read = |pid: u32| {
+        let program = match &above[pid as usize - 100] {
+            Program::Args(args) => Program::Args(args.clone()),
+            Program::Name(name) => Program::Name(name.clone()),
+        };
+        Ok((if pid == 100 { 1 } else { pid - 1 }, program))
+    };
+    ancestry_of(|| top, read).unwrap()
+}
+
+/// What stands inside one argument is no flag, subcommand or program.
+#[test]
+fn an_argument_is_never_split() {
+    let shared = Ancestry {
+        drops_claim: true,
+        agent_program: None,
+    };
+    for gap in [" ", "\t", "\n"] {
+        let inside = format!("x{gap}--stdio");
+        let chains: [&[&str]; 3] = [
+            &["/x/bin/opencode", "serve", &inside],
+            &["node", "/x/bin/opencode", "serve", &inside],
+            &["/x/my tools/opencode", "serve", &inside],
+        ];
+        for args in chains {
+            assert_eq!(under(&[program(args)]), shared, "under {args:?}");
+        }
+        let prompt = format!("say{gap}app-server");
+        assert!(!under(&[program(&["codex", &prompt])]).drops_claim);
+        let script = format!("x{gap}opencode");
+        assert!(!under(&[program(&["sh", &script, "serve"])]).drops_claim);
+    }
+}
+
+/// How another user's program was started can't be read, so it may be a service.
+#[test]
+fn another_users_program_counts_by_its_name() {
+    for (name, drops) in [
+        ("opencode", true),
+        ("opencode.exe", true),
+        ("codex", true),
+        ("login", false),
+    ] {
+        let found = under(&[Program::Name(name.to_owned()), run("-zsh")]);
+        assert_eq!(found.drops_claim, drops, "{name}");
+        assert_eq!(found.agent_program, None);
+    }
+}
+
+fn gone<T>() -> io::Result<T> {
+    Err(io::ErrorKind::NotFound.into())
+}
+
+/// As when the one in the middle ends: the shim's parent gets another one.
 #[test]
 fn a_process_that_cannot_be_read_starts_the_walk_anew() {
-    let parents = Cell::new(200);
-    let parent = || parents.replace(100);
+    let middle = Cell::new(200);
     let read = |pid| match pid {
-        100 => Ok((1, "claude".to_owned())),
-        _ => Err(io::ErrorKind::NotFound.into()),
+        101 => Ok((middle.replace(100), run("-zsh"))),
+        100 => Ok((1, run("claude"))),
+        _ => gone(),
     };
-    assert!(!ancestry_of(parent, read).unwrap().drops_claim);
-    assert_eq!(parents.get(), 100);
+    assert!(!ancestry_of(|| 101, read).unwrap().drops_claim);
+    assert_eq!(middle.get(), 100);
+}
+
+/// The shim's environment is still the service's.
+#[test]
+fn a_shared_service_that_was_seen_once_keeps_dropping_the_claim() {
+    let service = Cell::new(Some(SERVICE));
+    let read = |pid| match pid {
+        101 => Ok(match service.take() {
+            Some(service) => (200, run(service)),
+            None => (1, run(PRIVATE_SERVER)),
+        }),
+        _ => gone(),
+    };
+    let found = ancestry_of(|| 101, read);
+    let dropped = Ancestry {
+        drops_claim: true,
+        agent_program: None,
+    };
+    assert_eq!(found, Some(dropped));
+}
+
+/// Whatever ended may have been a service, whether the walk had seen it or not.
+#[test]
+fn a_shim_whose_parent_ended_meanwhile_has_no_answer() {
+    for next in [1, 100] {
+        for first_reads in [true, false] {
+            let parents = Cell::new(101);
+            let parent = || parents.replace(next);
+            let read = |pid| match pid {
+                100 => Ok((1, run("claude"))),
+                101 if first_reads => Ok((200, run(SERVICE))),
+                _ => gone(),
+            };
+            assert_eq!(ancestry_of(parent, read), None);
+        }
+    }
 }
 
 /// Also when it is further up: a service may be there.
@@ -126,7 +228,7 @@ fn an_ancestor_that_stays_unreadable_answers_nothing() {
     let read = |pid| {
         reads.set(reads.get() + 1);
         match pid {
-            101 => Ok((100, "claude".to_owned())),
+            101 => Ok((100, run("claude"))),
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
     };
@@ -146,7 +248,7 @@ fn the_walk_reads_at_most_64_ancestors() {
 #[test]
 fn the_walk_ends_at_pid_1() {
     let read = |pid| match pid {
-        100 => Ok((1, "claude".to_owned())),
+        100 => Ok((1, run("claude"))),
         _ => panic!("read {pid}"),
     };
     assert!(!ancestry_of(|| 100, read).unwrap().drops_claim);
@@ -236,6 +338,12 @@ fn a_shim_under_a_standalone_server_keeps_its_claim() {
         ("opencode.exe", &["serve", "--stdio", "--port", "0"]),
     ]);
     assert_eq!(found, (true, Some("opencode --standalone".to_string())));
+}
+
+#[test]
+fn a_flag_inside_an_argument_makes_no_standalone_server() {
+    let found = claim_kept_under(&[("opencode", &["serve", "x\t--stdio"])]);
+    assert_eq!(found, (false, None));
 }
 
 /// It asks the system itself: a busy Mac once took too long to run `ps` for it, and the agent's

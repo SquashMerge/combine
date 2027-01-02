@@ -1,5 +1,5 @@
-//! The shim's source: it only connects (it listens on nothing, and the one process it starts is
-//! `ps`, to read who runs it), and the limits it repeats are the daemon's. `combine setup` is in
+//! The shim's source: it only connects (it listens on nothing and starts no process, not even to
+//! read who runs it), and the limits it repeats are the daemon's. `combine setup` is in
 //! the same crate and does run programs, all of them in `setup/ask.rs`; the shim never uses it.
 
 use std::collections::BTreeSet;
@@ -45,20 +45,18 @@ fn tokens(text: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn the_shim_spawns_only_ps_and_listens_on_nothing() {
+fn the_shim_starts_no_process_and_listens_on_nothing() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     sources(&src, &mut files);
     assert!(!files.is_empty(), "no files under {}", src.display());
-    let may_run = [src.join("ancestry.rs"), src.join("setup/ask.rs")];
-    for file in &may_run {
-        assert!(files.contains(file), "{} is gone", file.display());
-    }
+    let may_run = src.join("setup/ask.rs");
+    assert!(files.contains(&may_run), "{} is gone", may_run.display());
     let mut all = BTreeSet::new();
     for file in &files {
         let found = tokens(&std::fs::read_to_string(file).unwrap());
         for banned in BANNED {
-            if *banned == "Command" && may_run.contains(file) {
+            if *banned == "Command" && *file == may_run {
                 continue;
             }
             assert!(
@@ -70,19 +68,6 @@ fn the_shim_spawns_only_ps_and_listens_on_nothing() {
         all.extend(found);
     }
     assert!(all.contains("UnixStream"), "the shim never uses UnixStream");
-}
-
-/// `ancestry.rs` may use `Command`, only to run `ps`.
-#[test]
-fn the_only_program_the_shim_runs_is_ps() {
-    let ancestry = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ancestry.rs");
-    let text = std::fs::read_to_string(&ancestry).unwrap();
-    let named = text.matches("Command::new(").count();
-    assert_eq!(named, 1, "ancestry.rs names {named} programs");
-    assert!(
-        text.contains(r#"Command::new("/bin/ps")"#),
-        "ancestry.rs runs something other than /bin/ps"
-    );
 }
 
 /// The modules that a path names right after its `crate::`, several in a grouped import.

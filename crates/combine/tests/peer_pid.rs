@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 #[path = "../src/peer_pid.rs"]
 mod peer_pid;
 
-use peer_pid::{parent_and_args, peer_pid, program_of};
+use combine_cli::ancestry::Program;
+use peer_pid::{listed, parent_and_program, peer_pid, program_of};
 
 const SOCKET: &str = "COMBINE_TEST_PEER_SOCKET";
 
@@ -62,19 +63,48 @@ fn the_peer_is_the_process_that_listens() {
 
 #[test]
 fn a_process_has_its_parent_and_its_arguments() {
+    let args = [
+        "-c",
+        "read line; exit",
+        "two words",
+        "",
+        "a\ttab\nand a line",
+        "",
+    ];
     let mut child = Command::new("/bin/sh")
-        .args(["-c", "read line; exit", "two words", "", "last"])
+        .args(args)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    let args = "/bin/sh -c read line; exit two words  last".to_owned();
-    assert_eq!(
-        parent_and_args(child.id()).unwrap(),
-        (std::process::id(), args)
-    );
+    let (parent, program) = parent_and_program(child.id()).unwrap();
+    assert_eq!(parent, std::process::id());
+    let Program::Args(read) = program else {
+        panic!("only a name");
+    };
+    assert_eq!(read[0], "/bin/sh");
+    assert_eq!(read[1..], args);
     drop(child.stdin.take());
     child.wait().unwrap();
-    assert!(parent_and_args(child.id()).is_err());
+    assert!(parent_and_program(child.id()).is_err());
     // Another user's tells only its name.
-    assert_eq!(parent_and_args(1).unwrap(), (0, "launchd".to_owned()));
+    let (parent, program) = parent_and_program(1).unwrap();
+    assert_eq!(parent, 0);
+    assert!(matches!(program, Program::Name(name) if name == "launchd"));
+}
+
+#[test]
+fn arguments_that_are_not_all_there_are_refused() {
+    let answer = |count: i32, rest: &[u8]| listed(&[&count.to_ne_bytes()[..], rest].concat());
+    let two = b"/x/p\0\0\0p\0serve\0";
+    assert_eq!(
+        answer(2, two),
+        Some(vec!["p".to_owned(), "serve".to_owned()])
+    );
+    assert_eq!(answer(1, two), Some(vec!["p".to_owned()]));
+    assert_eq!(answer(3, two), None);
+    assert_eq!(answer(2, b"/x/p\0\0p\0ser"), None);
+    assert_eq!(answer(0, two), None);
+    assert_eq!(answer(-1, two), None);
+    assert_eq!(answer(1, b"/x/p\0\0\0"), None);
+    assert_eq!(listed(b"\x01"), None);
 }
