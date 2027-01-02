@@ -1,6 +1,7 @@
 //! Takes away what ended tests left.
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -33,7 +34,7 @@ pub fn run(all: &Path) -> ExitCode {
                 Ok(is_gone) => is_held |= !is_gone,
                 Err(error) => stuck(format_args!("{}: {error}", path.display())),
             },
-            Found::Test(path) => match Folder::take_over(&path) {
+            Found::Test(path) => match Folder::take_over(&path, &mut is_called) {
                 Ok(Taken::Gone) => {}
                 Ok(Taken::Held) => is_held = true,
                 Ok(Taken::Ours(folder)) => {
@@ -52,6 +53,17 @@ pub fn run(all: &Path) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Whether one of Apple's programs is under way in this test's device set.
+fn is_called(folder: &Folder) -> io::Result<bool> {
+    let words = folder.logs();
+    let mut caller = Caller {
+        runner: &mut Runner::new(folder.lock()?),
+        words: &words,
+        break_off: &mut || false,
+    };
+    xcode::is_called(&mut caller, &folder.phones()).map_err(io::Error::other)
 }
 
 /// Deletes a test's phone and then its folder. Where that fails the folder stays, with the reason.

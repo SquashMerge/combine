@@ -4,7 +4,8 @@
 
 ROOT has the helper, `combine-try`, `app.PID` of each run, and a folder for each test with the helper's own folder
 `try` in it. With `--after` it goes into the background, in a session of its own, waits until the process is gone
-and goes on until nothing is left that nobody uses.
+and goes on until nothing is left that nobody uses. Without, it exits with 1 when something is left. What a run
+still uses, known by the process number its names begin with, is left alone and doesn't count.
 """
 
 import os
@@ -22,22 +23,36 @@ def is_there(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        pass
     return True
+
+
+def is_used(name):
+    """`app.PID` is a script's, `PID-...` a test's: also before the helper has made its folder there."""
+    pid = name[4:] if name.startswith("app.") else name.partition("-")[0]
+    return pid.isdigit() and is_there(int(pid))
 
 
 def sweep(root):
     """Whether nothing is left."""
     is_clean = True
     for test in root.iterdir():
-        if not test.is_dir() or (test.name.startswith("app.") and is_there(int(test.name[4:]))):
+        if not test.is_dir() or is_used(test.name):
             continue
-        code = 0
+        why = None
         if (test / "try").exists():
             code = subprocess.run([root / "combine-try", "sweep", "--folder", test / "try"], stdin=subprocess.DEVNULL).returncode
-        if code == 0:
-            shutil.rmtree(test, ignore_errors=True)
-        else:
-            print("something is left in %s (%d)" % (test, code), flush=True)
+            why = "sweep says %d" % code if code else None
+        if why is None:
+            try:
+                shutil.rmtree(test)
+            except FileNotFoundError:
+                pass  # Another sweep is at it. What is left then is seen below.
+            except OSError as error:
+                why = str(error)
+        if test.exists():
+            print("something is left in %s: %s" % (test, why or "it is being removed"), flush=True)
             is_clean = False
     return is_clean
 
@@ -54,8 +69,9 @@ def main():
     while watches and is_there(int(sys.argv[3])):
         time.sleep(1)
     end = time.monotonic() + LONGEST
-    while not sweep(root) and watches and time.monotonic() < end:
+    while not (is_clean := sweep(root)) and watches and time.monotonic() < end:
         time.sleep(2)
+    sys.exit(not is_clean)
 
 
 main()

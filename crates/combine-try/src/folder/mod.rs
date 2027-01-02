@@ -18,6 +18,10 @@ const NEW: &str = "new-";
 /// After this long an unlocked one without a lock file was left as it was made.
 const MAKING: Duration = Duration::from_secs(60);
 const NAME_LEN: usize = 16;
+/// All that a helper puts into a test's folder besides its lock.
+const PARTS: [&str; 7] = ["phones", "app", "logs", "made", "why", "why.new", NEW_LOCK];
+/// A lock that isn't in its place yet.
+const NEW_LOCK: &str = "lock.new";
 
 /// What a sweep finds.
 pub enum Found {
@@ -40,12 +44,31 @@ pub struct Folder {
     lock: File,
 }
 
+/// The path without links, as `ps` shows it and as Apple's programs get it. What isn't there yet will be
+/// made as it is called here.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut rest = Vec::new();
+    let mut there = path;
+    loop {
+        match fs::canonicalize(there) {
+            Ok(real) => return Ok(rest.iter().rev().fold(real, |path, name| path.join(name))),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // `..` after something that isn't there has no name.
+        let (Some(name), Some(above)) = (there.file_name(), there.parent()) else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        rest.push(name);
+        there = above;
+    }
+}
+
 impl Folder {
     /// Makes a folder for a new test, and holds it.
     pub fn make(all: &Path) -> io::Result<Folder> {
         let private = |path: &Path| DirBuilder::new().mode(0o700).create(path);
         DirBuilder::new().mode(0o700).recursive(true).create(all)?;
-        // `ps` shows the real path of the set.
         let all = &fs::canonicalize(all)?;
         let name = random_name()?;
         let (new, path) = (all.join(format!("{NEW}{name}")), all.join(name));
@@ -65,24 +88,28 @@ impl Folder {
         Ok(Folder { path, lock })
     }
 
-    /// Takes over a folder nobody looks after any more. Whoever lost its lock looks after it no more.
-    pub fn take_over(path: &Path) -> io::Result<Taken> {
-        match Folder::try_take_over(path) {
+    /// Takes over a folder nobody looks after any more. Where the lock is gone nothing shows that the
+    /// calls are over, so `is_called` is asked whether one is under way.
+    pub fn take_over(
+        path: &Path,
+        is_called: &mut dyn FnMut(&Folder) -> io::Result<bool>,
+    ) -> io::Result<Taken> {
+        match Folder::try_take_over(path, is_called) {
             // Another sweep, or the helper itself, took it away meanwhile.
             Err(_) if !path.exists() => Ok(Taken::Gone),
             taken => taken,
         }
     }
 
-    fn try_take_over(path: &Path) -> io::Result<Taken> {
-        let file = path.join("lock");
-        let lock = match File::open(&file) {
+    fn try_take_over(
+        path: &Path,
+        is_called: &mut dyn FnMut(&Folder) -> io::Result<bool>,
+    ) -> io::Result<Taken> {
+        let lock = match File::open(path.join("lock")) {
             Ok(lock) => lock,
-            Err(error) if error.kind() == ErrorKind::NotFound => OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&file)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Folder::take_without_lock(path, is_called)
+            }
             Err(error) => return Err(error),
         };
         match lock.try_lock() {
@@ -102,10 +129,66 @@ impl Folder {
         }
     }
 
+    /// Its new lock gets its place only when all is known, so the next sweep asks again.
+    fn take_without_lock(
+        path: &Path,
+        is_called: &mut dyn FnMut(&Folder) -> io::Result<bool>,
+    ) -> io::Result<Taken> {
+        // Anybody can have a folder with such a name.
+        for entry in fs::read_dir(path)? {
+            let name = entry?.file_name();
+            if name == "lock" {
+                // Another sweep was faster.
+                return Ok(Taken::Held);
+            }
+            if !PARTS.iter().any(|part| name == *part) {
+                return Err(io::Error::other(format!(
+                    "it has no lock, and {name:?} in it is not of a test"
+                )));
+            }
+        }
+        let (new, file) = (path.join(NEW_LOCK), path.join("lock"));
+        // One that a broken-off sweep left is used again.
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&new)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(Taken::Held),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        let folder = Folder {
+            path: path.to_path_buf(),
+            lock,
+        };
+        // Another sweep may have given it its place, or taken all away, between the two.
+        if file.exists() || !folder.has_lock_at(&new) {
+            return Ok(Taken::Held);
+        }
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(folder.logs())?;
+        let is_called = is_called(&folder);
+        if !matches!(is_called, Ok(false)) {
+            fs::remove_file(new)?;
+            return is_called.map(|_| Taken::Held);
+        }
+        fs::rename(new, file)?;
+        Ok(Taken::Ours(folder))
+    }
+
     /// Whether the locked file is the one in the folder.
     fn has_its_lock(&self) -> bool {
+        self.has_lock_at(&self.path.join("lock"))
+    }
+
+    fn has_lock_at(&self, path: &Path) -> bool {
         let ours = self.lock.metadata();
-        let there = fs::symlink_metadata(self.path.join("lock"));
+        let there = fs::symlink_metadata(path);
         matches!((ours, there), (Ok(ours), Ok(there))
             if (ours.dev(), ours.ino()) == (there.dev(), there.ino()))
     }
@@ -203,7 +286,7 @@ impl Folder {
         }
         let path = self.path.join("lock");
         if !path.exists() {
-            let new = self.path.join("lock.new");
+            let new = self.path.join(NEW_LOCK);
             let lock = File::create(&new)?;
             lock.try_lock().map_err(io::Error::from)?;
             fs::rename(new, path)?;
@@ -299,7 +382,8 @@ mod tests {
         let all = std::env::temp_dir().join(format!("combine-try-folder-{}", std::process::id()));
         let folder = Folder::make(&all).unwrap();
         let path = tests(&all).remove(0);
-        let is_held = || matches!(Folder::take_over(&path).unwrap(), Taken::Held);
+        let take_over = || Folder::take_over(&path, &mut |_| Ok(false)).unwrap();
+        let is_held = || matches!(take_over(), Taken::Held);
         assert!(is_held());
 
         // As a call has it, through its standard input.
@@ -311,13 +395,13 @@ mod tests {
         // A program that another test starts has every open file for a moment.
         let free = (0..200).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            match Folder::take_over(&path).unwrap() {
+            match take_over() {
                 Taken::Ours(folder) => Some(folder),
                 _ => None,
             }
         });
         free.unwrap().remove().unwrap();
-        assert!(matches!(Folder::take_over(&path).unwrap(), Taken::Gone));
+        assert!(matches!(take_over(), Taken::Gone));
         assert!(tests(&all).is_empty());
         fs::remove_dir(&all).unwrap();
     }

@@ -43,6 +43,8 @@ fn python() -> String {
 /// A host of its own, with its home, its helper's folder and the stand-ins.
 struct Scene {
     dir: PathBuf,
+    /// The helper's folder in it.
+    place: &'static str,
 }
 
 impl Scene {
@@ -70,7 +72,8 @@ impl Scene {
             fs::write(&path, text).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let scene = Scene { dir };
+        let place = "data/try";
+        let scene = Scene { dir, place };
         scene.write_info("iPhoneSimulator");
         fs::write(scene.app().join("Try"), "program").unwrap();
         scene
@@ -90,7 +93,7 @@ impl Scene {
     }
 
     fn folders(&self) -> PathBuf {
-        self.dir.join("data/try")
+        self.dir.join(self.place)
     }
 
     fn put(&self, what: &str) {
@@ -151,6 +154,16 @@ impl Scene {
     /// The exit code: 0 when nothing is left, 3 when the rest is looked after, 1 when something stays.
     fn sweep(&self) -> i32 {
         self.command("sweep", "").status().unwrap().code().unwrap()
+    }
+
+    /// Runs `verify-try`'s own sweeper: its exit code and words.
+    fn sweep_runs(&self, root: &Path) -> (i32, String) {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/sweep.py");
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-I", "-B"]).arg(script).arg(root);
+        let said = command.output().unwrap();
+        let words = String::from_utf8(said.stdout).unwrap();
+        (said.status.code().unwrap(), words)
     }
 
     /// Where the newest app's words are.
@@ -1097,4 +1110,161 @@ fn a_folder_with_a_space_in_its_path_is_refused() {
         .unwrap();
     assert_eq!(status.code(), Some(2));
     assert!(!folder.exists());
+}
+
+#[test]
+fn a_link_to_a_place_with_a_space_is_refused() {
+    let scene = Scene::new();
+    let real = scene.dir.join("My Disk");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, scene.dir.join("data")).unwrap();
+    let (_ours, its) = UnixStream::pair().unwrap();
+    let mut command = scene.command("run", "");
+    command.stdin(Stdio::from(OwnedFd::from(its)));
+    assert_eq!(command.status().unwrap().code(), Some(2));
+    assert_eq!(fs::read_dir(real).unwrap().count(), 0);
+}
+
+/// As when it is called one level too high: each daemon's folder has a name like a test's.
+#[test]
+fn sweep_touches_no_folder_that_is_not_a_tests() {
+    let mut scene = Scene::new();
+    scene.place = "data/try/fedcba9876543210";
+    let mut helper = scene.helper("");
+    helper.start();
+    helper.opened(&scene.app());
+    let above = scene.dir.join("data/try");
+    let other = above.join("00112233445566aa");
+    fs::create_dir_all(other.join("logs")).unwrap();
+    fs::write(other.join("somebody's"), "x").unwrap();
+    scene.place = "data/try";
+    assert_eq!(scene.sweep(), 1);
+    let names = |path: &Path| fs::read_dir(path).unwrap().count();
+    assert_eq!((names(&above), names(&other)), (2, 2));
+    scene.place = "data/try/fedcba9876543210";
+    assert_eq!((scene.left().len(), scene.called("delete")), (1, 0));
+    assert!(helper.picture().2);
+    helper.stop();
+    scene.assert_nothing_left();
+}
+
+/// The call has the lock of a file that is gone, so only the processes can say that it is under way.
+#[test]
+fn a_create_whose_lock_was_deleted_keeps_its_folder() {
+    let scene = Scene::new();
+    scene.put("create-hangs");
+    let mut helper = scene.helper("");
+    helper.send(TryAsk::Start {
+        model: None,
+        scheme: None,
+    });
+    until(|| scene.called("create") == 1);
+    helper.kill();
+    fs::remove_file(scene.left()[0].join("lock")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(scene.sweep(), 3);
+        assert_eq!(scene.left().len(), 1);
+        assert!(scene.runs("create"), "nobody ended it");
+    }
+    scene.take("create-hangs");
+    until(|| scene.sweep() == 0);
+    assert_eq!(scene.called("delete"), 1);
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn a_create_that_hangs_keeps_no_helper() {
+    for (limit, stops) in [("", true), ("total=3000", false)] {
+        let scene = Scene::new();
+        scene.put("create-hangs");
+        let mut helper = scene.helper(limit);
+        let start = helper.send(TryAsk::Start {
+            model: None,
+            scheme: None,
+        });
+        until(|| scene.called("create") == 1);
+        let stop = stops.then(|| helper.send(TryAsk::Stop {}));
+        assert_eq!(code(&helper.answer(start)), TryFailure::NoAnswer);
+        if let Some(stop) = stop {
+            assert_eq!(code(&helper.answer(stop)), TryFailure::XcodeFailed);
+        }
+        assert!(!helper.ended());
+        assert!(scene.runs("create"), "nobody ended it");
+        assert_eq!((scene.sweep(), scene.left().len()), (3, 1));
+        scene.take("create-hangs");
+        until(|| scene.sweep() == 0);
+        assert_eq!(scene.called("delete"), 1);
+        scene.assert_nothing_left();
+    }
+}
+
+#[test]
+fn an_app_that_was_opened_without_a_number_is_ended() {
+    let scene = Scene::new();
+    let mut helper = scene.helper("");
+    helper.start();
+    scene.put("launch-gives-no-number");
+    assert_eq!(code(&helper.open(&scene.app())), TryFailure::XcodeFailed);
+    assert_eq!(scene.called("terminate"), 1);
+    until(|| !scene.runs("phones.json"));
+    scene.take("launch-gives-no-number");
+    helper.opened(&scene.app());
+    helper.stop();
+    scene.assert_nothing_left();
+}
+
+#[test]
+fn an_app_that_cant_be_closed_ends_the_test() {
+    for (how, no) in [
+        ("terminate-hangs", TryFailure::NoAnswer),
+        ("terminate-fails", TryFailure::XcodeFailed),
+    ] {
+        for is_known in [true, false] {
+            let scene = Scene::new();
+            let mut helper = scene.helper_with("", &[("COMBINE_TRY_CALL_MS", "3000")]);
+            helper.start();
+            if is_known {
+                helper.opened(&scene.app());
+            } else {
+                scene.put("launch-gives-no-number");
+            }
+            scene.put(how);
+            let answer = code(&helper.open(&scene.app()));
+            let expected = if is_known {
+                no
+            } else {
+                TryFailure::XcodeFailed
+            };
+            assert_eq!(answer, expected, "{how}");
+            assert!(helper.ended(), "{how}");
+            assert!(helper.why().contains("still runs"), "{}", helper.why());
+            scene.assert_nothing_left();
+        }
+    }
+}
+
+// What takes away the runs of `tools/verify-try`.
+
+#[test]
+fn the_sweeper_of_the_real_runs_says_what_is_left() {
+    let scene = Scene::new();
+    let root = scene.dir.join("runs");
+    // No process has such a number.
+    let (stuck, new) = (
+        root.join("99999999-stuck"),
+        root.join(format!("{}-new", std::process::id())),
+    );
+    for folder in [&stuck.join("phones/x"), &new, &root.join("99999999-gone")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let right = |mode| fs::set_permissions(stuck.join("phones"), fs::Permissions::from_mode(mode));
+    right(0o500).unwrap();
+    let (code, words) = scene.sweep_runs(&root);
+    right(0o700).unwrap();
+    assert_eq!(code, 1);
+    assert!(words.contains("99999999-stuck"), "{words}");
+    assert!(stuck.exists() && !root.join("99999999-gone").exists());
+    assert_eq!(scene.sweep_runs(&root), (0, String::new()));
+    assert!(new.exists(), "its run has only begun");
+    assert!(!stuck.exists());
 }

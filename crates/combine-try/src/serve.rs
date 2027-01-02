@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use crate::folder;
 use crate::run::note;
 
 /// The daemon's end closed, or it said something wrong.
@@ -47,6 +48,14 @@ pub fn main() -> ExitCode {
         return usage();
     }
     if command == "run" {
+        // The real path is the one that Apple's programs get.
+        let folder = match folder::resolve(&folder) {
+            Ok(folder) => folder,
+            Err(error) => {
+                note(format_args!("{}: {error}", folder.display()));
+                return ExitCode::from(USAGE);
+            }
+        };
         if !is_plain(&folder) {
             note(format_args!(
                 "{}: a phone's folder can't have a space or another unusual letter in its path",

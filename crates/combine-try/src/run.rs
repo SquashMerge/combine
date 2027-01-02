@@ -16,6 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(20);
+/// How long a call that is never ended may still take once it should be broken off.
+const GRACE: Duration = Duration::from_secs(10);
 /// The most that is read of what a call printed.
 const SAID_MAX: u64 = 8 << 20;
 /// Writes a line to the test's log. Nothing depends on whether anybody can read it: `eprintln!` would end
@@ -106,8 +108,8 @@ pub struct Call<'a> {
     pub limit: Duration,
     /// Where its words go, in a folder of the test.
     pub words: &'a Path,
-    /// A file that gets what it prints and stays. Such a call is never ended, not at its limit either:
-    /// it goes on alone and holds the lock until it is over.
+    /// A file that gets what it prints and stays. Such a call is never ended, not at its limit and not
+    /// when it should be broken off: it goes on alone and holds the lock until it is over.
     pub kept: Option<&'a Path>,
 }
 
@@ -144,7 +146,8 @@ impl Runner {
         clear();
         let result = self.make(call, &out, &err, break_off);
         // A call that goes on alone keeps writing.
-        if call.kept.is_none() || !matches!(result, Err(Unanswered::TooLong)) {
+        let goes_on = matches!(result, Err(Unanswered::TooLong | Unanswered::BrokenOff));
+        if call.kept.is_none() || !goes_on {
             clear();
         }
         result
@@ -157,6 +160,9 @@ impl Runner {
         err: &Path,
         break_off: &mut dyn FnMut() -> bool,
     ) -> Result<String, Unanswered> {
+        if call.kept.is_none() && break_off() {
+            return Err(Unanswered::BrokenOff);
+        }
         let new = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path);
         let mut command = Command::new(call.program.path());
         command
@@ -177,18 +183,25 @@ impl Runner {
             command.env("DEVELOPER_DIR", developer);
         }
         let mut child = command.spawn()?;
-        let end = Instant::now() + limit(call);
+        let mut end = Instant::now() + limit(call);
+        let mut is_broken_off = false;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            let why = if call.kept.is_none() && break_off() {
-                Unanswered::BrokenOff
-            } else if Instant::now() >= end {
-                Unanswered::TooLong
-            } else {
+            if !is_broken_off && break_off() {
+                is_broken_off = true;
+                let grace = call.kept.map_or(Duration::ZERO, |_| GRACE);
+                end = end.min(Instant::now() + grace);
+            }
+            if Instant::now() < end {
                 thread::sleep(POLL);
                 continue;
+            }
+            let why = if is_broken_off {
+                Unanswered::BrokenOff
+            } else {
+                Unanswered::TooLong
             };
             if call.kept.is_none() {
                 end_group(&mut child);
@@ -285,13 +298,17 @@ mod tests {
         let (dir, lock) = scene("kept");
         let (made, go) = (dir.join("made"), dir.join("go"));
         let mut runner = Runner::new(lock);
+        // One that is over soon is waited for, so that it can be cleaned up after.
+        let soon = call(&dir, "sleep 0.3; echo soon", 20_000, Some(&made));
+        assert_eq!(runner.call(&soon, &mut || true).unwrap(), "soon\n");
+        fs::remove_file(&made).unwrap();
         let script = format!(
             "until [ -e '{}' ]; do sleep 0.05; done; echo done",
             go.display()
         );
         let call = call(&dir, &script, 200, Some(&made));
         assert!(matches!(
-            runner.call(&call, &mut || true),
+            runner.call(&call, &mut || false),
             Err(Unanswered::TooLong)
         ));
         drop(runner);
