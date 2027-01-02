@@ -160,7 +160,7 @@ pub enum ErrorCode {
     /// `paste_image` the host's backend can't write a file for.
     NotSupported,
     /// An `act_on_item` whose item, Start or answer isn't as the client saw it; nothing was done
-    /// (version 36).
+    /// (version 37).
     ItemChanged,
     /// A `send_prompt` naming a terminal that reports no agent status.
     NoAgentStatus,
