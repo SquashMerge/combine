@@ -10,7 +10,7 @@ use combine_protocol::{
     PageDataPart, PageDriven, PagePart, PageVersion, PanelRefreshProvenance, ReadPageFile,
     RequestId, RequestPanelRefresh, RevokePage, SavePageData,
 };
-use tauri::ipc::Response;
+use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::hosts::outbound::{Outbound, RequestKind};
@@ -20,7 +20,7 @@ use crate::pages::address::{PageRef, Record};
 use crate::pages::apps::{is_app, AppsQueue, AppsService, Ways};
 use crate::pages::drive::watch::{Look, Looked, Over, Tests};
 use crate::pages::drive::{CopySlot, DriveLink, Drives, PageHosts, Times};
-use crate::pages::engine::{AppEngine, Go, NoEngine, Place, ViewId};
+use crate::pages::engine::{AppEngine, Go, InSight, NoEngine, Place, ViewId};
 use crate::pages::fetch::Ask;
 use crate::pages::needs::PagesHandle;
 use crate::pages::results::{Pull, Refresh};
@@ -684,12 +684,22 @@ pub async fn look_at_test(
         .map_err(|err| err.to_string())
 }
 
-/// Shows an agent's test copy itself at a place of Combine's page, or none any more. Its `live` in
-/// the list of them says whether it is there. On the main thread, so that the last place is the one
-/// that holds.
+/// Shows an agent's test copy itself at a place of Combine's page, or none any more. `done` gets one
+/// word, once the view is moved: whether that copy is at that very place. Until then it may be where it
+/// was. When not, there is none, unless a later call has it so. On the main thread, so that the calls
+/// keep their order, which waiting for the answer here would not.
 #[tauri::command]
-pub fn watch_test(drives: State<'_, Drives>, test: Option<u32>, place: Option<Place>) {
-    drives.watch(test.zip(place.filter(Place::is_sound)));
+pub fn watch_test(
+    drives: State<'_, Drives>,
+    test: Option<u32>,
+    place: Option<Place>,
+    done: Channel<bool>,
+) {
+    let in_sight = InSight::new(move |live| {
+        // A page that is gone hears nothing.
+        let _ = done.send(live);
+    });
+    drives.watch(test.zip(place.filter(Place::is_sound)), in_sight);
 }
 
 #[repr(u8)]

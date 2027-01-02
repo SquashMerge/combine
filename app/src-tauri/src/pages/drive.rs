@@ -107,11 +107,11 @@ impl CopySlot {
         }
     }
 
-    fn watch(&self, copy: &Copy, place: Option<Place>, in_sight: InSight) {
+    fn watch(&self, copy: &Copy, place: Place, turn: u64, in_sight: InSight) {
         let (page, opened) = (copy.page.clone(), copy.opened);
         match (&copy.app, &self.apps) {
-            (Some(_), Some(apps)) => apps.show_live(page, opened, place, in_sight),
-            _ => self.service.show_live(page, opened, place, in_sight),
+            (Some(_), Some(apps)) => apps.show_live(page, opened, place, turn, in_sight),
+            _ => (self.service).show_live(page, opened, place, turn, in_sight),
         }
     }
 }
@@ -133,8 +133,8 @@ enum Later {
     Lost(HostId, u64),
     /// What is waited for may be another time now.
     Look,
-    /// Whether this copy is shown live now.
-    InSight(u32, bool),
+    /// Whether the copy of this wish is shown live now.
+    InSight(u64, bool),
     Stop,
 }
 
@@ -216,6 +216,7 @@ struct Shown {
 /// The copy that is to be shown live, and where.
 #[derive(Clone, Copy)]
 struct Watched {
+    turn: u64,
     test: u32,
     place: Place,
     live: bool,
@@ -225,6 +226,8 @@ struct Watched {
 struct State {
     copies: [Option<Copy>; COPIES_MAX],
     watched: Option<Watched>,
+    /// How many wishes to show a copy live, or none, there were.
+    turns: u64,
     shown: Vec<Shown>,
     /// The pages whose user took them back from an agent, and when.
     taken_back: BTreeMap<PageRef, Instant>,
@@ -422,41 +425,60 @@ impl Drives {
         })
     }
 
-    /// Shows one copy itself at a place of Combine's page from now on, and hides the one before. Where
-    /// the engine can't, its [`Test::live`] stays false, and there are its pictures.
-    pub fn watch(&self, now: Option<(u32, Place)>) {
+    /// Shows one copy itself at a place of Combine's page from now on, or none, and hides the one before.
+    /// `in_sight` hears when that is done. Where the engine can't, its [`Test::live`] stays false, and there
+    /// are its pictures.
+    pub fn watch(&self, now: Option<(u32, Place)>, in_sight: InSight) {
         let mut state = self.state();
+        state.turns += 1;
+        let turn = state.turns;
         let before = state.watched.take();
-        let before = before.filter(|before| {
-            let goes_on = now.is_some_and(|(test, _)| test == before.test);
-            if !goes_on {
-                self.show(&state, before.test, None);
-            }
-            goes_on
-        });
-        if let Some((test, place)) = now {
-            let live = before.is_some_and(|before| before.live);
-            state.watched = Some(Watched { test, place, live });
-            self.show(&state, test, Some(place));
-        }
+        let Some((test, place)) = now else {
+            self.hide(turn, in_sight);
+            drop(state);
+            return self.later(Later::Look);
+        };
+        // While it is moved it is there.
+        let live = before.is_some_and(|before| before.test == test && before.live);
+        let watched = Watched {
+            turn,
+            test,
+            place,
+            live,
+        };
+        state.watched = Some(watched);
+        self.show(&state, watched, in_sight);
+        drop(state);
         self.later(Later::Look);
     }
 
-    fn show(&self, state: &State, test: u32, place: Option<Place>) {
+    fn hide(&self, turn: u64, in_sight: InSight) {
+        // Any of them can, whoever has the copy.
+        if let Some(slot) = self.slots().first() {
+            slot.service.hide_live(turn, in_sight);
+        }
+    }
+
+    fn show(&self, state: &State, watched: Watched, in_sight: InSight) {
+        let Watched {
+            turn, test, place, ..
+        } = watched;
         let later = self.0.later.clone();
-        let in_sight = Box::new(move |live| {
-            let _ = later.send(Later::InSight(test, live));
+        let in_sight = InSight::new(move |live| {
+            let _ = later.send(Later::InSight(turn, live));
+            in_sight.say(live);
         });
         let mut copies = state.copies.iter().zip(self.slots());
         let copy = copies.find_map(|(copy, slot)| {
             Some((copy.as_ref()?, slot)).filter(|(copy, _)| copy.opened == test)
         });
-        if let Some((copy, slot)) = copy {
-            slot.watch(copy, place, in_sight);
+        match copy {
+            Some((copy, slot)) => slot.watch(copy, place, turn, in_sight),
+            None => self.hide(turn, in_sight),
         }
     }
 
-    /// The copy in a slot may have its view only now, or another one.
+    /// The copy in a slot may have its view only now, or another one. It is the same wish still.
     fn show_again(&self, at: usize, is_another: bool) {
         let state = self.state();
         let Some(watched) = state.watched.filter(|one| is_another || !one.live) else {
@@ -464,7 +486,7 @@ impl Drives {
         };
         let copy = state.copies.get(at).and_then(Option::as_ref);
         if copy.is_some_and(|copy| copy.opened == watched.test) {
-            self.show(&state, watched.test, Some(watched.place));
+            self.show(&state, watched, InSight::new(|_| ()));
         }
     }
 
@@ -1001,9 +1023,9 @@ impl Drives {
                     self.show_again(at, is_another);
                     out
                 }
-                Ok(Later::InSight(test, live)) => {
+                Ok(Later::InSight(turn, live)) => {
                     let mut state = self.state();
-                    let watched = state.watched.as_mut().filter(|one| one.test == test);
+                    let watched = state.watched.as_mut().filter(|one| one.turn == turn);
                     if let Some(watched) = watched {
                         watched.live = live;
                     }
@@ -1597,10 +1619,23 @@ mod tests {
         assert_eq!(rig.hosts.drives.look_at(id, 0), Err(Over));
     }
 
+    /// Watches a copy, or none, and gives what is heard of that.
+    fn watch(rig: &DriveRig, now: Option<(u32, Place)>) -> mpsc::Receiver<bool> {
+        let (say, said) = mpsc::channel();
+        let hears = InSight::new(move |live| {
+            let _ = say.send(live);
+        });
+        rig.hosts.drives.watch(now, hears);
+        said
+    }
+
+    fn heard(said: &mpsc::Receiver<bool>) -> bool {
+        said.recv_timeout(Duration::from_secs(10)).expect("heard")
+    }
+
     #[test]
     fn a_watched_copy_is_shown_itself_until_nobody_watches() {
         let (rig, view, told) = watched_copy();
-        let drives = &rig.hosts.drives;
         let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
         let place = |x: f64| Place {
             x,
@@ -1609,13 +1644,12 @@ mod tests {
             ..Place::default()
         };
         let is = |live: bool| move |tests: &[Test]| matches!(tests, [test] if test.live == live);
-        let shown = |at: Option<Place>| assert_eq!(rig.call(0), Call::ShowLive(view, at));
-        drives.watch(Some((id, place(1.0))));
-        shown(Some(place(1.0)));
+        assert!(heard(&watch(&rig, Some((id, place(1.0))))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), 1));
         told_of(&told, is(true));
         // It is moved, and is there all the while.
-        drives.watch(Some((id, place(2.0))));
-        shown(Some(place(2.0)));
+        assert!(heard(&watch(&rig, Some((id, place(2.0))))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(2.0), 2));
         let moved = told.recv_timeout(Duration::from_millis(100));
         assert!(moved.is_err(), "{moved:?}");
         // What its page says meanwhile changes nothing.
@@ -1625,35 +1659,45 @@ mod tests {
             |tests| matches!(tests, [test] if test.live && test.title.as_deref() == Some("Bread")),
         );
         assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
-        drives.watch(None);
-        shown(None);
+        assert!(!heard(&watch(&rig, None)));
+        assert_eq!(rig.call(0), Call::HideLive(3));
         let tests = told_of(&told, |tests| !matches!(tests, [test] if test.live));
         assert_eq!(tests.tests.len(), 1);
 
-        // Another one is watched: this one is hidden first.
-        drives.watch(Some((id, place(1.0))));
-        shown(Some(place(1.0)));
+        // One that isn't there is watched: then this one is hidden too, and who asked hears so.
+        assert!(heard(&watch(&rig, Some((id, place(1.0))))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), 4));
         told_of(&told, is(true));
-        drives.watch(Some((id + 1, place(1.0))));
-        shown(None);
+        assert!(!heard(&watch(&rig, Some((id + 1, place(1.0))))));
+        assert_eq!(rig.call(0), Call::HideLive(5));
         told_of(&told, is(false));
-        // One that is gone is no more asked for.
+    }
+
+    #[test]
+    fn what_is_left_of_a_copy_that_ended_goes_when_nobody_watches() {
+        let (rig, view, told) = watched_copy();
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        assert!(heard(&watch(&rig, Some((id, Place::default())))));
+        assert_eq!(rig.call(0), Call::ShowLive(view, Place::default(), 1));
         rig.hosts.drives.agent_gone(&page("p").host, 9);
         told_of(&told, <[Test]>::is_empty);
-        drives.watch(None);
+        assert_eq!(rig.call(0), Call::Close(view));
+        assert!(!heard(&watch(&rig, None)));
+        assert_eq!(rig.call(0), Call::HideLive(2));
     }
 
     #[test]
     fn a_copy_that_is_watched_before_it_has_a_view_is_shown_once_it_has() {
         let rig = DriveRig::new(LONG_TIMES, None);
         rig.ask(1, 9, TEXT, &[]);
-        let drives = &rig.hosts.drives;
-        let id = drives.state().copies[0].as_ref().unwrap().opened;
+        let id = rig.hosts.drives.state().copies[0].as_ref().unwrap().opened;
         let place = Place::default();
-        drives.watch(Some((id, place)));
+        assert!(!heard(&watch(&rig, Some((id, place)))));
+        assert_eq!(rig.call(0), Call::HideLive(1));
         let (view, _) = rig.fetched(0, TEXT, &[]);
         rig.view(0, view, ViewEvent::Loaded);
-        assert_eq!(rig.call(0), Call::ShowLive(view, Some(place)));
+        // It is the same wish.
+        assert_eq!(rig.call(0), Call::ShowLive(view, place, 1));
     }
 
     #[test]

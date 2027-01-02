@@ -41,7 +41,8 @@ pub(super) enum Message {
     /// The appearance of the test copies opened from now on.
     Scheme(PageScheme),
     Picture(PageRef, u32, PictureTaken),
-    ShowLive(PageRef, u32, Option<Place>, InSight),
+    ShowLive(PageRef, u32, Place, u64, InSight),
+    HideLive(u64, InSight),
     Decide(PageRef, u32, Decision),
     Theme(Theme),
     /// What is selected in a space now, as JSON by key, and the number of this word of it.

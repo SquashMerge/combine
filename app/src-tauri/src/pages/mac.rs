@@ -436,28 +436,27 @@ impl Engine for MacEngine {
         });
     }
 
-    fn show_live(&self, view: ViewId, place: Option<Place>, in_sight: InSight) {
+    fn show_live(&self, view: ViewId, place: Place, turn: u64, in_sight: InSight) {
         self.run_for(view, move |shared, mtm| {
             let state = shared.state.get(mtm);
             let views = state.views.borrow();
             let native = views.get(&view).and_then(|entry| entry.native.as_ref());
-            let Some((web, holder)) = native.and_then(|one| Some((&one.web, one.holder.as_ref()?)))
-            else {
-                return in_sight(false);
-            };
+            let holder = native.and_then(|one| one.holder.as_ref());
             // SAFETY: a plain getter of a live view.
             let parent = unsafe { state.app.superview() };
-            match place.zip(parent) {
-                Some((place, parent)) => {
-                    state.see_through();
-                    holder.show(web, state.rect(&parent, place), &state.app);
-                    in_sight(true);
-                }
-                None => {
-                    holder.hide(web);
-                    in_sight(false);
-                }
-            }
+            let Some((holder, parent)) = holder.zip(parent) else {
+                copy::hide(turn);
+                return in_sight.say(false);
+            };
+            state.see_through();
+            in_sight.say(holder.show(state.rect(&parent, place), &state.app, turn));
+        });
+    }
+
+    fn hide_live(&self, turn: u64, in_sight: InSight) {
+        self.run(None, move |_, _| {
+            copy::hide(turn);
+            in_sight.say(false);
         });
     }
 

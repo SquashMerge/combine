@@ -53,19 +53,31 @@ it('cuts the hole of a test through all that lies under its window, and no two h
   const page = { left: 300, top: 300, right: 400, bottom: 500 };
   cutHoles([page]);
   const alone = canvas();
-  cutThrough(test);
+  cutThrough(test, []);
   // A point in both is in one of the parts only.
   expect(canvas()).toBe(outline([test, { ...page, top: 400 }, { ...page, bottom: 400, right: 350 }]));
   expect(layout.style.clipPath).toBe(outline([{ left: 150, top: 250, right: 350, bottom: 400 }]));
   expect(ground.style.clipPath).toBe(outline([{ left: 50, top: 50, right: 250, bottom: 200 }]));
   expect([nav, palette, over].map((element) => element.style.clipPath)).toEqual(['', '', '']);
-  cutThrough(null);
+  cutThrough(null, []);
   expect([canvas(), layout.style.clipPath, ground.style.clipPath]).toEqual([alone, '', '']);
-  cutThrough(test);
+  cutThrough(test, []);
   cutHoles([]);
   expect([canvas(), document.documentElement.hasAttribute('data-web-hole')]).toEqual([outline([test]), true]);
-  cutThrough(null);
+  cutThrough(null, []);
   expect([canvas(), document.documentElement.hasAttribute('data-web-hole')]).toEqual(['', false]);
+
+  // The rail too, when the window lies on it.
+  const onRail = { left: 150, top: 250, right: 350, bottom: 400 };
+  cutThrough(onRail, []);
+  expect(nav.style.clipPath).toBe(outline([onRail]));
+  expect(layout.style.clipPath).toBe(outline([{ left: -50, top: 250, right: 150, bottom: 400 }]));
+  // Where the test may be a page has no hole, also when the test has none.
+  cutThrough(null, [test, onRail]);
+  cutHoles([page]);
+  expect([canvas(), nav.style.clipPath]).toEqual([outline([{ ...page, bottom: 400, top: 400 }, { ...page, top: 400 }].slice(1)), '']);
+  cutHoles([]);
+  cutThrough(null, []);
 });
 
 it('comes back only after the last of two overlays', async () => {

@@ -182,7 +182,7 @@ pub(super) enum Message {
         hidden: Option<HiddenPage>,
     },
     Picture(PageRef, u32, PictureTaken),
-    ShowLive(PageRef, u32, Option<Place>, InSight),
+    ShowLive(PageRef, u32, Place, u64, InSight),
     Agent(Need),
     Place(PageRef, u32, Place),
     Show(PageRef, u32, bool),
@@ -318,8 +318,15 @@ impl AppsService {
     }
 
     /// As [`PagesService::show_live`](super::service::PagesService::show_live).
-    pub fn show_live(&self, page: PageRef, opened: u32, place: Option<Place>, in_sight: InSight) {
-        self.send(Message::ShowLive(page, opened, place, in_sight));
+    pub fn show_live(
+        &self,
+        page: PageRef,
+        opened: u32,
+        place: Place,
+        turn: u64,
+        in_sight: InSight,
+    ) {
+        self.send(Message::ShowLive(page, opened, place, turn, in_sight));
     }
 
     /// The way for an agent's steps to a hidden page.
@@ -531,10 +538,10 @@ impl Worker {
                     None => taken(None),
                 }
             }
-            Message::ShowLive(page, opened, place, in_sight) => {
+            Message::ShowLive(page, opened, place, turn, in_sight) => {
                 match self.tab(&page, opened).and_then(|tab| tab.view) {
-                    Some(view) => self.engine.show_live(view, place, in_sight),
-                    None => in_sight(false),
+                    Some(view) => self.engine.show_live(view, place, turn, in_sight),
+                    None => self.engine.hide_live(turn, in_sight),
                 }
             }
             Message::Agent(need) => match ask_engine(&*self.engine, need) {

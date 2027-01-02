@@ -5,11 +5,12 @@
  * Elsewhere it is pictures, and one is taken only while this asks for it. The last stays when the test ends, so
  * there are a few of a live page too.
  */
-import { type CSSProperties, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { type CSSProperties, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { CloseButton } from '../controls/CloseButton';
 import type { AgentTestPort } from '../ipc/port';
 import { type AgentTest, type TestPicture, fitted, lasting, pageName, stepWords, testsIn } from '../model/agentTests';
-import { cutThrough, isDialogInTile, UNDER_TEST, watchCover } from '../panels/webCover';
+import { isCrossed, UNDER_TEST, watchCover } from '../panels/webCover';
+import type { LiveTest } from './liveTest';
 import { PopupHandles } from './PopupHandles';
 import { useLeavesFocus } from './useLeavesFocus';
 import { type PopupPlacement, usePopupBox } from './usePopupBox';
@@ -27,19 +28,19 @@ interface TestWindowProps {
   tests: readonly AgentTest[];
   onWatch: (test: AgentTest) => void;
   port: AgentTestPort;
+  live: LiveTest;
   placement: PopupPlacement;
   now?: (() => number) | undefined;
   onClose: () => void;
 }
 
-export function TestWindow({ test, over, tests, onWatch, port, placement, now = Date.now, onClose }: TestWindowProps) {
+export function TestWindow({ test, over, tests, onWatch, port, live, placement, now = Date.now, onClose }: TestWindowProps) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const popup = usePopupBox('test', root, placement);
   const body = useRef<HTMLDivElement>(null);
-  const isLive = !over && test.live;
-  useLive(port, over ? null : test, body);
+  const isLive = useLive(live, over ? null : test, root, body) && !over;
   const { drawn, failed } = usePictures(port, over ? null : test, canvas, isLive);
   const at = useNow(now, !over && test.state === 'waiting');
 
@@ -66,7 +67,8 @@ export function TestWindow({ test, over, tests, onWatch, port, placement, now = 
   const ring = clicked === null || (drawn === null && !isLive) || isOld ? null : {
     left: `${(clicked.x / test.width) * 100}%`, top: `${(clicked.y / test.height) * 100}%`,
   };
-  const size = { '--test-width': pictured.width, '--test-height': pictured.height } as CSSProperties;
+  const sized = isLive ? test : pictured;
+  const size = { '--test-width': sized.width, '--test-height': sized.height } as CSSProperties;
   return (
     <div
       ref={root}
@@ -168,46 +170,45 @@ function useSettled(text: string): string {
   return settled;
 }
 
-/** Has the page of `test` lie where `body` shows it, and cuts the hole to see it once it is there. */
-function useLive(port: AgentTestPort, test: AgentTest | null, body: { readonly current: HTMLElement | null }): void {
+/** Has the page of `test` lie where `body` shows it, and says whether it is seen there. */
+function useLive(
+  live: LiveTest,
+  test: AgentTest | null,
+  root: { readonly current: HTMLElement | null },
+  body: { readonly current: HTMLElement | null },
+): boolean {
   const newest = useRef(test);
   newest.current = test;
   const settle = useRef(() => {});
   const id = test?.id ?? null;
   useLayoutEffect(() => {
     if (id === null) return;
-    let told: string | null = null;
     const watched = new Set<Element>();
-    const say = (place: Parameters<AgentTestPort['watch']>[1]): void => {
-      port.watch(place === null ? null : id, place).catch((cause: unknown) => console.debug("an agent's test isn't shown live", cause));
-    };
     const cover = watchCover(() => settle.current());
     settle.current = () => {
-      const [now, room] = [newest.current, body.current];
-      if (now === null || room === null) return;
+      const [now, room, all] = [newest.current, body.current, root.current];
+      if (now === null || room === null || all === null) return;
       // One that is narrower or wider now moves what is beside it, and nothing else tells of that.
       for (const element of [room, ...document.querySelectorAll(UNDER_TEST)]) {
         if (watched.has(element)) continue;
         watched.add(element);
         cover.watch(element);
       }
-      const at = fitted(room.getBoundingClientRect(), now);
-      const isShown = at.width >= 1 && at.height >= 1 && !isDialogInTile();
-      // The window's height counts too: the app measures from its lower edge.
-      const next = isShown ? `${JSON.stringify(at)} ${window.innerHeight}` : null;
-      if (next !== told) say(isShown ? at : null);
-      told = next;
-      cutThrough(isShown && now.live ? { left: at.x, top: at.y, right: at.x + at.width, bottom: at.y + at.height } : null);
+      const place = fitted(room.getBoundingClientRect(), now);
+      const isShown = place.width >= 1 && place.height >= 1 && !isCrossed(all.getBoundingClientRect());
+      live.want(isShown ? { test: now.id, place, listed: now.live } : null);
     };
     settle.current();
     return () => {
       settle.current = () => {};
       cover.stop();
-      cutThrough(null);
-      if (told !== null) say(null);
     };
-  }, [port, id, body]);
+  }, [live, id, root, body]);
   useLayoutEffect(() => settle.current(), [test?.live, test?.width, test?.height]);
+  // Not between two tests: the app hides the one when it shows the other.
+  useLayoutEffect(() => { if (id === null) live.want(null); }, [live, id]);
+  useLayoutEffect(() => () => live.want(null), [live]);
+  return useSyncExternalStore(live.onChange, live.isLive);
 }
 
 /** Draws picture after picture of `test`, while the window can be seen, and fewer while the page is live. Of which test the last one is, and whether the next one failed. */

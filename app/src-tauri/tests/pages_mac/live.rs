@@ -2,16 +2,19 @@
 //! notices none of that.
 
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
 use combine_app::pages::drive::watch::{Looked, Test, TestState};
 use combine_app::pages::drive::{Drives, Times};
-use combine_app::pages::engine::Place;
+use combine_app::pages::engine::{InSight, Place};
 use combine_protocol::{PageScheme, PageTarget};
-use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSBox, NSBoxType, NSView, NSWindowStyleMask};
+use objc2::{msg_send, AnyThread};
+use objc2_app_kit::{
+    NSBox, NSBoxType, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowStyleMask,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
@@ -19,7 +22,7 @@ use serde_json::{json, Value};
 use super::app::{host, page_ref, App, Rig};
 use super::drives::{near, Pixels, RED};
 use super::pages::runs::{ask, press, Runs, Size, USUAL};
-use super::window::MOMENT;
+use super::window::{has_keyboard, kill, stand_in, MOMENT};
 
 /// It notes what a page could notice, and who points at it.
 const PAGE: &str = r#"<body style="margin:0;background:white"><button style="position:absolute;left:300px;top:250px;width:80px;height:40px"
@@ -70,6 +73,27 @@ fn becomes(app: &App, drives: &Drives, agent: u64, live: bool) -> Test {
     let is = || test_of(drives, agent).is_some_and(|test| test.live == live);
     assert!(app.until(is), "live: {live}");
     test_of(drives, agent).expect("the test")
+}
+
+/// Watches a test, or none, and gives what the app says once that is done.
+#[track_caller]
+fn watch(app: &App, drives: &Drives, now: Option<(u32, Place)>) -> bool {
+    let said = watching(drives, now);
+    let mut heard = None;
+    assert!(app.until(|| {
+        heard = heard.or(said.try_recv().ok());
+        heard.is_some()
+    }));
+    heard == Some(true)
+}
+
+fn watching(drives: &Drives, now: Option<(u32, Place)>) -> Receiver<bool> {
+    let (say, said) = mpsc::channel();
+    let hears = InSight::new(move |live| {
+        let _ = say.send(live);
+    });
+    drives.watch(now, hears);
+    said
 }
 
 /// The next picture of a test.
@@ -124,17 +148,18 @@ pub fn a_test_shown_live_notices_nothing(app: &App, dir: &Path) {
         app.js(&page, "return frames_").as_u64() > before
     };
     assert_eq!(app.js(&page, IS), quiet);
-    assert!(page.trackingAreas().is_empty(), "the pointer is followed");
+    follows_nothing(&page);
 
     let id = becomes(app, drives, 9, false).id;
-    drives.watch(Some((id, SMALL)));
-    becomes(app, drives, 9, true);
+    assert!(watch(app, drives, Some((id, SMALL))));
     // Scaled from outside, over the user's page and under all that is Combine's.
     let is_at = |place: (f64, f64, f64, f64)| {
         assert_eq!(holder.frame(), from_top(app, place));
         assert_eq!((holder.bounds(), page.frame()), (whole, whole));
     };
     is_at((100.0, 50.0, 250.0, 200.0));
+    becomes(app, drives, 9, true);
+    follows_nothing(&page);
     assert!(up(app, &mine) < up(app, &holder) && up(app, &holder) < up(app, &main));
     assert!(runs(), "it draws no frames");
     assert_eq!(app.js(&page, IS), quiet);
@@ -149,24 +174,21 @@ pub fn a_test_shown_live_notices_nothing(app: &App, dir: &Path) {
     assert!(up(app, &mine) < up(app, &holder) && up(app, &holder) < up(app, &main));
 
     // The window is moved and made larger, and then the app's is.
-    drives.watch(Some((
-        id,
-        Place {
-            x: 20.0,
-            y: 30.0,
-            width: 500.0,
-            height: 400.0,
-            under: false,
-        },
-    )));
-    app.wait(MOMENT);
+    let moved = Place {
+        x: 20.0,
+        y: 30.0,
+        width: 500.0,
+        height: 400.0,
+        under: false,
+    };
+    assert!(watch(app, drives, Some((id, moved))));
     is_at((20.0, 30.0, 500.0, 400.0));
     app.window.setContentSize(NSSize::new(700.0, 600.0));
     app.wait(MOMENT);
     is_at((20.0, 30.0, 500.0, 400.0));
     app.window.setContentSize(NSSize::new(640.0, 480.0));
-    drives.watch(Some((id, SMALL)));
-    app.wait(MOMENT);
+    assert!(watch(app, drives, Some((id, SMALL))));
+    follows_nothing(&page);
     is_at((100.0, 50.0, 250.0, 200.0));
     assert!(becomes(app, drives, 9, true).live);
 
@@ -191,15 +213,10 @@ pub fn a_test_shown_live_notices_nothing(app: &App, dir: &Path) {
     assert_eq!(picture.size(), (500, 400));
     assert!(near(picture.at(498, 398), RED));
 
-    drives.watch(None);
+    assert!(!watch(app, drives, None));
+    assert_eq!((holder.frame(), holder.bounds()), (whole, whole));
     becomes(app, drives, 9, false);
-    // That is told at once, and the page is moved when the main thread comes to it.
-    assert!(
-        app.until(|| holder.frame() == whole),
-        "{:?}",
-        holder.frame()
-    );
-    assert_eq!(holder.bounds(), whole);
+    follows_nothing(&page);
     assert!(up(app, &holder) < up(app, &mine));
     assert!(runs(), "it draws no frames");
     let now = app.js(&page, IS);
@@ -276,8 +293,8 @@ pub fn a_page_taller_than_the_window_is_laid_out_the_same(app: &App, dir: &Path)
     .into_iter()
     .enumerate()
     {
-        drives.watch(place.map(|place| (id, place)));
-        becomes(app, drives, 9, place.is_some());
+        let is_there = watch(app, drives, place.map(|place| (id, place)));
+        assert_eq!(is_there, place.is_some());
         app.wait(MOMENT);
         app.js(
             &page,
@@ -325,10 +342,18 @@ pub fn one_of_two_tests_is_shown_until_it_ends(app: &App, dir: &Path) {
     let [first, second] = [9, 10].map(|agent| becomes(app, drives, agent, false).id);
     let is_shown = |page: &WKWebView| up(app, &holder(page)) + 1 == up(app, &main);
 
-    drives.watch(Some((first, SMALL)));
+    assert!(watch(app, drives, Some((first, SMALL))));
     becomes(app, drives, 9, true);
     assert!(is_shown(&pages[0]) && !is_shown(&pages[1]));
-    drives.watch(Some((second, SMALL)));
+    // Each has a thread of its own, and the last one wished is shown, whichever comes first.
+    for _ in 0..10 {
+        let others = [second, first].map(|test| watching(drives, Some((test, SMALL))));
+        assert!(watch(app, drives, Some((second, SMALL))));
+        drop(others);
+        assert!(!is_shown(&pages[0]) && is_shown(&pages[1]));
+        app.wait(Duration::from_millis(20));
+        assert!(!is_shown(&pages[0]) && is_shown(&pages[1]));
+    }
     becomes(app, drives, 10, true);
     becomes(app, drives, 9, false);
     assert!(!is_shown(&pages[0]) && is_shown(&pages[1]));
@@ -336,26 +361,122 @@ pub fn one_of_two_tests_is_shown_until_it_ends(app: &App, dir: &Path) {
     let hidden = holder(&pages[0]);
     assert_eq!(hidden.frame(), hidden.bounds());
     let cover = content(app).subviews().objectAtIndex(up(app, &hidden) + 1);
-    let is_plain = cover.downcast_ref::<NSBox>().is_some_and(|cover| {
-        cover.boxType() == NSBoxType::Custom
-            && !cover.isTransparent()
-            && cover.fillColor().alphaComponent() >= 1.0
-    });
-    assert!(is_plain, "{cover:?}");
+    assert!(is_plain(&cover), "{cover:?}");
     assert_eq!(cover.frame(), hidden.frame());
     for page in &pages {
         let noticed = app.js(page, "return noticed");
         assert_eq!(noticed, Value::Array(Vec::new()));
     }
 
-    // It ends while it is shown, and nothing of it is left over the others.
+    // It ends while it is shown. What it was seen through may still be open, so its cover stays there, and
+    // goes once nobody watches.
+    let place = holder(&pages[1]);
     let before = content(app).subviews().len();
     drives.agent_gone(&host(), 10);
-    assert!(app.until(|| content(app).subviews().len() == before - 2));
-    assert!(app.until(|| test_of(drives, 10).is_none()));
-    assert_eq!(app.views(), pages[..1]);
-    drives.watch(None);
-    app.wait(Duration::from_millis(50));
+    assert!(app.until(|| test_of(drives, 10).is_none() && app.views() == pages[..1]));
+    is_covered(app, &place);
+    assert!(!watch(app, drives, None));
+    assert_eq!(content(app).subviews().len(), before - 2);
     let first = test_of(drives, 9).expect("the other");
     assert!(!first.live && first.doing.state == TestState::Waiting);
+}
+
+/// Whether nothing shows through a view.
+fn is_plain(view: &NSView) -> bool {
+    view.downcast_ref::<NSBox>().is_some_and(|cover| {
+        cover.boxType() == NSBoxType::Custom
+            && !cover.isTransparent()
+            && cover.fillColor().alphaComponent() >= 1.0
+    })
+}
+
+/// That a cover is all there is in the place of a page that ended, right under Combine's.
+#[track_caller]
+fn is_covered(app: &App, place: &NSView) {
+    assert_eq!(up(app, place) + 1, up(app, &app.main_view()));
+    assert_eq!(place.frame(), from_top(app, (100.0, 50.0, 250.0, 200.0)));
+    let within = place.subviews();
+    assert_eq!(within.len(), 1);
+    let cover = within.objectAtIndex(0);
+    assert!(is_plain(&cover) && cover.frame() == place.bounds());
+}
+
+/// That WebKit hears nothing of the user's pointer, also when it asks for that again, as it does when
+/// the Mac's scroll bars change.
+#[track_caller]
+fn follows_nothing(page: &WKWebView) {
+    follow_again(page);
+    assert!(page.trackingAreas().is_empty(), "the pointer is followed");
+}
+
+/// What WebKit does to follow the pointer in a view.
+fn follow_again(page: &WKWebView) {
+    let options = NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::MouseEnteredAndExited
+        | NSTrackingAreaOptions::InVisibleRect
+        | NSTrackingAreaOptions::ActiveAlways;
+    // SAFETY: a plain area, whose owner is the view that has it.
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            page.frame(),
+            options,
+            Some(page),
+            None,
+        )
+    };
+    page.addTrackingArea(&area);
+}
+
+pub fn a_live_copy_never_takes_the_keyboard(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let copies = &rig.copies(dir, Times::default());
+    let drives = &rig.hosts.drives;
+    let grabs = r#"<input autofocus><script>
+        const grab = () => { focus(); document.querySelector("input").focus(); };
+        grab(); setInterval(grab, 10); addEventListener("load", grab); </script>"#;
+    rig.put("p", &[], &[("index.html", grabs)]);
+    app.as_key(|| {
+        stand_in(app);
+        ask(&rig, 1, 9, "p", USUAL);
+        copies.report(app, 1);
+        let page = app.views().remove(0);
+        let id = becomes(app, drives, 9, false).id;
+        for place in [Some((id, SMALL)), None] {
+            watch(app, drives, place);
+            app.wait(Duration::from_millis(200));
+            assert!(has_keyboard(app, &app.main_view()), "the copy took it");
+            assert!(!has_keyboard(app, &page));
+        }
+    });
+    assert!(!app.is_in_front());
+}
+
+pub fn a_crash_while_live_leaves_a_cover(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let copies = &rig.copies(dir, Times::default());
+    let drives = &rig.hosts.drives;
+    rig.put("p", &[], &[("index.html", PAGE)]);
+    ask(&rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let page = app.views().remove(0);
+    let id = becomes(app, drives, 9, false).id;
+    // A page of the user's has its area, so that none in a copy says something.
+    rig.put("mine", &[], &[("index.html", "<title>mine</title>")]);
+    let mine = rig.shown("mine");
+    let before = mine.trackingAreas().len();
+    follow_again(&mine);
+    assert_eq!(mine.trackingAreas().len(), before + 1);
+
+    assert!(watch(app, drives, Some((id, SMALL))));
+    let place = holder(&page);
+    kill(&page);
+    drop(page);
+    assert!(app.until(|| !test_of(drives, 9).is_some_and(|test| test.live)));
+    assert!(app.until(|| app.views().len() == 1));
+    is_covered(app, &place);
+    // Asked for again, it isn't there, and nothing is left of it.
+    assert!(!watch(app, drives, Some((id, SMALL))));
+    // SAFETY: a plain getter of a live view.
+    assert!(unsafe { place.superview() }.is_none());
 }

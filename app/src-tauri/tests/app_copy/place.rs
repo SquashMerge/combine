@@ -268,7 +268,7 @@ pub fn view_of(page: Option<&str>) -> Result<Retained<WKWebView>, String> {
 pub fn still(view: usize) -> Option<Retained<WKWebView>> {
     let is = |web: &Retained<WKWebView>| Retained::as_ptr(web) as usize == view;
     let web = views().into_iter().find(is)?;
-    (!web.isHiddenOrHasHiddenAncestor()).then_some(web)
+    is_in_sight(&web).then_some(web)
 }
 
 /// Which view gets a click at a point of `from`, and where that is in it: the topmost one there.
@@ -290,7 +290,7 @@ pub fn at_point(from: &WKWebView, (x, y): (u32, u32)) -> Option<(Retained<WKWebV
         let y = turned(&web, at.y) - covered(&web);
         let point = NSRect::new(at, NSSize::new(0.5, 0.5));
         let is_there = touch(point, web.visibleRect()) && at.x >= 0.0 && y >= 0.0;
-        if is_there && !web.isHiddenOrHasHiddenAncestor() {
+        if is_there && is_in_sight(&web) {
             return Some((web, (at.x.round() as u32, y.round() as u32)));
         }
     }
