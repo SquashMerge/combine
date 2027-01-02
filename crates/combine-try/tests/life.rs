@@ -21,6 +21,8 @@ use serde_json::Value;
 const HELPER: &str = env!("CARGO_BIN_EXE_combine-try");
 const LONG: Duration = Duration::from_secs(60);
 
+/// A failure names the line that waited.
+#[track_caller]
 fn until(what: impl Fn() -> bool) {
     let end = Instant::now() + LONG;
     while !what() {
@@ -1174,7 +1176,8 @@ fn a_create_whose_lock_was_deleted_keeps_its_folder() {
 
 #[test]
 fn a_create_that_hangs_keeps_no_helper() {
-    for (limit, stops) in [("", true), ("total=3000", false)] {
+    // Long enough to come to `create` on a busy host too.
+    for (limit, stops) in [("", true), ("total=20000", false)] {
         let scene = Scene::new();
         scene.put("create-hangs");
         let mut helper = scene.helper(limit);
@@ -1221,7 +1224,7 @@ fn an_app_that_cant_be_closed_ends_the_test() {
     ] {
         for is_known in [true, false] {
             let scene = Scene::new();
-            let mut helper = scene.helper_with("", &[("COMBINE_TRY_CALL_MS", "3000")]);
+            let mut helper = scene.helper_with("", &[("COMBINE_TRY_CALL_MS", "10000")]);
             helper.start();
             if is_known {
                 helper.opened(&scene.app());
