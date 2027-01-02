@@ -31,6 +31,7 @@ mod panel_store;
 mod panel_wire;
 mod panels;
 mod params;
+mod phone_tests;
 mod plugin_listing;
 mod plugin_pages;
 mod plugins;
@@ -66,6 +67,11 @@ pub use change_checks::{
     ReadFate,
 };
 pub use combine_protocol::Dollar;
+
+pub use phone_tests::{
+    PhoneDo, PhoneDone, PhoneEnd, PhoneError, PhoneLook, PhonePicture, PhoneTests, PhoneWork,
+    TestApp,
+};
 
 pub use worktree_list::WorktreeTimes;
 

@@ -101,6 +101,13 @@ app = "combined"
 order = 2
 paths = ["crates/combined/src/adapters/plugin_host.rs", "crates/combined/src/adapters/plugin_host/**"]
 
+# Runs the `combine-try` installed beside the daemon for a test of an app (#634). The only adapter that
+# starts it; it decides nothing about who may have a phone.
+[layers.adapter-phone-helper]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/phone_helper.rs"]
+
 # Runs the host's `git` for the Local changes panel, in commands that write nothing in a
 # repository. The only adapter that starts git.
 [layers.adapter-git]

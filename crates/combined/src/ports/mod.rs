@@ -1,4 +1,4 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the project files, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox, the thread store, the tracker store, the local changes of a repository and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the project files, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the helper for test apps, the agent inbox, the thread store, the tracker store, the local changes of a repository and the monotonic clock.
 
 mod agent_inbox;
 mod backend;
@@ -16,6 +16,7 @@ mod mcp;
 mod monotonic;
 mod page_data;
 mod page_files;
+mod phone_helper;
 mod plugin_host;
 mod project_dirs;
 mod project_files;
@@ -84,6 +85,9 @@ pub use page_data::{is_page_data_file, DataPlace, PageDataError, PageDataStore, 
 pub use page_files::{
     PageFile, PageFiles, PageProblem, PageScan, PanelIdentity, PAGE_DEPTH_MAX, PAGE_DIR,
     PAGE_FILES_MAX, PAGE_FILE_MAX_BYTES, PAGE_INDEX, PAGE_MAX_BYTES, PAGE_PATH_MAX_BYTES,
+};
+pub use phone_helper::{
+    FromHelper, NoPhoneHelper, NoPhoneHelpers, PhoneHelper, RunningHelper, Swept,
 };
 pub use plugin_host::{NoPluginHost, PluginHost, PluginHostError};
 pub use project_dirs::{DirRefusal, ProjectDirs};

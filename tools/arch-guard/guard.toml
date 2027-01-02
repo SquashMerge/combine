@@ -118,11 +118,12 @@ except = [
   "crates/combined/src/model.rs", "crates/combined/src/model/**",
   "crates/combined/src/adapters/sources/**",
   "crates/combined/src/adapters/plugin_host.rs",
+  "crates/combined/src/adapters/phone_helper.rs",
   "crates/combined/src/adapters/git/**",
   "crates/combined/src/adapters/herdr_core/start.rs",
 ]
 forbid = ["std::process::Command", "tokio::process"]
-reason = "Only the sources, plugin helper and git adapters start programs, and herdr_core/start.rs the default core."
+reason = "Only the sources, plugin helper, test app helper and git adapters start programs, and herdr_core/start.rs the default core."
 
 [[rust_path]]
 id = "helper-starts-programs-in-one-file"
