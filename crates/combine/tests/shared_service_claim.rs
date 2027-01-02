@@ -61,6 +61,8 @@ fn a_shared_service_above_the_shim_drops_the_claim() {
     let chains: &[&[&str]] = &[
         &["/x/bin/opencode -c", SERVICE],
         &["opencode serve"],
+        &["/x/bin/opencode2 serve"],
+        &["codex --search exec app-server"],
         &["node /x/bin/opencode serve"],
         &["/x/bin/bun /x/bin/opencode serve"],
         &["/bin/zsh /x/bin/opencode serve"],
@@ -87,6 +89,9 @@ fn any_other_ancestry_keeps_the_claim() {
         &["codex exec app-server"],
         &["codex -c a=1 exec -m x app-server"],
         &["codex -- app-server"],
+        &["codex --strict-config -- app-server"],
+        &["opencode --print-logs -- serve"],
+        &["/x/bin/opencode2 -c"],
         &["opencode run serve"],
         &["/x/bin/hc", STANDALONE, PRIVATE_SERVER],
         &[SERVICE, "/x/bin/hc server", "claude"],
@@ -165,6 +170,7 @@ fn another_users_program_counts_by_its_name() {
     for (name, drops) in [
         ("opencode", true),
         ("opencode.exe", true),
+        ("opencode2", true),
         ("codex", true),
         ("login", false),
     ] {

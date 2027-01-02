@@ -52,15 +52,18 @@ fn base_name(word: &str) -> &str {
 }
 
 /// Whether `args` run the subcommand `wanted`: before it stand only options, each with a value or
-/// without one. A word after any other is a prompt or an argument of another subcommand.
+/// without one. A word after any other, or after `--`, is a prompt or an argument of another
+/// subcommand. Which options take a value isn't known here, since such a table would age with every
+/// release: where it matters, as in `codex --search exec app-server`, the answer is yes, which
+/// drops the claim and is the safe side.
 fn runs(args: &[String], wanted: &str) -> bool {
     let mut after_option = false;
     for arg in args {
         if arg == wanted {
             return true;
         }
-        let option = arg.starts_with('-') && arg != "--";
-        if !option && !after_option {
+        let option = arg.starts_with('-');
+        if arg == "--" || (!option && !after_option) {
             return false;
         }
         after_option = option && !arg.contains('=');
@@ -76,7 +79,7 @@ fn step(program: &Program) -> Step {
             return match name.as_str() {
                 "hc" | "herdr-core" => Step::Core,
                 "codex" => Step::CodexService,
-                "opencode" | "opencode.exe" => Step::OpenCode(OpenCode::OtherServer),
+                "opencode" | "opencode.exe" | "opencode2" => Step::OpenCode(OpenCode::OtherServer),
                 _ => Step::Other,
             }
         }
@@ -93,7 +96,7 @@ fn step(program: &Program) -> Step {
     match base_name(program) {
         "hc" | "herdr-core" => Step::Core,
         "codex" if runs(rest, "app-server") => Step::CodexService,
-        "opencode" | "opencode.exe" => Step::OpenCode(if !runs(rest, "serve") {
+        "opencode" | "opencode.exe" | "opencode2" => Step::OpenCode(if !runs(rest, "serve") {
             OpenCode::NotServing
         } else {
             match (has("--stdio"), has("--service")) {
