@@ -4,15 +4,15 @@
 //! asked for, whatever the window's is.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::mem;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use combine_protocol::PageScheme;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObjectProtocol, Sel};
-use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyClass, AnyObject, Imp, NSObjectProtocol, Sel};
+use objc2::{define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBox,
     NSBoxType, NSColor, NSView, NSWindowOrderingMode,
@@ -21,6 +21,7 @@ use objc2_foundation::{NSComparisonResult, NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 
 use super::super::engine::Place;
+use super::keyboard::class_of;
 
 define_class!(
     // SAFETY: NSView has no rules this breaks, and this one has no `Drop`.
@@ -196,32 +197,44 @@ pub fn lowest_of_combine(views: &[Retained<NSView>], app: &Retained<NSView>) -> 
 
 /// The user's pointer does nothing in a copy, in which the agent's own does: that is handed to the view
 /// and needs no tracking. WebKit follows the user's by an area of AppKit's, which it makes anew at times,
-/// such as when the Mac's scroll bars change. So from now on this one view takes none.
+/// such as when the Mac's scroll bars change. So a view in a holder takes none.
 fn leave_to_the_agent(web: &WKWebView) {
-    extern "C-unwind" fn ignores(_: NonNull<AnyObject>, _: Sel, _: *mut AnyObject) {}
-
-    let class = AnyObject::class(web);
-    let Ok(name) = CString::new([b"CombineCopyOf", class.name().to_bytes()].concat()) else {
-        return;
-    };
-    let own = AnyClass::get(&name).or_else(|| {
-        let mut own = ClassBuilder::new(&name, class)?;
-        // SAFETY: as NSView has it: one object, and nothing is given back.
-        unsafe {
-            own.add_method(
-                sel!(addTrackingArea:),
-                ignores as extern "C-unwind" fn(NonNull<AnyObject>, Sel, *mut AnyObject),
-            );
-        }
-        Some(own.register())
-    });
-    if let Some(own) = own {
-        // SAFETY: a subclass of the very class of this view, without variables of its own, whose one
-        // method takes what the one before took. Views are used on the main thread only.
-        unsafe { AnyObject::set_class(web, own) };
+    thread_local! {
+        static IS_RULED: Cell<bool> = const { Cell::new(false) };
+    }
+    if !IS_RULED.replace(true) {
+        add_rule(class_of(web));
     }
     for area in web.trackingAreas().iter() {
         web.removeTrackingArea(&area);
+    }
+}
+
+unsafe extern "C-unwind" fn follow(this: NonNull<AnyObject>, _: Sel, area: *mut AnyObject) {
+    // SAFETY: `this` is a view of the class this was added to, a subclass of WKWebView.
+    unsafe {
+        let above: Option<Retained<NSView>> = msg_send![this.as_ptr(), superview];
+        if above.is_some_and(|above| above.isKindOfClass(Holding::class())) {
+            return;
+        }
+        msg_send![super(this.as_ptr(), WKWebView::class()), addTrackingArea: area]
+    }
+}
+
+/// Every page's view and Combine's own are of this class, wry's: outside a holder nothing changes.
+fn add_rule(class: &'static AnyClass) {
+    let class = std::ptr::from_ref(class).cast_mut();
+    // SAFETY: the method has the signature its types name (`v@:@`), and its class inherits
+    // `addTrackingArea:` from WKWebView. If it has one of its own, nothing is changed.
+    let added = unsafe {
+        let follow: Imp = mem::transmute::<
+            unsafe extern "C-unwind" fn(NonNull<AnyObject>, Sel, *mut AnyObject),
+            Imp,
+        >(follow);
+        objc2::ffi::class_addMethod(class, sel!(addTrackingArea:), follow, c"v@:@".as_ptr())
+    };
+    if !added.as_bool() {
+        eprintln!("the user's pointer may reach a test: the view has a rule of its own");
     }
 }
 

@@ -6,6 +6,7 @@
 //! only changes what is noted, and everything that is sent to a host goes out on a thread of this.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -213,6 +214,9 @@ struct Shown {
     hold: Arc<Hold>,
 }
 
+/// Numbers the wishes to show a copy live. All of the program's share one place, its main thread's stage.
+static TURNS: AtomicU64 = AtomicU64::new(0);
+
 /// The copy that is to be shown live, and where.
 #[derive(Clone, Copy)]
 struct Watched {
@@ -226,8 +230,8 @@ struct Watched {
 struct State {
     copies: [Option<Copy>; COPIES_MAX],
     watched: Option<Watched>,
-    /// How many wishes to show a copy live, or none, there were.
-    turns: u64,
+    /// The number of the newest wish to show a copy live, or none.
+    turn: u64,
     shown: Vec<Shown>,
     /// The pages whose user took them back from an agent, and when.
     taken_back: BTreeMap<PageRef, Instant>,
@@ -430,8 +434,8 @@ impl Drives {
     /// are its pictures.
     pub fn watch(&self, now: Option<(u32, Place)>, in_sight: InSight) {
         let mut state = self.state();
-        state.turns += 1;
-        let turn = state.turns;
+        let turn = TURNS.fetch_add(1, Ordering::Relaxed) + 1;
+        state.turn = turn;
         let before = state.watched.take();
         let Some((test, place)) = now else {
             self.hide(turn, in_sight);
@@ -1629,6 +1633,11 @@ mod tests {
         said
     }
 
+    /// The number of the newest wish.
+    fn turn(rig: &DriveRig) -> u64 {
+        rig.hosts.drives.state().turn
+    }
+
     fn heard(said: &mpsc::Receiver<bool>) -> bool {
         said.recv_timeout(Duration::from_secs(10)).expect("heard")
     }
@@ -1645,11 +1654,13 @@ mod tests {
         };
         let is = |live: bool| move |tests: &[Test]| matches!(tests, [test] if test.live == live);
         assert!(heard(&watch(&rig, Some((id, place(1.0))))));
-        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), 1));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), turn(&rig)));
+        let first = turn(&rig);
         told_of(&told, is(true));
         // It is moved, and is there all the while.
         assert!(heard(&watch(&rig, Some((id, place(2.0))))));
-        assert_eq!(rig.call(0), Call::ShowLive(view, place(2.0), 2));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(2.0), turn(&rig)));
+        assert!(turn(&rig) > first);
         let moved = told.recv_timeout(Duration::from_millis(100));
         assert!(moved.is_err(), "{moved:?}");
         // What its page says meanwhile changes nothing.
@@ -1660,16 +1671,16 @@ mod tests {
         );
         assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
         assert!(!heard(&watch(&rig, None)));
-        assert_eq!(rig.call(0), Call::HideLive(3));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
         let tests = told_of(&told, |tests| !matches!(tests, [test] if test.live));
         assert_eq!(tests.tests.len(), 1);
 
         // One that isn't there is watched: then this one is hidden too, and who asked hears so.
         assert!(heard(&watch(&rig, Some((id, place(1.0))))));
-        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), 4));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place(1.0), turn(&rig)));
         told_of(&told, is(true));
         assert!(!heard(&watch(&rig, Some((id + 1, place(1.0))))));
-        assert_eq!(rig.call(0), Call::HideLive(5));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
         told_of(&told, is(false));
     }
 
@@ -1678,12 +1689,15 @@ mod tests {
         let (rig, view, told) = watched_copy();
         let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
         assert!(heard(&watch(&rig, Some((id, Place::default())))));
-        assert_eq!(rig.call(0), Call::ShowLive(view, Place::default(), 1));
+        assert_eq!(
+            rig.call(0),
+            Call::ShowLive(view, Place::default(), turn(&rig))
+        );
         rig.hosts.drives.agent_gone(&page("p").host, 9);
         told_of(&told, <[Test]>::is_empty);
         assert_eq!(rig.call(0), Call::Close(view));
         assert!(!heard(&watch(&rig, None)));
-        assert_eq!(rig.call(0), Call::HideLive(2));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
     }
 
     #[test]
@@ -1693,11 +1707,11 @@ mod tests {
         let id = rig.hosts.drives.state().copies[0].as_ref().unwrap().opened;
         let place = Place::default();
         assert!(!heard(&watch(&rig, Some((id, place)))));
-        assert_eq!(rig.call(0), Call::HideLive(1));
+        assert_eq!(rig.call(0), Call::HideLive(turn(&rig)));
         let (view, _) = rig.fetched(0, TEXT, &[]);
         rig.view(0, view, ViewEvent::Loaded);
         // It is the same wish.
-        assert_eq!(rig.call(0), Call::ShowLive(view, place, 1));
+        assert_eq!(rig.call(0), Call::ShowLive(view, place, turn(&rig)));
     }
 
     #[test]
