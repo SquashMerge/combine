@@ -160,6 +160,12 @@ impl Shim {
         Shim::spawn_with(server, env, under, &[])
     }
 
+    /// [`Shim::spawn`] with no process left that the shim may start.
+    pub fn spawn_unable_to_fork(server: &PanelServer, env: ShimEnv) -> Shim {
+        let limit = ["/bin/sh", "-c", r#"ulimit -u 1; exec "$@""#, "sh"];
+        Shim::spawn_line(server, env, &[], &[], &limit)
+    }
+
     /// [`Shim::spawn_under`] with `vars` added to the cleared environment, as an agent's harness
     /// sets them for its MCP server.
     pub fn spawn_with(
@@ -168,11 +174,22 @@ impl Shim {
         under: &[(&str, &[&str])],
         vars: &[(&str, &str)],
     ) -> Shim {
+        Shim::spawn_line(server, env, under, vars, &[])
+    }
+
+    fn spawn_line(
+        server: &PanelServer,
+        env: ShimEnv,
+        under: &[(&str, &[&str])],
+        vars: &[(&str, &str)],
+        before: &[&str],
+    ) -> Shim {
         std::fs::create_dir_all(&env.home).unwrap();
         std::fs::create_dir_all(&env.cwd).unwrap();
         check_in_scratch(&env.home, &server.dir);
         check_in_scratch(&env.cwd, &server.dir);
-        let mut line = vec![env!("CARGO_BIN_EXE_combine").to_string(), "mcp".to_string()];
+        let mut line: Vec<String> = before.iter().map(|word| word.to_string()).collect();
+        line.extend([env!("CARGO_BIN_EXE_combine").to_string(), "mcp".to_string()]);
         if let Some(socket) = &env.socket {
             check_in_scratch(socket, &server.dir);
             line.push("--socket".to_string());

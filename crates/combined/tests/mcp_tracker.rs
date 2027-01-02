@@ -289,6 +289,23 @@ fn an_unproven_caller_owns_nothing() {
         );
         assert_eq!(window.wait(id, |item| item.title == "Kept").owner, None);
     }
+    // It is told that no answer comes, with every call that leaves the item open.
+    let told = |reply: &Value| reply["note"].as_str().map(str::to_owned);
+    let again = json!({"title": "Whose", "status": "waiting_on_operator", "key": "whose"});
+    let added = channels[0].tool("tracker_add", again).body;
+    let why = told(&added).unwrap();
+    assert!(
+        why.contains("no agent is told when the user answers"),
+        "{why}"
+    );
+    assert!(why.contains("with the same key"), "{why}");
+    let keyed = added["item"]["id"].as_u64().unwrap();
+    let open = channels[0]
+        .tool("tracker_update", json!({"item": keyed}))
+        .body;
+    assert_eq!(told(&open), Some(why));
+    let done = json!({"item": keyed, "status": "done"});
+    assert_eq!(told(&channels[0].tool("tracker_update", done).body), None);
     let mut own = rig.opencode(&standalone, ResolvedCaller::STANDALONE);
     let id = add(&mut own, "Mine", "todo");
     let owner = window.wait(id, |_| true).owner.unwrap();
@@ -298,8 +315,9 @@ fn an_unproven_caller_owns_nothing() {
     // is there stays that one's.
     let mut wire = rig.channel(&rig.term);
     let nobodys = listed(&mut channels[0])[0]["id"].as_u64().unwrap();
-    let taken = item(&mut wire, "tracker_update", json!({"item": nobodys}));
-    assert_eq!(taken["mine"], true);
+    let taken = wire.tool("tracker_update", json!({"item": nobodys})).body;
+    assert_eq!(taken["item"]["mine"], true);
+    assert_eq!(taken.get("note"), None);
     let others = item(&mut wire, "tracker_update", json!({"item": id}));
     assert_eq!(others["mine"], false);
 }
