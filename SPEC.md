@@ -1,10 +1,14 @@
-# Combine — Spec (rev 273)
+# Combine — Spec (rev 274)
 
 Updated 2027-01-01
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 273 (#634: the daemon's side of a test in a simulated iPhone, which nobody can reach yet):**
+
+- **The daemon can start `combine-try`, keep one phone for the host and sweep** what a killed helper left (Architecture, "The helper for test apps", "What the daemon does"). No tool, message or setting uses it yet, so the daemon still starts none, and the protocol stays the same.
 
 **Changes from rev 272 (#634: a simulated iPhone for a test, first only its life):**
 
@@ -5772,7 +5776,7 @@ Agents call their own host's daemon through the MCP shim; the client sees their 
 
 ### The helper for test apps
 
-`combine-try` runs one simulated iPhone for one test of an app, from making it to deleting it (#634). It is a program beside `combined` and `combine`. **This version has the phone's life only, and nothing uses it yet:** no release carries it, the daemon doesn't start it, and no tool or setting mentions it. Those come with the tools for agents and the approval.
+`combine-try` runs one simulated iPhone for one test of an app, from making it to deleting it (#634). It is a program beside `combined` and `combine`. **This version has the phone's life and the daemon's part of it, and nothing uses them yet:** no release carries the helper, the daemon has the code that starts it but never does, and no tool or setting mentions it. Those come with the tools for agents and the approval.
 
 **Why a program of its own.** What it drives can hang or crash, and the daemon has the terminals. It can be ended alone. And what is only for simulators stays in one place.
 
@@ -5796,6 +5800,16 @@ Agents call their own host's daemon through the MCP shim; the client sees their 
 | `stop` | `ended`, once all is deleted |
 
 Each request has a number and is answered by it, with what it asks for, `missing { what, say }` or `failed { code, say }`. An answer over 1 MiB is `failed`, `too_large`; none is ever left out. They are done one after the other, but `stop` breaks off what is under way, the copying of the app too. `stop` can take several minutes, since each step of the clean-up has its own limit, and the daemon waits for it. A `stop` that comes when the helper is already ending gets no answer, only the closed socket. **The daemon must read:** a frame that it doesn't take within 10 seconds ends the test, as nothing can follow half a frame. By itself the helper also says `app_ended` and `ending { why }`. A user who only watches will count as use too: the daemon will then say so with a message of its own, `used`, which restarts the idle time. This version has none. Nor does it do two things at a time; with the live view, touches and keys must not wait behind an `open`.
+
+**What the daemon does** (`adapters/phone_helper.rs` runs the programs, `core/phone_tests.rs` decides).
+
+- **One phone for the host.** The place is taken from the start of a helper until nothing is left: the helper ended with 0, or `sweep` did. Who asks meanwhile hears that it is busy, never with whom. Until the first `sweep` after the daemon's start has answered, a `check` waits.
+- **`sweep`** runs then, when a helper ended in another way, every 10 minutes while something is left, and when somebody asks for a phone and the last one is more than 10 seconds old. Never two at once, never beside a helper of this daemon, and for 15 minutes at most; then it counts as if something was left. Where `<FOLDER>` has no folder in it none is started.
+- **A test belongs to the agent's connection** that asked first. It ends when that closes, or when the user's approval of the app goes. Another agent can't read or stop it, and hears nothing of it.
+- **No tool waits longer than 50 seconds,** since some agents give up after a minute. What takes longer goes on, and the same call again goes on with it: its result is kept for 2 minutes.
+- **The helper must be of the daemon's own version** and say so within 20 seconds. One that gives no answer for 15 minutes is asked to stop, and one that hasn't ended 20 minutes later is killed, alone: its calls go on, and `sweep` comes after them.
+- **Its log** is `<FOLDER>/log`, mode 0600, begun anew past 1 MiB.
+- **`tools/phone-copy` and the daemon don't count each other's phones,** as the daemon can't see the other's. Who works on Combine looks first.
 
 **An app that ends ends nothing else.** `open` answers `failed`, `app_ended`, with the last 4 KiB it printed, when it ends within 3 seconds. The phone stays for the next build, since a new phone takes 15 s or more. But no app may run without anybody knowing: where `simctl launch` gives no answer, or one without a process number, the helper ends the app, and where it can't be sure that an app is closed, this one or the one that was open before, it ends the test.
 
@@ -6091,9 +6105,10 @@ crates/
     src/adapters/fs/                file store, followed project files, web page files, git probe, project folder checks, scratch store, request threads, tracker, daemon config, host settings (settings.json watch), host trust (trust.json watch, plugin store), the file watch loop those two watches share, host ID, ID reservation, safe writes, watcher
     src/adapters/git/               `LocalChanges`: the host's `git` in commands that only read, for the Local changes panel, the worktrees and a file panel's text at the base
     src/adapters/plugin_host.rs     runs the `combine` installed beside the daemon for one of the app's plugin requests (the plugin helper)
+    src/adapters/phone_helper.rs    PhoneHelper: runs the `combine-try` installed beside the daemon, and its sweep (layer adapter-phone-helper)
     src/adapters/loopback.rs        Loopback: connects to an app URL's port on this host's loopback (layer adapter-loopback)
     src/core/                       spaces, attachment logs, ownership, panels, layout, space events, event delivery, request threads, the tracker's items, the agent program table, loader output (record types, registry, checks), kinds (the kind file's checks and hashes, the built-in `combine/` kinds and their registry), canonical JSON, CLI and MCP sources (approval, args, cache, dedup, backoff, permits), streams (the stream lifecycle, its line limits and appends), plugins, the plugin listing and space settings edits, parameters, trust (the execution manifest and approvals) and the run scheduler, cache, generations
-    src/ports/                      traits core needs: TerminalBackend, GitProbe, SourceRunner, StreamRunner, CliSources, McpSources, McpRunner, SettingsWatch, HostTrust, Monotonic, LoaderEngine, DiagramCheck, ViewCheck, FileStore, ProjectFiles (the Markdown files that panels follow), PageFiles (the files of web pages), ProjectDirs, HostDirectories, ScratchStore, WallClock, CallerIdentity, PluginHost (`ports/plugin_host.rs`), AgentInbox, LocalChanges, ThreadStore, TrackerStore
+    src/ports/                      traits core needs: TerminalBackend, GitProbe, SourceRunner, StreamRunner, CliSources, McpSources, McpRunner, SettingsWatch, HostTrust, Monotonic, LoaderEngine, DiagramCheck, ViewCheck, FileStore, ProjectFiles (the Markdown files that panels follow), PageFiles (the files of web pages), ProjectDirs, HostDirectories, ScratchStore, WallClock, CallerIdentity, PluginHost (`ports/plugin_host.rs`), PhoneHelper (`ports/phone_helper.rs`), AgentInbox, LocalChanges, ThreadStore, TrackerStore
     src/model/                      plain data shared by core, ports and adapters
     src/testing/                    in-memory fakes (backend, agent inbox, file store, diagram check, scratch store, wall clock, caller identity, source runner, stream runner, settings, host trust, held loader engine, monotonic clock), test helpers (wire client, short temp directories) and the in-process test daemon (`PanelServer`) that composes the server for the daemon's and the shim's tests (test-support feature)
     tests/
@@ -6157,7 +6172,7 @@ Each rule says what checks it today. `rules.toml` checks layer direction between
 | Only `adapters/inbox/` reads an agent's session or service file, or connects to its socket or service; the server hands it the terminal's foreground program | `rules.toml` (`adapter-inbox` is a peer of the other adapters) and review. The adapter opens no listener and takes its folders from wiring |
 | The daemon runs its own CLI only from `adapters/plugin_host.rs`; plugin installs, uninstalls and source grants asked for by the app are carried out by that CLI, not by daemon code | `rules.toml` (adapter peers) and review |
 | Only `adapters/herdr_core/start.rs` starts a core: the default one, with one command that reads | `tools/arch-guard` (the exact file may start programs, the rest of the adapter not) and review |
-| Only `adapters/git/` runs `git`, in commands that write nothing in a repository | `tools/arch-guard` (in `combined`, only it, `adapters/sources/`, `adapters/plugin_host.rs` and `adapters/herdr_core/start.rs` start programs), `rules.toml` (`adapter-git` is a peer of the other adapters) and review |
+| Only `adapters/git/` runs `git`, in commands that write nothing in a repository | `tools/arch-guard` (in `combined`, only it, `adapters/sources/`, `adapters/plugin_host.rs`, `adapters/phone_helper.rs` and `adapters/herdr_core/start.rs` start programs), `rules.toml` (`adapter-git` is a peer of the other adapters) and review |
 | Ports and model never reach into core or adapters | `rules.toml`: shared layer; shared to ordered deviates |
 | Renderers never import `ipc/` or a Tauri package | `rules.toml`: renderers and `ipc/` are peers, and the Tauri packages (TypeScript and JavaScript) are assigned to `ipc/` |
 | Core, ports and model do no I/O (`std::fs`, `std::process`, `std::net`, their tokio versions) | `tools/arch-guard` |

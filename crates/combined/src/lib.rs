@@ -7,6 +7,7 @@ pub mod adapters {
     pub mod inbox;
     pub mod loader;
     pub mod loopback;
+    pub mod phone_helper;
     pub mod plugin_host;
     pub mod sources;
 }
