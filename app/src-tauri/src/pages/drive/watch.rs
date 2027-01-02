@@ -56,6 +56,8 @@ pub struct Test {
     /// The size of the page, in its own points.
     pub width: u32,
     pub height: u32,
+    /// Whether the page itself is in the window that watches it. Without that it has pictures.
+    pub live: bool,
     #[serde(flatten)]
     pub doing: Doing,
 }

@@ -192,17 +192,25 @@ impl App {
         });
     }
 
-    /// The pages' views, oldest first.
+    /// The pages' views, oldest first. An agent's copy is in a view of its own.
     pub fn views(&self) -> Vec<Retained<WKWebView>> {
         let main = Retained::as_ptr(&self.main_view()).cast::<NSView>();
         autoreleasepool(|_| {
             let content = self.window.contentView().expect("a content view");
-            content
-                .subviews()
-                .iter()
-                .filter(|view| Retained::as_ptr(view) != main)
-                .filter_map(|view| view.downcast::<WKWebView>().ok())
-                .collect()
+            let mut found = Vec::new();
+            for view in content.subviews() {
+                if Retained::as_ptr(&view) == main {
+                    continue;
+                }
+                match view.downcast::<WKWebView>() {
+                    Ok(page) => found.push(page),
+                    Err(view) => {
+                        let within = view.subviews().into_iter();
+                        found.extend(within.filter_map(|view| view.downcast::<WKWebView>().ok()));
+                    }
+                }
+            }
+            found
         })
     }
 

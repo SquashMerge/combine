@@ -53,7 +53,7 @@ const shown: AgentTest = agentTest({
   space: HERE, terminal: claude.id as TermId, agentName: 'claude', width, height, title: 'Orders',
   page: phone ? { kind: 'app', url: 'http://localhost:3000/' } : { kind: 'panel', panel: 'orders' },
   step: { number: 2, of: 5, kind: 'click', on: 'Search', text: null, characters: null },
-  clicked: { x: width - 84, y: 106 }, since: Date.now() - 8_000, state: QUERY.has('waits') ? 'waiting' : 'working',
+  clicked: { x: width - 84, y: 106 }, since: Date.now() - 8_000, live: QUERY.has('live'), state: QUERY.has('waits') ? 'waiting' : 'working',
 });
 const other = agentTest({ id: 2, space: '/home/ann/projects/flour', agent: '4', terminal: 't9' as TermId, agentName: 'codex' });
 const second = { ...shown, id: 3, title: 'Order 12', step: null, clicked: null, state: 'reading' as const };
@@ -88,6 +88,8 @@ createRoot(document.getElementById('root')!).render(
 );
 
 const wait = (ms: number) => new Promise((done) => { setTimeout(done, ms); });
+// Stands in for the page that the app would have under this document.
+if (QUERY.has('live')) document.documentElement.style.backgroundImage = 'repeating-linear-gradient(45deg, #f6f4ef 0 12px, #e9a 12px 24px)';
 if (!QUERY.has('closed')) {
   await wait(1_500);
   document.querySelector<HTMLElement>('[data-term-id] .test-mark')!.click();

@@ -93,6 +93,9 @@ pub struct Picture {
 /// Takes what came of a picture. It may never be called, when the view ends first.
 pub type PictureTaken = Box<dyn FnOnce(Option<Picture>) + Send>;
 
+/// Hears whether a test copy is shown live now. It may never, when the view ends first.
+pub type InSight = Box<dyn FnOnce(bool) + Send>;
+
 /// Why this app can't show any page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -384,6 +387,12 @@ pub trait Engine: Send {
     /// Takes a picture of what the view draws, and of nothing else on the screen.
     fn picture(&self, _: ViewId, taken: PictureTaken) {
         taken(None);
+    }
+    /// Shows a test copy itself at a place of Combine's page, scaled to it, or hides it again. It lies
+    /// under that page and over every other that does. Its own page notices none of it, and nobody but
+    /// the agent can use it. An engine that can't do it says so.
+    fn show_live(&self, _: ViewId, _: Option<Place>, in_sight: InSight) {
+        in_sight(false);
     }
     /// Names who holds the page. The user's own click or key in it ends that at once, also one of
     /// the last `alone`: what they did just before may not have been heard of where this is asked.

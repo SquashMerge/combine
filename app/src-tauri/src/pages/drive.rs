@@ -20,7 +20,7 @@ use combine_protocol::{
 use super::address::{PageRef, Record};
 use super::apps::{app_page, AppState, AppsService, HiddenPage, Ways};
 use super::console::{cut, Console, ConsoleLine, Level};
-use super::engine::{Picture, Place, TOO_SLOW};
+use super::engine::{InSight, Picture, Place, TOO_SLOW};
 use super::hold::{Hold, HoldEnd};
 #[cfg(target_os = "linux")]
 use super::linux::scheme::desktop_is_light;
@@ -106,6 +106,14 @@ impl CopySlot {
             _ => self.service.drop_page(page, opened),
         }
     }
+
+    fn watch(&self, copy: &Copy, place: Option<Place>, in_sight: InSight) {
+        let (page, opened) = (copy.page.clone(), copy.opened);
+        match (&copy.app, &self.apps) {
+            (Some(_), Some(apps)) => apps.show_live(page, opened, place, in_sight),
+            _ => self.service.show_live(page, opened, place, in_sight),
+        }
+    }
 }
 
 /// Something for the drives' own thread.
@@ -125,6 +133,8 @@ enum Later {
     Lost(HostId, u64),
     /// What is waited for may be another time now.
     Look,
+    /// Whether this copy is shown live now.
+    InSight(u32, bool),
     Stop,
 }
 
@@ -203,9 +213,18 @@ struct Shown {
     hold: Arc<Hold>,
 }
 
+/// The copy that is to be shown live, and where.
+#[derive(Clone, Copy)]
+struct Watched {
+    test: u32,
+    place: Place,
+    live: bool,
+}
+
 #[derive(Default)]
 struct State {
     copies: [Option<Copy>; COPIES_MAX],
+    watched: Option<Watched>,
     shown: Vec<Shown>,
     /// The pages whose user took them back from an agent, and when.
     taken_back: BTreeMap<PageRef, Instant>,
@@ -339,6 +358,8 @@ impl Drives {
     }
 
     fn tell_tests(&self) {
+        let state = self.state();
+        let is_live = |test: u32| (state.watched).is_some_and(|one| one.live && one.test == test);
         let of = |copy: &Copy| Test {
             id: copy.opened,
             host_id: copy.page.host.clone(),
@@ -361,9 +382,11 @@ impl Drives {
                 .map(|title| cut(title, PAGE_TITLE_MAX_BYTES)),
             width: side(copy.place.width),
             height: side(copy.place.height),
+            live: is_live(copy.opened),
             doing: copy.glance.doing(),
         };
-        let tests: Vec<Test> = self.state().copies.iter().flatten().map(of).collect();
+        let tests: Vec<Test> = state.copies.iter().flatten().map(of).collect();
+        drop(state);
         let mut told = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
         if told.tests == tests {
             return;
@@ -397,6 +420,52 @@ impl Drives {
             Some(apps) if of_app => apps.picture(page, test, taken),
             _ => slot.service.picture(page, test, taken),
         })
+    }
+
+    /// Shows one copy itself at a place of Combine's page from now on, and hides the one before. Where
+    /// the engine can't, its [`Test::live`] stays false, and there are its pictures.
+    pub fn watch(&self, now: Option<(u32, Place)>) {
+        let mut state = self.state();
+        let before = state.watched.take();
+        let before = before.filter(|before| {
+            let goes_on = now.is_some_and(|(test, _)| test == before.test);
+            if !goes_on {
+                self.show(&state, before.test, None);
+            }
+            goes_on
+        });
+        if let Some((test, place)) = now {
+            let live = before.is_some_and(|before| before.live);
+            state.watched = Some(Watched { test, place, live });
+            self.show(&state, test, Some(place));
+        }
+        self.later(Later::Look);
+    }
+
+    fn show(&self, state: &State, test: u32, place: Option<Place>) {
+        let later = self.0.later.clone();
+        let in_sight = Box::new(move |live| {
+            let _ = later.send(Later::InSight(test, live));
+        });
+        let mut copies = state.copies.iter().zip(self.slots());
+        let copy = copies.find_map(|(copy, slot)| {
+            Some((copy.as_ref()?, slot)).filter(|(copy, _)| copy.opened == test)
+        });
+        if let Some((copy, slot)) = copy {
+            slot.watch(copy, place, in_sight);
+        }
+    }
+
+    /// The copy in a slot may have its view only now, or another one.
+    fn show_again(&self, at: usize, is_another: bool) {
+        let state = self.state();
+        let Some(watched) = state.watched.filter(|one| is_another || !one.live) else {
+            return;
+        };
+        let copy = state.copies.get(at).and_then(Option::as_ref);
+        if copy.is_some_and(|copy| copy.opened == watched.test) {
+            self.show(&state, watched.test, Some(watched.place));
+        }
     }
 
     /// How Combine looks, for the copies made from now on.
@@ -926,7 +995,20 @@ impl Drives {
                     sends.lost(&host, session);
                     None
                 }
-                Ok(Later::Page(at, event)) => self.page_said(at, event),
+                Ok(Later::Page(at, event)) => {
+                    let is_another = matches!(event.event, PageState::Loading { .. });
+                    let out = self.page_said(at, event);
+                    self.show_again(at, is_another);
+                    out
+                }
+                Ok(Later::InSight(test, live)) => {
+                    let mut state = self.state();
+                    let watched = state.watched.as_mut().filter(|one| one.test == test);
+                    if let Some(watched) = watched {
+                        watched.live = live;
+                    }
+                    None
+                }
                 Ok(Later::Lent(at, opened, loan)) => {
                     self.lent(at, opened, loan);
                     None
@@ -1513,6 +1595,58 @@ mod tests {
         drop(taken);
         told_of(&told, <[Test]>::is_empty);
         assert_eq!(rig.hosts.drives.look_at(id, 0), Err(Over));
+    }
+
+    #[test]
+    fn a_watched_copy_is_shown_itself_until_nobody_watches() {
+        let (rig, view, told) = watched_copy();
+        let drives = &rig.hosts.drives;
+        let id = told_of(&told, |tests| !tests.is_empty()).tests[0].id;
+        let place = |x: f64| Place {
+            x,
+            width: 200.0,
+            height: 150.0,
+            ..Place::default()
+        };
+        let is = |live: bool| move |tests: &[Test]| matches!(tests, [test] if test.live == live);
+        let shown = |at: Option<Place>| assert_eq!(rig.call(0), Call::ShowLive(view, at));
+        drives.watch(Some((id, place(1.0))));
+        shown(Some(place(1.0)));
+        told_of(&told, is(true));
+        // It is moved, and is there all the while.
+        drives.watch(Some((id, place(2.0))));
+        shown(Some(place(2.0)));
+        // What its page says meanwhile changes nothing.
+        rig.view(0, view, ViewEvent::Loaded);
+        assert_eq!(rig.slots[0].next_call(Duration::from_millis(100)), None);
+        drives.watch(None);
+        shown(None);
+        let tests = told_of(&told, |tests| !matches!(tests, [test] if test.live));
+        assert_eq!(tests.tests.len(), 1);
+
+        // Another one is watched: this one is hidden first.
+        drives.watch(Some((id, place(1.0))));
+        shown(Some(place(1.0)));
+        drives.watch(Some((id + 1, place(1.0))));
+        shown(None);
+        told_of(&told, is(false));
+        // One that is gone is no more asked for.
+        rig.hosts.drives.agent_gone(&page("p").host, 9);
+        told_of(&told, <[Test]>::is_empty);
+        drives.watch(None);
+    }
+
+    #[test]
+    fn a_copy_that_is_watched_before_it_has_a_view_is_shown_once_it_has() {
+        let rig = DriveRig::new(LONG_TIMES, None);
+        rig.ask(1, 9, TEXT, &[]);
+        let drives = &rig.hosts.drives;
+        let id = drives.state().copies[0].as_ref().unwrap().opened;
+        let place = Place::default();
+        drives.watch(Some((id, place)));
+        let (view, _) = rig.fetched(0, TEXT, &[]);
+        rig.view(0, view, ViewEvent::Loaded);
+        assert_eq!(rig.call(0), Call::ShowLive(view, Some(place)));
     }
 
     #[test]

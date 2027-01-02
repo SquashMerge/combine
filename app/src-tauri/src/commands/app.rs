@@ -103,6 +103,7 @@ macro_rules! with_commands {
             pages::stop_page_drive,
             pages::agent_tests,
             pages::look_at_test,
+            pages::watch_test,
             pages::decide_page,
             app_urls::save_app_urls,
             app_urls::approve_app_url,

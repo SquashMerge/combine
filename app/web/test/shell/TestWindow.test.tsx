@@ -290,6 +290,82 @@ it('greys the picture of the last test until the next one has its own', async ()
   expect(shown()!.querySelector('.test-ring')).not.toBeNull();
 });
 
+/** Gives the body of the window a place, which there is none of here. */
+function laid() {
+  const at = { box: new DOMRect(100, 50, 400, 600) };
+  const was = Element.prototype.getBoundingClientRect;
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    return this.matches('.test-body') ? at.box : this.matches('.test-ground, .layout') ? new DOMRect(0, 0, 1000, 800) : was.call(this);
+  });
+  return at;
+}
+const holed = () => ['.test-ground', '.layout'].map((of) => document.querySelector<HTMLElement>(of)!.style.clipPath !== '');
+const kind = () => shown()!.querySelector('.test-kind')?.textContent;
+
+it('shows the page itself through a hole where the app can, and pictures until then', async () => {
+  const at = laid();
+  await mount({ clicked: { x: 100, y: 150 } });
+  expect(port.watched).toEqual([{ test: null, place: null }]); // what an earlier document left
+  press(mark());
+  await settle();
+  // As large as the page is, in the middle.
+  expect(port.watched.at(-1)).toEqual({ test: 1, place: { x: 100, y: 200, width: 400, height: 300 } });
+  await gives(0, 1);
+  expect([kind(), holed()]).toEqual(['Pictures', [false, false]]);
+  const before = port.asked.length;
+  act(() => port.push(agentTest({ live: true, clicked: { x: 100, y: 150 } })));
+  await settle();
+  expect([kind(), holed()]).toEqual(['Live', [true, true]]);
+  expect(shown()!.querySelector('canvas')!.hidden).toBe(true);
+  expect(within(shown()!).getByRole('img', { name: 'Live view of Board' })).not.toBeNull();
+  expect(shown()!.querySelector<HTMLElement>('.test-ring')!.style.left).toBe('25%');
+  await passes(10_000);
+  expect(port.asked).toHaveLength(before);
+
+  // It goes with the window, and is told of once.
+  const told = port.watched.length;
+  at.box = new DOMRect(0, 0, 200, 600);
+  shown()!.style.left = '5px';
+  await settle();
+  expect(port.watched.slice(told)).toEqual([{ test: 1, place: { x: 0, y: 225, width: 200, height: 150 } }]);
+  act(() => port.push());
+  await settle();
+  expect([says(), kind(), holed()]).toEqual(['The test ended', undefined, [false, false]]);
+  expect(port.watched.at(-1)).toEqual({ test: null, place: null });
+  // Not the picture from before.
+  expect(shown()!.querySelector<HTMLElement>('.test-picture')!.hidden).toBe(true);
+});
+
+it('hides the page when the window closes, and when another test is shown', async () => {
+  laid();
+  await mount({ id: 2, live: true }, { id: 3, live: false });
+  press(mark());
+  await settle();
+  expect([port.watched.at(-1)!.test, kind()]).toEqual([3, undefined]);
+  press(change()!);
+  await settle();
+  expect([port.watched.at(-1)!.test, kind(), holed()]).toEqual([2, 'Live', [true, true]]);
+  press(within(shown()!).getByRole('button', { name: 'Close' }));
+  expect(port.watched.at(-1)).toEqual({ test: null, place: null });
+  expect(document.querySelector<HTMLElement>('.layout')!.style.clipPath).toBe('');
+});
+
+it('goes back to pictures while a tile asks something, whose dialog it would lie over', async () => {
+  laid();
+  await mount({ live: true });
+  press(mark());
+  await settle();
+  expect(holed()).toEqual([true, true]);
+  const dialog = document.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  document.querySelector('.layout')!.append(dialog);
+  await settle();
+  expect([port.watched.at(-1)!.test, holed()]).toEqual([null, [false, false]]);
+  dialog.remove();
+  await settle();
+  expect([port.watched.at(-1)!.test, holed()]).toEqual([1, [true, true]]);
+});
+
 it('says when there is no picture, and tries again when the next one is due', async () => {
   vi.spyOn(console, 'debug').mockImplementation(() => undefined);
   await mount({});
