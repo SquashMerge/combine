@@ -4,7 +4,7 @@
 
 FOLDER has `calls`, what each call was given, and what a test wants: `<command>-fails`, `<command>-hangs`,
 `app-quits`, `app-quits-as-it-opens`, `app-stays`, `big-system`,
-`launch-gives-no-answer` (the app runs all the same), `no-first-start`, `no-system`, `free` (KiB), and `all-end`, after which
+`launch-gives-no-answer` and `launch-gives-no-number` (the app runs all the same), `no-first-start`, `no-system`, `free` (KiB), and `all-end`, after which
 nothing of it goes on.
 """
 
@@ -115,7 +115,7 @@ def simctl(args):
                 )
             there[it][1] = app.pid
             if not wants("launch-gives-no-answer"):
-                print("%s: %d" % (bundle, app.pid))
+                print("%s: %s" % (bundle, "any" if wants("launch-gives-no-number") else app.pid))
         elif command == "io":
             with open(args[-1], "w") as file:
                 file.write("1206x2622")

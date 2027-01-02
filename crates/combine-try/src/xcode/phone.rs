@@ -188,17 +188,18 @@ impl Phone {
             .strip_prefix(bundle)
             .and_then(|rest| rest.strip_prefix(": "))
             .and_then(|pid| pid.parse().ok())
+            .filter(|pid| *pid != 0)
             .ok_or_else(|| Unanswered::Failed {
                 code: None,
                 words: format!("simctl launch gave no process: {said:?}"),
             })
     }
 
-    /// Ends the app if it still runs.
-    pub fn close(&self, caller: &mut Caller<'_>, bundle: &str) -> Result<(), Unanswered> {
+    /// Ends the app. `false` when `simctl` says no, as it does where nothing runs.
+    pub fn close(&self, caller: &mut Caller<'_>, bundle: &str) -> Result<bool, Unanswered> {
         match self.call(caller, ["terminate", &self.id, bundle], CALL) {
-            // It says no where nothing runs.
-            Ok(_) | Err(Unanswered::Failed { .. }) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(Unanswered::Failed { code: Some(_), .. }) => Ok(false),
             Err(why) => Err(why),
         }
     }
@@ -385,13 +386,35 @@ pub fn clean_up(
 
 /// Whether a program runs whose command names one of the phones, or the set they are in.
 pub fn runs(caller: &mut Caller<'_>, set: &Path, ids: &[String]) -> Result<bool, String> {
-    let said = caller
+    let inside = format!("{}/", set.display());
+    Ok(commands(caller)?.lines().any(|line| {
+        line.contains(&inside) || names(line, set) || ids.iter().any(|id| line.contains(id))
+    }))
+}
+
+/// Whether a call is under way in this set. The phone's own programs are none: they name what is in
+/// it. Only two looks that find nothing say that there is none.
+pub fn is_called(caller: &mut Caller<'_>, set: &Path) -> Result<bool, String> {
+    let mut sees = || Ok(commands(caller)?.lines().any(|line| names(line, set)));
+    if sees()? {
+        return Ok(true);
+    }
+    thread::sleep(AGAIN);
+    sees()
+}
+
+fn commands(caller: &mut Caller<'_>) -> Result<String, String> {
+    caller
         .call(Program::Ps, None, ["-A", "-ww", "-o", "command="], LOOK)
-        .map_err(|why| format!("ps: {}", tell(&why)))?;
-    let set = format!("{}/", set.display());
-    Ok(said
-        .lines()
-        .any(|line| line.contains(&set) || ids.iter().any(|id| line.contains(id))))
+        .map_err(|why| format!("ps: {}", tell(&why)))
+}
+
+/// Whether the command has the set itself as a word, as in `simctl --set <set> create`.
+fn names(command: &str, set: &Path) -> bool {
+    let set = set.display().to_string();
+    command
+        .match_indices(&set)
+        .any(|(at, _)| matches!(command[at + set.len()..].chars().next(), None | Some(' ')))
 }
 
 /// For a log. What goes to the daemon has sentences of its own.

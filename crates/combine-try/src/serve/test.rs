@@ -136,6 +136,12 @@ fn unanswered(what: &str, why: &Unanswered) -> TryAnswer {
     }
 }
 
+/// Whether what was asked for may have happened, or may still. A call that somebody else ended, or that
+/// gave words nobody can use, says as little as one that gave none.
+fn is_unsure(why: &Unanswered) -> bool {
+    !matches!(why, Unanswered::Failed { code: Some(_), .. })
+}
+
 impl Test {
     /// Answers until something ends the test. Why, and the number of the `stop` that did.
     fn serve(&mut self) -> (String, Option<u64>) {
@@ -344,11 +350,8 @@ impl Test {
         let phone =
             self.with(|caller, _| Phone::make(caller, &xcode.developer, &set, &made, &choice));
         let phone = phone.map_err(|why| {
-            // One that somebody else ended gave no answer either.
-            self.is_unknown = matches!(
-                why,
-                Unanswered::TooLong | Unanswered::Failed { code: None, .. }
-            );
+            // Where it couldn't even be called, there is nothing to wait for.
+            self.is_unknown = is_unsure(&why) && !matches!(why, Unanswered::Io(_));
             self.inbox
                 .end
                 .get_or_insert(("simctl create gave no phone".into(), None));
@@ -392,10 +395,10 @@ impl Test {
             };
             failed(code, why.to_string())
         })?;
-        if let Some(old) = self.app.take() {
-            self.with_phone("Closing the app", |caller, phone| {
-                phone.close(caller, &old.bundle)
-            })?;
+        if let Some(old) = &self.app {
+            let (bundle, pid) = (old.bundle.clone(), old.pid);
+            self.close(&bundle, Some(pid))?;
+            self.app = None;
         }
         self.with_phone("Installing the app", |caller, phone| {
             phone.install(caller, &bundle.path)
@@ -407,20 +410,13 @@ impl Test {
         let pid = match opened {
             Some(Ok(pid)) => pid,
             // `simctl launch` also says no where the app ended as it opened.
-            Some(Err(why @ Unanswered::Failed { .. })) => {
+            Some(Err(why)) if !is_unsure(&why) => {
                 note(format_args!("simctl launch {}", tell(&why)));
                 return Err(self.app_ended("The app didn't open, or ended as it did."));
             }
             // It may run all the same, and nobody knows its process.
             Some(Err(why)) => {
-                let closed = self.with_phone("Closing the app", |caller, phone| {
-                    phone.close(caller, &bundle.id)
-                });
-                if closed.is_err() {
-                    self.inbox
-                        .end
-                        .get_or_insert(("its simulator gives no answer".into(), None));
-                }
+                let _ = self.close(&bundle.id, None);
                 return Err(unanswered("Opening the app", &why));
             }
             None => return Err(failed(TryFailure::NotNow, "There is no phone.")),
@@ -448,6 +444,29 @@ impl Test {
             built_at: bundle.built_at,
             sha256: bundle.sha256,
         })
+    }
+
+    /// Ends an app. Where that isn't sure the test ends, so that no app runs without anybody knowing.
+    fn close(&mut self, bundle: &str, pid: Option<u32>) -> Result<(), TryAnswer> {
+        let closed = self.with_phone("Closing the app", |caller, phone| {
+            Ok(phone.close(caller, bundle)?
+                || match pid {
+                    Some(pid) => !phone.has_process(caller, pid)?,
+                    None => false,
+                })
+        });
+        if !matches!(closed, Ok(true)) {
+            self.inbox
+                .end
+                .get_or_insert(("nobody knows whether its app still runs".into(), None));
+        }
+        match closed? {
+            true => Ok(()),
+            false => Err(failed(
+                TryFailure::XcodeFailed,
+                "The app that was open couldn't be closed, so the test ends.",
+            )),
+        }
     }
 
     fn app_ended(&self, say: &str) -> TryAnswer {

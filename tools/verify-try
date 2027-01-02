@@ -40,6 +40,9 @@ cargo build --locked -p combine-try
 target=${CARGO_TARGET_DIR:-$root/target}
 cp "$target/debug/combine-try" "$COMBINE_TRY_ROOT/combine-try.$$"
 mv "$COMBINE_TRY_ROOT/combine-try.$$" "$COMBINE_TRY_ROOT/combine-try"
-/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT"
+# It says what an earlier run left that can't be taken away. That says nothing about this one.
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT" || true
 
 cargo test --locked -p combine-try --test real -- --ignored --test-threads=1 --nocapture
+# What is left now is a failure, and the watcher goes on with it.
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT"
