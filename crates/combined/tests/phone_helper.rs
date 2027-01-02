@@ -15,7 +15,7 @@ use combined::testing::{wait_until, write_executable, ShortTempDir, ANSWER_WAIT}
 
 /// `here` is its folder. What it does is in `here/how`; what it was given is written to `here/given`.
 const STAND_IN: &str = r#"#!/usr/bin/python3 -I
-import json, os, signal, socket, struct, sys, time
+import json, os, signal, socket, struct, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(here + "/how") as file:
     how = file.read()
@@ -38,10 +38,12 @@ def whole(length):
             return None
         got += part
     return got
+if how == "deaf, its line held":
+    subprocess.Popen(["/bin/sleep", "100"], stdin=line)
 say({"type": "hello", "version": "1.0"})
-if how == "nonsense":
+if how.startswith("nonsense"):
     say({"type": "sings"})
-while how == "deaf":
+while "deaf" in how:
     time.sleep(0.05)
 while True:
     head = whole(4)
@@ -139,6 +141,7 @@ fn it_is_asked_and_heard_until_its_end() {
         next(&heard),
         FromHelper::Said(TrySaid::Answer { id: 5, answer })
     );
+    assert_eq!(next(&heard), FromHelper::Closed);
     assert_eq!(next(&heard), FromHelper::Gone { code: Some(7) });
     running.ask(6, TryAsk::Stop {});
     running.kill();
@@ -192,6 +195,7 @@ fn who_lets_go_of_it_ends_it() {
     let rig = Rig::new("");
     let (running, heard) = rig.start();
     drop(running);
+    assert_eq!(next(&heard), FromHelper::Closed);
     assert_eq!(next(&heard), FromHelper::Gone { code: Some(0) });
     assert!(rig.path("left").exists());
     assert_silent(&heard);
@@ -201,6 +205,7 @@ fn who_lets_go_of_it_ends_it() {
 fn one_that_says_nonsense_is_let_go() {
     let rig = Rig::new("nonsense");
     let (running, heard) = rig.start();
+    assert_eq!(next(&heard), FromHelper::Closed);
     assert_eq!(next(&heard), FromHelper::Gone { code: Some(0) });
     drop(running);
 }
@@ -210,8 +215,37 @@ fn one_that_hears_nothing_is_ended_by_force_alone() {
     let rig = Rig::new("deaf");
     let (running, heard) = rig.start();
     running.ask(1, TryAsk::Stop {});
+    running.close();
+    assert_eq!(next(&heard), FromHelper::Closed);
+    assert_silent(&heard);
     running.kill();
     assert_eq!(next(&heard), FromHelper::Gone { code: None });
+}
+
+/// The daemon is told of the broken line while the program still runs, and can end it then.
+#[test]
+fn one_that_says_nonsense_and_stays_is_told_of() {
+    let rig = Rig::new("nonsense, deaf");
+    let (running, heard) = rig.start();
+    assert_eq!(next(&heard), FromHelper::Closed);
+    assert_silent(&heard);
+    running.kill();
+    assert_eq!(next(&heard), FromHelper::Gone { code: None });
+}
+
+#[test]
+fn a_killed_ones_end_is_told_though_another_program_has_its_line() {
+    let rig = Rig::new("deaf, its line held");
+    let (running, heard) = rig.start();
+    running.kill();
+    assert_eq!(next(&heard), FromHelper::Closed);
+    assert_eq!(next(&heard), FromHelper::Gone { code: None });
+    // The other one is of its group.
+    let group = format!("-{}", rig.given()["pid"]);
+    let ended = std::process::Command::new("/bin/kill")
+        .args(["-9", "--", &group])
+        .output();
+    assert!(ended.unwrap().status.success(), "it still had the line");
 }
 
 #[test]

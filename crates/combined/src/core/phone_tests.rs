@@ -14,6 +14,8 @@ const WAIT: u64 = 50_000;
 const HELLO: u64 = 20_000;
 /// The longest a helper takes for one request: the first start of a phone has ten minutes of its own.
 const ANSWER: u64 = 15 * 60_000;
+/// The longest a helper lives: it ends after an hour by itself, and breaks off what is under way.
+const LIFE: u64 = 65 * 60_000;
 /// The longest a helper takes to clean up.
 const ENDING: u64 = 20 * 60_000;
 /// How long a result waits for an agent that was told to ask again.
@@ -23,6 +25,8 @@ const SWEEP_AGAIN: u64 = 10 * 60_000;
 const SWEEP_SOONEST: u64 = 10_000;
 /// How `combine-try` ends when it can't be used as it was called: a path that Apple's programs can't take.
 const UNFIT: i32 = 2;
+/// What a call hears that its agent's `stop` interrupted.
+const STOPPED: &str = "its agent stopped it";
 
 /// An app that may be tested, as the space's settings have it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +51,8 @@ pub enum PhoneDone {
 /// What takes long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhoneWork {
+    /// For an earlier phone to be deleted.
+    Waiting,
     Making,
     Starting,
     Opening,
@@ -81,6 +87,10 @@ pub struct PhonePicture {
 pub enum PhoneError {
     /// Somebody else has the phone. Never of whom.
     Busy,
+    /// The agent's own test is at something else, this. One call at a time.
+    AtWork(PhoneWork),
+    /// The agent's test is of another space. It has to stop that first.
+    OtherSpace,
     /// An earlier phone isn't deleted yet.
     StillDeleting,
     /// The agent has no test, and why its last one ended.
@@ -115,31 +125,25 @@ pub enum PhoneDo {
     /// Start a helper. What it says comes back with this number.
     Start(u64),
     Ask(u64, u64, TryAsk),
-    /// Close its socket.
-    Leave(u64),
+    Close(u64),
     Kill(u64),
     Sweep,
-    Answer(ConnectionId, PhoneEnd),
+    /// To the call of this number. Each gets one answer, unless it is forgotten.
+    Answer(u64, PhoneEnd),
 }
 
+/// What an agent asks of its test. The helper goes on with it whether or not a tool still waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Wanted {
-    Check(TestApp),
+enum Job {
+    Check(SpaceId, TestApp),
     Read,
-    Stop,
-}
-
-/// A tool that waits.
-#[derive(Debug)]
-struct Call {
-    wanted: Wanted,
-    until: Millis,
 }
 
 /// A `check` that waits for room.
 #[derive(Debug)]
 struct Early {
     agent: ConnectionId,
+    call: u64,
     space: SpaceId,
     app: TestApp,
     until: Millis,
@@ -160,18 +164,27 @@ enum Place {
 struct Test {
     helper: u64,
     agent: ConnectionId,
+    /// Where it began, and stays.
     space: SpaceId,
-    /// The app that is open, or is to be.
-    app: TestApp,
     phase: Phase,
-    /// What the helper is at.
+    /// Its helper has said the right version.
+    is_known: bool,
+    /// The helper ends, or hears nothing any more, so it isn't asked to stop.
+    is_leaving: bool,
+    /// The agent has asked for the end.
+    is_stopped: bool,
+    until: Millis,
+    /// What it is at, and the helper's part of it.
+    job: Option<Job>,
     asked: Option<Asked>,
-    call: Option<Call>,
-    /// A result whose tool had stopped waiting.
-    kept: Option<Kept>,
+    /// The call that waits for the job, or for the end once that has begun, and how long.
+    waits: Option<(u64, Millis)>,
     phone: Option<(String, String)>,
+    /// The app that runs or may: until the next one is open, the one before.
+    runs: Option<TestApp>,
+    /// The app that can be read.
     look: Option<PhoneLook>,
-    /// Where the next look at what the app printed begins.
+    /// Up to where the agent has what the app printed.
     printed_to: u64,
     /// Why it ends.
     why: Option<PhoneError>,
@@ -191,8 +204,6 @@ struct Asked {
     /// What a tool is told that can't wait for it.
     work: PhoneWork,
     until: Millis,
-    /// Whether it is part of a `check`.
-    checks: bool,
 }
 
 /// A `check` is Start where there is no phone yet, Open, Picture, Jpeg, Log; a `read` begins at Picture.
@@ -206,12 +217,25 @@ enum Part {
     Log,
 }
 
+/// A result that no tool waited for.
 #[derive(Debug)]
 struct Kept {
-    checks: bool,
-    path: String,
+    agent: ConnectionId,
+    job: Job,
     end: PhoneEnd,
+    /// Where what the app printed goes on after it.
+    printed_to: Option<u64>,
     until: Millis,
+}
+
+/// The test that ended last.
+#[derive(Debug)]
+struct Past {
+    agent: ConnectionId,
+    /// Why, if its agent didn't end it.
+    why: Option<String>,
+    /// Until when its agent still hears that its `stop` is done.
+    stopped: Option<Millis>,
 }
 
 /// The host's place for a phone.
@@ -221,8 +245,8 @@ pub struct PhoneTests {
     version: String,
     place: Place,
     early: Vec<Early>,
-    /// The agent whose test ended by itself last, and why.
-    ended: Option<(ConnectionId, String)>,
+    kept: Option<Kept>,
+    past: Option<Past>,
     next: u64,
     out: Vec<PhoneDo>,
 }
@@ -239,6 +263,17 @@ fn words(why: &PhoneError) -> String {
     }
 }
 
+impl Test {
+    fn work(&self) -> PhoneWork {
+        self.asked.as_ref().map_or(PhoneWork::Making, |it| it.work)
+    }
+
+    fn is_ending(&self) -> bool {
+        matches!(self.phase, Phase::Ending { .. })
+    }
+}
+
+/// `check`, `read` and `stop` give the number of the call, which its answer has.
 impl PhoneTests {
     /// Nobody knows yet what an earlier daemon left: [`PhoneTests::begin`] asks.
     pub fn new(version: &str) -> PhoneTests {
@@ -249,7 +284,8 @@ impl PhoneTests {
                 swept_at: None,
             },
             early: Vec::new(),
-            ended: None,
+            kept: None,
+            past: None,
             next: 0,
             out: Vec::new(),
         }
@@ -270,8 +306,8 @@ impl PhoneTests {
         self.next
     }
 
-    fn answer(&mut self, agent: ConnectionId, end: PhoneEnd) {
-        self.out.push(PhoneDo::Answer(agent, end));
+    fn answer(&mut self, call: u64, end: PhoneEnd) {
+        self.out.push(PhoneDo::Answer(call, end));
     }
 
     fn sweep(&mut self) {
@@ -283,9 +319,21 @@ impl PhoneTests {
     }
 
     /// The newest build of `app`, in the agent's phone or a new one.
-    pub fn check(&mut self, agent: ConnectionId, space: &SpaceId, app: TestApp, now: Millis) {
+    pub fn check(
+        &mut self,
+        agent: ConnectionId,
+        space: &SpaceId,
+        app: TestApp,
+        now: Millis,
+    ) -> u64 {
+        let call = self.number();
+        let job = Job::Check(space.clone(), app.clone());
+        if self.has_kept(agent, &job, call, now) {
+            return call;
+        }
         let early = Early {
             agent,
+            call,
             space: space.clone(),
             app,
             until: later(now, WAIT),
@@ -299,79 +347,164 @@ impl PhoneTests {
                     self.sweep();
                 }
                 if matches!(self.place, Place::Left { sweeping: true, .. }) {
-                    self.early.push(early);
+                    self.wait(early);
                 } else {
-                    self.answer(agent, Err(PhoneError::StillDeleting));
+                    self.answer(call, Err(PhoneError::StillDeleting));
                 }
             }
-            Place::Taken(test) if test.agent != agent => {
-                self.answer(agent, Err(PhoneError::Busy));
+            Place::Taken(test) if test.agent != agent => self.answer(call, Err(PhoneError::Busy)),
+            Place::Taken(test) if test.is_ending() => self.wait(early),
+            Place::Taken(test) if test.space != *space => {
+                self.answer(call, Err(PhoneError::OtherSpace));
             }
-            Place::Taken(test) if matches!(test.phase, Phase::Ending { .. }) => {
-                self.early.push(early);
-            }
+            Place::Taken(test) if test.job.is_some() => self.join(&job, call, now),
             Place::Taken(test) => {
-                test.call = Some(Call {
-                    wanted: Wanted::Check(early.app),
-                    until: early.until,
-                });
-                self.serve(now);
+                let has = test.phone.as_ref().map(|(model, _)| model.clone());
+                if early.app.model.is_some() && early.app.model != has {
+                    let has = has.unwrap_or_default();
+                    self.answer(call, Err(PhoneError::OtherModel(has)));
+                } else {
+                    test.job = Some(job);
+                    test.waits = Some((call, early.until));
+                    self.open(now);
+                }
             }
+        }
+        call
+    }
+
+    /// Waits for room. One call at a time here too.
+    fn wait(&mut self, early: Early) {
+        let same = self.early.iter_mut().find(|it| it.agent == early.agent);
+        let (call, end) = match same {
+            None => return self.early.push(early),
+            Some(old) if (&old.space, &old.app) == (&early.space, &early.app) => {
+                let old = std::mem::replace(old, early);
+                (old.call, PhoneError::StillDeleting)
+            }
+            Some(_) => (early.call, PhoneError::AtWork(PhoneWork::Waiting)),
+        };
+        self.answer(call, Err(end));
+    }
+
+    /// The same job again goes on with it; whoever waited for it until now is told to ask again.
+    fn join(&mut self, job: &Job, call: u64, now: Millis) {
+        let Place::Taken(test) = &mut self.place else {
+            return;
+        };
+        let work = test.work();
+        if test.job.as_ref() != Some(job) {
+            return self.answer(call, Err(PhoneError::AtWork(work)));
+        }
+        if let Some((old, _)) = test.waits.replace((call, later(now, WAIT))) {
+            self.answer(old, Ok(PhoneDone::Working(work)));
         }
     }
 
-    /// The agent's own test that isn't ending, or the answer that it has none.
-    fn own(&mut self, agent: ConnectionId) -> Option<&mut Test> {
-        let is_own = matches!(&self.place, Place::Taken(test) if test.agent == agent);
-        if !is_own {
-            let ended = self.ended.as_ref().filter(|(of, _)| *of == agent);
-            let why = ended.map(|(_, why)| why.clone());
-            self.answer(agent, Err(PhoneError::UnknownTest(why)));
-            return None;
+    /// Answers with the result of the same job, if nobody had it yet.
+    fn has_kept(&mut self, agent: ConnectionId, job: &Job, call: u64, now: Millis) -> bool {
+        self.kept.take_if(|kept| now >= kept.until);
+        let is_it = |kept: &mut Kept| kept.agent == agent && kept.job == *job;
+        let Some(kept) = self.kept.take_if(is_it) else {
+            return false;
+        };
+        if let (Place::Taken(test), Some(printed_to)) = (&mut self.place, kept.printed_to) {
+            test.printed_to = printed_to;
         }
+        self.answer(call, kept.end);
+        true
+    }
+
+    fn own(&mut self, agent: ConnectionId) -> Option<&mut Test> {
         match &mut self.place {
-            Place::Taken(test) => Some(test),
+            Place::Taken(test) if test.agent == agent => Some(test),
             _ => None,
         }
     }
 
+    /// Why the agent's last test ended; none where the agent ended it.
+    fn past_why(&self, agent: ConnectionId) -> Option<String> {
+        let past = self.past.as_ref().filter(|past| past.agent == agent);
+        past.and_then(|past| past.why.clone())
+    }
+
     /// A new picture, and what the app printed.
-    pub fn read(&mut self, agent: ConnectionId, now: Millis) {
-        let Some(test) = self.own(agent) else { return };
-        if matches!(test.phase, Phase::Ending { .. }) {
-            let why = test.why.as_ref().map(words);
-            return self.answer(agent, Err(PhoneError::UnknownTest(why)));
+    pub fn read(&mut self, agent: ConnectionId, now: Millis) -> u64 {
+        let call = self.number();
+        if self.has_kept(agent, &Job::Read, call, now) {
+            return call;
         }
-        test.call = Some(Call {
-            wanted: Wanted::Read,
-            until: later(now, WAIT),
-        });
-        self.serve(now);
-    }
-
-    pub fn stop(&mut self, agent: ConnectionId, now: Millis) {
-        let Some(test) = self.own(agent) else { return };
-        test.call = Some(Call {
-            wanted: Wanted::Stop,
-            until: later(now, WAIT),
-        });
-        self.end(now);
-    }
-
-    /// The agent waits no more for its call. What it asked for goes on.
-    pub fn forget_call(&mut self, agent: ConnectionId) {
-        self.early.retain(|early| early.agent != agent);
-        if let Place::Taken(test) = &mut self.place {
-            if test.agent == agent {
-                test.call = None;
+        let past = self.past_why(agent);
+        let no = match self.own(agent) {
+            None => PhoneError::UnknownTest(past),
+            Some(test) if test.is_ending() => PhoneError::UnknownTest(test.why.as_ref().map(words)),
+            Some(test) if test.job.is_some() => {
+                self.join(&Job::Read, call, now);
+                return call;
             }
+            Some(test) if test.look.is_none() => PhoneError::NoAppOpen,
+            Some(test) => {
+                test.job = Some(Job::Read);
+                test.waits = Some((call, later(now, WAIT)));
+                self.kept = None;
+                self.ask_picture(PhoneWork::Reading, now);
+                return call;
+            }
+        };
+        self.answer(call, Err(no));
+        call
+    }
+
+    /// Ends the agent's test, or its wait for one. A call under way hears that.
+    pub fn stop(&mut self, agent: ConnectionId, now: Millis) -> u64 {
+        let call = self.number();
+        let stopped = || Err(PhoneError::Ended(STOPPED.to_owned()));
+        self.kept.take_if(|kept| kept.agent == agent);
+        let at = self.early.iter().position(|early| early.agent == agent);
+        let early = at.map(|at| self.early.remove(at));
+        if let Some(early) = &early {
+            self.answer(early.call, stopped());
+        }
+        if let Some(test) = self.own(agent) {
+            test.is_stopped = true;
+            let before = test.waits.replace((call, later(now, WAIT)));
+            let end = match test.is_ending() {
+                true => Ok(PhoneDone::Ending),
+                false => stopped(),
+            };
+            if let Some((before, _)) = before {
+                self.answer(before, end);
+            }
+            self.end(now);
+            return call;
+        }
+        let past = self.past.as_ref().filter(|past| past.agent == agent);
+        let was_stopped = past.is_some_and(|it| it.stopped.is_some_and(|until| now < until));
+        let end = if was_stopped && matches!(self.place, Place::Left { .. }) {
+            Ok(PhoneDone::Ending)
+        } else if was_stopped || early.is_some() {
+            Ok(PhoneDone::Stopped)
+        } else {
+            Err(PhoneError::UnknownTest(self.past_why(agent)))
+        };
+        self.answer(call, end);
+        call
+    }
+
+    /// Nobody waits any more for the answer to `call`. What it asked for goes on.
+    pub fn forget_call(&mut self, call: u64) {
+        self.early.retain(|early| early.call != call);
+        if let Place::Taken(test) = &mut self.place {
+            test.waits.take_if(|(it, _)| *it == call);
         }
     }
 
     pub fn agent_gone(&mut self, agent: ConnectionId, now: Millis) {
-        self.forget_call(agent);
-        self.ended.take_if(|(of, _)| *of == agent);
-        if matches!(&self.place, Place::Taken(test) if test.agent == agent) {
+        self.early.retain(|early| early.agent != agent);
+        self.kept.take_if(|kept| kept.agent == agent);
+        self.past.take_if(|past| past.agent == agent);
+        if let Some(test) = self.own(agent) {
+            test.waits = None;
             self.end(now);
         }
     }
@@ -383,17 +516,17 @@ impl PhoneTests {
             .partition(|early| is_allowed(&early.space, &early.app));
         self.early = stay;
         for early in go {
-            self.answer(early.agent, Err(PhoneError::NotApproved));
+            self.answer(early.call, Err(PhoneError::NotApproved));
         }
-        let Place::Taken(test) = &mut self.place else {
+        let Place::Taken(test) = &self.place else {
             return;
         };
-        let asked = test.call.as_ref().and_then(|call| match &call.wanted {
-            Wanted::Check(app) => Some(app),
+        let next = match &test.job {
+            Some(Job::Check(_, app)) => Some(app),
             _ => None,
-        });
-        let is_over = !is_allowed(&test.space, &test.app);
-        if is_over || asked.is_some_and(|app| !is_allowed(&test.space, app)) {
+        };
+        let mut apps = test.runs.iter().chain(next);
+        if !test.is_ending() && apps.any(|app| !is_allowed(&test.space, app)) {
             self.fail(PhoneError::NotApproved, now);
         }
     }
@@ -403,13 +536,11 @@ impl PhoneTests {
         let Some(test) = self.test(helper) else {
             return;
         };
-        let (agent, call) = (test.agent, test.call.take());
+        let waits = test.waits.take().map(|(call, _)| call);
         self.place = Place::Free;
-        if call.is_some() {
-            self.answer(agent, Err(PhoneError::NoHelper));
-        }
-        for early in std::mem::take(&mut self.early) {
-            self.answer(early.agent, Err(PhoneError::NoHelper));
+        let early = std::mem::take(&mut self.early);
+        for call in waits.into_iter().chain(early.iter().map(|it| it.call)) {
+            self.answer(call, Err(PhoneError::NoHelper));
         }
     }
 
@@ -422,22 +553,24 @@ impl PhoneTests {
 
     fn start(&mut self, early: Early, now: Millis) {
         let helper = self.number();
-        self.ended.take_if(|(of, _)| *of == early.agent);
+        self.past.take_if(|past| past.agent == early.agent);
+        self.kept = None;
         self.place = Place::Taken(Box::new(Test {
             helper,
             agent: early.agent,
-            space: early.space,
-            app: early.app.clone(),
+            space: early.space.clone(),
             phase: Phase::Hello {
                 until: later(now, HELLO),
             },
+            is_known: false,
+            is_leaving: false,
+            is_stopped: false,
+            until: later(now, LIFE),
+            job: Some(Job::Check(early.space, early.app)),
             asked: None,
-            call: Some(Call {
-                wanted: Wanted::Check(early.app),
-                until: early.until,
-            }),
-            kept: None,
+            waits: Some((early.call, early.until)),
             phone: None,
+            runs: None,
             look: None,
             printed_to: 0,
             why: None,
@@ -452,11 +585,11 @@ impl PhoneTests {
             self.start(first, now);
         }
         for other in early {
-            self.answer(other.agent, Err(PhoneError::Busy));
+            self.answer(other.call, Err(PhoneError::Busy));
         }
     }
 
-    fn ask(&mut self, part: Part, work: PhoneWork, checks: bool, ask: TryAsk, now: Millis) {
+    fn ask(&mut self, part: Part, work: PhoneWork, ask: TryAsk, now: Millis) {
         let id = self.number();
         if let Place::Taken(test) = &mut self.place {
             test.asked = Some(Asked {
@@ -464,95 +597,72 @@ impl PhoneTests {
                 part,
                 work,
                 until: later(now, ANSWER),
-                checks,
             });
             self.out.push(PhoneDo::Ask(test.helper, id, ask));
         }
     }
 
-    /// Goes on with what the agent waits for, when the helper has nothing to do.
-    fn serve(&mut self, now: Millis) {
-        let Place::Taken(test) = &mut self.place else {
+    /// Opens the app of the job.
+    fn open(&mut self, now: Millis) {
+        self.kept = None;
+        let Place::Taken(test) = &self.place else {
             return;
         };
-        if test.phase != Phase::Live || test.asked.is_some() {
-            return;
-        }
-        let Some(call) = &test.call else { return };
-        let agent = test.agent;
-        let kept = test.kept.take().filter(|kept| now < kept.until);
-        match call.wanted.clone() {
-            Wanted::Stop => {}
-            Wanted::Check(app) => {
-                if let Some(kept) = kept.filter(|kept| kept.checks && kept.path == app.path) {
-                    test.call = None;
-                    return self.answer(agent, kept.end);
-                }
-                let has = test.phone.as_ref().map(|(model, _)| model.clone());
-                if has.is_some() && app.model.is_some() && app.model != has {
-                    test.call = None;
-                    let has = has.unwrap_or_default();
-                    return self.answer(agent, Err(PhoneError::OtherModel(has)));
-                }
-                let path = app.path.clone();
-                test.app = app;
-                test.look = None;
-                let ask = TryAsk::Open {
-                    app: path,
-                    args: Vec::new(),
-                };
-                self.ask(Part::Open, PhoneWork::Opening, true, ask, now);
-            }
-            Wanted::Read => {
-                if let Some(kept) = kept.filter(|kept| !kept.checks) {
-                    test.call = None;
-                    return self.answer(agent, kept.end);
-                }
-                if test.look.is_none() {
-                    test.call = None;
-                    return self.answer(agent, Err(PhoneError::NoAppOpen));
-                }
-                self.ask_picture(PhoneWork::Reading, false, now);
-            }
+        if let Some(Job::Check(_, app)) = &test.job {
+            let ask = TryAsk::Open {
+                app: app.path.clone(),
+                args: Vec::new(),
+            };
+            self.ask(Part::Open, PhoneWork::Opening, ask, now);
         }
     }
 
-    /// The helper is done with it: its tool has the result, or the next call.
-    fn done(&mut self, checks: bool, end: PhoneEnd, now: Millis) {
+    /// The job is done: whoever waits for it has the result, or the same job asked for again.
+    fn done(&mut self, end: PhoneEnd, printed_to: Option<u64>, now: Millis) {
         let Place::Taken(test) = &mut self.place else {
             return;
         };
         test.asked = None;
-        let is_waiting = match test.call.as_ref().map(|call| &call.wanted) {
-            Some(Wanted::Check(app)) => checks && app.path == test.app.path,
-            Some(Wanted::Read) => !checks,
-            _ => false,
-        };
-        if is_waiting {
-            test.call = None;
-            let agent = test.agent;
-            self.answer(agent, end);
+        let (agent, job) = (test.agent, test.job.take());
+        if let Some((call, _)) = test.waits.take() {
+            test.printed_to = printed_to.unwrap_or(test.printed_to);
+            self.answer(call, end);
         } else {
-            test.kept = Some(Kept {
-                checks,
-                path: test.app.path.clone(),
-                end,
-                until: later(now, KEPT),
-            });
+            self.keep(agent, job, end, printed_to, now);
         }
-        self.serve(now);
     }
 
-    /// Ends the test: who waits for something else than its end hears `why`.
+    fn keep(
+        &mut self,
+        agent: ConnectionId,
+        job: Option<Job>,
+        end: PhoneEnd,
+        printed_to: Option<u64>,
+        now: Millis,
+    ) {
+        self.kept = job.map(|job| Kept {
+            agent,
+            job,
+            end,
+            printed_to,
+            until: later(now, KEPT),
+        });
+    }
+
+    /// Ends a test that isn't ending yet: its job's result is `why`.
     fn fail(&mut self, why: PhoneError, now: Millis) {
         let Place::Taken(test) = &mut self.place else {
             return;
         };
-        let agent = test.agent;
-        let waits = test.call.take_if(|call| call.wanted != Wanted::Stop);
-        test.why.get_or_insert(why.clone());
-        if waits.is_some() {
-            self.answer(agent, Err(why));
+        let (agent, job) = (test.agent, test.job.take());
+        test.why = Some(why.clone());
+        if let Some((call, _)) = test.waits.take() {
+            self.answer(call, Err(why));
+        } else if why == PhoneError::NotApproved {
+            // By the time the agent asks again, the user may have approved it.
+            self.kept = None;
+        } else {
+            self.keep(agent, job, Err(why), None, now);
         }
         self.end(now);
     }
@@ -564,14 +674,15 @@ impl PhoneTests {
         };
         let out = match test.phase {
             Phase::Ending { .. } => return,
-            Phase::Hello { .. } => PhoneDo::Leave(test.helper),
-            Phase::Live => PhoneDo::Ask(test.helper, id, TryAsk::Stop {}),
+            Phase::Hello { .. } => Some(PhoneDo::Close(test.helper)),
+            Phase::Live if test.is_leaving => None,
+            Phase::Live => Some(PhoneDo::Ask(test.helper, id, TryAsk::Stop {})),
         };
         test.phase = Phase::Ending {
             until: later(now, ENDING),
         };
-        test.asked = None;
-        self.out.push(out);
+        (test.job, test.asked) = (None, None);
+        self.out.extend(out);
     }
 
     /// What came from the helper of this number.
@@ -582,15 +693,14 @@ impl PhoneTests {
         };
         match what {
             FromHelper::Gone { code } => self.gone(code, now),
-            FromHelper::Said(TrySaid::Ending { why }) => {
-                // It ends by itself, so it isn't asked to.
-                test.phase = Phase::Ending {
-                    until: later(now, ENDING),
-                };
-                test.asked = None;
-                self.fail(PhoneError::Ended(why), now);
+            // Only its end counts now, and nothing it says gives it more time.
+            _ if test.is_ending() => {}
+            // What it ends with says more, and it has little time for that.
+            FromHelper::Closed if !test.is_known => {}
+            FromHelper::Closed => {
+                test.is_leaving = true;
+                self.fail(PhoneError::Ended("its helper ended".to_owned()), now);
             }
-            _ if matches!(test.phase, Phase::Ending { .. }) => {}
             FromHelper::Said(TrySaid::Hello { version: its }) => {
                 if !matches!(test.phase, Phase::Hello { .. }) {
                     return self.senseless(now);
@@ -598,15 +708,22 @@ impl PhoneTests {
                 if its != version {
                     return self.fail(PhoneError::OtherVersion, now);
                 }
-                test.phase = Phase::Live;
-                let model = test.app.model.clone();
+                (test.phase, test.is_known) = (Phase::Live, true);
+                let model = match &test.job {
+                    Some(Job::Check(_, app)) => app.model.clone(),
+                    _ => None,
+                };
                 let ask = TryAsk::Start {
                     model,
                     scheme: None,
                 };
-                self.ask(Part::Start, PhoneWork::Making, true, ask, now);
+                self.ask(Part::Start, PhoneWork::Making, ask, now);
             }
             _ if matches!(test.phase, Phase::Hello { .. }) => self.senseless(now),
+            FromHelper::Said(TrySaid::Ending { why }) => {
+                test.is_leaving = true;
+                self.fail(PhoneError::Ended(why), now);
+            }
             FromHelper::Said(TrySaid::AppEnded {}) => {
                 if let Some(look) = &mut test.look {
                     look.app_running = false;
@@ -623,16 +740,16 @@ impl PhoneTests {
             FromHelper::Said(TrySaid::Answer { id, answer }) => {
                 match test.asked.as_ref().filter(|asked| asked.id == id) {
                     Some(asked) => {
-                        let (part, work, checks) = (asked.part, asked.work, asked.checks);
-                        self.answered(part, work, checks, answer, now);
+                        let (part, work) = (asked.part, asked.work);
+                        self.answered(part, work, answer, now);
                     }
                     None => self.senseless(now),
                 }
             }
             FromHelper::Picture { number, jpeg } => {
                 let asked = test.asked.as_ref().filter(|asked| asked.id == number);
-                let Some((Part::Jpeg(width, height), work, checks)) =
-                    asked.map(|asked| (asked.part, asked.work, asked.checks))
+                let Some((Part::Jpeg(width, height), work)) =
+                    asked.map(|asked| (asked.part, asked.work))
                 else {
                     return self.senseless(now);
                 };
@@ -643,7 +760,7 @@ impl PhoneTests {
                         jpeg,
                     });
                 }
-                self.ask_log(work, checks, now);
+                self.ask_log(work, now);
             }
         }
     }
@@ -655,33 +772,25 @@ impl PhoneTests {
         );
     }
 
-    fn ask_picture(&mut self, work: PhoneWork, checks: bool, now: Millis) {
-        self.ask(Part::Picture, work, checks, TryAsk::Picture {}, now);
+    fn ask_picture(&mut self, work: PhoneWork, now: Millis) {
+        self.ask(Part::Picture, work, TryAsk::Picture {}, now);
     }
 
-    fn ask_log(&mut self, work: PhoneWork, checks: bool, now: Millis) {
+    fn ask_log(&mut self, work: PhoneWork, now: Millis) {
         if let Place::Taken(test) = &self.place {
             let from = test.printed_to;
-            self.ask(Part::Log, work, checks, TryAsk::Log { from }, now);
+            self.ask(Part::Log, work, TryAsk::Log { from }, now);
         }
     }
 
-    fn answered(
-        &mut self,
-        part: Part,
-        work: PhoneWork,
-        checks: bool,
-        answer: TryAnswer,
-        now: Millis,
-    ) {
+    fn answered(&mut self, part: Part, work: PhoneWork, answer: TryAnswer, now: Millis) {
         let Place::Taken(test) = &mut self.place else {
             return;
         };
         match (part, answer) {
             (Part::Start, TryAnswer::Started { model, system, .. }) => {
                 test.phone = Some((model, system));
-                test.asked = None;
-                self.serve(now);
+                self.open(now);
             }
             // Without a phone the helper is of no use.
             (Part::Start, TryAnswer::Missing { what, say }) => {
@@ -709,11 +818,18 @@ impl PhoneTests {
                     ..PhoneLook::default()
                 });
                 test.printed_to = 0;
-                self.ask_picture(work, checks, now);
+                if let Some(Job::Check(_, app)) = &test.job {
+                    test.runs = Some(app.clone());
+                }
+                self.ask_picture(work, now);
             }
             (Part::Open, TryAnswer::Failed { code, say, printed }) => {
+                // One that is no app is refused before the one that is open ends.
+                if !matches!(code, TryFailure::NoApp | TryFailure::NotForSimulator) {
+                    test.look = None;
+                }
                 let end = Err(PhoneError::Failed { code, say, printed });
-                self.done(checks, end, now);
+                self.done(end, None, now);
             }
             (
                 Part::Picture,
@@ -731,19 +847,18 @@ impl PhoneTests {
                 }
             }
             // The app is open all the same.
-            (Part::Picture, TryAnswer::Failed { .. }) => self.ask_log(work, checks, now),
+            (Part::Picture, TryAnswer::Failed { .. }) => self.ask_log(work, now),
             (Part::Log, TryAnswer::Log { text, next, more }) => {
-                test.printed_to = next;
-                self.looked(checks, text, more, now);
+                self.looked(text, more, Some(next), now);
             }
             (Part::Log, TryAnswer::Failed { .. }) => {
-                self.looked(checks, String::new(), false, now);
+                self.looked(String::new(), false, None, now);
             }
             _ => self.senseless(now),
         }
     }
 
-    fn looked(&mut self, checks: bool, printed: String, more: bool, now: Millis) {
+    fn looked(&mut self, printed: String, more: bool, printed_to: Option<u64>, now: Millis) {
         let Place::Taken(test) = &mut self.place else {
             return;
         };
@@ -756,36 +871,43 @@ impl PhoneTests {
             more,
             ..look.clone()
         };
-        let end = if checks {
-            PhoneDone::Checked(look)
-        } else {
-            PhoneDone::Read(look)
+        let end = match test.job {
+            Some(Job::Read) => PhoneDone::Read(look),
+            _ => PhoneDone::Checked(look),
         };
-        self.done(checks, Ok(end), now);
+        self.done(Ok(end), printed_to, now);
     }
 
     fn gone(&mut self, code: Option<i32>, now: Millis) {
         let place = std::mem::replace(&mut self.place, Place::Free);
         let Place::Taken(test) = place else { return };
-        let was_silent = matches!(test.phase, Phase::Hello { .. });
-        let is_clean = code == Some(0) && !was_silent;
-        let why = test.why.clone().unwrap_or_else(|| {
-            if was_silent && code == Some(UNFIT) {
-                PhoneError::UnfitPath
-            } else if was_silent {
-                PhoneError::NoHelper
-            } else {
+        // Another program's 0 says nothing.
+        let is_clean = code == Some(0) && test.is_known;
+        let (is_ending, is_stopped) = (test.is_ending(), test.is_stopped);
+        let by_agent = is_stopped && test.why.is_none();
+        let why = test.why.unwrap_or_else(|| {
+            if test.is_known {
                 PhoneError::Ended("its helper ended".to_owned())
+            } else if code == Some(UNFIT) {
+                PhoneError::UnfitPath
+            } else {
+                PhoneError::NoHelper
             }
         });
-        match test.call.map(|call| call.wanted) {
-            Some(Wanted::Stop) if is_clean => self.answer(test.agent, Ok(PhoneDone::Stopped)),
-            Some(Wanted::Stop) => self.answer(test.agent, Ok(PhoneDone::Ending)),
-            Some(_) => self.answer(test.agent, Err(why)),
-            None if test.why.is_some() || !matches!(test.phase, Phase::Ending { .. }) => {
-                self.ended = Some((test.agent, words(&why)));
-            }
-            None => {}
+        self.past = Some(Past {
+            agent: test.agent,
+            why: (!by_agent).then(|| words(&why)),
+            stopped: is_stopped.then(|| later(now, KEPT)),
+        });
+        if let Some((call, _)) = test.waits {
+            let end = match (is_ending, is_clean) {
+                (false, _) => Err(why),
+                (true, true) => Ok(PhoneDone::Stopped),
+                (true, false) => Ok(PhoneDone::Ending),
+            };
+            self.answer(call, end);
+        } else if !is_ending {
+            self.keep(test.agent, test.job, Err(why), None, now);
         }
         if is_clean {
             self.next_early(now);
@@ -808,7 +930,7 @@ impl PhoneTests {
         }
         (*sweeping, *swept_at) = (false, Some(now));
         for early in std::mem::take(&mut self.early) {
-            self.answer(early.agent, Err(PhoneError::StillDeleting));
+            self.answer(early.call, Err(PhoneError::StillDeleting));
         }
     }
 
@@ -819,7 +941,7 @@ impl PhoneTests {
             .partition(|early| now < early.until);
         self.early = stay;
         for early in over {
-            self.answer(early.agent, Err(PhoneError::StillDeleting));
+            self.answer(early.call, Err(PhoneError::StillDeleting));
         }
         let test = match &mut self.place {
             Place::Free => return,
@@ -831,14 +953,12 @@ impl PhoneTests {
             }
             Place::Taken(test) => test,
         };
-        if let Some(call) = test.call.take_if(|call| now >= call.until) {
-            let agent = test.agent;
-            let end = match (call.wanted, &test.asked) {
-                (Wanted::Stop, _) => PhoneDone::Ending,
-                (_, Some(asked)) => PhoneDone::Working(asked.work),
-                (_, None) => PhoneDone::Working(PhoneWork::Making),
+        if let Some((call, _)) = test.waits.take_if(|(_, until)| now >= *until) {
+            let end = match test.is_ending() {
+                true => PhoneDone::Ending,
+                false => PhoneDone::Working(test.work()),
             };
-            self.out.push(PhoneDo::Answer(agent, Ok(end)));
+            self.out.push(PhoneDo::Answer(call, Ok(end)));
         }
         match test.phase {
             Phase::Hello { until } if now >= until => {
@@ -847,6 +967,10 @@ impl PhoneTests {
             }
             Phase::Live if test.asked.as_ref().is_some_and(|it| now >= it.until) => {
                 self.fail(PhoneError::Ended("its helper gave no answer".into()), now);
+            }
+            // One that hangs while nobody asks it anything.
+            Phase::Live if now >= test.until => {
+                self.fail(PhoneError::Ended("its time is over".into()), now);
             }
             Phase::Ending { until } if now >= until => self.kill(),
             _ => {}
