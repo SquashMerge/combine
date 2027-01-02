@@ -16,28 +16,15 @@ fi
 
 DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 export DEVELOPER_DIR
-made=$(mktemp -d "${TMPDIR:-/tmp}/combine-try-app.XXXXXX")
-
-# All runs of this account have their phones below one folder, so that each run can take away what a
-# stopped one left. `sweep` leaves alone what somebody still uses.
+# All runs of this account have their phones below one folder. A watcher in a session of its own waits
+# for the end of this script, whatever ends it, and takes away what is left; the next run does too.
+# `sweep` leaves alone what somebody still uses.
 COMBINE_TRY_ROOT=$(getconf DARWIN_USER_TEMP_DIR)combine-try-real
 export COMBINE_TRY_ROOT
-mkdir -p "$COMBINE_TRY_ROOT"
+made=$COMBINE_TRY_ROOT/app.$$
+mkdir -p "$made"
 sweep=$root/crates/combine-try/tests/support/sweep.py
-
-end() {
-  code=$?
-  trap - EXIT HUP INT TERM
-  rm -rf "$made"
-  # After a stop, calls may still be under way, and whoever stopped this may not wait for them. So
-  # the sweep goes on by itself, in a session of its own.
-  if [ -x "$COMBINE_TRY_ROOT/combine-try" ]; then
-    /usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT" --detached
-  fi
-  exit "$code"
-}
-trap end EXIT
-trap 'exit 130' HUP INT TERM
+/usr/bin/python3 -I -B "$sweep" "$COMBINE_TRY_ROOT" --after $$
 COMBINE_TRY_APP=$made/Try.app
 export COMBINE_TRY_APP
 mkdir "$COMBINE_TRY_APP"

@@ -1082,3 +1082,19 @@ fn a_pipe_in_the_logs_place_stops_nothing() {
     helper.stop();
     scene.assert_nothing_left();
 }
+
+/// Apple's programs in a phone write to a second folder where the path has to be changed for a URL.
+#[test]
+fn a_folder_with_a_space_in_its_path_is_refused() {
+    let scene = Scene::new();
+    let (_ours, its) = UnixStream::pair().unwrap();
+    let folder = scene.dir.join("Application Support/try");
+    let status = Command::new(HELPER)
+        .args(["run", "--folder"])
+        .arg(&folder)
+        .stdin(Stdio::from(OwnedFd::from(its)))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert!(!folder.exists());
+}
