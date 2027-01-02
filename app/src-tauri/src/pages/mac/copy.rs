@@ -175,6 +175,16 @@ unsafe extern "C-unwind" fn by_order(
     at(one).cmp(&at(other)).into()
 }
 
+/// Whether WebKit leaves out of a page what the window covers of its view, as it does unless [`prepare`]
+/// told it not to.
+pub fn leaves_out_covered(web: &WKWebView) -> bool {
+    // SAFETY: a private getter without arguments, called only where the view has it.
+    unsafe {
+        !web.respondsToSelector(sel!(_automaticallyAdjustsContentInsets))
+            || msg_send![web, _automaticallyAdjustsContentInsets]
+    }
+}
+
 /// Has a copy run as if it were in sight, silently and in the appearance asked for.
 pub fn prepare(web: &WKWebView, scheme: PageScheme) {
     web.setAutoresizingMask(NSAutoresizingMaskOptions::ViewNotSizable);
@@ -186,13 +196,21 @@ pub fn prepare(web: &WKWebView, scheme: PageScheme) {
         }
     };
     let appearance = NSAppearance::appearanceNamed(name);
-    // SAFETY: a public setter of every view, and two private ones that are called only where the
+    // SAFETY: a public setter of every view, and private ones that are called only where the
     // view has them, with the types they take. Without the first a covered page's timers run once
     // a second and it draws no frames.
     unsafe {
         let _: () = msg_send![web, setAppearance: appearance.as_deref()];
         if web.respondsToSelector(sel!(_setWindowOcclusionDetectionEnabled:)) {
             let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+        }
+        // Of a view that reaches under the title bar WebKit leaves out what the bar covers, and a page
+        // would be laid out anew when it is moved there or away.
+        if web.respondsToSelector(sel!(_setAutomaticallyAdjustsContentInsets:))
+            && web.respondsToSelector(sel!(_setTopContentInset:))
+        {
+            let _: () = msg_send![web, _setAutomaticallyAdjustsContentInsets: false];
+            let _: () = msg_send![web, _setTopContentInset: 0.0f64];
         }
         if web.respondsToSelector(sel!(_setPageMuted:)) {
             // Audio, and nothing else.

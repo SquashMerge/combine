@@ -205,6 +205,21 @@ fn is_cover(view: &NSView) -> bool {
     })
 }
 
+/// How much of the top of a page's view WebKit leaves out, since the title bar covers it: nothing in an
+/// agent's test copy, which the app tells it not to.
+fn covered(web: &WKWebView) -> f64 {
+    // SAFETY: a private getter without arguments, called only where the view has it.
+    let leaves_out = unsafe {
+        !web.respondsToSelector(sel!(_automaticallyAdjustsContentInsets))
+            || msg_send![web, _automaticallyAdjustsContentInsets]
+    };
+    if leaves_out {
+        web.safeAreaInsets().top
+    } else {
+        0.0
+    }
+}
+
 /// A page and its place in a picture of the window, from that one's lower left corner.
 type Placed = (Retained<WKWebView>, NSRect);
 
@@ -221,7 +236,7 @@ pub fn in_sight() -> Option<(Vec<Placed>, NSSize)> {
         if content.isFlipped() {
             at.origin.y = whole.height - at.origin.y - at.size.height;
         }
-        at.origin.y -= web.safeAreaInsets().top;
+        at.origin.y -= covered(&web);
         (web, at)
     };
     let mut pages = views();
@@ -267,12 +282,12 @@ pub fn at_point(from: &WKWebView, (x, y): (u32, u32)) -> Option<(Retained<WKWebV
             web.bounds().size.height - y
         }
     };
-    let y = turned(from, f64::from(y) + from.safeAreaInsets().top);
+    let y = turned(from, f64::from(y) + covered(from));
     let in_window = from.convertPoint_toView(NSPoint::new(f64::from(x), y), None);
     let mut views = views();
     while let Some(web) = views.pop() {
         let at = web.convertPoint_fromView(in_window, None);
-        let y = turned(&web, at.y) - web.safeAreaInsets().top;
+        let y = turned(&web, at.y) - covered(&web);
         let point = NSRect::new(at, NSSize::new(0.5, 0.5));
         let is_there = touch(point, web.visibleRect()) && at.x >= 0.0 && y >= 0.0;
         if is_there && !web.isHiddenOrHasHiddenAncestor() {
