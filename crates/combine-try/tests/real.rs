@@ -54,8 +54,8 @@ impl Test {
     }
 
     fn new(name: &str) -> Test {
-        // As deep as the daemon's own folder is, for somebody with a long name.
-        let deep = format!("{LONG_HOME}/Library/Application Support/com.squashmerge.combined");
+        // As deep as the daemon's folder for tests is, for somebody with a long name.
+        let deep = format!("{LONG_HOME}/.local/state/combine/0123456789abcdef");
         // tools/verify-try sweeps this folder, also when this program was stopped.
         let base = std::env::var("COMBINE_TRY_ROOT").expect("run sh tools/verify-try");
         let base = fs::canonicalize(base).unwrap();
@@ -63,7 +63,7 @@ impl Test {
         let pad = deep
             .len()
             .saturating_sub(base.as_os_str().len() + short.len() + 2);
-        let dir = base.join(format!("{short} {}", "x".repeat(pad)));
+        let dir = base.join(format!("{short}-{}", "x".repeat(pad)));
         fs::create_dir_all(&dir).unwrap();
         let (ours, its) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(LONG)).unwrap();
@@ -142,10 +142,9 @@ impl Test {
     }
 
     fn folder(&self) -> Option<PathBuf> {
-        fs::read_dir(self.folders())
-            .unwrap()
-            .next()
-            .map(|entry| entry.unwrap().path())
+        // The helper makes it, a moment after its start.
+        let mut entries = fs::read_dir(self.folders()).ok()?;
+        entries.next().map(|entry| entry.unwrap().path())
     }
 
     fn assert_nothing_left(&self, phone: &str) {
@@ -246,6 +245,14 @@ fn it_shows_the_app_and_leaves_nothing() {
     );
 
     assert!(!others().contains(&phone), "Xcode doesn't show it");
+    // Nothing of the phone writes beside its folder: `found` has what is next to it with its name.
+    let own = test.dir.file_name().unwrap().to_str().unwrap();
+    let beside = fs::read_dir(test.dir.parent().unwrap()).unwrap();
+    let found: Vec<_> = beside
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(&own[..own.len() - 1]))
+        .collect();
+    assert_eq!(found, [own]);
 
     // An app that ends at once keeps the phone.
     let quits = test.open(&["--quit"]);

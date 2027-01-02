@@ -5781,7 +5781,7 @@ Agents call their own host's daemon through the MCP shim; the client sees their 
     combine-try run --folder <FOLDER>     one test
     combine-try sweep --folder <FOLDER>   deletes what ended helpers left
 
-`<FOLDER>` is `<daemon data>/try/`. Each daemon has its own, so one never touches another's phones.
+`<FOLDER>` is `~/.local/state/combine/try/<16 hexadecimal digits>/`, the start of the SHA-256 of the daemon's data folder. So each daemon has its own, and one never touches another's phones. **It isn't in the data folder, because of the space in `Application Support`:** some of Apple's programs in a phone write to the path as a URL has it, and so leave files of some 12 MB in a second folder, `Application%20Support`, which nobody would delete (seen with iOS 27.3). `run` refuses a path with anything but ASCII letters, digits and `-._~`.
 
 **What they say to each other.** `run` has one end of a pair of connected sockets as its standard input, and the daemon has the other. The frames are those of the wire (`u32` length, `u8` kind, payload): kind 1 is a JSON message, kind 2 a picture: the number of its request (`u64`) and then the JPEG, so that other frames may come between. The types are in `combine-protocol` (`try_helper.rs`). They are no part of the wire protocol and don't change its version. An unknown message or field, or a frame that is too long, ends the helper.
 

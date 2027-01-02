@@ -4,7 +4,8 @@ mod inbox;
 mod sweep;
 mod test;
 
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -46,12 +47,29 @@ pub fn main() -> ExitCode {
         return usage();
     }
     if command == "run" {
+        if !is_plain(&folder) {
+            note(format_args!(
+                "{}: a phone's folder can't have a space or another unusual letter in its path",
+                folder.display()
+            ));
+            return ExitCode::from(USAGE);
+        }
         test::run(&folder, limits())
     } else if command == "sweep" {
         sweep::run(&folder)
     } else {
         usage()
     }
+}
+
+/// Some of Apple's programs in a phone take their folder's path from a URL as it stands. Where a URL has
+/// `%20` for a space they write to another folder of that name, next to ours, which nobody deletes.
+fn is_plain(folder: &Path) -> bool {
+    folder
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"/-._~".contains(byte))
 }
 
 fn usage() -> ExitCode {
