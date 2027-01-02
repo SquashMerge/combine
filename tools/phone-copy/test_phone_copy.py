@@ -341,6 +341,27 @@ class PhoneTest(unittest.TestCase):
         self.assertEqual(phone_copy.recover(said["copy"], self.state, self.simctl)["state"], "ended")
         self.assert_nothing_left(said)
 
+    def test_a_set_that_nobody_noted_goes_only_while_it_is_empty(self):
+        said = self.ready()
+        both = self.processes(slots.read(self.state)[1])
+        os.kill(both["supervisor"], signal.SIGSTOP)
+        os.kill(both["remover"], signal.SIGKILL)
+        os.kill(both["supervisor"], signal.SIGKILL)
+        self.assertEqual(phone_copy.stop(said["copy"], self.state)["state"], "kept")
+        # As it is when the supervisor is killed right after it made the folder.
+        its_set = Path(sim.set_of(said["root"]))
+        shutil.rmtree(its_set)
+        its_set.mkdir()
+        slots.note(slots.path(self.state, 1), said["copy"], set=None, device_id=None)
+        (its_set / "somebodys").mkdir()
+        told = phone_copy.recover(said["copy"], self.state, self.simctl)
+        self.assertEqual(told["state"], "kept")
+        self.assertIn("another folder is in the place", told["why"])
+        (its_set / "somebodys").rmdir()
+        self.assertEqual(phone_copy.recover(said["copy"], self.state, self.simctl)["state"], "ended")
+        self.assertFalse(os.path.lexists(said["root"]))
+        self.assertEqual(phone_copy.listed(self.state), {"slots": []})
+
     def test_a_killed_remover_ends_the_copy(self):
         said = self.ready()
         os.kill(self.processes(slots.read(self.state)[1])["remover"], signal.SIGKILL)
