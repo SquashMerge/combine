@@ -4,7 +4,7 @@ import type { TermId } from '../../src/model/ids';
 import { agentTest } from '../support/memoryAgentTestPort';
 
 const step = (kind: TestStep['kind'], patch: Partial<TestStep> = {}): string =>
-  stepWords({ number: 1, of: 1, kind, on: null, text: null, characters: null, ...patch });
+  stepWords({ number: 1, of: 1, kind, on: null, text: null, characters: null, ...patch }).replace(/[\u2068\u2069]/g, '');
 
 it('says what a step does, and of a text that may be a secret only how long it is', () => {
   expect([
@@ -20,6 +20,10 @@ it('says what a step does, and of a text that may be a secret only how long it i
     'presses a key', 'presses Enter', 'scrolls', 'goes to /cart',
     'chooses a value in “Colour”', 'chooses “red” in “Colour”', 'waits', 'waits for “Done”',
   ]);
+});
+
+it('keeps the direction marks of a page to its own words', () => {
+  expect(stepWords({ number: 1, of: 1, kind: 'type', on: 'a\u202e\u2069b', text: null, characters: 2 })).toBe('types 2 characters in “\u2068a\u202eb\u2069”');
 });
 
 it('knows an agent by its terminal, and by its connection only where that isn’t known', () => {

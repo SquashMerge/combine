@@ -23,7 +23,9 @@ const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
 const passes = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const shown = () => screen.queryByRole('region', { name: /^\w+ tests / });
 const mark = (name = /watch/) => screen.getByRole('button', { name });
-const says = () => shown()!.querySelector('.test-says')!.textContent;
+/** Without the marks around a page's own words. */
+const plain = (text: string | null) => text?.replace(/[\u2068\u2069]/g, '');
+const says = () => plain(shown()!.querySelector('.test-says')!.textContent);
 const title = () => shown()!.querySelector('h2')!.textContent;
 const isGrey = () => shown()!.querySelector('.test-body')!.hasAttribute('data-dimmed');
 const change = () => screen.queryByRole('button', { name: /^Test \d of \d/ });
@@ -202,6 +204,21 @@ it.each([
   expect(port.asked).toHaveLength(1);
 });
 
+it('draws no picture from before the app was hidden, and asks anew once it is shown again', async () => {
+  await mount({});
+  press(mark());
+  await settle();
+  for (const now of [true, false]) {
+    hidden = now;
+    fireEvent(document, new Event('visibilitychange'));
+  }
+  await gives(0, 1);
+  expect(drawImage).not.toHaveBeenCalled();
+  expect(port.asked.map(({ seen }) => seen)).toEqual([0, 0]);
+  await gives(1, 2);
+  expect(drawImage).toHaveBeenCalledOnce();
+});
+
 it('draws no picture that is ready only once the app is hidden', async () => {
   let ready = (_: unknown) => {};
   vi.stubGlobal('createImageBitmap', () => new Promise((done) => { ready = done; }));
@@ -307,7 +324,7 @@ it('says when there is no picture, and tries again when the next one is due', as
 it('tells a screen reader of each state and step that stays, and not of the seconds', async () => {
   await mount({});
   press(mark());
-  const spoken = () => within(shown()!).getByRole('status').textContent;
+  const spoken = () => plain(within(shown()!).getByRole('status').textContent);
   const step = (number: number) => ({ number, of: 3, kind: 'click' as const, on: 'Save', text: null, characters: null });
   await passes(1_000);
   expect(spoken()).toBe('Works in the page');

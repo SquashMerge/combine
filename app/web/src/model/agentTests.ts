@@ -139,7 +139,8 @@ export const testsIn = (tests: readonly AgentTest[], { hostId, path }: SpaceKey)
 export const pageName = ({ page, title }: AgentTest): string =>
   page.kind === 'app' ? page.url : title !== null && title.trim() !== '' ? title : page.panel;
 
-const quoted = (words: string): string => `“${words}”`;
+/** In marks that keep the direction of a page's words from the rest of the line, as `<bdi>` does, also where they have such marks. */
+const quoted = (words: string): string => `“\u2068${words.replace(/[\u2066-\u2069]/g, '')}\u2069”`;
 
 /** What a step does, in words that follow "Step 2 of 5:". */
 export function stepWords({ kind, on, text: what, characters }: TestStep): string {

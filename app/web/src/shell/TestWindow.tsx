@@ -82,7 +82,7 @@ export function TestWindow({ test, over, tests, onWatch, port, placement, now = 
       }}
     >
       <header className="detail-modal-header" data-popup-header>
-        <h2 id={`${id}-title`} title={pageName(test)}>{test.agentName} tests {pageName(test)}</h2>
+        <h2 id={`${id}-title`} title={pageName(test)}><bdi>{test.agentName}</bdi> tests <bdi>{pageName(test)}</bdi></h2>
         {place >= 0 && near.length > 1 && next !== undefined && (
           <TestSwitch place={place + 1} of={near.length} onNext={() => onWatch(next)} />
         )}
@@ -174,12 +174,13 @@ function usePictures(
     let live = true;
     let looking = false;
     let seen = 0;
-    // Nobody looks at what comes too late, so it isn't drawn.
+    /** How often the app was hidden or shown. */
+    let turns = 0;
     const canBeSeen = (): boolean => live && !document.hidden && newest.current?.id === id;
-    const draw = async ({ jpeg, number }: TestPicture): Promise<void> => {
+    const draw = async ({ jpeg, number }: TestPicture, isWanted: () => boolean): Promise<void> => {
       const bitmap = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }));
       const to = canvas.current;
-      if (canBeSeen() && to !== null) {
+      if (isWanted() && to !== null) {
         to.width = bitmap.width;
         to.height = bitmap.height;
         to.getContext('2d')?.drawImage(bitmap, 0, 0);
@@ -192,18 +193,21 @@ function usePictures(
       if (looking) return;
       looking = true;
       while (canBeSeen()) {
+        const turn = turns;
+        // What was asked for before the app was hidden is never drawn.
+        const isWanted = (): boolean => canBeSeen() && turns === turn;
         let again = AGAIN_MS;
         let isWell = false;
         try {
           const came = await port.look(id, seen);
           if (came.kind === 'over') break; // The list says so too.
           again = came.again;
-          if (came.picture !== null && canBeSeen()) await draw(came.picture);
+          if (came.picture !== null && isWanted()) await draw(came.picture, isWanted);
           isWell = came.kind !== 'nothing';
         } catch (cause) {
           console.debug("an agent's test gives no picture", cause);
         }
-        if (!canBeSeen()) break;
+        if (!isWanted()) continue;
         setFailed(!isWell);
         // The wait is here and not in the app: without the window nothing is taken after it.
         await new Promise<void>((done) => {
@@ -214,6 +218,7 @@ function usePictures(
       looking = false;
     };
     const onVisible = (): void => {
+      turns += 1;
       wake.current();
       void look();
     };
