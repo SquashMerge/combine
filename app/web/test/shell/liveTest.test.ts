@@ -108,7 +108,10 @@ it('shows another test only once it is there instead of the last', async () => {
 it('asks anew when the page went or came by itself', async () => {
   want(1, 100, false);
   await answers(false);
-  expect([live.isLive(), isOpen(150)]).toEqual([false, true]);
+  expect(live.isLive()).toBe(false);
+  // It may come there as soon as it has its view, before the list tells of it: nothing is open there till
+  // the app was told that nobody watches.
+  expect(isOpen(150)).toBe(false);
   want(1, 100, false);
   expect(port.watched).toHaveLength(1);
   // It has its view only now.
@@ -119,7 +122,11 @@ it('asks anew when the page went or came by itself', async () => {
   want(1, 100, false);
   expect([live.isLive(), hole(), isOpen(150), port.watched.length]).toEqual([false, null, false, 3]);
   await answers(false);
-  expect([isOpen(150), port.watched.length]).toEqual([true, 3]);
+  expect([isOpen(150), port.watched.length]).toEqual([false, 3]);
+  live.want(null);
+  expect(isOpen(150)).toBe(false);
+  await answers(false);
+  expect(isOpen(150)).toBe(true);
 });
 
 it('doesn’t take the answer for a page that went after it', async () => {
@@ -130,7 +137,30 @@ it('doesn’t take the answer for a page that went after it', async () => {
   await answers(true);
   expect([live.isLive(), hole(), isOpen(200), port.watched.length]).toEqual([false, null, false, 3]);
   await answers(false);
+  live.want(null);
+  await answers(false);
   expect(isOpen(200)).toBe(true);
+});
+
+it('moves on with what may be there, of a page that wasn’t', async () => {
+  want(1, 100, false);
+  await answers(false);
+  want(1, 400, false);
+  expect([isOpen(150), isOpen(450)]).toEqual([false, false]);
+  await answers(false);
+  expect([isOpen(150), isOpen(450)]).toEqual([true, false]);
+});
+
+it('doesn’t show another under the name of the first when that is chosen again before the answer', async () => {
+  want(1, 100);
+  await answers(true);
+  want(2, 100);
+  want(1, 100);
+  expect([live.isLive(), hole(), isOpen(150)]).toEqual([false, null, false]);
+  await answers(true);
+  expect([live.isLive(), hole(), port.watched.at(-1)!.test]).toEqual([false, null, 1]);
+  await answers(true);
+  expect([live.isLive(), hole()]).toEqual([true, [100, 300]]);
 });
 
 it('has pictures and stays shut when the app doesn’t answer, and goes on when it does', async () => {

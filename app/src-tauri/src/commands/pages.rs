@@ -684,6 +684,16 @@ pub async fn look_at_test(
         .map_err(|err| err.to_string())
 }
 
+/// Combine's own page loads anew. The copy it showed is hidden at once, in this step of the main thread: the
+/// new page knows nothing of it, and may have a hole there for a page of the user's.
+pub fn app_loaded(drives: &Drives) {
+    let turn = drives.app_loaded();
+    #[cfg(target_os = "macos")]
+    crate::pages::mac::hide_live_now(turn);
+    #[cfg(not(target_os = "macos"))]
+    let _ = turn;
+}
+
 /// Shows an agent's test copy itself at a place of Combine's page, or none any more. `done` gets one
 /// word, once the view is moved: whether that copy is at that very place. Until then it may be where it
 /// was. When not, there is none, unless a later call has it so. On the main thread, so that the calls

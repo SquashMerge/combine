@@ -56,7 +56,11 @@ export class LiveTest {
   readonly start = (): void => this.ask();
 
   /** Whether the window shows the page itself. */
-  readonly isLive = (): boolean => this.there !== null && this.there.test === this.wish?.test && !this.isLate;
+  readonly isLive = (): boolean => {
+    const test = this.wish?.test;
+    // Not while another is asked for, which the app may show by now.
+    return this.there !== null && this.there.test === test && !this.isLate && (this.asked === null || this.asked.wish?.test === test);
+  };
 
   readonly onChange = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -109,7 +113,8 @@ export class LiveTest {
     this.asked = null;
     this.isLate = false;
     this.there = isThere ? asked.wish : null;
-    this.places = this.there === null ? [] : [rectOf(this.there.place)];
+    // One that isn't there now may yet come there by itself, once it has its view.
+    this.places = asked.wish === null ? [] : [rectOf(asked.wish.place)];
     // What was said of the page meanwhile may be newer than this.
     const isOld = this.isStale && isThere !== this.listed;
     if (isOld) this.there = null;
@@ -119,7 +124,7 @@ export class LiveTest {
 
   private settle(): void {
     const { there, wish, asked } = this;
-    const isOpen = there !== null && wish !== null && this.isLive() && (asked === null || asked.wish?.test === wish.test);
+    const isOpen = there !== null && wish !== null && this.isLive();
     const wanted = isOpen ? [there, wish, asked?.wish ?? there] : [];
     cutThrough(wanted.length === 0 ? null : inAll(wanted.map(({ place }) => rectOf(place))), this.places);
     const isLive = this.isLive();

@@ -65,6 +65,7 @@ define_class!(
 );
 
 type Call = Box<dyn FnOnce() + Send>;
+type OnLoad = Box<dyn Fn()>;
 
 /// The app's window and main thread. One per program.
 pub struct App {
@@ -74,6 +75,8 @@ pub struct App {
     pub main: WebView,
     /// How often a page got through to one of the app's own schemes or its handler.
     pub main_asked: Arc<AtomicUsize>,
+    /// What is done when a new document of the main view begins.
+    pub on_load: Rc<RefCell<Option<OnLoad>>>,
     calls: Receiver<Call>,
     calling: Sender<Call>,
 }
@@ -123,7 +126,14 @@ impl App {
         };
         let told = Arc::clone(&main_asked);
         let content = window.contentView().expect("a content view");
+        let on_load: Rc<RefCell<Option<OnLoad>>> = Rc::default();
+        let loads = Rc::clone(&on_load);
         let main = WebViewBuilder::new()
+            .with_on_page_load_handler(move |event, _| {
+                if let (wry::PageLoadEvent::Started, Some(done)) = (event, &*loads.borrow()) {
+                    done();
+                }
+            })
             .with_id("main")
             .with_incognito(true)
             .with_bounds(wry::Rect {
@@ -146,6 +156,7 @@ impl App {
             window,
             main,
             main_asked,
+            on_load,
             calls,
             calling,
         };

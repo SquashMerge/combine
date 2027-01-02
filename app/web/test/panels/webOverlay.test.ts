@@ -1,6 +1,6 @@
 /** What lies over a web page's tile (#458): while anything does, the page is below, seen through a hole. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { OVERLAYS, canvasClip, cutHoles, cutThrough } from '../../src/panels/webCover';
+import { OVERLAYS, canvasClip, cutHoles, cutThrough, isCrossed } from '../../src/panels/webCover';
 import { WebPages } from '../../src/panels/webPages';
 import { cssFiles, filesUnder, parseRules, read, srcRoot } from '../support/css';
 import { HOST_A } from '../support/snapshots';
@@ -209,6 +209,21 @@ it('cuts a hole only for a page that is drawn', async () => {
   port.say('a', { type: 'crashed' });
   expect(document.documentElement.hasAttribute('data-web-hole')).toBe(false);
   expect(canvas.style.clipPath).toBe('');
+});
+
+it.each(['layout', 'rail'])('sees a menu within the %s that lies over the window of a test', (where) => {
+  const shell = box(0, 0, 800, 600, { class: 'shell' });
+  const within = document.createElement(where === 'rail' ? 'nav' : 'div');
+  if (where === 'layout') within.className = 'layout';
+  const menu = box(100, 100, 50, 50, { role: 'menu' });
+  within.append(menu);
+  shell.append(within);
+  document.body.append(shell);
+  expect(isCrossed({ left: 140, top: 140, right: 300, bottom: 300 })).toBe(true);
+  expect(isCrossed({ left: 160, top: 140, right: 300, bottom: 300 })).toBe(false);
+  // One over that window is none of its.
+  document.body.append(menu);
+  expect(isCrossed({ left: 140, top: 140, right: 300, bottom: 300 })).toBe(false);
 });
 
 it('knows every fixed layer and every popup of the app', () => {

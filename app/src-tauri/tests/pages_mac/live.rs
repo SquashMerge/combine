@@ -1,7 +1,9 @@
 //! Somebody watches an agent's test copy itself (#563): it is moved to where they see it, and its page
 //! notices none of that.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
@@ -9,6 +11,7 @@ use std::time::Duration;
 use combine_app::pages::drive::watch::{Looked, Test, TestState};
 use combine_app::pages::drive::{Drives, Times};
 use combine_app::pages::engine::{InSight, Place};
+use combine_app::pages::mac::hide_live_now;
 use combine_protocol::{PageScheme, PageTarget};
 use objc2::rc::Retained;
 use objc2::{msg_send, AnyThread};
@@ -479,4 +482,46 @@ pub fn a_crash_while_live_leaves_a_cover(app: &App, dir: &Path) {
     assert!(!watch(app, drives, Some((id, SMALL))));
     // SAFETY: a plain getter of a live view.
     assert!(unsafe { place.superview() }.is_none());
+}
+
+pub fn a_reload_of_combine_hides_what_is_live(app: &App, dir: &Path) {
+    let rig = Rig::new(app, dir);
+    let copies = &rig.copies(dir, Times::default());
+    let drives = &rig.hosts.drives;
+    rig.put("p", &[], &[("index.html", PAGE)]);
+    ask(&rig, 1, 9, "p", USUAL);
+    copies.report(app, 1);
+    let page = app.views().remove(0);
+    let id = becomes(app, drives, 9, false).id;
+    assert!(watch(app, drives, Some((id, SMALL))));
+    becomes(app, drives, 9, true);
+
+    // It is gone with the first step of the new document, which can have drawn nothing by then, and a wish
+    // of the one before that is still on its way doesn't bring it back.
+    let seen = Rc::new(RefCell::new(None));
+    let (of, view, saw) = (drives.clone(), page.clone(), Rc::clone(&seen));
+    *app.on_load.borrow_mut() = Some(Box::new(move || {
+        let before = lies_at(&view);
+        let late = watching(&of, Some((id, SMALL)));
+        hide_live_now(of.app_loaded());
+        *saw.borrow_mut() = Some((before, lies_at(&view), late));
+    }));
+    app.main.load_html("<title>main</title>").expect("it loads");
+    assert!(app.until(|| seen.borrow().is_some()));
+    *app.on_load.borrow_mut() = None;
+    let (before, after, late) = seen.take().expect("seen");
+    assert_eq!((before, after), ((100.0, 480.0 - 50.0 - 200.0), (0.0, 0.0)));
+    assert!(app.until(|| late.try_recv() == Ok(false)));
+    assert!(lies_at(&page) == (0.0, 0.0));
+    becomes(app, drives, 9, false);
+    // The new one can watch it.
+    assert!(watch(app, drives, Some((id, SMALL))));
+    assert!(lies_at(&page) != (0.0, 0.0));
+    assert!(!watch(app, drives, None));
+}
+
+/// Where the holder of a page is. One that is hidden is in the corner.
+fn lies_at(page: &WKWebView) -> (f64, f64) {
+    let origin = holder(page).frame().origin;
+    (origin.x, origin.y)
 }
