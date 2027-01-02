@@ -600,6 +600,43 @@ fn an_open_without_a_sure_end_ends_the_test() {
 }
 
 #[test]
+fn an_app_that_ended_as_it_opened_ties_the_phone_to_no_approval() {
+    let (mut rig, helper) = Rig::ready();
+    rig.check(A, app("Two"));
+    let (id, _) = rig.asked(helper);
+    rig.answer(helper, id, failed(TryFailure::AppEnded));
+    rig.said();
+    rig.allows(|_| false);
+    assert!(rig.did().is_empty());
+    rig.allows(|app| app == "Two");
+    rig.check(A, app("Two"));
+    rig.opens(helper, "/p/build/Two.app");
+    rig.did();
+    rig.allows(|_| false);
+    assert!(is_ask(&rig.did(), helper, &STOP));
+}
+
+#[test]
+fn nothing_is_remembered_of_an_agent_that_has_left() {
+    for code in [0, 1] {
+        for stops_first in [true, false] {
+            let (mut rig, helper) = Rig::ready();
+            if stops_first {
+                rig.stop(A);
+            }
+            rig.leaves(A);
+            rig.did();
+            rig.gone(helper, code);
+            rig.did();
+            rig.stop(A);
+            rig.read(A);
+            let none = || (A, Err(PhoneError::UnknownTest(None)));
+            assert_eq!(rig.said(), [none(), none()], "{code}, {stops_first}");
+        }
+    }
+}
+
+#[test]
 fn another_agents_test_leaves_a_result_alone() {
     for is_stopped in [true, false] {
         let (mut rig, helper) = Rig::ready();

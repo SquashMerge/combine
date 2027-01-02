@@ -175,6 +175,8 @@ struct Test {
     is_leaving: bool,
     /// The agent has asked for the end.
     is_stopped: bool,
+    /// The agent isn't there any more, so nothing is remembered for it.
+    is_orphan: bool,
     until: Millis,
     /// What it is at, and the helper's part of it.
     job: Option<Job>,
@@ -510,6 +512,7 @@ impl PhoneTests {
         self.past.remove(&agent);
         if let Some(test) = self.own(agent) {
             test.waits = None;
+            test.is_orphan = true;
             self.end(now);
         }
     }
@@ -570,6 +573,7 @@ impl PhoneTests {
             is_known: false,
             is_leaving: false,
             is_stopped: false,
+            is_orphan: false,
             until: later(now, LIFE),
             job: Some(Job::Check(early.space, early.app)),
             asked: None,
@@ -838,7 +842,8 @@ impl PhoneTests {
                 match code {
                     // One that is no app is refused before the one that is open ends.
                     TryFailure::NoApp | TryFailure::NotForSimulator => {}
-                    TryFailure::AppEnded => test.look = None,
+                    // Nothing runs, and nothing can be read.
+                    TryFailure::AppEnded => (test.look, test.runs) = (None, None),
                     // It may run all the same, and no app runs that nobody knows of.
                     _ => return self.fail(why, now),
                 }
@@ -912,7 +917,9 @@ impl PhoneTests {
             stopped: is_stopped.then(|| later(now, KEPT)),
             is_deleted: is_clean,
         };
-        self.past.insert(test.agent, past);
+        if !test.is_orphan {
+            self.past.insert(test.agent, past);
+        }
         if let Some((call, _)) = test.waits {
             let end = match (is_ending, is_clean) {
                 (false, _) => Err(why),
