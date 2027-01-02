@@ -11,7 +11,7 @@ use combine_app::pages::engine::Place;
 use combine_protocol::{PageScheme, PageTarget};
 use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindowStyleMask};
+use objc2_app_kit::{NSBox, NSBoxType, NSView, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_web_kit::WKWebView;
 use serde_json::{json, Value};
@@ -27,7 +27,7 @@ const PAGE: &str = r#"<body style="margin:0;background:white"><button style="pos
   window.noticed = []; window.pointed = []; window.frames_ = 0;
   for (const kind of ["visibilitychange", "focusin", "scroll"]) document.addEventListener(kind, () => noticed.push(kind));
   for (const kind of ["focus", "blur", "resize", "pagehide"]) addEventListener(kind, () => noticed.push(kind));
-  for (const kind of ["mousemove", "mouseover"]) addEventListener(kind, (event) => pointed.push([event.clientX, event.clientY]));
+  for (const kind of ["mousemove", "mouseover", "mousedown"]) addEventListener(kind, (event) => pointed.push([event.clientX, event.clientY]));
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => noticed.push("ratio"));
   (function frame() { frames_ += 1; requestAnimationFrame(frame); })();
 </script>"#;
@@ -193,7 +193,13 @@ pub fn a_test_shown_live_notices_nothing(app: &App, dir: &Path) {
 
     drives.watch(None);
     becomes(app, drives, 9, false);
-    assert_eq!((holder.frame(), holder.bounds()), (whole, whole));
+    // That is told at once, and the page is moved when the main thread comes to it.
+    assert!(
+        app.until(|| holder.frame() == whole),
+        "{:?}",
+        holder.frame()
+    );
+    assert_eq!(holder.bounds(), whole);
     assert!(up(app, &holder) < up(app, &mine));
     assert!(runs(), "it draws no frames");
     let now = app.js(&page, IS);
@@ -330,7 +336,12 @@ pub fn one_of_two_tests_is_shown_until_it_ends(app: &App, dir: &Path) {
     let hidden = holder(&pages[0]);
     assert_eq!(hidden.frame(), hidden.bounds());
     let cover = content(app).subviews().objectAtIndex(up(app, &hidden) + 1);
-    assert!(cover.downcast_ref::<WKWebView>().is_none() && cover.isOpaque());
+    let is_plain = cover.downcast_ref::<NSBox>().is_some_and(|cover| {
+        cover.boxType() == NSBoxType::Custom
+            && !cover.isTransparent()
+            && cover.fillColor().alphaComponent() >= 1.0
+    });
+    assert!(is_plain, "{cover:?}");
     assert_eq!(cover.frame(), hidden.frame());
     for page in &pages {
         let noticed = app.js(page, "return noticed");
