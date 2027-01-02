@@ -81,6 +81,15 @@ it('covers a text that the page puts in another field, and one after which the c
   expect(types()).toEqual(['took', false]);
 });
 
+it('covers a text that the page puts in another field while this one shows only dots', () => {
+  field('plain').addEventListener('beforeinput', (event) => {
+    event.preventDefault();
+    field('secret').value = (event as InputEvent).data!;
+    field('plain').value = '•'.repeat(7);
+  });
+  expect(types()).toEqual(['took', true]);
+});
+
 it('leaves nothing behind in the page, however a step ends', () => {
   // In the shown page nobody asks what may be told.
   for (let n = 0; n < 3; n += 1) { field('plain').focus(); does('writable', { clear: false, press: null }); write('a'); }
