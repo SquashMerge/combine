@@ -429,7 +429,14 @@ fn start_and_drop_request_reach_the_agent_and_come_back() {
         terminal: TermId("another".to_string()),
         postponed_until_ms: None,
     };
-    refused(item, other, "The item's agent has changed");
+    let unstarted = add(&rig.daemon, "Sort the tests", daemon::ItemStatus::Todo);
+    refused(unstarted, other, "The item's agent has changed");
+    // A first Start by a window that didn't know of this one.
+    let (request, late) = act(item, start());
+    assert!(matches!(
+        late,
+        TerminalActionReply::Error { request: of, code: ErrorCode::ItemChanged, .. } if of == request
+    ));
     let first = rig.host().tracker[0].id.0;
     refused(first, start(), "The item isn't a to-do any more");
 
