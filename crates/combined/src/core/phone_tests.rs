@@ -2,6 +2,8 @@
 //! apps): whose it is, what it does, and when there is room for the next. Pure: the caller does what
 //! [`PhoneDo`] says and tells what came of it.
 
+use std::collections::BTreeMap;
+
 use combine_protocol::{TryAnswer, TryAsk, TryFailure, TryMissing, TrySaid, TryStep};
 
 use super::ConnectionId;
@@ -220,7 +222,6 @@ enum Part {
 /// A result that no tool waited for.
 #[derive(Debug)]
 struct Kept {
-    agent: ConnectionId,
     job: Job,
     end: PhoneEnd,
     /// Where what the app printed goes on after it.
@@ -228,14 +229,15 @@ struct Kept {
     until: Millis,
 }
 
-/// The test that ended last.
+/// An agent's test that ended last.
 #[derive(Debug)]
 struct Past {
-    agent: ConnectionId,
     /// Why, if its agent didn't end it.
     why: Option<String>,
     /// Until when its agent still hears that its `stop` is done.
     stopped: Option<Millis>,
+    /// Nothing of it is left.
+    is_deleted: bool,
 }
 
 /// The host's place for a phone.
@@ -245,8 +247,9 @@ pub struct PhoneTests {
     version: String,
     place: Place,
     early: Vec<Early>,
-    kept: Option<Kept>,
-    past: Option<Past>,
+    /// Each agent's own, which another's test doesn't touch.
+    kept: BTreeMap<ConnectionId, Kept>,
+    past: BTreeMap<ConnectionId, Past>,
     next: u64,
     out: Vec<PhoneDo>,
 }
@@ -259,6 +262,7 @@ fn words(why: &PhoneError) -> String {
     match why {
         PhoneError::Ended(why) => why.clone(),
         PhoneError::NotApproved => "the user's approval of the app was withdrawn".to_owned(),
+        PhoneError::Failed { say, .. } => say.trim_end_matches('.').to_owned(),
         _ => "its helper couldn't be used".to_owned(),
     }
 }
@@ -284,8 +288,8 @@ impl PhoneTests {
                 swept_at: None,
             },
             early: Vec::new(),
-            kept: None,
-            past: None,
+            kept: BTreeMap::new(),
+            past: BTreeMap::new(),
             next: 0,
             out: Vec::new(),
         }
@@ -403,12 +407,14 @@ impl PhoneTests {
 
     /// Answers with the result of the same job, if nobody had it yet.
     fn has_kept(&mut self, agent: ConnectionId, job: &Job, call: u64, now: Millis) -> bool {
-        self.kept.take_if(|kept| now >= kept.until);
-        let is_it = |kept: &mut Kept| kept.agent == agent && kept.job == *job;
-        let Some(kept) = self.kept.take_if(is_it) else {
+        self.kept.retain(|_, kept| now < kept.until);
+        if self.kept.get(&agent).is_none_or(|kept| kept.job != *job) {
+            return false;
+        }
+        let Some(kept) = self.kept.remove(&agent) else {
             return false;
         };
-        if let (Place::Taken(test), Some(printed_to)) = (&mut self.place, kept.printed_to) {
+        if let (Some(test), Some(printed_to)) = (self.own(agent), kept.printed_to) {
             test.printed_to = printed_to;
         }
         self.answer(call, kept.end);
@@ -424,8 +430,7 @@ impl PhoneTests {
 
     /// Why the agent's last test ended; none where the agent ended it.
     fn past_why(&self, agent: ConnectionId) -> Option<String> {
-        let past = self.past.as_ref().filter(|past| past.agent == agent);
-        past.and_then(|past| past.why.clone())
+        self.past.get(&agent).and_then(|past| past.why.clone())
     }
 
     /// A new picture, and what the app printed.
@@ -446,7 +451,7 @@ impl PhoneTests {
             Some(test) => {
                 test.job = Some(Job::Read);
                 test.waits = Some((call, later(now, WAIT)));
-                self.kept = None;
+                self.kept.remove(&agent);
                 self.ask_picture(PhoneWork::Reading, now);
                 return call;
             }
@@ -459,7 +464,7 @@ impl PhoneTests {
     pub fn stop(&mut self, agent: ConnectionId, now: Millis) -> u64 {
         let call = self.number();
         let stopped = || Err(PhoneError::Ended(STOPPED.to_owned()));
-        self.kept.take_if(|kept| kept.agent == agent);
+        self.kept.remove(&agent);
         let at = self.early.iter().position(|early| early.agent == agent);
         let early = at.map(|at| self.early.remove(at));
         if let Some(early) = &early {
@@ -478,11 +483,11 @@ impl PhoneTests {
             self.end(now);
             return call;
         }
-        let past = self.past.as_ref().filter(|past| past.agent == agent);
-        let was_stopped = past.is_some_and(|it| it.stopped.is_some_and(|until| now < until));
-        let end = if was_stopped && matches!(self.place, Place::Left { .. }) {
+        let past = self.past.get(&agent);
+        let past = past.filter(|past| past.stopped.is_some_and(|until| now < until));
+        let end = if past.is_some_and(|past| !past.is_deleted) {
             Ok(PhoneDone::Ending)
-        } else if was_stopped || early.is_some() {
+        } else if past.is_some() || early.is_some() {
             Ok(PhoneDone::Stopped)
         } else {
             Err(PhoneError::UnknownTest(self.past_why(agent)))
@@ -501,8 +506,8 @@ impl PhoneTests {
 
     pub fn agent_gone(&mut self, agent: ConnectionId, now: Millis) {
         self.early.retain(|early| early.agent != agent);
-        self.kept.take_if(|kept| kept.agent == agent);
-        self.past.take_if(|past| past.agent == agent);
+        self.kept.remove(&agent);
+        self.past.remove(&agent);
         if let Some(test) = self.own(agent) {
             test.waits = None;
             self.end(now);
@@ -553,8 +558,8 @@ impl PhoneTests {
 
     fn start(&mut self, early: Early, now: Millis) {
         let helper = self.number();
-        self.past.take_if(|past| past.agent == early.agent);
-        self.kept = None;
+        self.past.remove(&early.agent);
+        self.kept.remove(&early.agent);
         self.place = Place::Taken(Box::new(Test {
             helper,
             agent: early.agent,
@@ -604,10 +609,10 @@ impl PhoneTests {
 
     /// Opens the app of the job.
     fn open(&mut self, now: Millis) {
-        self.kept = None;
         let Place::Taken(test) = &self.place else {
             return;
         };
+        self.kept.remove(&test.agent);
         if let Some(Job::Check(_, app)) = &test.job {
             let ask = TryAsk::Open {
                 app: app.path.clone(),
@@ -640,13 +645,18 @@ impl PhoneTests {
         printed_to: Option<u64>,
         now: Millis,
     ) {
-        self.kept = job.map(|job| Kept {
-            agent,
-            job,
-            end,
-            printed_to,
-            until: later(now, KEPT),
-        });
+        if let Some(job) = job {
+            let until = later(now, KEPT);
+            let kept = Kept {
+                job,
+                end,
+                printed_to,
+                until,
+            };
+            self.kept.insert(agent, kept);
+        } else {
+            self.kept.remove(&agent);
+        }
     }
 
     /// Ends a test that isn't ending yet: its job's result is `why`.
@@ -660,7 +670,7 @@ impl PhoneTests {
             self.answer(call, Err(why));
         } else if why == PhoneError::NotApproved {
             // By the time the agent asks again, the user may have approved it.
-            self.kept = None;
+            self.kept.remove(&agent);
         } else {
             self.keep(agent, job, Err(why), None, now);
         }
@@ -824,12 +834,15 @@ impl PhoneTests {
                 self.ask_picture(work, now);
             }
             (Part::Open, TryAnswer::Failed { code, say, printed }) => {
-                // One that is no app is refused before the one that is open ends.
-                if !matches!(code, TryFailure::NoApp | TryFailure::NotForSimulator) {
-                    test.look = None;
+                let why = PhoneError::Failed { code, say, printed };
+                match code {
+                    // One that is no app is refused before the one that is open ends.
+                    TryFailure::NoApp | TryFailure::NotForSimulator => {}
+                    TryFailure::AppEnded => test.look = None,
+                    // It may run all the same, and no app runs that nobody knows of.
+                    _ => return self.fail(why, now),
                 }
-                let end = Err(PhoneError::Failed { code, say, printed });
-                self.done(end, None, now);
+                self.done(Err(why), None, now);
             }
             (
                 Part::Picture,
@@ -894,11 +907,12 @@ impl PhoneTests {
                 PhoneError::NoHelper
             }
         });
-        self.past = Some(Past {
-            agent: test.agent,
+        let past = Past {
             why: (!by_agent).then(|| words(&why)),
             stopped: is_stopped.then(|| later(now, KEPT)),
-        });
+            is_deleted: is_clean,
+        };
+        self.past.insert(test.agent, past);
         if let Some((call, _)) = test.waits {
             let end = match (is_ending, is_clean) {
                 (false, _) => Err(why),
@@ -925,6 +939,9 @@ impl PhoneTests {
             return;
         };
         if swept == Swept::Clean {
+            self.past
+                .values_mut()
+                .for_each(|past| past.is_deleted = true);
             self.place = Place::Free;
             return self.next_early(now);
         }
@@ -936,6 +953,7 @@ impl PhoneTests {
 
     /// What the time brings. Called about once a second.
     pub fn tick(&mut self, now: Millis) {
+        self.kept.retain(|_, kept| now < kept.until);
         let (stay, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early)
             .into_iter()
             .partition(|early| now < early.until);

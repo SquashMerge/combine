@@ -221,6 +221,16 @@ impl Rig {
     }
 }
 
+impl Drop for Rig {
+    /// No call is left without an answer, whatever the test ended with.
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.pass(50_000);
+            assert_eq!(self.calls, [], "calls without an answer");
+        }
+    }
+}
+
 fn started() -> TryAnswer {
     TryAnswer::Started {
         phone: "ID".into(),
@@ -556,6 +566,79 @@ fn without_a_picture_the_rest_is_told() {
         ..look("x")
     };
     assert_eq!(rig.said(), [(A, Ok(PhoneDone::Read(rest)))]);
+}
+
+#[test]
+fn an_open_without_a_sure_end_ends_the_test() {
+    for code in [TryFailure::NoAnswer, TryFailure::XcodeFailed] {
+        // The first app, and one after another that is open.
+        for is_first in [true, false] {
+            let (mut rig, helper) = if is_first {
+                let mut rig = Rig::free();
+                let helper = rig.with_phone();
+                (rig, helper)
+            } else {
+                let (mut rig, helper) = Rig::ready();
+                rig.check(A, app("Two"));
+                (rig, helper)
+            };
+            let (id, _) = rig.asked(helper);
+            rig.answer(helper, id, failed(code));
+            let said = rig.said();
+            assert!(
+                matches!(&said[..], [(A, Err(PhoneError::Failed { code: of, .. }))] if *of == code),
+                "{said:?}"
+            );
+            assert!(is_ask(&rig.did(), helper, &STOP));
+            rig.read(A);
+            let why = PhoneError::UnknownTest(Some("No".into()));
+            assert_eq!(rig.said(), [(A, Err(why))]);
+            rig.gone(helper, 0);
+            rig.assert_free();
+        }
+    }
+}
+
+#[test]
+fn another_agents_test_leaves_a_result_alone() {
+    for is_stopped in [true, false] {
+        let (mut rig, helper) = Rig::ready();
+        if is_stopped {
+            rig.stop(A);
+        } else {
+            rig.check(A, app("One"));
+        }
+        rig.did();
+        rig.pass(50_000);
+        rig.said();
+        rig.gone(helper, if is_stopped { 0 } else { 1 });
+        rig.did();
+        rig.swept(Swept::Clean);
+
+        // The other's has a result that nobody waits for, and ends with something left.
+        rig.check(B, app("Two"));
+        let helper = rig.started();
+        rig.hello(helper);
+        rig.phone_starts(helper);
+        rig.opens(helper, "/p/build/Two.app");
+        rig.pass(50_000);
+        rig.pictured(helper);
+        rig.logged(helper, 0, "two");
+        rig.stop(B);
+        rig.did();
+        rig.gone(helper, 1);
+        rig.said();
+
+        if is_stopped {
+            rig.stop(A);
+            assert_eq!(rig.said(), [(A, Ok(PhoneDone::Stopped))]);
+        } else {
+            rig.check(A, app("One"));
+            assert_eq!(rig.said(), [(A, Err(ended("its helper ended")))]);
+        }
+        rig.stop(B);
+        assert_eq!(rig.said(), [(B, Ok(PhoneDone::Ending))]);
+    }
 }
 
 #[test]
